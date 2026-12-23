@@ -5,6 +5,8 @@ out=${1:-"$project/evidence/phase1"}
 mkdir -p "$out/logs"
 rm -f "$out/logs/gate-status.json" "$out/binary.json"
 cd "$project"
+plugin_dir=$(mktemp -d "${TMPDIR:-/tmp}/harnes-gate-plugin.XXXXXX")
+trap 'rm -rf "$plugin_dir"' EXIT HUP INT TERM
 run() {
     name=$1
     shift
@@ -33,6 +35,8 @@ printf '{\n  "path": "harness",\n  "size_bytes": %s,\n  "sha256": "%s",\n  "buil
 } > "$out/logs/syntax.log" 2>&1
 run ask-integration tests/ask_integration.sh ./harness
 run harness-integration env HARNESS_EVIDENCE_DIR="$out/logs" python3 tests/harness_integration.py ./harness
+run echo-plugin blood build --lto thin --opt 3 harness.plugin_echo.main -o "$plugin_dir/echo"
+run extension-integration env HARNESS_EVIDENCE_DIR="$out/logs" HARNES_ECHO_PLUGIN="$plugin_dir/echo" python3 tests/extension_integration.py ./harness
 cat > "$out/logs/gate-status.json" <<EOF
 {
   "check": {"command": ["blood", "check", "--all-errors"], "returncode": 0, "log": "$out/logs/check.log"},
@@ -41,7 +45,9 @@ cat > "$out/logs/gate-status.json" <<EOF
   "test_release": {"command": ["blood", "test", "--release", "--timeout", "20"], "returncode": 0, "log": "$out/logs/test-release.log"},
   "build": {"command": ["blood", "build", "--lto", "thin", "--opt", "3", "harness.app.main", "-o", "harness"], "returncode": 0, "log": "$out/logs/build.log"},
   "ask_integration": {"returncode": 0, "log": "$out/logs/ask-integration.log"},
-  "harness_integration": {"returncode": 0, "log": "$out/logs/harness-integration.log"}
+  "harness_integration": {"returncode": 0, "log": "$out/logs/harness-integration.log"},
+  "echo_plugin": {"returncode": 0, "log": "$out/logs/echo-plugin.log"},
+  "extension_integration": {"returncode": 0, "log": "$out/logs/extension-integration.log"}
 }
 EOF
 printf 'ok: all gates passed; evidence in %s\n' "$out"

@@ -1,0 +1,186 @@
+namespace harness.app
+
+priv fn base_manifest() -> ExtensionManifest {
+    ExtensionManifest {
+        id: "echo",
+        version: "1.0.0",
+        api_version: harness.extension.API_VERSION,
+        entry_point: "bin/plugin",
+        capabilities: ["echo"],
+        permissions: [],
+        dependencies: [],
+        sha256: std.text.repeat("0", 64u64),
+        config_schema: std.json.object().finish(),
+    }
+}
+
+priv fn write_manifest(path: str, manifest: ExtensionManifest) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(std.json.encode(manifest)))?
+}
+
+priv fn source_fixture(root: str, id: str, version: str, content: str, dependencies: Vec<str>) -> (str, str, ExtensionManifest) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let directory = std.path.join(root, "source ${id} ${version} with spaces")
+    std.sys.Fs.make_dir_all(directory)?
+    let entry_path = std.path.join(directory, "plugin binary")
+    let manifest_path = std.path.join(directory, "manifest.json")
+    std.sys.Fs.write(entry_path, std.bytes.of_str(content))?
+    let manifest = ExtensionManifest {
+        id: id.clone(),
+        version: version.clone(),
+        api_version: harness.extension.API_VERSION,
+        entry_point: "bin/plugin binary",
+        capabilities: ["echo"],
+        permissions: [],
+        dependencies: dependencies.clone(),
+        sha256: extension_sha256(std.bytes.of_str(content)),
+        config_schema: std.json.object().finish(),
+    }
+    write_manifest(manifest_path, manifest)?
+    (entry_path, manifest_path, manifest)
+}
+
+test "manifest and lock validation rejects hostile contracts" {
+    let manifest = base_manifest()
+    let encoded = std.bytes.of_str(std.json.encode(manifest))
+    assert decode_manifest(encoded.view_of())? == manifest
+    let lock = ExtensionLock { format_version: EXTENSION_FORMAT_VERSION, extensions: [LockedExtension { manifest, enabled: true, trusted: true }] }
+    let encoded_lock = std.bytes.of_str(std.json.encode(lock))
+    assert decode_lock(encoded_lock.view_of())? == lock
+
+    let invalid = Vec.new<ExtensionManifest>()
+    let traversal = base_manifest()
+    traversal.entry_point = "../escape"
+    invalid.push(traversal)
+    let absolute = base_manifest()
+    absolute.entry_point = "/bin/plugin"
+    invalid.push(absolute)
+    let version = base_manifest()
+    version.api_version = 2u64
+    invalid.push(version)
+    let hash = base_manifest()
+    hash.sha256 = std.text.repeat("A", 64u64)
+    invalid.push(hash)
+    let permission = base_manifest()
+    permission.permissions = ["fs.read", "fs.read"]
+    invalid.push(permission)
+    let dependency = base_manifest()
+    dependency.dependencies = ["echo@1.0.0"]
+    invalid.push(dependency)
+    let schema = base_manifest()
+    schema.config_schema = .Null
+    invalid.push(schema)
+    let secret = base_manifest()
+    secret.config_schema = std.json.Value.parse("{\"token\":{\"default\":\"do-not-store\"}}")?
+    invalid.push(secret)
+    for candidate in move invalid {
+        let outcome: Option<ExtensionManifest> = try validate_manifest(candidate)
+        assert outcome.is_none()
+    }
+}
+
+test "extension install is idempotent and lifecycle and doctor preserve state" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-extension-lifecycle")?
+        defer temp.close()?
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", temp.path())
+        let sources = temp.join("sources")?
+        std.sys.Fs.make_dir_all(sources)?
+        let (entry, manifest_path, manifest) = source_fixture(sources, "echo", "1.0.0", "blood-echo-v1", [])?
+        let lock = install_extension(manifest_path, entry, false, false)?
+        assert lock.extensions.len() == 1u64 && lock.extensions[0].enabled && lock.extensions[0].trusted
+        let destination = extension_entry_path(manifest)?
+        assert std.sys.Fs.read_text(destination)? == "blood-echo-v1"
+        assert std.sys.Fs.stat(destination)?.mode & 511u16 == 448u16
+        let lock_path = extension_lock_path()?
+        assert std.sys.Fs.stat(lock_path)?.mode & 511u16 == 384u16
+        let lock_id = std.sys.Stat.file_id(std.sys.Fs.stat(lock_path)?)
+        let entry_id = std.sys.Stat.file_id(std.sys.Fs.stat(destination)?)
+        let reinstalled = install_extension(manifest_path, entry, false, false)?
+        assert reinstalled == lock
+        assert std.sys.Stat.file_id(std.sys.Fs.stat(lock_path)?) == lock_id
+        assert std.sys.Stat.file_id(std.sys.Fs.stat(destination)?) == entry_id
+
+        let disabled = set_extension_enabled("echo", false)?
+        assert !disabled.extensions[0].enabled
+        assert doctor_extensions()?.is_empty()
+        let enabled = set_extension_enabled("echo", true)?
+        assert enabled.extensions[0].enabled
+        let before_doctor = std.sys.Fs.read(lock_path)?
+        std.sys.Fs.write(destination, std.bytes.of_str("corrupt"))?
+        let issues = doctor_extensions()?
+        assert issues.len() == 1u64 && issues[0].contains("SHA-256 mismatch")
+        assert std.sys.Fs.read_text(destination)? == "corrupt"
+        assert std.sys.Fs.read(lock_path)? == before_doctor
+        std.sys.Fs.write(destination, std.bytes.of_str("blood-echo-v1"))?
+        assert doctor_extensions()?.is_empty()
+        let removed = remove_extension("echo")?
+        assert removed.extensions.is_empty()
+        assert !std.sys.Fs.exists(std.path.join(extension_root()?, "echo"))?
+    }
+}
+
+test "project trust and failed updates preserve the previous working version" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-extension-rollback")?
+        defer temp.close()?
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", temp.path())
+        let sources = temp.join("sources")?
+        std.sys.Fs.make_dir_all(sources)?
+        let (entry_v1, manifest_v1_path, manifest_v1) = source_fixture(sources, "echo", "1.0.0", "version-one", [])?
+        let denied: Option<ExtensionLock> = try install_extension(manifest_v1_path, entry_v1, true, false)
+        assert denied.is_none() && !std.sys.Fs.exists(extension_lock_path()?)?
+        let installed = install_extension(manifest_v1_path, entry_v1, false, false)?
+        assert installed.extensions[0].manifest.version == "1.0.0"
+
+        let (entry_v2, manifest_v2_path, manifest_v2) = source_fixture(sources, "echo", "2.0.0", "version-two", [])?
+        let bad_v2 = manifest_v2.clone()
+        bad_v2.sha256 = std.text.repeat("0", 64u64)
+        write_manifest(manifest_v2_path, bad_v2)?
+        let failed: Option<ExtensionLock> = try install_extension(manifest_v2_path, entry_v2, false, false)
+        assert failed.is_none() && load_lock()?.extensions[0].manifest.version == "1.0.0"
+        assert std.sys.Fs.read_text(extension_entry_path(manifest_v1)?)? == "version-one"
+        write_manifest(manifest_v2_path, manifest_v2)?
+        let updated = install_extension(manifest_v2_path, entry_v2, false, false)?
+        assert updated.extensions[0].manifest.version == "2.0.0"
+        assert std.sys.Fs.read_text(extension_entry_path(manifest_v1)?)? == "version-one"
+
+        let (entry_conflict, manifest_conflict_path, manifest_conflict) = source_fixture(sources, "echo", "2.0.0", "conflicting-content", [])?
+        let conflict: Option<ExtensionLock> = try install_extension(manifest_conflict_path, entry_conflict, false, false)
+        assert conflict.is_none() && load_lock()?.extensions[0].manifest.sha256 == manifest_v2.sha256
+        assert std.sys.Fs.read_text(extension_entry_path(manifest_v2)?)? == "version-two"
+
+        let (project_entry, project_manifest_path, _) = source_fixture(sources, "project", "1.0.0", "project", [])?
+        let project_denied: Option<ExtensionLock> = try install_extension(project_manifest_path, project_entry, true, false)
+        assert project_denied.is_none()
+        let project = install_extension(project_manifest_path, project_entry, true, true)?
+        assert project.extensions[1].trusted
+    }
+}
+
+test "dependency pins protect enabled dependents and doctor reports breakage" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-extension-dependencies")?
+        defer temp.close()?
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", temp.path())
+        let sources = temp.join("sources")?
+        std.sys.Fs.make_dir_all(sources)?
+        let (base_entry, base_manifest, _) = source_fixture(sources, "base", "1.0.0", "base", [])?
+        install_extension(base_manifest, base_entry, false, false)?
+        let (child_entry, child_manifest, _) = source_fixture(sources, "child", "1.0.0", "child", ["base@1.0.0"])?
+        install_extension(child_manifest, child_entry, false, false)?
+        let disable: Option<ExtensionLock> = try set_extension_enabled("base", false)
+        assert disable.is_none() && load_lock()?.extensions[0].enabled
+        let remove: Option<ExtensionLock> = try remove_extension("base")
+        assert remove.is_none() && load_lock()?.extensions.len() == 2u64
+        set_extension_enabled("child", false)?
+        set_extension_enabled("base", false)?
+        remove_extension("base")?
+        let issues = doctor_extensions()?
+        assert issues.len() == 1u64 && issues[0].contains("dependency")
+        remove_extension("child")?
+
+        let (orphan_entry, orphan_manifest, _) = source_fixture(sources, "orphan", "1.0.0", "orphan", ["missing@1.0.0"])?
+        let orphan: Option<ExtensionLock> = try install_extension(orphan_manifest, orphan_entry, false, false)
+        assert orphan.is_none()
+    }
+}

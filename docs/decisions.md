@@ -269,3 +269,12 @@ The ceilings are therefore transparently re-baselined to **17,000 code lines for
 - **Size and startup:** **10,821 code lines**. App binary **1,882,504 bytes**, SHA-256 `91b6e3be89d0154c0b2d8360a50b7e181397a8b8441d97726397eb721792cdc1`. Version median/p95 is 1.187/1.364 ms versus R1 0.781/0.950 ms; maximum startup-section RSS is 2,744 KiB. Absolute gates pass; R1 remains faster.
 
 Evidence and reproduction commands are in `evidence/phase3/transport/README.md`. App-level backoff, manifests/lockfile/lifecycle, backend conformance, and installer profiles remain Phase 3 work.
+
+## Phase 3 manifest and resident-manager checkpoint
+
+- **Contracts:** manifests now carry identity/version/API/entry/capabilities/permissions/exact dependency pins/SHA-256 and a real JSON schema object. Credential-like schema keys and defaults are rejected. Immutable per-version directories and atomic 0600 locks make updates rollback-safe; identical reinstall preserves inode identity. Project trust, dependency protection, read-only doctor, and hash-verified execution are tested through the built CLI and the actual Blood plugin.
+- **Resident lifecycle:** app-level restart backoff is exponential and capped at 250 ms outside the I/O deadline. Fake-clock evidence proves delay, reset, and cap behavior. Runtime requires enabled, trusted, hash-matching entries.
+- **Verification:** 138/138 debug and 138/138 release tests plus 11 extension CLI checks pass. **11,716 code lines**. App binary **2,083,232 bytes**, SHA-256 `13b49ad074aa35574fb9237d05b636b841bdaa0f7aa44552b4b970c66d7b26c2`, only 13,920 bytes below the 2 MiB gate. Version median/p95 is 1.213/1.459 ms versus R1 0.801/0.982 ms; maximum startup-section RSS is 2,732 KiB. All absolute gates pass; R1 remains faster.
+- **Next size decision:** optional management will move out of the core binary rather than raising the binary budget or removing safety evidence.
+
+Evidence and reproduction commands are in `evidence/phase3/manager/README.md`.
