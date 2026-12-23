@@ -41,6 +41,11 @@ RUNTIME_REQUIRED = (
 )
 RUNTIME_FORBIDDEN = (
     b"harness.app:harness.app.runtime_delegate",
+    b"harness.app:harness.app.runtime_delegate_with_theme",
+    b"harness.app:harness.app.load_theme",
+    b"harness.app:harness.app.tui_delegate",
+    b"harness.app:harness.app.theme_env",
+    b"harness.app:harness.app.validate_theme",
 )
 
 

@@ -738,6 +738,94 @@ try:
     fake.close(); fake = None
     assert len(STATE["requests"]) == plugin_requests
 
+    theme_outputs = {}
+    for depth, term, colorterm in (("truecolor", "xterm-256color", "truecolor"),
+                                   ("c256", "xterm-256color", None),
+                                   ("c16", "xterm", None),
+                                   ("mono", "dumb", None)):
+        for theme in ("dark", "light"):
+            theme_env = environment()
+            theme_env["XDG_CONFIG_HOME"] = str(ROOT / f"theme-{depth}-{theme}-config")
+            theme_env["TERM"] = term
+            if colorterm is None: theme_env.pop("COLORTERM", None)
+            theme_env["HARNESS_THEME"] = theme
+            fake = Tui(["tui", "--fake"], theme_env)
+            fake.wait(b"HarneSSS"); fake.wait(b"ready |")
+            fake.send(b"/quit\r")
+            assert fake.exit() == 0
+            theme_outputs[(depth, theme)] = bytes(fake.out)
+            save(f"tui-theme-{depth}-{theme}.ansi", fake.out)
+            fake.close(); fake = None
+    true_dark = theme_outputs[("truecolor", "dark")]
+    true_light = theme_outputs[("truecolor", "light")]
+    assert b"48;2;15;18;22" in true_dark and b"48;2;244;247;251" not in true_dark
+    assert b"48;2;244;247;251" in true_light and b"48;2;15;18;22" not in true_light
+    assert b"38;2;222;226;231" in true_dark and b"38;2;30;34;39" in true_light
+    c256_dark = theme_outputs[("c256", "dark")]
+    c256_light = theme_outputs[("c256", "light")]
+    assert b"48;5;233" in c256_dark and b"48;5;255" not in c256_dark
+    assert b"48;5;255" in c256_light and b"48;5;233" not in c256_light
+    for depth in ("c16", "mono"):
+        low_dark = theme_outputs[(depth, "dark")]
+        low_light = theme_outputs[(depth, "light")]
+        for output in (low_dark, low_light):
+            assert b"38;2;" not in output and b"48;2;" not in output
+            assert b"38;5;" not in output and b"48;5;" not in output
+        assert low_dark == low_light
+    checks.append("PTY startup themes emit exact Truecolor/C256 colors and identical terminal-owned C16/Mono frames")
+
+    theme_config = ROOT / "theme-precedence-config"
+    theme_config_home = theme_config / "harness"
+    theme_config_home.mkdir(parents=True)
+    (theme_config_home / "config.json").write_text("{\"theme\":\"dark\"}")
+    (theme_config_home / "config.json").chmod(0o600)
+    theme_env = environment()
+    theme_env["XDG_CONFIG_HOME"] = str(theme_config)
+    theme_env["HARNESS_THEME"] = "light"
+    fake = Tui(["tui", "--fake"], theme_env)
+    fake.wait(b"HarneSSS"); fake.wait(b"ready |")
+    fake.send(b"/quit\r")
+    assert fake.exit() == 0
+    assert b"48;2;244;247;251" in fake.out and b"48;2;15;18;22" not in fake.out
+    save("tui-theme-precedence.ansi", fake.out)
+    fake.close(); fake = None
+
+    invalid_results = {}
+    for name, executable in (("launcher", BIN), ("direct-runtime", str(Path(BIN).with_name("harness-runtime")))):
+        theme_env = environment()
+        theme_env["XDG_CONFIG_HOME"] = str(ROOT / f"theme-invalid-{name}-config")
+        theme_env["HARNESS_THEME"] = "blue"
+        invalid = subprocess.run([executable, "tui", "--fake"], cwd=ROOT, env=theme_env,
+                                 capture_output=True, timeout=10)
+        assert invalid.returncode == 1 and invalid.stdout == b""
+        assert invalid.stderr == b"theme must be dark or light\n"
+        invalid_results[name] = {"returncode": invalid.returncode, "stdout": invalid.stdout.decode(),
+                                 "stderr": invalid.stderr.decode()}
+    for name, executable in (("launcher", BIN), ("direct-runtime", str(Path(BIN).with_name("harness-runtime")))):
+        theme_env = environment()
+        theme_env["XDG_CONFIG_HOME"] = str(ROOT / f"theme-invalid-empty-{name}-config")
+        theme_env["HARNESS_THEME"] = ""
+        invalid = subprocess.run([executable, "tui", "--fake"], cwd=ROOT, env=theme_env,
+                                 capture_output=True, timeout=10)
+        assert invalid.returncode == 1 and invalid.stdout == b""
+        assert invalid.stderr == b"theme must be dark or light\n"
+        invalid_results[name]["empty"] = {"returncode": invalid.returncode, "stdout": invalid.stdout.decode(),
+                                          "stderr": invalid.stderr.decode()}
+    for name, executable in (("launcher", BIN), ("direct-runtime", str(Path(BIN).with_name("harness-runtime")))):
+        theme_env = environment()
+        theme_env["XDG_CONFIG_HOME"] = str(ROOT / f"theme-invalid-raw-{name}-config")
+        raw_env = {os.fsencode(key): os.fsencode(value) for key, value in theme_env.items()}
+        raw_env[b"HARNESS_THEME"] = b"\xff"
+        invalid = subprocess.run([executable, "tui", "--fake"], cwd=ROOT, env=raw_env,
+                                 capture_output=True, timeout=10)
+        assert invalid.returncode == 1 and invalid.stdout == b""
+        assert invalid.stderr == b"theme must be dark or light\n"
+        invalid_results[name]["non_utf8"] = {"returncode": invalid.returncode, "stdout": invalid.stdout.decode(),
+                                             "stderr": invalid.stderr.decode()}
+    save("tui-theme-invalid.json", json.dumps(invalid_results, indent=2).encode() + b"\n")
+    checks.append("startup theme environment overrides user config and invalid empty/text/non-UTF-8 launcher/direct-runtime values fail closed")
+    assert len(STATE["requests"]) == plugin_requests
+
     mux_env = environment()
     mux_env["TERM_PROGRAM"] = "ghostty"
     mux_env["TMUX"] = "/tmp/harnes-test-tmux,123,0"
