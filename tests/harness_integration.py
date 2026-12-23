@@ -31,6 +31,9 @@ def sse(delta, finish=None):
 TOOL = sse({"tool_calls": [{"index": 0, "id": "call_1", "type": "function", "function": {
     "name": "read_file", "arguments": "{\"path\":\"LICENSE\"}"}}]}, "tool_calls") + b"data: [DONE]\n\n"
 FINAL = sse({"content": "Done"}, "stop") + b"data: [DONE]\n\n"
+WRITE_ARGUMENTS = json.dumps({"path": "note", "content": "written"}, separators=(",", ":"))
+WRITE_TOOL = sse({"tool_calls": [{"index": 0, "id": "call_1", "type": "function", "function": {
+    "name": "write_file", "arguments": WRITE_ARGUMENTS}}]}, "tool_calls") + b"data: [DONE]\n\n"
 
 
 def anth_event(row):
@@ -47,6 +50,14 @@ ANTH_TOOL += anth_event({"type": "content_block_delta", "index": 1, "delta": {
 ANTH_TOOL += anth_event({"type": "content_block_stop", "index": 1})
 ANTH_TOOL += anth_event({"type": "message_delta", "delta": {"stop_reason": "tool_use"}})
 ANTH_TOOL += anth_event({"type": "message_stop"})
+ANTH_WRITE_TOOL = anth_event({"type": "message_start", "message": {"id": "msg_1"}})
+ANTH_WRITE_TOOL += anth_event({"type": "content_block_start", "index": 0, "content_block": {
+    "type": "tool_use", "id": "call_1", "name": "write_file", "input": {}}})
+ANTH_WRITE_TOOL += anth_event({"type": "content_block_delta", "index": 0, "delta": {
+    "type": "input_json_delta", "partial_json": WRITE_ARGUMENTS}})
+ANTH_WRITE_TOOL += anth_event({"type": "content_block_stop", "index": 0})
+ANTH_WRITE_TOOL += anth_event({"type": "message_delta", "delta": {"stop_reason": "tool_use"}})
+ANTH_WRITE_TOOL += anth_event({"type": "message_stop"})
 ANTH_FINAL = anth_event({"type": "message_start", "message": {"id": "msg_2"}})
 ANTH_FINAL += anth_event({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": "Done"}})
 ANTH_FINAL += anth_event({"type": "content_block_stop", "index": 0})
@@ -84,6 +95,8 @@ class Handler(BaseHTTPRequestHandler):
             prompt = next((m.get("content", "") for m in body["messages"] if m["role"] == "user"), "")
             has_tool = any(m["role"] == "tool" for m in body["messages"])
             reading, final, opening = sse({"content": "Reading"}), FINAL, sse({"content": "Reading"}) + TOOL
+        if prompt == "write" and not has_tool:
+            opening = ANTH_WRITE_TOOL if anthropic else WRITE_TOOL
         try:
             if prompt == "hold" and not has_tool:
                 self.wfile.write(reading); self.wfile.flush()
@@ -221,6 +234,39 @@ try:
     save("ask-anthropic.ndjson", anth_asked.stdout)
     checks.append("built-binary Anthropic ask tool round trip and raw request structure")
 
+    note = ROOT / "note"
+    note.unlink(missing_ok=True)
+    denied = subprocess.run([BIN, "ask", "--json", "write"], cwd=ROOT, env=environment(base),
+                            capture_output=True, timeout=10)
+    assert denied.returncode == 3, (denied.returncode, denied.stdout, denied.stderr)
+    denied_rows = [json.loads(line) for line in denied.stdout.splitlines()]
+    assert len(denied_rows) == 1 and denied_rows[0]["event"] == "permission"
+    assert denied_rows[0]["id"] == "call_1" and "write_file" in denied_rows[0]["action"]
+    assert "written" in denied_rows[0]["action"] and not note.exists()
+    save("ask-write-denied.ndjson", denied.stdout)
+    checks.append("headless write is denied by default with exact permission NDJSON and no file effect")
+
+    approved = subprocess.run([BIN, "ask", "--json", "--yes", "write"], cwd=ROOT, env=environment(base),
+                              capture_output=True, timeout=10)
+    assert approved.returncode == 0, approved.stderr
+    approved_rows = [json.loads(line) for line in approved.stdout.splitlines()]
+    assert [row["event"] for row in approved_rows] == ["permission", "tool_result", "text", "done"]
+    assert approved_rows[1]["name"] == "write_file" and note.read_text() == "written"
+    save("ask-write-approved.ndjson", approved.stdout)
+    checks.append("explicit headless --yes logs and executes one approved write")
+
+    note.unlink()
+    anth_approved = subprocess.run([BIN, "ask", "--json", "--yes", "write"], cwd=ROOT,
+                                   env=environment(base, "anthropic"), capture_output=True, timeout=10)
+    assert anth_approved.returncode == 0, anth_approved.stderr
+    assert note.read_text() == "written"
+    anth_write_second = STATE["requests"][-1]
+    anth_write_use = anth_write_second["messages"][-2]["content"][-1]
+    assert anth_write_use["input"] == {"path": "note", "content": "written"}
+    assert isinstance(anth_write_use["input"], dict)
+    save("ask-anthropic-write-approved.ndjson", anth_approved.stdout)
+    checks.append("Anthropic headless approval preserves raw write input and one file effect")
+
     fake = Tui(["tui", "--fake"], environment())
     fake.wait(b"HarneSSS")
     mark = len(fake.out); fake.send(b"inspect\r")
@@ -272,7 +318,29 @@ try:
     save("tui-anthropic.ansi", live.out)
     checks.append("PTY Anthropic cancellation, credential argv protection, tool round trip and Ctrl-C quit")
     live.close(); live = None
-    assert len(STATE["requests"]) == 10, len(STATE["requests"])
+
+    note.unlink(missing_ok=True)
+    live = Tui(["tui"], environment(base))
+    live.wait(b"HarneSSS")
+    mark = len(live.out); live.send(b"write\r")
+    live.wait(b"permission", mark); live.wait(b"written", mark)
+    assert not note.exists()
+    live.send(b"y")
+    live.wait(b"wrote ", mark); live.wait(b"Done", mark); live.wait(b"ready |", mark)
+    assert note.read_text() == "written"
+    note.write_text("one")
+    mark = len(live.out); live.send(b"write\r")
+    live.wait(b"permission", mark); live.wait(b"written", mark)
+    assert note.read_text() == "one"
+    live.send(b"n")
+    live.wait(b"ERROR permission denied", mark); live.wait(b"Done", mark); live.wait(b"ready |", mark)
+    assert note.read_text() == "one"
+    live.send(b"\x03")
+    assert live.exit() == 0
+    save("tui-permissions.ansi", live.out)
+    checks.append("PTY exact-action y approval and n rejection with independent file verification")
+    live.close(); live = None
+    assert len(STATE["requests"]) == 19, len(STATE["requests"])
     save("integration.json", json.dumps({"ok": True, "checks": checks,
         "provider_requests": len(STATE["requests"]), "provider_paths": STATE["paths"]}, indent=2).encode() + b"\n")
     print("ok: " + "; ".join(checks))

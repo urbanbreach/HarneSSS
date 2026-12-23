@@ -13,10 +13,18 @@ pub enum AgentStatus {
 pub enum AgentEvent {
     Pending
     Text { delta: str }
+    Permission { id: str, action: str }
     ToolResult { name: str, content: str }
     Done { text: str }
     Error { message: str }
     Cancelled
+}
+
+priv enum ToolState {
+    None
+    Asked { action: harness.tools.Action }
+    Ready { action: harness.tools.Action }
+    Rejected { action: harness.tools.Action }
 }
 
 pub struct Agent {
@@ -30,6 +38,7 @@ pub struct Agent {
     current: str
     status: AgentStatus
     cancel_requested: bool
+    tool: ToolState
     pending: Vec<harness.session.Operation>
     uncertain: Vec<harness.session.Operation>
 }
@@ -49,6 +58,7 @@ pub fn Agent.new(move config: harness.provider.ProviderConfig, move workspace: s
         current: "",
         status: .Ready,
         cancel_requested: false,
+        tool: .None,
         pending: [],
         uncertain: [],
     }
@@ -73,9 +83,37 @@ priv fn restored_status(status: harness.session.StoredAgentStatus) -> AgentStatu
     }
 }
 
+priv fn trailing_call(messages: [harness.provider.Message]) -> Option<harness.provider.ToolCall> {
+    if messages.is_empty() { return .None }
+    let at = messages.len() - 1u64
+    if !(messages[at].role is .AssistantTool) { return .None }
+    .Some(harness.provider.ToolCall { id: messages[at].id.clone(), name: messages[at].name.clone(), arguments: messages[at].arguments.clone() })
+}
+
+priv fn finish_operation(move agent: Agent, call: harness.provider.ToolCall, uncertain: bool) -> Agent {
+    let operations = std.mem.take(mut agent.pending)
+    let found = false
+    for operation in move operations {
+        if operation.id == call.id {
+            found = true
+            if uncertain {
+                operation.committed = false
+                agent.uncertain.push(move operation)
+            }
+        } else {
+            agent.pending.push(move operation)
+        }
+    }
+    if uncertain && !found {
+        agent.uncertain.push(harness.session.Operation { id: call.id.clone(), kind: call.name.clone(), detail: "interrupted tool call", committed: false })
+    }
+    agent
+}
+
 /// Restore durable state without starting or replaying a provider session. Pending operations
 /// are deliberately moved to the uncertain report; only an explicit caller can retry them.
 pub fn Agent.resume(move config: harness.provider.ProviderConfig, move workspace: str, state: harness.session.AgentState) -> Agent {
+    let messages = state.messages.clone()
     let uncertain = state.uncertain.clone()
     for operation in state.pending.view_of() {
         let pending = operation.clone()
@@ -85,17 +123,32 @@ pub fn Agent.resume(move config: harness.provider.ProviderConfig, move workspace
     if state.status is .Running {
         uncertain.push(harness.session.Operation { id: "turn-${state.provider_turn}", kind: "provider_turn", detail: "interrupted before commit", committed: false })
     }
+    let trailing = trailing_call(messages.view_of())
+    let interrupted = trailing.is_some()
+    if trailing is .Some(call) {
+        let result = harness.provider.Message.new(.ToolResult, move "ERROR interrupted before tool completion")
+        result.id = call.id.clone()
+        messages.push(result)
+        let found = false
+        for operation in uncertain.view_of() {
+            if operation.id == call.id { found = true }
+        }
+        if !found {
+            uncertain.push(harness.session.Operation { id: call.id.clone(), kind: call.name.clone(), detail: "interrupted tool call", committed: false })
+        }
+    }
     Agent {
         config,
         workspace,
-        messages: state.messages.clone(),
+        messages,
         active: false,
         turn: state.turn,
         provider_turn: state.provider_turn,
         max_turns: state.max_turns,
         current: "",
-        status: restored_status(state.status),
+        status: if interrupted { .Ready } else { restored_status(state.status) },
         cancel_requested: false,
+        tool: .None,
         pending: [],
         uncertain,
     }
@@ -106,12 +159,18 @@ pub fn Agent.follow_up(move agent: Agent, move input: str, move session: harness
     if agent.active || agent.status is .Running {
         agent.uncertain.push(harness.session.Operation { id: "turn-${agent.provider_turn}", kind: "provider_turn", detail: "superseded by follow-up", committed: false })
     }
+    if trailing_call(agent.messages.view_of()).is_some() {
+        let (next, inactive, _) = complete_tool(move agent, move "ERROR superseded by follow-up", true)
+        inactive.abort()
+        agent = next
+    }
     agent.messages.push(harness.provider.Message.new(.User, move input))
     agent.active = false
     agent.turn = 0u64
     agent.current = ""
     agent.status = .Ready
     agent.cancel_requested = false
+    agent.tool = .None
     (agent, harness.provider.ProviderSession.inactive())
 }
 
@@ -151,6 +210,17 @@ pub fn Agent.cancel(move agent: Agent) -> Agent {
     agent
 }
 
+pub fn Agent.decide(move agent: Agent, approve: bool) -> Agent {
+    let tool = std.mem.replace(mut agent.tool, .None)
+    agent.tool = match move tool {
+        .None => .None,
+        .Asked { action } => if approve { .Ready { action } } else { .Rejected { action } },
+        .Ready { action } => .Ready { action },
+        .Rejected { action } => .Rejected { action },
+    }
+    agent
+}
+
 pub fn Agent.status(agent: Agent) -> AgentStatus {
     agent.status
 }
@@ -167,6 +237,23 @@ priv fn fail_agent(move agent: Agent, move message: str) -> (Agent, harness.prov
     (agent, harness.provider.ProviderSession.inactive(), .Error { message })
 }
 
+priv fn complete_tool(move agent: Agent, move content: str, uncertain: bool) -> (Agent, harness.provider.ProviderSession, AgentEvent) {
+    let .Some(call) = trailing_call(agent.messages.view_of()) else {
+        return fail_agent(move agent, move "internal tool state is missing its call")
+    }
+    agent = finish_operation(move agent, call, uncertain)
+    let event_content = content.clone()
+    let event_name = call.name.clone()
+    let result = harness.provider.Message.new(.ToolResult, move content)
+    result.id = call.id.clone()
+    agent.messages.push(result)
+    agent.turn += 1u64
+    agent.active = false
+    agent.status = .Ready
+    agent.tool = .None
+    (agent, harness.provider.ProviderSession.inactive(), .ToolResult { name: event_name, content: event_content })
+}
+
 pub fn Agent.next(move agent: Agent, move session: harness.provider.ProviderSession) -> (Agent, harness.provider.ProviderSession, AgentEvent) needs { std.sys.Process, std.sys.Fs } {
     let outcome = try {
         loop {
@@ -175,9 +262,28 @@ pub fn Agent.next(move agent: Agent, move session: harness.provider.ProviderSess
             }
             if agent.cancel_requested {
                 session.abort()
+                agent.tool = .None
                 agent.active = false
                 agent.status = .Cancelled
                 break (agent, harness.provider.ProviderSession.inactive(), .Cancelled)
+            }
+            let tool = std.mem.replace(mut agent.tool, .None)
+            match move tool {
+                .None => (),
+                .Asked { action } => {
+                    agent.tool = .Asked { action }
+                    break (agent, session, .Pending)
+                },
+                .Ready { action } => {
+                    session.abort()
+                    let completed = harness.tools.start_action(agent.workspace, move action, true)
+                    break complete_tool(move agent, completed.content, completed.uncertain)
+                },
+                .Rejected { action } => {
+                    session.abort()
+                    let _ = action
+                    break complete_tool(move agent, move "ERROR permission denied", false)
+                },
             }
             if !agent.active {
                 if agent.turn >= agent.max_turns {
@@ -237,32 +343,19 @@ pub fn Agent.next(move agent: Agent, move session: harness.provider.ProviderSess
                             if call.id.is_empty() || call.name.is_empty() {
                                 break fail_agent(move agent, move "tool call is missing id or name")
                             }
-                            if call.name != "read_file" {
-                                let message = "unsupported tool ${call.name}"
-                                break fail_agent(move agent, move message)
-                            }
-                            let arguments = std.json.Cursor.new(std.bytes.of_str(call.arguments))
-                            let path = arguments.opt_str("path")? ?? ""
-                            if path.is_empty() {
-                                break fail_agent(move agent, move "read_file arguments are missing path")
-                            }
-                            let output = try {
-                                harness.tools.read_file(agent.workspace, path)?.content
-                            } catch {
-                                std.sys.IoError { kind, path } => "ERROR ${kind.message()}: ${path}",
-                                std.Malformed { .. } => "ERROR read_file content is not UTF-8",
-                            }
-                            let event_content = output.clone()
-                            let event_name = call.name.clone()
-                            let result_id = call.id.clone()
+                            let action = harness.tools.parse_action(agent.workspace, call.name, call.arguments)?
+                            let call_id = call.id.clone()
+                            agent.pending.push(harness.session.Operation { id: call_id.clone(), kind: call.name.clone(), detail: action.exact.clone(), committed: false })
                             let current = std.mem.take(mut agent.current)
                             agent.messages.push(harness.provider.Message.from_tool(move current, move call))
-                            let result = harness.provider.Message.new(.ToolResult, move output)
-                            result.id = result_id
-                            agent.messages.push(result)
-                            agent.turn += 1u64
-                            agent.status = .Ready
-                            break (agent, harness.provider.ProviderSession.inactive(), .ToolResult { name: event_name, content: event_content })
+                            if action.ask {
+                                let exact = action.exact.clone()
+                                agent.tool = .Asked { action }
+                                agent.status = .Running
+                                break (agent, harness.provider.ProviderSession.inactive(), .Permission { id: call_id, action: exact })
+                            }
+                            let completed = harness.tools.start_action(agent.workspace, move action, true)
+                            break complete_tool(move agent, completed.content, completed.uncertain)
                         }
                         .None => {
                             if reason == "tool_calls" {

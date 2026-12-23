@@ -15,6 +15,17 @@ priv fn tool_stream() -> str {
     out
 }
 
+priv fn call_stream(name: str, arguments: str) -> str {
+    let out = ""
+    out.push(r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"#)
+    out.push(std.json.encode<str>(name))
+    out.push(r#","arguments":"#)
+    out.push(std.json.encode<str>(arguments))
+    out.push(r#"}}]},"finish_reason":"tool_calls"}]}"#)
+    out.push("\n\ndata: [DONE]\n\n")
+    out
+}
+
 priv fn final_stream() -> str {
     "data: {\"choices\":[{\"delta\":{\"content\":\"Done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
 }
@@ -55,6 +66,43 @@ priv fn run_agent(move config: harness.provider.ProviderConfig, workspace: str, 
         if terminal {
             break
         }
+    }
+    session.abort()
+    RunResult { agent, events }
+}
+
+priv fn permission_event(move event: AgentEvent) -> (str, str) {
+    match move event {
+        .Permission { id, action } => (id, action),
+        _ => ("", ""),
+    }
+}
+
+priv fn tool_event(move event: AgentEvent) -> (str, str) {
+    match move event {
+        .ToolResult { name, content } => (name, content),
+        _ => ("", ""),
+    }
+}
+
+priv fn text_or_empty(path: str) -> str needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => "ERROR ${kind.message()}: ${path}",
+        std.Malformed { .. } => "ERROR malformed UTF-8: ${path}",
+    }
+}
+
+priv fn drive_agent(move agent: Agent, move session: harness.provider.ProviderSession) -> RunResult needs { std.sys.Process, std.sys.Fs } {
+    let events = Vec.new<AgentEvent>()
+    loop {
+        let (next_agent, next_session, event) = Agent.next(move agent, move session)
+        agent = next_agent
+        session = next_session
+        let terminal = event is .Done || event is .Error || event is .Cancelled
+        events.push(event)
+        if terminal { break }
     }
     session.abort()
     RunResult { agent, events }
@@ -274,5 +322,128 @@ test "follow_up consumes the active session and reports the interrupted turn" {
         assert Agent.uncertain(agent).len() == 1u64
         assert Agent.uncertain(agent)[0].id == "turn-1"
         session.abort()
+    }
+}
+
+test "write permission is required, idempotent, and executed at most once" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("harness-agent-permission")?
+        defer temp.close()?
+        let root = temp.path()
+        std.sys.Fs.write(temp.join("note"), std.bytes.of_str("one"))?
+        let arguments = "{\"path\":\"note\",\"content\":\"two\",\"old_str\":\"one\"}"
+        let agent = Agent.new(fake_config(move [call_stream("write_file", arguments), final_stream()]), root.clone(), "edit", 4u64)
+        let session = harness.provider.ProviderSession.inactive()
+        let (agent, session, event) = Agent.next(move agent, move session)
+        assert event is .Pending
+        let (agent, session, event) = Agent.next(move agent, move session)
+        let (id, action) = permission_event(event)
+        assert id == "call_1"
+        assert action.contains("write_file") && action.contains("OLD:")
+        assert text_or_empty(std.path.join(temp.path(), "note")) == "one"
+        let (agent, session, event) = Agent.next(move agent, move session)
+        assert event is .Pending
+        assert text_or_empty(std.path.join(temp.path(), "note")) == "one"
+        agent = Agent.decide(move agent, true)
+        agent = Agent.decide(move agent, true)
+        let (agent, session, event) = Agent.next(move agent, move session)
+        let (name, content) = tool_event(event)
+        assert name == "write_file"
+        assert content.starts_with("updated ")
+        assert text_or_empty(std.path.join(temp.path(), "note")) == "two"
+        let result = drive_agent(move agent, move session)
+        assert Agent.status(result.agent) is .Done
+        assert Agent.uncertain(result.agent).len() == 0u64
+        assert text_or_empty(std.path.join(temp.path(), "note")) == "two"
+
+        std.sys.Fs.write(temp.join("note"), std.bytes.of_str("one"))?
+        let agent = Agent.new(fake_config(move [call_stream("write_file", arguments), final_stream()]), root, "edit", 4u64)
+        let session = harness.provider.ProviderSession.inactive()
+        let (agent, session, _) = Agent.next(move agent, move session)
+        let (agent, session, _) = Agent.next(move agent, move session)
+        agent = Agent.decide(move agent, false)
+        agent = Agent.decide(move agent, false)
+        let (agent, session, event) = Agent.next(move agent, move session)
+        assert event == .ToolResult { name: "write_file", content: "ERROR permission denied" }
+        assert text_or_empty(std.path.join(temp.path(), "note")) == "one"
+        let result = drive_agent(move agent, move session)
+        assert Agent.status(result.agent) is .Done
+        assert Agent.uncertain(result.agent).len() == 0u64
+        assert text_or_empty(std.path.join(temp.path(), "note")) == "one"
+    }
+}
+
+test "outside read requires explicit approval" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("harness-agent-outside")?
+        defer temp.close()?
+        let root = temp.join("workspace")?
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Fs.write(temp.join("outside"), std.bytes.of_str("outside\n"))?
+        let agent = Agent.new(fake_config(move [call_stream("read_file", "{\"path\":\"../outside\"}"), final_stream()]), root, "read", 4u64)
+        let session = harness.provider.ProviderSession.inactive()
+        let (agent, session, _) = Agent.next(move agent, move session)
+        let (agent, session, event) = Agent.next(move agent, move session)
+        assert event is .Permission
+        agent = Agent.decide(move agent, true)
+        let (agent, session, event) = Agent.next(move agent, move session)
+        assert event == .ToolResult { name: "read_file", content: "outside\n" }
+        let result = drive_agent(move agent, move session)
+        assert Agent.status(result.agent) is .Done
+    }
+}
+
+test "resume converts an unfinished approved call into an uncertain result" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("harness-agent-resume-permission")?
+        defer temp.close()?
+        let root = temp.path()
+        std.sys.Fs.write(temp.join("note"), std.bytes.of_str("one"))?
+        let arguments = "{\"path\":\"note\",\"content\":\"two\"}"
+        let agent = Agent.new(fake_config(move [call_stream("write_file", arguments), final_stream()]), root.clone(), "edit", 4u64)
+        let session = harness.provider.ProviderSession.inactive()
+        let (agent, session, _) = Agent.next(move agent, move session)
+        let (agent, session, event) = Agent.next(move agent, move session)
+        assert event is .Permission
+        session.abort()
+        let state = harness.session.decode_agent_state(harness.session.encode_agent_state(Agent.snapshot(agent)))?
+        let restored = Agent.resume(fake_config(move ["", final_stream()]), root, state)
+        assert Agent.status(restored) is .Ready
+        let messages = Agent.messages(restored)
+        assert messages[messages.len() - 1u64].role is .ToolResult
+        assert messages[messages.len() - 1u64].content == "ERROR interrupted before tool completion"
+        let found = false
+        for operation in Agent.uncertain(restored) {
+            if operation.id == "call_1" { found = true }
+        }
+        assert found
+        assert text_or_empty(std.path.join(temp.path(), "note")) == "one"
+        let result = drive_agent(move restored, harness.provider.ProviderSession.inactive())
+        assert Agent.status(result.agent) is .Done
+        assert text_or_empty(std.path.join(temp.path(), "note")) == "one"
+    }
+}
+
+test "follow_up closes a permission-pending call before accepting new input" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("harness-agent-follow-permission")?
+        defer temp.close()?
+        let root = temp.path()
+        std.sys.Fs.write(temp.join("note"), std.bytes.of_str("one"))?
+        let arguments = "{\"path\":\"note\",\"content\":\"two\"}"
+        let agent = Agent.new(fake_config(move [call_stream("write_file", arguments), final_stream()]), root, "edit", 4u64)
+        let session = harness.provider.ProviderSession.inactive()
+        let (agent, session, _) = Agent.next(move agent, move session)
+        let (agent, session, event) = Agent.next(move agent, move session)
+        assert event is .Permission
+        let (agent, session) = Agent.follow_up(move agent, "replacement", move session)
+        let messages = Agent.messages(agent)
+        assert messages[messages.len() - 2u64].role is .ToolResult
+        assert messages[messages.len() - 2u64].content == "ERROR superseded by follow-up"
+        assert messages[messages.len() - 1u64].content == "replacement"
+        assert text_or_empty(std.path.join(temp.path(), "note")) == "one"
+        let result = drive_agent(move agent, move session)
+        assert Agent.status(result.agent) is .Done
+        assert text_or_empty(std.path.join(temp.path(), "note")) == "one"
     }
 }
