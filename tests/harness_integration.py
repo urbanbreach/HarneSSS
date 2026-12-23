@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import fcntl, json, os, pty, select, signal, stat, struct, subprocess, sys, tempfile, termios, threading, time
+import fcntl, json, os, pty, select, shutil, signal, stat, struct, subprocess, sys, tempfile, termios, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -8,6 +8,7 @@ EVIDENCE = os.environ.get("HARNESS_EVIDENCE_DIR")
 TMP = tempfile.TemporaryDirectory(prefix="harnes-integration-", dir="/tmp")
 ROOT = Path(TMP.name)
 (ROOT / "LICENSE").write_text("MIT\n")
+(ROOT / "secret.txt").write_text("test-key\n")
 (ROOT / "subdir").mkdir()
 
 
@@ -103,6 +104,27 @@ def shell_opening(prompt, anthropic):
     return opening + anth_event({"type": "message_stop"})
 
 
+def anthropic_single_tool(name, arguments):
+    opening = anth_event({"type": "message_start", "message": {"id": "msg_1"}})
+    opening += anth_event({"type": "content_block_start", "index": 0, "content_block": {
+        "type": "tool_use", "id": "call_1", "name": name, "input": {}}})
+    opening += anth_event({"type": "content_block_delta", "index": 0, "delta": {
+        "type": "input_json_delta", "partial_json": arguments}})
+    opening += anth_event({"type": "content_block_stop", "index": 0})
+    opening += anth_event({"type": "message_delta", "delta": {"stop_reason": "tool_use"}})
+    return opening + anth_event({"type": "message_stop"})
+
+
+SESSION_EDIT_ARGUMENTS = json.dumps({"path": "note", "content": "second"}, separators=(",", ":"))
+SESSION_EDIT_TOOL = sse({"tool_calls": [{"index": 0, "id": "call_1", "type": "function", "function": {
+    "name": "write_file", "arguments": SESSION_EDIT_ARGUMENTS}}]}, "tool_calls") + b"data: [DONE]\n\n"
+ANTH_SESSION_EDIT_TOOL = anthropic_single_tool("write_file", SESSION_EDIT_ARGUMENTS)
+SECRET_ARGUMENTS = json.dumps({"path": "secret.txt"}, separators=(",", ":"))
+SECRET_TOOL = sse({"tool_calls": [{"index": 0, "id": "call_1", "type": "function", "function": {
+    "name": "read_file", "arguments": SECRET_ARGUMENTS}}]}, "tool_calls") + b"data: [DONE]\n\n"
+ANTH_SECRET_TOOL = anthropic_single_tool("read_file", SECRET_ARGUMENTS)
+
+
 STATE = {"requests": [], "paths": [], "release": threading.Event()}
 
 
@@ -124,21 +146,28 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
+        messages = body["messages"]
         if anthropic:
-            prompt = next((m.get("content", "") for m in body["messages"]
-                           if m["role"] == "user" and isinstance(m.get("content"), str)), "")
-            has_tool = any(m["role"] == "user" and isinstance(m.get("content"), list)
-                           and any(block.get("type") == "tool_result" for block in m["content"])
-                           for m in body["messages"])
+            latest = max((i for i, message in enumerate(messages)
+                          if message["role"] == "user" and isinstance(message.get("content"), str)), default=-1)
+            prompt = messages[latest].get("content", "") if latest >= 0 else ""
+            has_tool = latest >= 0 and any(message["role"] == "user" and isinstance(message.get("content"), list)
+                           and any(block.get("type") == "tool_result" for block in message["content"])
+                           for message in messages[latest + 1:])
             reading, final, opening = ANTH_READING, ANTH_FINAL, ANTH_TOOL
         else:
-            prompt = next((m.get("content", "") for m in body["messages"] if m["role"] == "user"), "")
-            has_tool = any(m["role"] == "tool" for m in body["messages"])
+            latest = max((i for i, message in enumerate(messages) if message["role"] == "user"), default=-1)
+            prompt = messages[latest].get("content", "") if latest >= 0 else ""
+            has_tool = latest >= 0 and any(message["role"] == "tool" for message in messages[latest + 1:])
             reading, final, opening = sse({"content": "Reading"}), FINAL, sse({"content": "Reading"}) + TOOL
         if prompt == "write" and not has_tool:
             opening = ANTH_WRITE_TOOL if anthropic else WRITE_TOOL
         if prompt in SHELL_SPECS and not has_tool:
             opening = shell_opening(prompt, anthropic)
+        if prompt == "session-edit" and not has_tool:
+            opening = ANTH_SESSION_EDIT_TOOL if anthropic else SESSION_EDIT_TOOL
+        if prompt == "secret" and not has_tool:
+            opening = ANTH_SECRET_TOOL if anthropic else SECRET_TOOL
         try:
             if prompt == "hold" and not has_tool:
                 self.wfile.write(reading); self.wfile.flush()
@@ -202,9 +231,8 @@ class Tui:
             time.sleep(.01)
         raise AssertionError("TUI did not exit")
 
-    def descendant_cmdlines(self):
+    def descendant_pids(self):
         pids = [self.pid]
-        raw = bytearray()
         for parent in pids:
             try:
                 tasks = list(Path(f"/proc/{parent}/task").iterdir())
@@ -217,10 +245,24 @@ class Tui:
                     continue
                 for child in children:
                     pids.append(int(child))
-                    try:
-                        raw.extend(Path(f"/proc/{child}/cmdline").read_bytes())
-                    except (FileNotFoundError, ProcessLookupError):
-                        pass
+        return pids
+
+    def descendant_cmdlines(self):
+        raw = bytearray()
+        for child in self.descendant_pids()[1:]:
+            try:
+                raw.extend(Path(f"/proc/{child}/cmdline").read_bytes())
+            except (FileNotFoundError, ProcessLookupError):
+                pass
+        return bytes(raw)
+
+    def descendant_environ(self):
+        raw = bytearray()
+        for child in self.descendant_pids()[1:]:
+            try:
+                raw.extend(Path(f"/proc/{child}/environ").read_bytes())
+            except (FileNotFoundError, ProcessLookupError):
+                pass
         return bytes(raw)
 
     def close(self):
@@ -245,9 +287,18 @@ thread.start()
 base = f"http://127.0.0.1:{server.server_port}/v1"
 
 
-def ask(prompt, provider="openai", approve=False):
-    args = [BIN, "ask", "--json"] + (["--yes"] if approve else []) + [prompt]
+def ask(prompt, provider="openai", approve=False, session=None, resume=False):
+    args = [BIN, "ask", "--json"] + (["--yes"] if approve else [])
+    if session is not None:
+        args += ["--session", session]
+    if resume:
+        args += ["--resume"]
+    args += [prompt]
     return subprocess.run(args, cwd=ROOT, env=environment(base, provider), capture_output=True, timeout=10)
+
+
+def session_dir(name):
+    return ROOT / "xdg-state" / "harness" / "sessions" / name
 
 
 def pid_running(pid):
@@ -381,6 +432,83 @@ try:
     checks.append("built-binary shell output cap is enforced while streaming")
     expected_requests += 2
 
+    note.unlink(missing_ok=True)
+    before = len(STATE["requests"])
+    created = ask("write", approve=True, session="main")
+    assert created.returncode == 0, created.stderr
+    assert [json.loads(line)["event"] for line in created.stdout.splitlines()] == ["permission", "tool_result", "text", "done"]
+    assert note.read_text() == "written"
+    assert (session_dir("main") / "session.log").is_file() and (session_dir("main") / "snapshot.bin").is_file()
+    resumed = ask("session-edit", approve=True, session="main", resume=True)
+    assert resumed.returncode == 0, resumed.stderr
+    resumed_rows = [json.loads(line) for line in resumed.stdout.splitlines()]
+    assert [row["event"] for row in resumed_rows] == ["permission", "tool_result", "text", "done"], resumed_rows
+    assert note.read_text() == "second" and len(STATE["requests"]) == before + 4
+    resumed_history = STATE["requests"][-2]
+    assert any(message.get("role") == "user" and message.get("content") == "session-edit"
+               for message in resumed_history["messages"])
+    save("ask-session-created.ndjson", created.stdout)
+    save("ask-session-resumed.ndjson", resumed.stdout)
+    checks.append("built CLI creates, resumes, and follows up with one edit and no event-history replay")
+    expected_requests += 4
+
+    before = len(STATE["requests"])
+    base_run = ask("write", approve=True, session="base")
+    assert base_run.returncode == 0, base_run.stderr
+    shutil.copytree(session_dir("base"), session_dir("copy-a"))
+    shutil.copytree(session_dir("base"), session_dir("copy-b"))
+    note.write_text("written")
+    copy_a = ask("session-edit", approve=True, session="copy-a", resume=True)
+    assert copy_a.returncode == 0 and note.read_text() == "second"
+    note.write_text("written")
+    copy_b = ask("session-edit", approve=True, session="copy-b", resume=True)
+    assert copy_b.returncode == 0 and note.read_text() == "second"
+    assert copy_a.stdout == copy_b.stdout
+    assert len(STATE["requests"]) == before + 6
+    assert STATE["requests"][before + 2:before + 4] == STATE["requests"][before + 4:before + 6]
+    save("ask-session-copy-a.ndjson", copy_a.stdout)
+    save("ask-session-copy-b.ndjson", copy_b.stdout)
+    checks.append("identical snapshots and inputs produce identical NDJSON, provider history, and file effects")
+    expected_requests += 6
+
+    note.unlink(missing_ok=True)
+    before = len(STATE["requests"])
+    denied_session = ask("write", session="denial")
+    assert denied_session.returncode == 3 and not note.exists()
+    recovered = ask("session-edit", approve=True, session="denial", resume=True)
+    assert recovered.returncode == 0, recovered.stderr
+    assert note.read_text() == "second" and len(STATE["requests"]) == before + 3
+    denial_history = json.dumps(STATE["requests"][-2], separators=(",", ":"))
+    assert "ERROR permission denied" in denial_history
+    assert "ERROR interrupted before tool completion" not in denial_history
+    save("ask-session-denial-recovery.ndjson", denied_session.stdout + recovered.stdout)
+    checks.append("headless denial is persisted as rejection, not as an uncertain interrupted write")
+    expected_requests += 3
+
+    for provider in ("openai", "anthropic"):
+        before = len(STATE["requests"])
+        name = f"redaction-{provider}"
+        secret = ask("secret", provider, session=name)
+        assert secret.returncode == 0, secret.stderr
+        assert b"test-key" not in secret.stdout + secret.stderr
+        secret_rows = [json.loads(line) for line in secret.stdout.splitlines()]
+        assert secret_rows[0]["event"] == "tool_result" and secret_rows[0]["content"] == "[REDACTED]\n"
+        assert len(STATE["requests"]) == before + 2
+        assert "test-key" not in json.dumps(STATE["requests"][-1])
+        assert "[REDACTED]" in json.dumps(STATE["requests"][-1])
+        for artifact in session_dir(name).iterdir():
+            assert b"test-key" not in artifact.read_bytes(), artifact
+        assert (ROOT / "secret.txt").read_text() == "test-key\n"
+        save(f"ask-session-redaction-{provider}.ndjson", secret.stdout)
+        checks.append(f"{provider} redacts tool output, provider history, NDJSON, log, and snapshot")
+        expected_requests += 2
+
+    before = len(STATE["requests"])
+    invalid_session = ask("inspect", session="../escape")
+    assert invalid_session.returncode == 1 and len(STATE["requests"]) == before
+    assert b"test-key" not in invalid_session.stdout + invalid_session.stderr
+    checks.append("session names reject traversal before any provider request")
+
     fake = Tui(["tui", "--fake"], environment())
     fake.wait(b"HarneSSS")
     mark = len(fake.out); fake.send(b"inspect\r")
@@ -404,6 +532,7 @@ try:
     assert stat.S_IMODE(header.stat().st_mode) == 0o600
     cmdlines = live.descendant_cmdlines()
     assert b"test-key" not in cmdlines and b"hold" not in cmdlines
+    assert b"test-key" not in live.descendant_environ() and b"HARNESS_" not in live.descendant_environ()
     assert b"@-" in cmdlines and str(header).encode() in cmdlines
     live.send(b"\x1b"); live.wait(b"cancelled", mark); live.wait(b"ready |", mark)
     mark = len(live.out); live.send(b"inspect\r")
@@ -422,6 +551,7 @@ try:
     assert stat.S_IMODE(header.stat().st_mode) == 0o600
     cmdlines = live.descendant_cmdlines()
     assert b"test-key" not in cmdlines and b"hold" not in cmdlines
+    assert b"test-key" not in live.descendant_environ() and b"HARNESS_" not in live.descendant_environ()
     assert b"@-" in cmdlines and str(header).encode() in cmdlines
     live.send(b"\x1b"); live.wait(b"cancelled", mark); live.wait(b"ready |", mark)
     mark = len(live.out); live.send(b"inspect\r")

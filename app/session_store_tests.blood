@@ -1,0 +1,241 @@
+namespace harness.app
+
+priv fn store_chunk(text: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str(text)
+    out
+}
+
+priv fn store_call_stream(name: str, arguments: str) -> str {
+    let out = ""
+    out.push(r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"#)
+    out.push(std.json.encode<str>(name))
+    out.push(r#","arguments":"#)
+    out.push(std.json.encode<str>(arguments))
+    out.push(r#"}}]},"finish_reason":"tool_calls"}]}"#)
+    out.push("\n\ndata: [DONE]\n\n")
+    out
+}
+
+priv fn store_final_stream() -> str {
+    "data: {\"choices\":[{\"delta\":{\"content\":\"Done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+}
+
+priv fn store_config(move streams: Vec<str>) -> harness.provider.ProviderConfig {
+    let turns = Vec.new<harness.provider.FakeTurn>()
+    for stream in move streams {
+        let chunks = Vec.new<std.bytes.Bytes>()
+        chunks.push(store_chunk(stream))
+        turns.push(harness.provider.FakeTurn { chunks })
+    }
+    harness.provider.ProviderConfig.fake(move turns)
+}
+
+priv fn initialize_ok(move store: SessionStore, agent: harness.agent.Agent) -> (SessionStore, bool) needs { std.sys.Fs } {
+    let outcome: Option<SessionStore> = try store.initialize(agent)
+    match move outcome {
+        .Some(next) => (next, true),
+        .None => (SessionStore.disabled(), false),
+    }
+}
+
+priv fn flush_ok(move store: SessionStore, agent: harness.agent.Agent, snapshot_now: bool) -> (SessionStore, bool) needs { std.sys.Fs } {
+    let outcome: Option<SessionStore> = try store.flush(agent, snapshot_now)
+    match move outcome {
+        .Some(next) => (next, true),
+        .None => (SessionStore.disabled(), false),
+    }
+}
+
+priv fn open_ok(log: str, snapshot: str, move secrets: Vec<str>) -> Option<(SessionStore, Option<harness.session.AgentState>)> needs { std.sys.Fs } {
+    try SessionStore.open(log, snapshot, move secrets)
+}
+
+priv fn clone_messages(messages: [harness.provider.Message]) -> Vec<harness.provider.Message> {
+    let out = Vec.new<harness.provider.Message>()
+    for message in messages {
+        out.push(message.clone())
+    }
+    out
+}
+
+priv struct StoreDrive {
+    agent: harness.agent.Agent
+    session: harness.provider.ProviderSession
+    store: SessionStore
+    events: Vec<harness.agent.AgentEvent>
+    ok: bool
+}
+
+priv fn drive_store(move agent: harness.agent.Agent, move session: harness.provider.ProviderSession, move store: SessionStore, approve: bool) -> StoreDrive needs { std.sys.Process, std.sys.Fs } {
+    let events = Vec.new<harness.agent.AgentEvent>()
+    let ok = true
+    loop {
+        let (next_agent, next_session, event) = harness.agent.Agent.next(move agent, move session)
+        agent = next_agent
+        session = next_session
+        store = store.record(agent)
+        let terminal = event is .Done || event is .Error || event is .Cancelled
+        let force = terminal || event is .Permission || event is .ToolResult
+        let (next_store, flushed) = flush_ok(store, agent, force)
+        store = next_store
+        if !flushed { ok = false }
+        if approve && event is .Permission {
+            agent = harness.agent.Agent.decide(move agent, true)
+        }
+        events.push(event)
+        if terminal { break }
+    }
+    StoreDrive { agent, session, store, events, ok }
+}
+
+test "session store resumes terminal state and applies follow-up tail deltas" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("harness-store-resume")?
+        defer temp.close()?
+        let root = temp.path()
+        std.sys.Fs.write(temp.join("LICENSE")?, std.bytes.of_str("MIT\n"))?
+        let log = std.path.join(root, "session.log")
+        let snapshot = std.path.join(root, "snapshot.bin")
+        let (store, existing) = SessionStore.open(log, snapshot, ["test-key"])?
+        assert existing.is_none()
+        let agent = harness.agent.Agent.new(store_config(move [store_call_stream("read_file", "{\"path\":\"LICENSE\"}"), store_final_stream()]), root.clone(), "inspect", 4u64)
+        let (store, initialized) = initialize_ok(store, agent)
+        let driven = drive_store(agent, harness.provider.ProviderSession.inactive(), store, false)
+        let StoreDrive { agent, session, store: _, events, ok } = move driven
+        session.abort()
+        harness.agent.Agent.close(move agent)
+        assert initialized && ok
+        assert events[events.len() - 1u64] is .Done
+
+        let (store, state) = SessionStore.open(log, snapshot, ["test-key"])?
+        let .Some(state) = state else { assert false; return }
+        assert state.status is .Done
+        assert state.messages.len() == 5u64
+        let restored = harness.agent.Agent.resume(store_config(move ["", "", store_final_stream()]), root.clone(), state)
+        let (restored, session) = harness.agent.Agent.follow_up(move restored, "second", harness.provider.ProviderSession.inactive())
+        let stored = store.record(restored)
+        let (stored, flushed) = flush_ok(stored, restored, false)
+        session.abort()
+        harness.agent.Agent.close(move restored)
+        assert flushed
+
+        let (tail_store, tail_state) = SessionStore.open(log, snapshot, ["test-key"])?
+        let .Some(tail_state) = tail_state else { assert false; return }
+        assert tail_store.tail_bytes > 0u64
+        assert 0u64 < tail_store.log_bytes_read && tail_store.log_bytes_read < tail_store.log_offset
+        assert tail_store.log_offset < tail_store.end_offset
+        assert tail_state.messages[tail_state.messages.len() - 1u64].content == "second"
+        let restored = harness.agent.Agent.resume(store_config(move ["", "", store_final_stream()]), root, tail_state)
+        let driven = drive_store(restored, harness.provider.ProviderSession.inactive(), tail_store, false)
+        let StoreDrive { agent, session, store: _, events, ok } = move driven
+        session.abort()
+        harness.agent.Agent.close(move agent)
+        assert ok && events[events.len() - 1u64] is .Done
+
+        let (_, final_state) = SessionStore.open(log, snapshot, ["test-key"])?
+        let .Some(final_state) = final_state else { assert false; return }
+        assert final_state.status is .Done
+        let second_count = 0u64
+        for message in final_state.messages.view_of() {
+            if message.content == "second" { second_count += 1u64 }
+        }
+        assert second_count == 1u64
+        assert final_state.messages[final_state.messages.len() - 1u64].content == "Done"
+    }
+}
+
+test "permission batches are durable before approval and redacted after interruption" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("harness-store-permission")?
+        defer temp.close()?
+        let root = temp.path()
+        std.sys.Fs.write(temp.join("note"), std.bytes.of_str("one"))?
+        let log = std.path.join(root, "session.log")
+        let snapshot = std.path.join(root, "snapshot.bin")
+        let arguments = "{\"path\":\"note\",\"content\":\"test-key\"}"
+        let (store, _) = SessionStore.open(log, snapshot, ["test-key"])?
+        let agent = harness.agent.Agent.new(store_config(move [store_call_stream("write_file", arguments), store_final_stream()]), root.clone(), "edit", 4u64)
+        let (store, initialized) = initialize_ok(store, agent)
+        let session = harness.provider.ProviderSession.inactive()
+        let (agent, session, _) = harness.agent.Agent.next(move agent, move session)
+        let (agent, session, event) = harness.agent.Agent.next(move agent, move session)
+        assert event is .Permission
+        let stored = store.record(agent)
+        let (stored, flushed) = flush_ok(stored, agent, false)
+        session.abort()
+        harness.agent.Agent.close(move agent)
+        assert initialized && flushed
+        assert std.sys.Fs.read_text(temp.join("note")?)? == "one"
+        let log_text = std.text.from_utf8_lossy(std.sys.Fs.read(log)?)
+        let snapshot_text = std.text.from_utf8_lossy(std.sys.Fs.read(snapshot)?)
+        assert !log_text.contains("test-key") && !snapshot_text.contains("test-key")
+        assert log_text.contains(harness.session.REDACTED)
+
+        let (_, state) = SessionStore.open(log, snapshot, ["test-key"])?
+        let .Some(state) = state else { assert false; return }
+        assert state.messages[state.messages.len() - 1u64].role is .AssistantTool
+        let restored = harness.agent.Agent.resume(store_config(move ["", store_final_stream()]), root, state)
+        let messages = harness.agent.Agent.messages(restored)
+        assert messages[messages.len() - 1u64].role is .ToolResult
+        assert messages[messages.len() - 1u64].content == "ERROR interrupted before tool completion"
+        let found = false
+        for operation in harness.agent.Agent.uncertain(restored) {
+            if operation.id == "call_1" && !operation.committed { found = true }
+        }
+        assert found
+        harness.agent.Agent.close(move restored)
+        assert std.sys.Fs.read_text(temp.join("note")?)? == "one"
+    }
+}
+
+test "resumed and uninterrupted agents match events, messages, and file effects" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("harness-store-equivalence")?
+        defer temp.close()?
+        let root = temp.path()
+        std.sys.Fs.write(temp.join("note"), std.bytes.of_str("one"))?
+        let log = std.path.join(root, "session.log")
+        let snapshot = std.path.join(root, "snapshot.bin")
+        let arguments = "{\"path\":\"note\",\"content\":\"two\"}"
+        let (store, _) = SessionStore.open(log, snapshot, [])?
+        let agent = harness.agent.Agent.new(store_config(move [store_final_stream(), store_call_stream("write_file", arguments), store_final_stream()]), root.clone(), "inspect", 4u64)
+        let (store, initialized) = initialize_ok(store, agent)
+        let initial = drive_store(agent, harness.provider.ProviderSession.inactive(), store, false)
+        let StoreDrive { agent, session, store: _, events: _, ok } = move initial
+        assert initialized && ok
+        let opened = open_ok(log, snapshot, [])
+        let .Some((_, state)) = opened else {
+            session.abort()
+            harness.agent.Agent.close(move agent)
+            assert false
+            return
+        }
+        let .Some(state) = state else {
+            session.abort()
+            harness.agent.Agent.close(move agent)
+            assert false
+            return
+        }
+
+        let (agent, session) = harness.agent.Agent.follow_up(move agent, "edit", move session)
+        let continuous = drive_store(agent, session, SessionStore.disabled(), true)
+        let StoreDrive { agent, session, store: _, events: continuous_events, ok: continuous_ok } = move continuous
+        let continuous_messages = clone_messages(harness.agent.Agent.messages(agent))
+        session.abort()
+        harness.agent.Agent.close(move agent)
+        assert continuous_ok && std.sys.Fs.read_text(temp.join("note")?)? == "two"
+        std.sys.Fs.write(temp.join("note"), std.bytes.of_str("one"))?
+
+        let restored = harness.agent.Agent.resume(store_config(move ["", store_call_stream("write_file", arguments), store_final_stream()]), root, state)
+        let (restored, session) = harness.agent.Agent.follow_up(move restored, "edit", harness.provider.ProviderSession.inactive())
+        let resumed = drive_store(restored, session, SessionStore.disabled(), true)
+        let StoreDrive { agent, session, store: _, events: resumed_events, ok: resumed_ok } = move resumed
+        let resumed_messages = clone_messages(harness.agent.Agent.messages(agent))
+        session.abort()
+        harness.agent.Agent.close(move agent)
+        assert resumed_ok && std.sys.Fs.read_text(temp.join("note")?)? == "two"
+        assert continuous_events == resumed_events
+        assert continuous_messages == resumed_messages
+    }
+}

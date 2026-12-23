@@ -1,0 +1,278 @@
+namespace harness.app
+
+@derive(std.Json)
+priv struct SessionDelta {
+    message: harness.provider.Message
+    turn: u64
+    provider_turn: u64
+    status: harness.session.StoredAgentStatus
+    pending: Vec<harness.session.Operation>
+    uncertain: Vec<harness.session.Operation>
+}
+
+@derive(std.Json)
+priv struct SessionBatch {
+    deltas: Vec<SessionDelta>
+}
+
+pub struct SessionPaths {
+    pub log: str
+    pub snapshot: str
+}
+
+pub fn session_paths(name: str) -> SessionPaths needs { std.sys.Env } fails { std.sys.IoError } {
+    if name.is_empty() || name.len() > 64u64 {
+        fail std.sys.io(std.sys.IoKind.Invalid, "session name must contain 1..64 characters")
+    }
+    for scalar in name.chars() {
+        let valid = (scalar >= 'a' && scalar <= 'z') || (scalar >= 'A' && scalar <= 'Z') || (scalar >= '0' && scalar <= '9') || scalar == '-' || scalar == '_'
+        if !valid {
+            fail std.sys.io(std.sys.IoKind.Invalid, "session name contains an unsupported character")
+        }
+    }
+    let state = match std.sys.Env.var("XDG_STATE_HOME") {
+        .Some(path) if path.starts_with("/") => path,
+        _ => match std.sys.Env.var("HOME") {
+            .Some(path) if path.starts_with("/") => std.path.join(path, ".local/state"),
+            _ => fail std.sys.io(std.sys.IoKind.Denied, "HOME or absolute XDG_STATE_HOME is required"),
+        },
+    }
+    let root = std.path.join(state, "harness/sessions")
+    let directory = std.path.join(root, name)
+    SessionPaths { log: std.path.join(directory, "session.log"), snapshot: std.path.join(directory, "snapshot.bin") }
+}
+
+pub struct SessionStore {
+    priv log_path: str
+    priv snapshot_path: str
+    priv sequence: u64
+    priv message_count: u64
+    priv batches_since_snapshot: u64
+    priv deltas: Vec<SessionDelta>
+    priv secrets: Vec<str>
+    priv enabled: bool
+    pub log_bytes_read: u64
+    pub log_offset: u64
+    pub end_offset: u64
+    pub tail_bytes: u64
+}
+
+priv fn session_store(move log: str, move snapshot: str, move secrets: Vec<str>) -> SessionStore {
+    SessionStore {
+        log_path: log,
+        snapshot_path: snapshot,
+        sequence: 0u64,
+        message_count: 0u64,
+        batches_since_snapshot: 0u64,
+        deltas: [],
+        secrets,
+        enabled: true,
+        log_bytes_read: 0u64,
+        log_offset: 0u64,
+        end_offset: 0u64,
+        tail_bytes: 0u64,
+    }
+}
+
+pub fn SessionStore.disabled() -> SessionStore {
+    let store = session_store("", "", [])
+    store.enabled = false
+    store
+}
+
+pub fn SessionStore.enabled(store: SessionStore) -> bool {
+    store.enabled
+}
+
+pub fn SessionStore.log_path(store: SessionStore) -> str {
+    store.log_path.clone()
+}
+
+pub fn SessionStore.snapshot_path(store: SessionStore) -> str {
+    store.snapshot_path.clone()
+}
+
+pub fn SessionStore.sequence(store: SessionStore) -> u64 {
+    store.sequence
+}
+
+priv fn clone_operations(operations: [harness.session.Operation]) -> Vec<harness.session.Operation> {
+    let out = Vec.new<harness.session.Operation>()
+    for operation in operations {
+        out.push(operation.clone())
+    }
+    out
+}
+
+priv fn redact_operations(move operations: Vec<harness.session.Operation>, secrets: [str]) -> Vec<harness.session.Operation> {
+    let out = Vec.new<harness.session.Operation>()
+    for operation in move operations {
+        out.push(harness.session.redact_operation(move operation, secrets))
+    }
+    out
+}
+
+priv fn stored_status(status: harness.agent.AgentStatus) -> harness.session.StoredAgentStatus {
+    match status {
+        .Ready => .Ready,
+        .Running => .Running,
+        .Done => .Done,
+        .Failed => .Failed,
+        .Cancelled => .Cancelled,
+    }
+}
+
+priv fn session_delta(agent: harness.agent.Agent, move message: harness.provider.Message) -> SessionDelta {
+    SessionDelta {
+        message,
+        turn: harness.agent.Agent.turn(agent),
+        provider_turn: harness.agent.Agent.provider_turn(agent),
+        status: stored_status(harness.agent.Agent.status(agent)),
+        pending: clone_operations(harness.agent.Agent.pending(agent)),
+        uncertain: clone_operations(harness.agent.Agent.uncertain(agent)),
+    }
+}
+
+priv fn redact_delta(move delta: SessionDelta, secrets: [str]) -> SessionDelta {
+    let SessionDelta { message, turn, provider_turn, status, pending, uncertain } = move delta
+    SessionDelta {
+        message: harness.session.redact_message(move message, secrets),
+        turn,
+        provider_turn,
+        status,
+        pending: redact_operations(move pending, secrets),
+        uncertain: redact_operations(move uncertain, secrets),
+    }
+}
+
+priv fn session_envelope(kind: u8, payload: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(harness.session.FORMAT_VERSION)
+    out.push_byte(kind)
+    out.push_bytes(payload)
+    out.into_vec()
+}
+
+priv fn encode_session_batch(move batch: SessionBatch) -> Vec<u8> {
+    let encoded = std.bytes.of_str(std.json.encode(batch))
+    session_envelope(b"B"[0], encoded.view_of())
+}
+
+priv fn decode_session_batch(bytes: [u8]) -> SessionBatch fails { harness.session.Error } {
+    let source = try {
+        std.text.from_utf8_slice(bytes)?
+    } catch {
+        std.Malformed { .. } => fail harness.session.Error.InvalidPayload,
+    }
+    try {
+        std.json.decode<SessionBatch>(source)?
+    } catch {
+        std.json.Bad { .. } => fail harness.session.Error.InvalidPayload,
+    }
+}
+
+priv fn apply_session_delta(move delta: SessionDelta, move state: harness.session.AgentState) -> harness.session.AgentState {
+    state.messages.push(delta.message)
+    state.turn = delta.turn
+    state.provider_turn = delta.provider_turn
+    state.status = delta.status
+    state.current = ""
+    state.pending = delta.pending
+    state.uncertain = delta.uncertain
+    state
+}
+
+priv fn apply_session_payload(move payload: Vec<u8>, move state: harness.session.AgentState) -> harness.session.AgentState fails { harness.session.Error } {
+    if payload.len() < 2u64 || payload[0] != harness.session.FORMAT_VERSION {
+        fail harness.session.Error.InvalidPayload
+    }
+    if payload[1] == b"A"[0] {
+        return harness.session.decode_agent_state(payload.view_of()[2..])?
+    }
+    if payload[1] != b"B"[0] {
+        fail harness.session.Error.InvalidPayload
+    }
+    let batch = decode_session_batch(payload.view_of()[2..])?
+    for delta in move batch.deltas {
+        state = apply_session_delta(move delta, move state)
+    }
+    state
+}
+
+pub fn SessionStore.open(log: str, snapshot: str, move secrets: Vec<str>) -> (SessionStore, Option<harness.session.AgentState>) needs { std.sys.Fs } fails { std.sys.IoError, harness.frame.Error, harness.session.Error } {
+    if !std.sys.Fs.exists(log)? {
+        return (session_store(log.clone(), snapshot.clone(), move secrets), .None)
+    }
+    let resumed = harness.session.resume(snapshot, log)?
+    let harness.session.Resume { snapshot: snapshot_bytes, records, last_sequence, log_bytes_read, log_offset, end_offset, tail_bytes, .. } = move resumed
+    let state = harness.session.decode_agent_state(snapshot_bytes.view_of())?
+    let tail_records = records.len()
+    for record in move records {
+        if record.kind is .Operation {
+            let operation = harness.session.decode_operation(record.payload.view_of())?
+            if !operation.committed {
+                state.uncertain.push(operation)
+            }
+        } else {
+            state = apply_session_payload(move record.payload, move state)?
+        }
+    }
+    let store = session_store(log.clone(), snapshot.clone(), move secrets)
+    store.sequence = last_sequence
+    store.message_count = state.messages.len()
+    store.batches_since_snapshot = tail_records
+    store.log_bytes_read = log_bytes_read
+    store.log_offset = log_offset
+    store.end_offset = end_offset
+    store.tail_bytes = tail_bytes
+    (store, .Some(state))
+}
+
+pub fn SessionStore.initialize(move store: SessionStore, agent: harness.agent.Agent) -> SessionStore needs { std.sys.Fs } fails { std.sys.IoError, harness.frame.Error, harness.session.Error } {
+    if !store.enabled { return store }
+    if store.sequence != 0u64 {
+        fail std.sys.io(std.sys.IoKind.Invalid, "session is already initialized")
+    }
+    std.sys.Fs.make_dir_all(std.path.parent(store.log_path) ?? ".")?
+    let state = harness.session.redact_agent_state(harness.agent.Agent.snapshot(agent), store.secrets.view_of())
+    let encoded = harness.session.encode_agent_state(state)
+    let payload = session_envelope(b"A"[0], encoded.view_of())
+    harness.session.append_payload(store.log_path, 1u64, payload.view_of())?
+    store.sequence = 1u64
+    harness.session.write_snapshot(store.snapshot_path, store.log_path, encoded.view_of())?
+    store.message_count = harness.agent.Agent.messages(agent).len()
+    store
+}
+
+pub fn SessionStore.record(move store: SessionStore, agent: harness.agent.Agent) -> SessionStore {
+    if !store.enabled { return store }
+    let messages = harness.agent.Agent.messages(agent)
+    while store.message_count < messages.len() {
+        let message = messages[store.message_count].clone()
+        store.deltas.push(session_delta(agent, move message))
+        store.message_count += 1u64
+    }
+    store
+}
+
+pub fn SessionStore.flush(move store: SessionStore, agent: harness.agent.Agent, snapshot_now: bool) -> SessionStore needs { std.sys.Fs } fails { std.sys.IoError, harness.frame.Error, harness.session.Error } {
+    if !store.enabled { return store }
+    if !store.deltas.is_empty() {
+        let batch = SessionBatch { deltas: std.mem.take(mut store.deltas) }
+        let redacted = Vec.new<SessionDelta>()
+        for delta in move batch.deltas {
+            redacted.push(redact_delta(move delta, store.secrets.view_of()))
+        }
+        let payload = encode_session_batch(SessionBatch { deltas: redacted })
+        store.sequence += 1u64
+        harness.session.append_payload(store.log_path, store.sequence, payload.view_of())?
+        store.batches_since_snapshot += 1u64
+    }
+    if snapshot_now || store.batches_since_snapshot >= 8u64 {
+        let state = harness.session.redact_agent_state(harness.agent.Agent.snapshot(agent), store.secrets.view_of())
+        let encoded = harness.session.encode_agent_state(state)
+        harness.session.write_snapshot(store.snapshot_path, store.log_path, encoded.view_of())?
+        store.batches_since_snapshot = 0u64
+    }
+    store
+}

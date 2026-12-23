@@ -1,40 +1,40 @@
 namespace harness.app
 
-priv fn push_json(mut out: str, value: str) {
-    out.push(std.json.encode<str>(value))
+priv fn push_json(mut out: str, move value: str, secrets: [str]) {
+    out.push(std.json.encode<str>(harness.session.redact_text(move value, secrets)))
 }
 
-pub fn event_json(move event: harness.agent.AgentEvent) -> str {
+pub fn event_json_with_secrets(move event: harness.agent.AgentEvent, secrets: [str]) -> str {
     let out = ""
     match move event {
         .Pending => out.push("{\"event\":\"pending\"}\n"),
         .Text { delta } => {
             out.push("{\"event\":\"text\",\"delta\":")
-            push_json(mut out, delta)
+            push_json(mut out, move delta, secrets)
             out.push("}\n")
         }
         .Permission { id, action } => {
             out.push("{\"event\":\"permission\",\"id\":")
-            push_json(mut out, id)
+            push_json(mut out, move id, secrets)
             out.push(",\"action\":")
-            push_json(mut out, action)
+            push_json(mut out, move action, secrets)
             out.push("}\n")
         }
         .ToolResult { name, content } => {
             out.push("{\"event\":\"tool_result\",\"name\":")
-            push_json(mut out, name)
+            push_json(mut out, move name, secrets)
             out.push(",\"content\":")
-            push_json(mut out, content)
+            push_json(mut out, move content, secrets)
             out.push("}\n")
         }
         .Done { text } => {
             out.push("{\"event\":\"done\",\"text\":")
-            push_json(mut out, text)
+            push_json(mut out, move text, secrets)
             out.push("}\n")
         }
         .Error { message } => {
             out.push("{\"event\":\"error\",\"message\":")
-            push_json(mut out, message)
+            push_json(mut out, move message, secrets)
             out.push("}\n")
         }
         .Cancelled => out.push("{\"event\":\"cancelled\"}\n"),
@@ -42,16 +42,54 @@ pub fn event_json(move event: harness.agent.AgentEvent) -> str {
     out
 }
 
-pub fn ask_json(move config: harness.provider.ProviderConfig, workspace: str, move prompt: str, approve_all: bool) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-    let agent = harness.agent.Agent.new(move config, workspace.clone(), move prompt, 4u64)
-    let session = harness.provider.ProviderSession.inactive()
+pub struct AskOptions {
+    approve_all: bool
+    store: SessionStore
+    resume_state: Option<harness.session.AgentState>
+    secrets: Vec<str>
+}
+
+priv fn ask_fail(move agent: harness.agent.Agent, move session: harness.provider.ProviderSession, message: str) -> u8 needs { std.sys.Process, std.sys.Stdio } {
+    session.abort()
+    harness.agent.Agent.close(move agent)
+    std.sys.Stdio.eprintln(message)
+    1u8
+}
+
+pub fn ask_json(move config: harness.provider.ProviderConfig, workspace: str, move prompt: str, move options: AskOptions) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let AskOptions { approve_all, store, resume_state, secrets } = move options
+    let resumed = resume_state.is_some()
+    let (agent, session) = match move resume_state {
+        .Some(state) => {
+            let restored = harness.agent.Agent.resume(config.clone(), workspace.clone(), state)
+            harness.agent.Agent.follow_up(move restored, move prompt, harness.provider.ProviderSession.inactive())
+        },
+        .None => (harness.agent.Agent.new(move config, workspace.clone(), move prompt, 4u64), harness.provider.ProviderSession.inactive()),
+    }
+    let initialized: Option<SessionStore> = if resumed {
+        let recorded = store.record(agent)
+        try recorded.flush(agent, false)
+    } else {
+        try store.initialize(agent)
+    }
+    let .Some(store) = initialized else {
+        return ask_fail(move agent, move session, "session initialization failed")
+    }
     let code: u8 = 0u8
     loop {
         let (next_agent, next_session, event) = harness.agent.Agent.next(move agent, move session)
         agent = next_agent
         session = next_session
+        store = store.record(agent)
+        let terminal = event is .Done || event is .Error || event is .Cancelled
+        let force = terminal || event is .Permission || event is .ToolResult
+        let flushed: Option<SessionStore> = try store.flush(agent, force)
+        let .Some(next_store) = flushed else {
+            return ask_fail(move agent, move session, "session persistence failed")
+        }
+        store = next_store
         if event is .Permission {
-            let line = event_json(event.clone())
+            let line = event_json_with_secrets(event.clone(), secrets.view_of())
             try {
                 std.sys.Stdio.write_out(line)?
             } catch {
@@ -62,6 +100,16 @@ pub fn ask_json(move config: harness.provider.ProviderConfig, workspace: str, mo
                 }
             }
             if !approve_all {
+                agent = harness.agent.Agent.decide(move agent, false)
+                let (next_agent, next_session, _) = harness.agent.Agent.next(move agent, move session)
+                agent = next_agent
+                session = next_session
+                store = store.record(agent)
+                let denied: Option<SessionStore> = try store.flush(agent, true)
+                let .Some(next_store) = denied else {
+                    return ask_fail(move agent, move session, "session persistence failed")
+                }
+                store = next_store
                 session.abort()
                 harness.agent.Agent.close(move agent)
                 return 3u8
@@ -77,8 +125,7 @@ pub fn ask_json(move config: harness.provider.ProviderConfig, workspace: str, mo
         } else if event is .Cancelled {
             code = 130u8
         }
-        let terminal = event is .Done || event is .Error || event is .Cancelled
-        let line = event_json(move event)
+        let line = event_json_with_secrets(move event, secrets.view_of())
         try {
             std.sys.Stdio.write_out(line)?
         } catch {
@@ -97,13 +144,37 @@ pub fn ask_json(move config: harness.provider.ProviderConfig, workspace: str, mo
     code
 }
 
+priv fn open_ask_session(move requested_name: Option<str>, resume: bool, move secrets: Vec<str>) -> Option<(SessionStore, Option<harness.session.AgentState>)> needs { std.sys.Env, std.sys.Fs } {
+    match move requested_name {
+        .None => {
+            if resume { return .None }
+            .Some((SessionStore.disabled(), .None))
+        },
+        .Some(name) => {
+            let paths: Option<SessionPaths> = try session_paths(name)
+            let .Some(paths) = paths else { return .None }
+            let opened: Option<(SessionStore, Option<harness.session.AgentState>)> = try SessionStore.open(paths.log, paths.snapshot, move secrets)
+            let .Some((store, state)) = opened else { return .None }
+            if resume && state.is_none() { return .None }
+            if !resume && state.is_some() { return .None }
+            .Some((store, state))
+        },
+    }
+}
+
+priv fn ask_usage() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: harness ask --json [--fake] [--yes] [--session NAME] [--resume] PROMPT...")
+    2u8
+}
+
 pub fn ask_main(args: [str]) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.os.Libc } {
     if args.len() < 3u64 || args[1] != "--json" {
-        std.sys.Stdio.eprintln("usage: harness ask --json [--fake] [--yes] PROMPT...")
-        return 2u8
+        return ask_usage()
     }
     let fake = false
     let approve_all = false
+    let resume = false
+    let session_name: Option<str> = .None
     let start = 2u64
     loop {
         if start >= args.len() { break }
@@ -113,13 +184,20 @@ pub fn ask_main(args: [str]) -> u8 needs { std.sys.Env, std.sys.Process, std.sys
         } else if args[start] == "--yes" {
             approve_all = true
             start += 1u64
+        } else if args[start] == "--resume" {
+            resume = true
+            start += 1u64
+        } else if args[start] == "--session" {
+            start += 1u64
+            if start >= args.len() { return ask_usage() }
+            session_name = .Some(args[start].clone())
+            start += 1u64
         } else {
             break
         }
     }
-    if start >= args.len() {
-        std.sys.Stdio.eprintln("usage: harness ask --json [--fake] [--yes] PROMPT...")
-        return 2u8
+    if start >= args.len() || (resume && session_name.is_none()) {
+        return ask_usage()
     }
     let prompt = std.text.join(std.slice.to_vec(args[start..]), " ")
     let config = if fake {
@@ -134,6 +212,14 @@ pub fn ask_main(args: [str]) -> u8 needs { std.sys.Env, std.sys.Process, std.sys
             }
         }
     }
+    let secrets = try {
+        harness.provider.ProviderConfig.secrets(config)?
+    } catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln(path)
+            return 1u8
+        }
+    }
     let workspace = try {
         std.sys.cwd()?
     } catch {
@@ -142,11 +228,17 @@ pub fn ask_main(args: [str]) -> u8 needs { std.sys.Env, std.sys.Process, std.sys
             return 1u8
         }
     }
+    let opened = open_ask_session(session_name, resume, secrets.clone())
+    let .Some((store, resume_state)) = opened else {
+        std.sys.Stdio.eprintln("session open failed or session state does not match --resume")
+        return 1u8
+    }
+    let options = AskOptions { approve_all, store, resume_state, secrets: secrets.clone() }
     try {
-        ask_json(move config, workspace, move prompt, approve_all)?
+        ask_json(move config, workspace, move prompt, move options)?
     } catch {
         std.sys.IoError { path, .. } => {
-            std.sys.Stdio.eprintln(path)
+            std.sys.Stdio.eprintln(harness.session.redact_text(path, secrets.view_of()))
             1u8
         }
     }
