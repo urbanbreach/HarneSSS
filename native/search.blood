@@ -1,0 +1,332 @@
+namespace harness.native
+
+priv fn has_nul(bytes: [u8]) -> bool {
+    for byte in bytes { if byte == 0u8 { return true } }
+    false
+}
+
+/// Length of a mandatory initial literal run usable only as a candidate prefilter.
+/// Quantifier and alternation ambiguity disables the optimization; candidates still require PCRE verification.
+priv fn literal_prefix_len(pattern: str) -> u64 {
+    let bytes = std.bytes.of_str(pattern)
+    let count = 0u64
+    while count < bytes.len() && !harness.tools.regex_meta(bytes[count]) { count += 1u64 }
+    if count == bytes.len() { return count }
+    if count < 2u64 { return 0u64 }
+    let next = bytes[count]
+    if next != '[' && next != '.' && next != '$' && next != '(' { return 0u64 }
+    if pattern.contains("|") || pattern.contains("(?") { return 0u64 }
+    count
+}
+
+priv fn map_search_file(path: str, max_bytes: u64) -> std.ReadMap needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let stat = std.sys.Fs.stat_fd(fd)?
+    if !(stat.kind is std.sys.FileKind.File) || stat.len > max_bytes {
+        fail harness.tools.search_error(std.sys.IoKind.Invalid, "search file changed or exceeds 1 MiB")
+    }
+    let mapped: Option<std.ReadMap> = try std.os.mmap_ro_fd(fd.borrow(), stat.len)
+    let .Some(map) = mapped else { fail harness.tools.search_error(std.sys.IoKind.Invalid, "search file cannot be mapped") }
+    let advice: Option<()> = try map.advise(std.MmapAdvice.Sequential)
+    match move advice {
+        .Some(()) => (),
+        .None => (), // Sequential advice is optional; mapping and bounds checks are mandatory.
+    }
+    map
+}
+
+priv struct SearchFile {
+    path: str
+    relative: str
+}
+
+priv fn native_within(root: str, candidate: str) -> bool {
+    let relative = std.path.relative(root, candidate)
+    relative != ".." && !relative.starts_with("../") && !relative.starts_with("/")
+}
+
+/// `check_search_request` has already resolved the root. Resolve only the candidate here rather
+/// than repeating the same root `realpath` for every file, retaining both confinement checks.
+priv fn resolve_native_search_path(root: str, path: str) -> harness.tools.ResolvedPath needs { std.sys.Fs } fails { std.sys.IoError } {
+    let lexical = std.path.normalize(if path.starts_with("/") { path } else { std.path.join(root, path) })
+    let resolved = std.sys.Fs.resolve(lexical)?
+    harness.tools.ResolvedPath {
+        original: path.clone(),
+        resolved,
+        inside: native_within(root, lexical) && native_within(root, resolved),
+    }
+}
+
+/// `walk.Walk` uses `Fs.list`, which drops names that cannot be represented as UTF-8. This
+/// forwarding layer keeps every other operation unchanged but turns such a name into an explicit
+/// search error instead of allowing a successful partial result.
+priv layer Utf8SearchFs: std.sys.Fs needs { std.sys.Fs } {
+    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        let listing = std.sys.Fs.list_lossless(dir)?
+        if listing.invalid.len() > 0u64 {
+            fail harness.tools.search_error(std.sys.IoKind.Invalid, "search path is not unambiguous UTF-8")
+        }
+        listing.entries
+    }
+    ..
+}
+
+priv struct SearchWorkerOut {
+    matches: Vec<harness.tools.SearchMatch>
+    error: Option<std.sys.IoKind>
+}
+
+priv enum NativeMatcher {
+    Linear { matcher: regex.Matcher }
+    Pcre { matcher: regex.PcreMatcher, fallback: Option<regex.Matcher> }
+}
+
+/// The linear engine is leftmost-longest on its DFA route while PCRE/`rg` is leftmost-first.
+/// Restrict fallback to greedy, non-alternating patterns without anchors or escapes; every other
+/// budget refusal or PCRE-compile gap fails explicitly instead of risking a different span.
+priv fn linear_fallback_safe(pattern: str) -> bool {
+    if pattern.contains("\\") || pattern.contains("|") || pattern.contains("^") || pattern.contains("$") { return false }
+    let bytes = std.bytes.of_str(pattern)
+    if bytes.len() < 2u64 { return true }
+    for index in 0u64..bytes.len() - 1u64 {
+        let current = bytes[index]
+        if bytes[index + 1u64] == '?' && (current == '*' || current == '+' || current == '?' || current == '}') { return false }
+    }
+    true
+}
+
+priv fn compile_native_matcher(pattern: str) -> Option<NativeMatcher> {
+    let linear: Option<regex.Matcher> = try regex.Matcher.compile(pattern, regex.CompileOptions { budget: regex.BudgetMode.Runtime })
+    match move linear {
+        .Some(matcher) => {
+            // Blood's linear engine advances over UTF-8 codepoints after an empty match. `rg`'s
+            // PCRE2 contract reports every byte offset, so empty-capable patterns cannot fall back.
+            let empty_capable = matcher.find_bytes_at("", 0u64).is_some()
+            let fallback_safe = !empty_capable && linear_fallback_safe(pattern)
+            let pcre: Option<regex.PcreMatcher> = try regex.compile_pcre_with(pattern, regex.PcreOptions { need_captures: false })
+            match move pcre {
+                .Some(pcre_matcher) => {
+                    let fallback: Option<regex.Matcher> = if fallback_safe { .Some(matcher) } else { .None }
+                    return .Some(.Pcre { matcher: pcre_matcher, fallback })
+                },
+                .None => {
+                    if !fallback_safe { return .None }
+                    return .Some(.Linear { matcher })
+                },
+            }
+        },
+        .None => (),
+    }
+    let pcre: Option<regex.PcreMatcher> = try regex.compile_pcre_with(pattern, regex.PcreOptions { need_captures: false })
+    match move pcre {
+        .Some(matcher) => .Some(.Pcre { matcher, fallback: .None }),
+        .None => .None,
+    }
+}
+
+@inline(always)
+priv fn find_regex_match(matcher: Option<NativeMatcher>, bytes: [u8], at: u64) -> Option<regex.Span> fails { std.sys.IoError } {
+    match matcher {
+        .Some(.Linear { matcher }) => matcher.find_bytes_at(bytes, at),
+        .Some(.Pcre { matcher, fallback }) => {
+            let found: Option<Option<regex.Span>> = try matcher.try_find_at(bytes, at)
+            match move found {
+                .Some(span) => span,
+                .None => match fallback {
+                    // A budget refusal is not a no-match: compute the answer with the linear
+                    // engine when one exists. PCRE-only patterns still fail explicitly.
+                    .Some(linear) => linear.find_bytes_at(bytes, at),
+                    .None => fail harness.tools.search_error(std.sys.IoKind.Invalid, "search regex match limit exceeded"),
+                },
+            }
+        },
+        .None => .None,
+    }
+}
+
+priv fn search_file_parallel(file: SearchFile, pattern: str, matcher: Option<NativeMatcher>, literal: bool, prefix_len: u64, deadline: u64, stop: std.sync.Atomic<bool>, output_bytes: std.sync.Atomic<u64>, move matches: Vec<harness.tools.SearchMatch>) -> Vec<harness.tools.SearchMatch> needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let map = map_search_file(file.path, harness.tools.MAX_SEARCH_FILE_BYTES)?
+    defer { let _ = try std.ReadMap.close(move map) }
+    let content = map.view_of()
+    if content.len() == 0u64 || has_nul(content) { return matches }
+    let pattern_bytes: [u8] = pattern
+    let line_start = 0u64
+    let line_index = 0u64
+    loop {
+        if stop.load(std.sync.Ordering.Acquire) { return matches }
+        if std.perf.now_ns() >= deadline { fail harness.tools.search_error(std.sys.IoKind.TimedOut, "search deadline exceeded") }
+        let line_end = std.bytes.find_byte(content, line_start, content.len(), 10u8)
+        let line_stop = if line_end > line_start && content[line_end - 1u64] == 13u8 { line_end - 1u64 } else { line_end }
+        let line_bytes = content[line_start..line_stop]
+        let line_len = line_stop - line_start
+        if std.bytes.is_valid_utf8(line_bytes) && !(prefix_len > 0u64 && std.bytes.find(line_bytes, 0u64, line_len, pattern_bytes[0..prefix_len]) == line_len) {
+            let at = 0u64
+            let last_end: Option<u64> = .None
+            while at <= line_len {
+                if std.perf.now_ns() >= deadline { fail harness.tools.search_error(std.sys.IoKind.TimedOut, "search deadline exceeded") }
+                let lo = 0u64
+                let hi = 0u64
+                if literal {
+                    lo = std.bytes.find(line_bytes, at, line_len, pattern_bytes)
+                    if lo == line_len { break }
+                    hi = lo + pattern.len()
+                } else {
+                    let span = find_regex_match(matcher, line_bytes, at)?
+                    let .Some(span) = span else { break }
+                    lo = span.lo
+                    hi = span.hi
+                }
+                if std.perf.now_ns() >= deadline { fail harness.tools.search_error(std.sys.IoKind.TimedOut, "search deadline exceeded") }
+                if hi > lo || last_end != .Some(lo) {
+                    let cost = harness.tools.search_match_cost(file.relative.len(), line_len)
+                    let previous = output_bytes.fetch_add(cost, std.sync.Ordering.AcqRel)
+                    if previous >= harness.tools.MAX_SEARCH_COLLECT_BYTES || cost > harness.tools.MAX_SEARCH_COLLECT_BYTES - previous {
+                        fail harness.tools.search_error(std.sys.IoKind.Invalid, "search collection exceeds 64 MiB")
+                    }
+                    let decoded: Option<str> = try std.text.from_utf8_slice(line_bytes)
+                    let .Some(text) = decoded else { fail harness.tools.search_error(std.sys.IoKind.Invalid, "validated search line became invalid") }
+                    matches.push(harness.tools.SearchMatch { path: file.relative.clone(), line: line_index + 1u64, column: lo + 1u64, text })
+                }
+                if hi > lo {
+                    last_end = .Some(hi)
+                    at = hi
+                } else {
+                    at = lo + 1u64
+                    if at > line_len { break }
+                }
+            }
+        }
+        if line_end == content.len() { break }
+        line_start = line_end + 1u64
+        if line_start == content.len() { break }
+        line_index += 1u64
+    }
+    matches
+}
+
+priv fn search_worker(files: [SearchFile], pattern: str, literal: bool, prefix_len: u64, deadline: u64, next: std.sync.Atomic<u64>, stop: std.sync.Atomic<bool>, output_bytes: std.sync.Atomic<u64>) -> SearchWorkerOut needs { std.sys.Fs, std.os.Libc } {
+    let matcher: Option<NativeMatcher> = if literal { .None } else { compile_native_matcher(pattern) }
+    if !literal && matcher.is_none() {
+        stop.store(true, std.sync.Ordering.Release)
+        return SearchWorkerOut { matches: [], error: .Some(std.sys.IoKind.Invalid) }
+    }
+    if std.perf.now_ns() >= deadline {
+        stop.store(true, std.sync.Ordering.Release)
+        return SearchWorkerOut { matches: [], error: .Some(std.sys.IoKind.TimedOut) }
+    }
+    let matches = Vec.new<harness.tools.SearchMatch>()
+    loop {
+        if stop.load(std.sync.Ordering.Acquire) { break }
+        let index = next.fetch_add(1u64, std.sync.Ordering.AcqRel)
+        if index >= files.len() { break }
+        let previous = std.mem.replace<Vec<harness.tools.SearchMatch>>(mut matches, Vec.new())
+        let outcome: std.Result<Vec<harness.tools.SearchMatch>, std.sys.IoError> = try {
+            .Ok(search_file_parallel(files[index], pattern, matcher, literal, prefix_len, deadline, stop, output_bytes, move previous)?)
+        } catch {
+            err => .Err(err),
+        }
+        match move outcome {
+            .Ok(value) => matches = value,
+            .Err(err) => {
+                stop.store(true, std.sync.Ordering.Release)
+                let kind = if err.kind is std.sys.IoKind.TimedOut { std.sys.IoKind.TimedOut } else { std.sys.IoKind.Invalid }
+                return SearchWorkerOut { matches: [], error: .Some(kind) }
+            },
+        }
+    }
+    SearchWorkerOut { matches, error: .None }
+}
+
+priv fn search_error_rank(kind: std.sys.IoKind) -> u64 {
+    if kind is std.sys.IoKind.TimedOut { return 3u64 }
+    if kind is std.sys.IoKind.Invalid { return 2u64 }
+    if kind is std.sys.IoKind.Denied { return 1u64 }
+    0u64
+}
+
+priv fn native_search_inner(root: str, pattern: str, limit: u64, deadline: u64) -> harness.tools.SearchResult needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError } {
+    let literal = harness.tools.literal_pattern(pattern)
+    if !literal {
+        let compiled: Option<NativeMatcher> = compile_native_matcher(pattern)
+        if compiled.is_none() { fail harness.tools.search_error(std.sys.IoKind.Invalid, "invalid search pattern") }
+        let _ = move compiled
+    }
+    let prefix_len = if literal { 0u64 } else { literal_prefix_len(pattern) }
+    let options = walk.Options.new([root.clone()])
+    options.global_ignore = walk.resolve_global_ignore_env()
+    let walker = walk.Walk.new(options)
+    let files = Vec.new<SearchFile>()
+    let total_bytes = 0u64
+    loop {
+        if std.perf.now_ns() >= deadline { fail harness.tools.search_error(std.sys.IoKind.TimedOut, "search deadline exceeded") }
+        let item = walk.Walk.next(mut walker)
+        let .Some(entry) = item else { break }
+        if !(entry.kind is std.sys.FileKind.File) { continue }
+        if entry.rel.contains("�") { fail harness.tools.search_error(std.sys.IoKind.Invalid, "search path is not unambiguous UTF-8") }
+        let resolved: std.Result<harness.tools.ResolvedPath, std.sys.IoError> = try {
+            .Ok(resolve_native_search_path(root, entry.path)?)
+        } catch {
+            _ => .Err(harness.tools.search_error(std.sys.IoKind.Invalid, "search path resolution failed")),
+        }
+        let .Ok(resolved) = resolved else { fail harness.tools.search_error(std.sys.IoKind.Invalid, "search path resolution failed") }
+        if !resolved.inside { continue }
+        let metadata: Option<std.sys.Stat> = try std.sys.Fs.stat(resolved.resolved)
+        let .Some(stat) = metadata else { fail harness.tools.search_error(std.sys.IoKind.Invalid, "search file metadata failed") }
+        if !(stat.kind is std.sys.FileKind.File) || stat.len > harness.tools.MAX_SEARCH_FILE_BYTES { continue }
+        let relative = std.path.relative(root, resolved.resolved)
+        if relative.starts_with("../") || relative == ".." || relative.starts_with("/") { continue }
+        total_bytes += stat.len
+        files.push(SearchFile { path: resolved.resolved, relative })
+    }
+    if !walker.errors.is_empty() { fail harness.tools.search_error(std.sys.IoKind.Invalid, "search traversal failed") }
+    if files.is_empty() { return harness.tools.finish_search(.Native, mut [], limit, false)? }
+    let cpus = std.os.cpu_count()
+    let workers = if cpus < 1u64 { 1u64 } else if cpus > walk.MAX_WORKERS { walk.MAX_WORKERS } else { cpus }
+    let nofile = std.os.nofile_soft_limit()
+    let fd_workers = if nofile > 4u64 { (nofile - 4u64) / 2u64 } else { 1u64 }
+    if workers > fd_workers { workers = fd_workers }
+    if workers < 1u64 { workers = 1u64 }
+    if files.len() < workers { workers = files.len() }
+    if total_bytes < 262_144u64 || files.len() < 4u64 { workers = 1u64 }
+    let next = std.sync.Atomic.new<u64>(0u64)
+    let stop = std.sync.Atomic.new<bool>(false)
+    let output_bytes = std.sync.Atomic.new<u64>(0u64)
+    let outs = std.tasks.run_workers<SearchWorkerOut>(workers, |_wi: u64| -> SearchWorkerOut {
+        search_worker(files.view_of(), pattern, literal, prefix_len, deadline, next, stop, output_bytes)
+    })
+    let _ = std.sync.Atomic.into_inner<u64>(move next)
+    let _ = std.sync.Atomic.into_inner<bool>(move stop)
+    let _ = std.sync.Atomic.into_inner<u64>(move output_bytes)
+    let matches = Vec.new<harness.tools.SearchMatch>()
+    let first_error: Option<std.sys.IoKind> = .None
+    for out in move outs {
+        let SearchWorkerOut { matches: local, error } = move out
+        match move error {
+            .Some(kind) => {
+                let replace = match first_error {
+                    .None => true,
+                    .Some(current) => search_error_rank(kind) > search_error_rank(current),
+                }
+                if replace { first_error = .Some(kind) }
+            },
+            .None => (),
+        }
+        for item in move local { matches.push(item) }
+    }
+    let .Some(kind) = first_error else { return harness.tools.finish_search(.Native, mut matches, limit, false)? }
+    fail harness.tools.search_error(kind, kind.message())
+}
+
+priv fn native_search(root: str, pattern: str, limit: u64, deadline: u64) -> harness.tools.SearchResult needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError } {
+    provide { Utf8SearchFs } {
+        native_search_inner(root, pattern, limit, deadline)?
+    }
+}
+
+/// Blood-native backend linked into the optional harness-native reachability root.
+pub fn search_native(workspace: str, pattern: str, limit: u64, timeout_ms: u64, permitted: bool) -> harness.tools.SearchResult needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError } {
+    let deadline = std.perf.now_ns() + timeout_ms * 1_000_000u64
+    let root = harness.tools.check_search_request(workspace, pattern, limit, timeout_ms, permitted)?
+    native_search(root, pattern, limit, deadline)?
+}

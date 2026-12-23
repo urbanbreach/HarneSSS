@@ -1,0 +1,188 @@
+namespace harness.app
+
+pub struct SearchOptions {
+    pub backend: harness.tools.SearchBackend
+    pub workspace: str
+    pub pattern: str
+    pub limit: u64
+    pub timeout_ms: u64
+    pub permitted: bool
+    pub json: bool
+}
+
+pub fn search_usage() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: harness search --workspace PATH --pattern REGEX [--backend native|ripgrep] [--limit N] [--timeout-ms N] [--yes] [--json]")
+    2u8
+}
+
+pub fn search_options(args: [str]) -> Option<SearchOptions> {
+    let backend = harness.tools.SearchBackend.Ripgrep
+    let workspace = ""
+    let pattern = ""
+    let limit = 100u64
+    let timeout_ms = 30_000u64
+    let permitted = false
+    let json = false
+    let index = 1u64
+    while index < args.len() {
+        let arg = args[index]
+        if arg == "--yes" { permitted = true; index += 1u64; continue }
+        if arg == "--json" { json = true; index += 1u64; continue }
+        if index + 1u64 >= args.len() { return .None }
+        let value = args[index + 1u64]
+        if arg == "--backend" {
+            let .Some(parsed) = harness.tools.parse_search_backend(value) else { return .None }
+            backend = parsed
+        } else if arg == "--workspace" { workspace = value.clone() }
+        else if arg == "--pattern" { pattern = value.clone() }
+        else if arg == "--limit" {
+            let number: Option<u64> = try std.num.parse_u64(value)
+            let .Some(parsed) = number else { return .None }
+            limit = parsed
+        } else if arg == "--timeout-ms" {
+            let number: Option<u64> = try std.num.parse_u64(value)
+            let .Some(parsed) = number else { return .None }
+            timeout_ms = parsed
+        } else { return .None }
+        index += 2u64
+    }
+    if workspace.is_empty() || pattern.is_empty() { return .None }
+    .Some(SearchOptions { backend, workspace, pattern, limit, timeout_ms, permitted, json })
+}
+
+pub fn search_error_code(kind: std.sys.IoKind) -> u8 {
+    if kind is std.sys.IoKind.Denied { return 3u8 }
+    if kind is std.sys.IoKind.TimedOut { return 4u8 }
+    if kind is std.sys.IoKind.Invalid { return 2u8 }
+    1u8
+}
+
+pub fn search_emit_error(options: SearchOptions, err: std.sys.IoError) -> u8 needs { std.sys.Stdio } {
+    if options.json {
+        let written: Option<()> = try std.sys.Stdio.write_out("{\"error\":{\"kind\":${std.json.encode(err.kind.message())}}}\n")
+        if written.is_none() { return 1u8 }
+    } else {
+        std.sys.Stdio.eprintln(err.kind.message())
+    }
+    search_error_code(err.kind)
+}
+
+pub fn search_emit(options: SearchOptions, result: harness.tools.SearchResult) -> u8 needs { std.sys.Stdio } {
+    if options.json {
+        let out = harness.tools.encode_search_result(result.matches.view_of(), result.truncated)
+        out.push("\n")
+        if out.len() > harness.tools.MAX_SEARCH_OUTPUT_BYTES {
+            return search_emit_error(options, harness.tools.search_error(std.sys.IoKind.Invalid, "search output exceeds 1 MiB"))
+        }
+        let written: Option<()> = try std.sys.Stdio.write_out(out)
+        return if written.is_some() { 0u8 } else { 1u8 }
+    }
+    let out = ""
+    for item in result.matches.view_of() {
+        out.push("${item.path}:${item.line}:${item.column}:${item.text}\n")
+    }
+    if result.truncated { out.push("... truncated\n") }
+    if out.len() > harness.tools.MAX_SEARCH_OUTPUT_BYTES {
+        return search_emit_error(options, harness.tools.search_error(std.sys.IoKind.Invalid, "search output exceeds 1 MiB"))
+    }
+    let written: Option<()> = try std.sys.Stdio.write_out(out)
+    if written.is_some() { 0u8 } else { 1u8 }
+}
+
+priv fn native_path() -> str needs { std.sys.Env, std.sys.Process } {
+    match std.sys.Env.var("HARNESS_NATIVE") {
+        .Some(path) if !path.is_empty() => return path,
+        _ => (),
+    }
+    let executable: Option<str> = try std.sys.Process.self_path()
+    let .Some(executable) = executable else { return "harness-native" }
+    std.path.join(std.path.parent(executable) ?? ".", "harness-native")
+}
+
+priv fn search_native_delegate(move options: SearchOptions, args: Vec<str>, deadline: u64) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let now = std.perf.now_ns()
+    if now >= deadline { return search_emit_error(options, harness.tools.search_error(std.sys.IoKind.TimedOut, "search deadline exceeded")) }
+    let requested_path = native_path()
+    let resolved_path: Option<str> = try std.sys.Fs.resolve(requested_path)
+    let .Some(delegate_path) = resolved_path else {
+        return search_emit_error(options, harness.tools.search_error(std.sys.IoKind.NotFound, "native delegate is unavailable"))
+    }
+    let metadata: Option<std.sys.Stat> = try std.sys.Fs.stat(delegate_path)
+    let .Some(stat) = metadata else {
+        return search_emit_error(options, harness.tools.search_error(std.sys.IoKind.NotFound, "native delegate is unavailable"))
+    }
+    if !(stat.kind is std.sys.FileKind.File) {
+        return search_emit_error(options, harness.tools.search_error(std.sys.IoKind.Invalid, "native delegate is not a file"))
+    }
+    if stat.mode != 0u16 && stat.mode & 73u16 == 0u16 {
+        return search_emit_error(options, harness.tools.search_error(std.sys.IoKind.Invalid, "native delegate is not executable"))
+    }
+    let delegate_args = Vec.new<str>()
+    delegate_args.push("HARNESS_NATIVE_DELEGATING=1")
+    delegate_args.push(delegate_path)
+    for arg in args.view_of() { delegate_args.push(arg.clone()) }
+    let command = harness.process.command("/usr/bin/env", delegate_args.view_of())
+    now = std.perf.now_ns()
+    if now >= deadline { return search_emit_error(options, harness.tools.search_error(std.sys.IoKind.TimedOut, "search deadline exceeded")) }
+    std.sys.timeout(mut command, deadline - now)
+    let outcome: std.Result<std.sys.BytesOutput, std.sys.IoError> = try {
+        .Ok(std.sys.run_bytes(command, harness.tools.MAX_SEARCH_OUTPUT_BYTES)?)
+    } catch {
+        err => .Err(err),
+    }
+    let output = match move outcome {
+        .Ok(output) => output,
+        .Err(err) => {
+            if err.kind is std.sys.IoKind.Denied {
+                return search_emit_error(options, harness.tools.search_error(std.sys.IoKind.Invalid, "native delegate execution failed"))
+            }
+            return search_emit_error(options, err)
+        },
+    }
+    if output.timed_out { return search_emit_error(options, harness.tools.search_error(std.sys.IoKind.TimedOut, "search deadline exceeded")) }
+    if output.truncated {
+        return search_emit_error(options, harness.tools.search_error(std.sys.IoKind.Invalid, "search output exceeds 1 MiB"))
+    }
+    let status_code = match output.status {
+        std.sys.Exit.Code { code } => code,
+        std.sys.Exit.Signal { number } => 128u8 + number,
+        _ => 1u8,
+    }
+    if status_code == 0u8 && options.json && !harness.tools.valid_search_encoding(output.stdout.view_of(), options.limit) {
+        return search_emit_error(options, harness.tools.search_error(std.sys.IoKind.Invalid, "invalid native delegate output"))
+    }
+    let written: Option<()> = try {
+        std.sys.Stdio.write_out(output.stdout.view_of())?
+        std.sys.Stdio.write_err_bytes(output.stderr.view_of())?
+    }
+    if written.is_none() { return 1u8 }
+    let _ = move options
+    status_code
+}
+
+pub fn search_main(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let .Some(options) = search_options(args.view_of()) else { return search_usage() }
+    if options.backend is harness.tools.SearchBackend.Native {
+        if std.sys.Env.var("HARNESS_NATIVE_DELEGATING") == .Some("1") {
+            return search_emit_error(options, harness.tools.search_error(std.sys.IoKind.Invalid, "recursive native delegate refused"))
+        }
+        let deadline = std.perf.now_ns() + options.timeout_ms * 1_000_000u64
+        let validation: std.Result<str, std.sys.IoError> = try {
+            .Ok(harness.tools.check_search_request(options.workspace, options.pattern, options.limit, options.timeout_ms, options.permitted)?)
+        } catch {
+            err => .Err(err),
+        }
+        match move validation {
+            .Err(err) => return search_emit_error(options, err),
+            .Ok(_) => return search_native_delegate(options, args, deadline),
+        }
+    }
+    let result: Option<harness.tools.SearchResult> = try {
+        let value = harness.tools.search(options.workspace, options.pattern, options.backend, options.limit, options.timeout_ms, options.permitted)?
+        .Some(value)
+    } catch {
+        err => return search_emit_error(options, err),
+    }
+    let .Some(result) = result else { return 1u8 }
+    search_emit(options, result)
+}

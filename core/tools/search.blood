@@ -1,0 +1,354 @@
+namespace harness.tools
+
+pub const MAX_SEARCH_PATTERN: u64 = 4096u64
+pub const MAX_SEARCH_MATCHES: u64 = 512u64
+pub const MAX_SEARCH_FILE_BYTES: u64 = 1024u64 * 1024u64
+pub const MAX_SEARCH_OUTPUT_BYTES: u64 = 1024u64 * 1024u64
+pub const MAX_SEARCH_COLLECT_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+priv const MAX_RG_MESSAGE_BYTES: u64 = 8u64 * 1024u64 * 1024u64 + 65_536u64
+
+@derive(std.Json, Eq)
+pub struct SearchMatch {
+    pub path: str
+    pub line: u64
+    pub column: u64
+    pub text: str
+}
+
+@derive(std.Json, Eq)
+pub struct SearchResult {
+    pub backend: str
+    pub matches: Vec<SearchMatch>
+    pub truncated: bool
+}
+
+@derive(std.Json)
+pub struct SearchPayload {
+    pub matches: Vec<SearchMatch>
+    pub truncated: bool
+}
+
+@derive(Eq, Copy)
+pub enum SearchBackend {
+    Native,
+    Ripgrep,
+}
+
+pub fn SearchBackend.name(backend: SearchBackend) -> str {
+    match backend {
+        .Native => "native",
+        .Ripgrep => "ripgrep",
+    }
+}
+
+pub fn parse_search_backend(text: str) -> Option<SearchBackend> {
+    if text == "native" { return .Some(.Native) }
+    if text == "ripgrep" || text == "rg" { return .Some(.Ripgrep) }
+    .None
+}
+
+pub fn search_error(kind: std.sys.IoKind, message: str) -> std.sys.IoError {
+    std.sys.io(kind, message)
+}
+
+pub fn check_search_request(workspace: str, pattern: str, limit: u64, timeout_ms: u64, permitted: bool) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !permitted { fail search_error(std.sys.IoKind.Denied, "search permission denied") }
+    if pattern.is_empty() || pattern.len() > MAX_SEARCH_PATTERN || pattern.contains("\0") || pattern.contains("\n") {
+        fail search_error(std.sys.IoKind.Invalid, "invalid search pattern")
+    }
+    if limit == 0u64 || limit > MAX_SEARCH_MATCHES {
+        fail search_error(std.sys.IoKind.Invalid, "search limit must be between 1 and 512")
+    }
+    if timeout_ms == 0u64 || timeout_ms > 60_000u64 {
+        fail search_error(std.sys.IoKind.Invalid, "search timeout must be between 1 and 60000 ms")
+    }
+    let root = std.path.normalize(workspace)
+    if !root.starts_with("/") { fail search_error(std.sys.IoKind.Invalid, "search workspace must be absolute") }
+    let stat = std.sys.Fs.stat(root)?
+    if !(stat.kind is std.sys.FileKind.Dir) { fail search_error(std.sys.IoKind.NotDir, "search workspace is not a directory") }
+    std.sys.Fs.resolve(root)?
+}
+
+priv fn has_nul(bytes: [u8]) -> bool {
+    for byte in bytes { if byte == 0u8 { return true } }
+    false
+}
+
+pub fn regex_meta(byte: u8) -> bool {
+    byte == '\\' || byte == '.' || byte == '^' || byte == '$' || byte == '*' || byte == '+' || byte == '?' || byte == '(' || byte == ')' || byte == '[' || byte == ']' || byte == '{' || byte == '}' || byte == '|'
+}
+
+pub fn literal_pattern(pattern: str) -> bool {
+    for byte in std.bytes.of_str(pattern) {
+        if regex_meta(byte) { return false }
+    }
+    true
+}
+
+priv fn line_text(line: str) -> str {
+    if line.ends_with("\r") { return line[0..line.len() - 1u64].clone() }
+    line.clone()
+}
+
+priv fn compare_matches(a: SearchMatch, b: SearchMatch) -> Ordering {
+    let paths = a.path.cmp(b.path)
+    if paths != .Equal { return paths }
+    if a.line < b.line { return .Less }
+    if a.line > b.line { return .Greater }
+    if a.column < b.column { return .Less }
+    if a.column > b.column { return .Greater }
+    a.text.cmp(b.text)
+}
+
+pub fn search_match_cost(path_len: u64, text_len: u64) -> u64 {
+    path_len + text_len + 64u64
+}
+
+pub fn encode_search_result(matches: [SearchMatch], truncated: bool) -> str {
+    let out = "{\"matches\":["
+    for index in 0..matches.len() {
+        if index > 0u64 { out.push(",") }
+        out.push(std.json.encode(matches[index].clone()))
+    }
+    out.push("],\"truncated\":")
+    out.push(if truncated { "true" } else { "false" })
+    out.push("}")
+    out
+}
+
+/// Validates the exact canonical success shape emitted by `search_emit`, including ordering and
+/// the request's match limit. Re-encoding rejects unknown, missing, duplicated, or reordered keys.
+pub fn valid_search_encoding(encoded: [u8], limit: u64) -> bool {
+    if encoded.len() == 0u64 || encoded[encoded.len() - 1u64] != 10u8 { return false }
+    let line_bytes = encoded[0..encoded.len() - 1u64]
+    if std.bytes.find_byte(line_bytes, 0u64, line_bytes.len(), 10u8) < line_bytes.len() { return false }
+    let decoded_text: Option<str> = try std.text.from_utf8_slice(line_bytes)
+    let .Some(text) = decoded_text else { return false }
+    let decoded: Option<SearchPayload> = try std.json.decode<SearchPayload>(text)
+    let .Some(payload) = decoded else { return false }
+    if payload.matches.len() > limit || payload.matches.len() > MAX_SEARCH_MATCHES { return false }
+    if payload.truncated && payload.matches.len() != limit { return false }
+    if encode_search_result(payload.matches.view_of(), payload.truncated) != text { return false }
+    for index in 1u64..payload.matches.len() {
+        if compare_matches(payload.matches[index - 1u64], payload.matches[index]) == .Greater { return false }
+    }
+    true
+}
+
+pub fn finish_search(backend: SearchBackend, mut matches: Vec<SearchMatch>, limit: u64, truncated: bool) -> SearchResult fails { std.sys.IoError } {
+    matches.sort_by(compare_matches)
+    let total = matches.len()
+    let count = if total < limit { total } else { limit }
+    let selected = std.slice.to_vec(matches.view_of()[0..count])
+    let truncated = truncated || total > limit
+    let encoded = encode_search_result(selected.view_of(), truncated)
+    if encoded.len() + 1u64 > MAX_SEARCH_OUTPUT_BYTES { fail search_error(std.sys.IoKind.Invalid, "search output exceeds 1 MiB") }
+    SearchResult { backend: backend.name(), matches: selected, truncated }
+}
+
+@derive(std.Json)
+priv struct RgText {
+    text: Option<str> = std.Option.None
+    bytes: Option<str> = std.Option.None
+}
+
+@derive(std.Json, Copy)
+priv struct RgSubmatch {
+    start: u64 = 0u64
+}
+
+@derive(std.Json)
+priv struct RgData {
+    path: RgText = RgText {}
+    lines: RgText = RgText {}
+    line_number: Option<u64> = std.Option.None
+    submatches: Option<Vec<RgSubmatch>> = std.Option.None
+    binary_offset: Option<u64> = std.Option.None
+}
+
+@derive(std.Json)
+priv struct RgMessage {
+    @std.Json(rename: "type") kind: str = ""
+    data: Option<RgData> = std.Option.None
+}
+
+priv struct RgStream {
+    child: std.sys.IoChild
+    input: std.bytes.Bytes
+    eof: bool
+}
+
+priv fn RgStream.spawn(command: std.sys.Command) -> RgStream needs { std.sys.Process } fails { std.sys.IoError } {
+    let options = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Null,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let child = std.sys.spawn_io(command, options)?
+    RgStream { child, input: std.bytes.Bytes.new(), eof: false }
+}
+
+priv fn RgStream.next(mut stream: RgStream, deadline: u64) -> Option<str> needs { std.sys.Process } fails { std.sys.IoError } {
+    loop {
+        let buffered = stream.input.view_of()
+        let newline = std.bytes.find_byte(buffered, 0u64, buffered.len(), 10u8)
+        if newline < buffered.len() {
+            let decoded: Option<str> = try std.text.from_utf8_slice(buffered[0..newline])
+            let .Some(line) = decoded else { fail search_error(std.sys.IoKind.Invalid, "invalid ripgrep UTF-8 output") }
+            stream.input.consume(newline + 1u64)
+            return .Some(line)
+        }
+        if stream.eof {
+            if stream.input.len() == 0u64 { return .None }
+            if stream.input.len() > MAX_RG_MESSAGE_BYTES { fail search_error(std.sys.IoKind.Invalid, "ripgrep message exceeds its bound") }
+            let decoded: Option<str> = try std.text.from_utf8_slice(stream.input.view_of())
+            let .Some(line) = decoded else { fail search_error(std.sys.IoKind.Invalid, "invalid ripgrep UTF-8 output") }
+            let consumed = stream.input.len()
+            stream.input.consume(consumed)
+            return .Some(line)
+        }
+        if stream.input.len() > MAX_RG_MESSAGE_BYTES { fail search_error(std.sys.IoKind.Invalid, "ripgrep message exceeds its bound") }
+        let now = std.perf.now_ns()
+        if now >= deadline { fail search_error(std.sys.IoKind.TimedOut, "search deadline exceeded") }
+        let count = stream.child.read_stdout_within(mut stream.input, deadline - now)?
+        if count == 0u64 { stream.eof = true }
+    }
+}
+
+priv fn RgStream.abort(move stream: RgStream) needs { std.sys.Process } {
+    stream.child.abort()
+}
+
+priv fn RgStream.close_exit(move stream: RgStream) -> std.sys.Exit needs { std.sys.Process } fails { std.sys.IoError } {
+    stream.child.close_exit()?
+}
+
+priv fn normalized_rg_path(move path_value: RgText) -> str fails { std.sys.IoError } {
+    let RgText { text: raw_path, bytes: path_bytes } = move path_value
+    let raw_path = match move raw_path {
+        .Some(value) => value,
+        .None => fail search_error(std.sys.IoKind.Invalid, "search path is not unambiguous UTF-8"),
+    }
+    let path = if raw_path.starts_with("./") { raw_path[2..].clone() } else { raw_path }
+    if path.contains("�") || path_bytes.is_some() { fail search_error(std.sys.IoKind.Invalid, "search path is not unambiguous UTF-8") }
+    path
+}
+
+priv fn process_rg_message(encoded: str, mut matches: Vec<SearchMatch>, mut skipped_paths: Vec<str>, mut output_bytes: u64) fails { std.sys.IoError } {
+    if encoded.is_empty() { return }
+    let decoded: Option<RgMessage> = try std.json.decode<RgMessage>(encoded)
+    let .Some(message) = decoded else { fail search_error(std.sys.IoKind.Invalid, "invalid ripgrep JSON output") }
+    if message.kind == "begin" {
+        let .Some(data) = move message.data else { fail search_error(std.sys.IoKind.Invalid, "invalid ripgrep begin") }
+        let RgData { path: path_value, .. } = move data
+        let _ = normalized_rg_path(move path_value)?
+        return
+    }
+    if message.kind == "end" {
+        let .Some(data) = move message.data else { fail search_error(std.sys.IoKind.Invalid, "invalid ripgrep end") }
+        let RgData { path: path_value, binary_offset, .. } = move data
+        let path = normalized_rg_path(move path_value)?
+        if binary_offset.is_some() { skipped_paths.push(path) }
+        return
+    }
+    if message.kind != "match" { return }
+    let .Some(data) = move message.data else { fail search_error(std.sys.IoKind.Invalid, "invalid ripgrep match") }
+    let RgData { path: path_value, lines: lines_value, line_number, submatches, .. } = move data
+    let path = normalized_rg_path(move path_value)?
+    let RgText { text: raw_line, .. } = move lines_value
+    let .Some(raw_line) = raw_line else { return }
+    let raw_line_bytes: [u8] = raw_line
+    if has_nul(raw_line_bytes) {
+        skipped_paths.push(path.clone())
+        return
+    }
+    let .Some(line) = line_number else { fail search_error(std.sys.IoKind.Invalid, "invalid ripgrep line number") }
+    let .Some(submatches) = submatches else { fail search_error(std.sys.IoKind.Invalid, "invalid ripgrep submatches") }
+    let text = line_text(if raw_line.ends_with("\n") { raw_line[0..raw_line.len() - 1u64].clone() } else { raw_line })
+    for sub in move submatches {
+        output_bytes += search_match_cost(path.len(), text.len())
+        if output_bytes > MAX_SEARCH_COLLECT_BYTES { fail search_error(std.sys.IoKind.Invalid, "search collection exceeds 64 MiB") }
+        matches.push(SearchMatch { path: path.clone(), line, column: sub.start + 1u64, text: text.clone() })
+    }
+}
+
+priv fn ripgrep_search(root: str, pattern: str, limit: u64, deadline: u64) -> SearchResult needs { std.sys.Process } fails { std.sys.IoError } {
+    let args = Vec.new<str>()
+    for arg in ["--json", "--no-config", "--crlf", "--with-filename", "--line-number", "--column", "--color", "never", "--max-filesize", "1048576"] {
+        args.push(arg.clone())
+    }
+    if !literal_pattern(pattern) { args.push("--pcre2") }
+    args.push("--")
+    args.push(pattern.clone())
+    args.push(".")
+    let command = harness.process.command("/usr/bin/rg", args.view_of())
+    std.sys.in_dir(mut command, root)
+    let now = std.perf.now_ns()
+    if now >= deadline { fail search_error(std.sys.IoKind.TimedOut, "search deadline exceeded") }
+    std.sys.timeout(mut command, deadline - now)
+    let stream = RgStream.spawn(command)?
+    let matches = Vec.new<SearchMatch>()
+    let skipped_paths = Vec.new<str>()
+    let output_bytes = 0u64
+    let failure: Option<std.sys.IoError> = .None
+    let done = false
+    while !done {
+        let step: std.Result<Option<str>, std.sys.IoError> = try {
+            .Ok(RgStream.next(mut stream, deadline)?)
+        } catch {
+            err => .Err(err),
+        }
+        match move step {
+            .Err(err) => { failure = .Some(err); break },
+            .Ok(.None) => { done = true },
+            .Ok(.Some(encoded)) => {
+                let processed: std.Result<(), std.sys.IoError> = try {
+                    process_rg_message(encoded, mut matches, mut skipped_paths, mut output_bytes)?
+                    .Ok(())
+                } catch {
+                    err => .Err(err),
+                }
+                match move processed {
+                    .Err(err) => { failure = .Some(err); break },
+                    .Ok(()) => (),
+                }
+            },
+        }
+    }
+    match move failure {
+        .Some(err) => {
+            RgStream.abort(move stream)
+            fail err
+        },
+        .None => (),
+    }
+    let status = RgStream.close_exit(move stream)?
+    match status {
+        std.sys.Exit.Code { code: 0u8 } => (),
+        std.sys.Exit.Code { code: 1u8 } => return SearchResult { backend: "ripgrep", matches: [], truncated: false },
+        _ => fail search_error(std.sys.IoKind.Invalid, "invalid search pattern or ripgrep failure"),
+    }
+    if !skipped_paths.is_empty() {
+        let filtered = Vec.new<SearchMatch>()
+        for item in matches.view_of() {
+            let skip = for path in skipped_paths.view_of() {
+                if item.path == path { break true }
+            } else { false }
+            if !skip { filtered.push(item.clone()) }
+        }
+        matches = move filtered
+    }
+    finish_search(.Ripgrep, mut matches, limit, false)?
+}
+
+/// One permission and result contract for the in-process Blood backend and the modern `rg` adapter.
+pub fn search(workspace: str, pattern: str, backend: SearchBackend, limit: u64, timeout_ms: u64, permitted: bool) -> SearchResult needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let deadline = std.perf.now_ns() + timeout_ms * 1_000_000u64
+    let root = check_search_request(workspace, pattern, limit, timeout_ms, permitted)?
+    match backend {
+        .Native => fail search_error(std.sys.IoKind.Invalid, "native backend requires harness-native"),
+        .Ripgrep => ripgrep_search(root, pattern, limit, deadline)?,
+    }
+}
