@@ -1,0 +1,101 @@
+namespace harness.app
+
+priv fn find_delegate_path(backend: harness.findcontract.FindBackend) -> str needs { std.sys.Env, std.sys.Process } {
+    let override = match backend {
+        harness.findcontract.FindBackend.Native => std.sys.Env.var("HARNESS_FIND_NATIVE"),
+        harness.findcontract.FindBackend.Fd => std.sys.Env.var("HARNESS_FIND_FD"),
+    }
+    match override {
+        .Some(path) if !path.is_empty() => return path,
+        _ => (),
+    }
+    let sibling = match backend {
+        harness.findcontract.FindBackend.Native => "harness-find",
+        harness.findcontract.FindBackend.Fd => "harness-find-fd",
+    }
+    let executable: Option<str> = try std.sys.Process.self_path()
+    let .Some(executable) = executable else { return sibling }
+    std.path.join(std.path.parent(executable) ?? ".", sibling)
+}
+
+priv fn find_delegate(options: harness.findcontract.FindOptions, args: Vec<str>, deadline: u64) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let now = std.perf.now_ns()
+    if now >= deadline { return harness.findcontract.emit_find_error(options, harness.findcontract.find_error(std.sys.IoKind.TimedOut, "find deadline exceeded")) }
+    let requested_path = find_delegate_path(options.backend)
+    let resolved_path: Option<str> = try std.sys.Fs.resolve(requested_path)
+    let .Some(delegate_path) = resolved_path else {
+        return harness.findcontract.emit_find_error(options, harness.findcontract.find_error(std.sys.IoKind.NotFound, "find delegate is unavailable"))
+    }
+    if delegate_path.contains("=") {
+        return harness.findcontract.emit_find_error(options, harness.findcontract.find_error(std.sys.IoKind.Invalid, "find delegate path contains unsupported equals"))
+    }
+    let metadata: Option<std.sys.Stat> = try std.sys.Fs.stat(delegate_path)
+    let .Some(stat) = metadata else {
+        return harness.findcontract.emit_find_error(options, harness.findcontract.find_error(std.sys.IoKind.NotFound, "find delegate is unavailable"))
+    }
+    if !(stat.kind is std.sys.FileKind.File) {
+        return harness.findcontract.emit_find_error(options, harness.findcontract.find_error(std.sys.IoKind.Invalid, "find delegate is not a file"))
+    }
+    if stat.mode != 0u16 && stat.mode & 73u16 == 0u16 {
+        return harness.findcontract.emit_find_error(options, harness.findcontract.find_error(std.sys.IoKind.Invalid, "find delegate is not executable"))
+    }
+    let delegate_args = Vec.new<str>()
+    delegate_args.push("HARNESS_FIND_DELEGATING=1")
+    delegate_args.push(delegate_path)
+    for arg in args.view_of()[1..] { delegate_args.push(arg.clone()) }
+    let command = harness.process.command("/usr/bin/env", delegate_args.view_of())
+    now = std.perf.now_ns()
+    if now >= deadline { return harness.findcontract.emit_find_error(options, harness.findcontract.find_error(std.sys.IoKind.TimedOut, "find deadline exceeded")) }
+    std.sys.timeout(mut command, deadline - now)
+    let outcome: std.Result<std.sys.BytesOutput, std.sys.IoError> = try {
+        .Ok(std.sys.run_bytes(command, harness.findcontract.MAX_FIND_OUTPUT_BYTES)?)
+    } catch {
+        err => .Err(err),
+    }
+    let output = match move outcome {
+        .Ok(output) => output,
+        .Err(err) => {
+            if err.kind is std.sys.IoKind.Denied {
+                return harness.findcontract.emit_find_error(options, harness.findcontract.find_error(std.sys.IoKind.Invalid, "find delegate execution failed"))
+            }
+            return harness.findcontract.emit_find_error(options, err)
+        },
+    }
+    if output.timed_out { return harness.findcontract.emit_find_error(options, harness.findcontract.find_error(std.sys.IoKind.TimedOut, "find deadline exceeded")) }
+    if output.truncated {
+        return harness.findcontract.emit_find_error(options, harness.findcontract.find_error(std.sys.IoKind.Invalid, "find output exceeds 1 MiB"))
+    }
+    let status_code = match output.status {
+        std.sys.Exit.Code { code } => code,
+        std.sys.Exit.Signal { number } => 128u8 + number,
+        _ => 1u8,
+    }
+    if status_code == 0u8 && options.json && !harness.findcontract.valid_find_encoding(output.stdout.view_of(), options.limit) {
+        return harness.findcontract.emit_find_error(options, harness.findcontract.find_error(std.sys.IoKind.Invalid, "invalid find delegate output"))
+    }
+    let written: Option<()> = try {
+        std.sys.Stdio.write_out(output.stdout.view_of())?
+        std.sys.Stdio.write_err_bytes(output.stderr.view_of())?
+    }
+    if written.is_none() { return 1u8 }
+    status_code
+}
+
+pub fn find_main(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let .Some(options) = harness.findcontract.find_options(args.view_of()) else {
+        return harness.findcontract.find_usage()
+    }
+    if std.sys.Env.var("HARNESS_FIND_DELEGATING") == .Some("1") {
+        return harness.findcontract.emit_find_error(options, harness.findcontract.find_error(std.sys.IoKind.Invalid, "recursive find delegate refused"))
+    }
+    let deadline = std.perf.now_ns() + options.timeout_ms * 1_000_000u64
+    let validation: std.Result<str, std.sys.IoError> = try {
+        .Ok(harness.findcontract.check_find_request(options)?)
+    } catch {
+        err => .Err(err),
+    }
+    match move validation {
+        .Err(err) => harness.findcontract.emit_find_error(options, err),
+        .Ok(_) => find_delegate(options, args, deadline),
+    }
+}

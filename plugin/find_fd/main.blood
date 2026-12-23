@@ -1,0 +1,157 @@
+namespace harness.find_fd
+
+priv fn classic_command(options: harness.findcontract.FindOptions, root: str, deadline: u64) -> std.sys.Command needs { std.sys.Env } fails { std.sys.IoError } {
+    let args = Vec.new<str>()
+    args.push("PATH=/usr/local/bin:/usr/bin:/bin")
+    args.push("LANG=C.UTF-8")
+    args.push("LC_ALL=C.UTF-8")
+    args.push("GIT_CONFIG_NOSYSTEM=1")
+    args.push("HOME=${std.sys.Env.var("HOME") ?? ""}")
+    let xdg = std.sys.Env.var("XDG_CONFIG_HOME")
+    if xdg is .Some(value) { args.push("XDG_CONFIG_HOME=${value}") }
+    args.push("/usr/bin/fd")
+    args.push("--color")
+    args.push("never")
+    args.push("--show-errors")
+    args.push("--batch-size")
+    args.push("256")
+    if options.hidden { args.push("--hidden") }
+    if options.no_ignore { args.push("--no-ignore") }
+    if options.max_depth is .Some(depth) {
+        args.push("--max-depth")
+        args.push("${depth}")
+    }
+    match options.type_filter {
+        harness.findcontract.FindType.Any => (),
+        harness.findcontract.FindType.File => { args.push("--type"); args.push("f") },
+        harness.findcontract.FindType.Dir => { args.push("--type"); args.push("d") },
+        harness.findcontract.FindType.Symlink => { args.push("--type"); args.push("l") },
+    }
+    match options.pattern_kind {
+        harness.findcontract.FindPattern.Regex => args.push("--regex"),
+        harness.findcontract.FindPattern.Glob => args.push("--glob"),
+        harness.findcontract.FindPattern.Fixed => args.push("--fixed-strings"),
+    }
+    match options.case_kind {
+        harness.findcontract.FindCase.Smart => (),
+        harness.findcontract.FindCase.Sensitive => args.push("--case-sensitive"),
+        harness.findcontract.FindCase.Insensitive => args.push("--ignore-case"),
+    }
+    args.push("--and")
+    args.push(options.pattern.clone())
+    args.push("--search-path")
+    args.push(".")
+    args.push("--exec-batch")
+    args.push("/usr/bin/stat")
+    args.push("--printf=%F\\0%n\\0")
+    args.push("--")
+    let command = std.sys.command("/usr/bin/env")
+    for arg in args.view_of() { std.sys.arg(mut command, arg) }
+    std.sys.in_dir(mut command, root)
+    let now = std.perf.now_ns()
+    if now >= deadline { fail harness.findcontract.find_error(std.sys.IoKind.TimedOut, "find deadline exceeded") }
+    std.sys.timeout(mut command, deadline - now)
+    command
+}
+
+priv fn classic_kind(encoded: [u8]) -> str {
+    if std.bytes.eq(encoded, b"regular file") || std.bytes.eq(encoded, b"regular empty file") { return "file" }
+    if std.bytes.eq(encoded, b"directory") { return "directory" }
+    if std.bytes.eq(encoded, b"symbolic link") { return "symlink" }
+    "other"
+}
+
+priv fn parse_classic(options: harness.findcontract.FindOptions, encoded: [u8]) -> harness.findcontract.FindResult fails { std.sys.IoError } {
+    let files = Vec.new<harness.findcontract.FindEntry>()
+    let collection_bytes = 0u64
+    let position = 0u64
+    while position < encoded.len() {
+        let kind_end = std.bytes.find_byte(encoded, position, encoded.len(), 0u8)
+        if kind_end == encoded.len() { fail harness.findcontract.find_error(std.sys.IoKind.Invalid, "truncated classic find kind") }
+        let path_start = kind_end + 1u64
+        let path_end = std.bytes.find_byte(encoded, path_start, encoded.len(), 0u8)
+        if path_end == encoded.len() { fail harness.findcontract.find_error(std.sys.IoKind.Invalid, "truncated classic find path") }
+        let kind = classic_kind(encoded[position..kind_end])
+        let raw_path = encoded[path_start..path_end]
+        position = path_end + 1u64
+        if raw_path.len() == 0u64 || std.bytes.eq(raw_path, b".") || std.bytes.eq(raw_path, b"./") { continue }
+        let decoded: Option<str> = try std.text.from_utf8_slice(raw_path)
+        let .Some(decoded) = decoded else { fail harness.findcontract.find_error(std.sys.IoKind.Invalid, "find path is not unambiguous UTF-8") }
+        let normalized: Option<str> = try harness.findcontract.normalize_find_path(decoded)
+        let .Some(path) = normalized else { fail harness.findcontract.find_error(std.sys.IoKind.Invalid, "find path is not canonically confined") }
+        if !harness.findcontract.find_type_matches(options.type_filter, kind) {
+            let _ = move path
+            let _ = move kind
+            continue
+        }
+        collection_bytes += path.len() + 64u64
+        if collection_bytes > harness.findcontract.MAX_FIND_COLLECT_BYTES {
+            let _ = move path
+            let _ = move kind
+            fail harness.findcontract.find_error(std.sys.IoKind.Invalid, "find collection exceeds 64 MiB")
+        }
+        files.push(harness.findcontract.FindEntry { path, kind })
+    }
+    harness.findcontract.finish_find(mut files, options.limit, false)?
+}
+
+priv fn collect_classic(options: harness.findcontract.FindOptions, root: str, deadline: u64) -> harness.findcontract.FindResult needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let command = classic_command(options, root, deadline)?
+    let outcome: std.Result<std.sys.BytesOutput, std.sys.IoError> = try {
+        .Ok(std.sys.run_bytes(command, harness.findcontract.MAX_FIND_RAW_BYTES)?)
+    } catch {
+        err => .Err(err),
+    }
+    let output = match move outcome {
+        .Ok(output) => output,
+        .Err(err) => fail err,
+    }
+    if output.timed_out { fail harness.findcontract.find_error(std.sys.IoKind.TimedOut, "find deadline exceeded") }
+    if output.truncated { fail harness.findcontract.find_error(std.sys.IoKind.Invalid, "find raw output exceeds 64 MiB") }
+    if output.status != (std.sys.Exit.Code { code: 0u8 }) {
+        fail harness.findcontract.find_error(std.sys.IoKind.Invalid, "classic find backend failed")
+    }
+    if output.stderr.len() > 0u64 {
+        fail harness.findcontract.find_error(std.sys.IoKind.Invalid, "find traversal failed")
+    }
+    parse_classic(options, output.stdout.view_of())?
+}
+
+priv fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let .Some(options) = harness.findcontract.find_options(args.view_of()) else {
+        return harness.findcontract.find_usage()
+    }
+    if options.backend is harness.findcontract.FindBackend.Native {
+        return harness.findcontract.emit_find_error(options, harness.findcontract.find_error(std.sys.IoKind.Invalid, "harness-find-fd requires --backend fd"))
+    }
+    let validation: std.Result<str, std.sys.IoError> = try {
+        .Ok(harness.findcontract.check_find_request(options)?)
+    } catch {
+        err => .Err(err),
+    }
+    let root = match move validation {
+        .Ok(root) => root,
+        .Err(err) => return harness.findcontract.emit_find_error(options, err),
+    }
+    let deadline = std.perf.now_ns() + options.timeout_ms * 1_000_000u64
+    let collected: std.Result<harness.findcontract.FindResult, std.sys.IoError> = try {
+        .Ok(collect_classic(options, root, deadline)?)
+    } catch {
+        err => .Err(err),
+    }
+    let result = match move collected {
+        .Ok(result) => result,
+        .Err(err) => return harness.findcontract.emit_find_error(options, err),
+    }
+    harness.findcontract.write_find_result(options, result)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio, std.os.Libc } {
+        let user_args = std.os.args()
+        let args = Vec.new<str>()
+        args.push("find")
+        for arg in user_args.view_of() { args.push(arg.clone()) }
+        run(args)
+    }
+}

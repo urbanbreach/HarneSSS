@@ -1,0 +1,495 @@
+namespace harness.findcontract
+
+pub const MAX_FIND_PATTERN: u64 = 4096u64
+pub const MAX_FIND_FILES: u64 = 512u64
+pub const MAX_FIND_DEPTH: u64 = 4096u64
+pub const MAX_FIND_OUTPUT_BYTES: u64 = 1024u64 * 1024u64
+pub const MAX_FIND_COLLECT_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+pub const MAX_FIND_RAW_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+pub const FIND_USAGE: str = "usage: harness find --workspace PATH [--pattern REGEX] [--backend native|fd] [--limit N] [--timeout-ms N] [--yes] [--json] [--hidden] [--no-ignore] [--max-depth N] [--type f|d|l] [--glob|--fixed-strings|--regex] [--ignore-case|--case-sensitive|--smart-case]"
+
+@derive(std.Json, Eq)
+pub struct FindEntry {
+    pub path: str
+    pub kind: str
+}
+
+@derive(std.Json, Eq)
+pub struct FindResult {
+    pub files: Vec<FindEntry>
+    pub truncated: bool
+}
+
+@derive(Eq, Copy)
+pub enum FindBackend { Native, Fd }
+
+@derive(Eq, Copy)
+pub enum FindPattern { Regex, Glob, Fixed }
+
+@derive(Eq, Copy)
+pub enum FindCase { Smart, Sensitive, Insensitive }
+
+@derive(Eq, Copy)
+pub enum FindType { Any, File, Dir, Symlink }
+
+pub struct FindOptions {
+    pub backend: FindBackend
+    pub workspace: str
+    pub pattern: str
+    pub pattern_kind: FindPattern
+    pub case_kind: FindCase
+    pub type_filter: FindType
+    pub limit: u64
+    pub timeout_ms: u64
+    pub max_depth: Option<u64>
+    pub hidden: bool
+    pub no_ignore: bool
+    pub permitted: bool
+    pub json: bool
+}
+
+pub fn FindBackend.name(backend: FindBackend) -> str {
+    match backend { .Native => "native", .Fd => "fd" }
+}
+
+pub fn parse_find_backend(text: str) -> Option<FindBackend> {
+    if text == "native" || text == "blood" { return .Some(.Native) }
+    if text == "fd" { return .Some(.Fd) }
+    .None
+}
+
+priv fn parse_find_type(text: str) -> Option<FindType> {
+    if text == "f" || text == "file" { return .Some(.File) }
+    if text == "d" || text == "dir" || text == "directory" { return .Some(.Dir) }
+    if text == "l" || text == "symlink" { return .Some(.Symlink) }
+    .None
+}
+
+pub fn find_options(args: [str]) -> Option<FindOptions> {
+    let backend = FindBackend.Native
+    let workspace = ""
+    let pattern = ""
+    let pattern_kind = FindPattern.Regex
+    let case_kind = FindCase.Smart
+    let type_filter = FindType.Any
+    let limit = 100u64
+    let timeout_ms = 30_000u64
+    let max_depth: Option<u64> = .None
+    let hidden = false
+    let no_ignore = false
+    let permitted = false
+    let json = false
+    let index = 1u64
+    while index < args.len() {
+        let arg = args[index]
+        if arg == "--yes" { permitted = true; index += 1u64; continue }
+        if arg == "--json" { json = true; index += 1u64; continue }
+        if arg == "--hidden" { hidden = true; index += 1u64; continue }
+        if arg == "--no-ignore" { no_ignore = true; index += 1u64; continue }
+        if arg == "--glob" { pattern_kind = .Glob; index += 1u64; continue }
+        if arg == "--fixed-strings" { pattern_kind = .Fixed; index += 1u64; continue }
+        if arg == "--regex" { pattern_kind = .Regex; index += 1u64; continue }
+        if arg == "--ignore-case" { case_kind = .Insensitive; index += 1u64; continue }
+        if arg == "--case-sensitive" { case_kind = .Sensitive; index += 1u64; continue }
+        if arg == "--smart-case" { case_kind = .Smart; index += 1u64; continue }
+        if index + 1u64 >= args.len() { return .None }
+        let value = args[index + 1u64]
+        if arg == "--backend" {
+            let .Some(parsed) = parse_find_backend(value) else { return .None }
+            backend = parsed
+        } else if arg == "--workspace" { workspace = value.clone() }
+        else if arg == "--pattern" { pattern = value.clone() }
+        else if arg == "--type" {
+            let .Some(parsed) = parse_find_type(value) else { return .None }
+            type_filter = parsed
+        } else if arg == "--limit" {
+            let number: Option<u64> = try std.num.parse_u64(value)
+            let .Some(parsed) = number else { return .None }
+            limit = parsed
+        } else if arg == "--timeout-ms" {
+            let number: Option<u64> = try std.num.parse_u64(value)
+            let .Some(parsed) = number else { return .None }
+            timeout_ms = parsed
+        } else if arg == "--max-depth" {
+            let number: Option<u64> = try std.num.parse_u64(value)
+            let .Some(parsed) = number else { return .None }
+            max_depth = .Some(parsed)
+        } else { return .None }
+        index += 2u64
+    }
+    if workspace.is_empty() { return .None }
+    .Some(FindOptions { backend, workspace, pattern, pattern_kind, case_kind, type_filter, limit, timeout_ms, max_depth, hidden, no_ignore, permitted, json })
+}
+
+pub fn find_error(kind: std.sys.IoKind, message: str) -> std.sys.IoError {
+    std.sys.io(kind, message)
+}
+
+/// Portable glob validation shared by both backends. Blood's matcher treats some malformed
+/// constructs as literals, while fd rejects them; POSIX classes and empty braces are excluded
+/// from the portable contract because their valid-pattern behavior also differs.
+priv fn glob_class_end(pattern: str, start: u64) -> Option<u64> {
+    let index = start + 1u64
+    if index < pattern.len() && (pattern.byte(index) == 33u8 || pattern.byte(index) == 94u8) {
+        index += 1u64
+    }
+    if index < pattern.len() && pattern.byte(index) == 93u8 { index += 1u64 }
+    while index < pattern.len() {
+        let byte = pattern.byte(index)
+        if byte == 92u8 {
+            if index + 1u64 >= pattern.len() { return .None }
+            index += 2u64
+            continue
+        }
+        if byte == 93u8 { return .Some(index) }
+        index += 1u64
+    }
+    .None
+}
+
+priv fn glob_class_token(pattern: str, index: u64, end: u64) -> Option<(u8, u64)> {
+    if index >= end { return .None }
+    let byte = pattern.byte(index)
+    if byte == 92u8 {
+        if index + 1u64 >= end || pattern.byte(index + 1u64) != 92u8 { return .None }
+        return .Some((92u8, 2u64))
+    }
+    .Some((byte, 1u64))
+}
+
+priv fn valid_glob_class(pattern: str, start: u64, end: u64) -> bool {
+    let content = start + 1u64
+    if content < end && (pattern.byte(content) == 33u8 || pattern.byte(content) == 94u8) {
+        content += 1u64
+    }
+    let class = pattern[content..end]
+    if class.len() > 2u64 && class.starts_with("[:") && class.ends_with(":") { return false }
+    let previous: Option<u8> = .None
+    if content < end && pattern.byte(content) == 93u8 {
+        previous = .Some(93u8)
+        content += 1u64
+    }
+    if content >= end { return previous.is_some() }
+    let index = content
+    let range_done = false
+    while index < end {
+        let parsed = glob_class_token(pattern, index, end)
+        let .Some((byte, width)) = parsed else { return false }
+        if byte == 91u8 { return false }
+        if byte == 45u8 {
+            if index + width >= end {
+                previous = .Some(byte)
+                range_done = false
+                index += width
+                continue
+            }
+            if range_done { return false }
+            if previous.is_none() {
+                previous = .Some(byte)
+                index += width
+                continue
+            }
+            let next = glob_class_token(pattern, index + width, end)
+            let .Some((after, next_width)) = next else { return false }
+            let .Some(before) = previous else { return false }
+            if after == 45u8 || after == 91u8 || before >= 128u8 || after >= 128u8 || before > after { return false }
+            index += width + next_width
+            previous = .None
+            range_done = true
+            continue
+        }
+        previous = .Some(byte)
+        range_done = false
+        index += width
+    }
+    true
+}
+
+pub fn valid_find_glob(pattern: str) -> bool {
+    let index = 0u64
+    let braces = 0u64
+    let brace_groups = 0u64
+    let brace_commas = 0u64
+    let has_braces = false
+    while index < pattern.len() {
+        let byte = pattern.byte(index)
+        if byte == 92u8 {
+            if index + 1u64 >= pattern.len() { return false }
+            index += 2u64
+            continue
+        }
+        if byte == 91u8 {
+            let end: Option<u64> = glob_class_end(pattern, index)
+            let .Some(class_end) = end else { return false }
+            if !valid_glob_class(pattern, index, class_end) { return false }
+            index = class_end + 1u64
+            continue
+        }
+        if byte == 123u8 {
+            if index + 1u64 < pattern.len() && pattern.byte(index + 1u64) == 125u8 { return false }
+            has_braces = true
+            brace_groups += 1u64
+            braces += 1u64
+            if brace_groups > 16u64 || braces > 8u64 { return false }
+        } else if byte == 125u8 {
+            if braces == 0u64 { return false }
+            braces -= 1u64
+        } else if byte == 44u8 && braces > 0u64 {
+            brace_commas += 1u64
+            if brace_commas > 7u64 { return false }
+        }
+        index += 1u64
+    }
+    // At most 2^7 variants and 512*128 bytes keeps accepted expansions below
+    // Blood's 256-variant/64-KiB caps instead of letting the backend keep them literal.
+    braces == 0u64 && (!has_braces || pattern.len() <= 512u64)
+}
+
+priv fn valid_regex_flags(pattern: str, start: u64) -> bool {
+    let index = start + 2u64
+    if index >= pattern.len() { return true }
+    let first = pattern.byte(index)
+    if first == 80u8 || first == 60u8 || first == 58u8 || first == 61u8 || first == 33u8 { return true }
+    while index < pattern.len() {
+        let byte = pattern.byte(index)
+        if byte == 58u8 || byte == 41u8 { return true }
+        if byte == 105u8 || byte == 109u8 || byte == 115u8 || byte == 85u8 || byte == 117u8 || byte == 120u8 || byte == 45u8 {
+            index += 1u64
+            continue
+        }
+        return false
+    }
+    true
+}
+
+pub fn valid_find_regex(pattern: str) -> bool {
+    let index = 0u64
+    let in_class = false
+    while index < pattern.len() {
+        let byte = pattern.byte(index)
+        if byte == 92u8 {
+            if index + 1u64 >= pattern.len() { return true }
+            if (pattern.byte(index + 1u64) == 112u8 || pattern.byte(index + 1u64) == 80u8) && index + 3u64 < pattern.len() && pattern.byte(index + 2u64) == 123u8 && pattern.byte(index + 3u64) == 94u8 {
+                return false
+            }
+            index += 2u64
+            continue
+        }
+        if byte == 91u8 && !in_class {
+            in_class = true
+        } else if byte == 93u8 && in_class {
+            in_class = false
+        } else if byte == 40u8 && !in_class && index + 2u64 < pattern.len() && pattern.byte(index + 1u64) == 63u8 {
+            if pattern.byte(index + 2u64) == 33u8 { return false }
+            if pattern.byte(index + 2u64) == 60u8 && index + 3u64 < pattern.len() && pattern.byte(index + 3u64) == 33u8 {
+                return false
+            }
+            if !valid_regex_flags(pattern, index) { return false }
+        }
+        index += 1u64
+    }
+    true
+}
+
+pub fn check_find_request(options: FindOptions) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !options.permitted { fail find_error(std.sys.IoKind.Denied, "find permission denied") }
+    if options.pattern.len() > MAX_FIND_PATTERN || options.pattern.contains("\0") {
+        fail find_error(std.sys.IoKind.Invalid, "invalid find pattern")
+    }
+    if options.pattern.contains("/") || (std.os.target() is .Windows && options.pattern.contains("\\")) {
+        fail find_error(std.sys.IoKind.Invalid, "find pattern must match a basename")
+    }
+    if options.pattern_kind is FindPattern.Glob && !valid_find_glob(options.pattern) {
+        fail find_error(std.sys.IoKind.Invalid, "invalid portable find glob")
+    }
+    if options.pattern_kind is FindPattern.Regex && !valid_find_regex(options.pattern) {
+        fail find_error(std.sys.IoKind.Invalid, "unsupported find regex")
+    }
+    if options.limit == 0u64 || options.limit > MAX_FIND_FILES {
+        fail find_error(std.sys.IoKind.Invalid, "find limit must be between 1 and 512")
+    }
+    if options.timeout_ms == 0u64 || options.timeout_ms > 60_000u64 {
+        fail find_error(std.sys.IoKind.Invalid, "find timeout must be between 1 and 60000 ms")
+    }
+    if options.max_depth is .Some(depth) && depth > MAX_FIND_DEPTH {
+        fail find_error(std.sys.IoKind.Invalid, "find max depth exceeds 4096")
+    }
+    let root = std.path.normalize(options.workspace)
+    if !root.starts_with("/") { fail find_error(std.sys.IoKind.Invalid, "find workspace must be absolute") }
+    let stat = std.sys.Fs.stat(root)?
+    if !(stat.kind is std.sys.FileKind.Dir) { fail find_error(std.sys.IoKind.NotDir, "find workspace is not a directory") }
+    std.sys.Fs.resolve(root)?
+}
+
+pub fn find_error_code(kind: std.sys.IoKind) -> u8 {
+    if kind is std.sys.IoKind.Denied { return 3u8 }
+    if kind is std.sys.IoKind.TimedOut { return 4u8 }
+    if kind is std.sys.IoKind.Invalid { return 2u8 }
+    1u8
+}
+
+priv fn find_titlecase(c: u32) -> bool {
+    c == 0x01C5u32 || c == 0x01C8u32 || c == 0x01CBu32 || c == 0x01F2u32 ||
+        (c >= 0x1F88u32 && c <= 0x1F8Fu32) || (c >= 0x1F98u32 && c <= 0x1F9Fu32) ||
+        (c >= 0x1FA8u32 && c <= 0x1FAFu32) || c == 0x1FBCu32 || c == 0x1FCCu32 || c == 0x1FFCu32
+}
+
+pub fn find_pattern_has_uppercase(pattern: str) -> bool {
+    for c: u32 in pattern.chars() {
+        let scalar = std.text.Char(c)
+        if !find_titlecase(c) && std.text.lower_char(scalar) != scalar && std.text.upper_char(scalar) == scalar { return true }
+    }
+    false
+}
+
+pub fn find_case_insensitive(options: FindOptions) -> bool {
+    match options.case_kind {
+        .Insensitive => true,
+        .Sensitive => false,
+        .Smart => !find_pattern_has_uppercase(options.pattern),
+    }
+}
+
+pub fn find_type_matches(filter: FindType, kind: str) -> bool {
+    match filter {
+        .Any => true,
+        .File => kind == "file",
+        .Dir => kind == "directory",
+        .Symlink => kind == "symlink",
+    }
+}
+
+pub fn normalize_find_path(path: str) -> str fails { std.sys.IoError } {
+    if path.contains("\0") { fail find_error(std.sys.IoKind.Invalid, "find path contains NUL") }
+    let relative = if path.starts_with("./") { path[2..].clone() } else { path.clone() }
+    if relative.is_empty() || relative.starts_with("/") {
+        fail find_error(std.sys.IoKind.Invalid, "find path is not relative")
+    }
+    let normalized = std.path.normalize(relative)
+    if normalized != relative || normalized == "." || normalized == ".." || normalized.starts_with("../") || normalized.starts_with("/") {
+        fail find_error(std.sys.IoKind.Invalid, "find path is not canonically confined")
+    }
+    normalized
+}
+
+priv fn compare_find_entries(a: FindEntry, b: FindEntry) -> Ordering {
+    let paths = a.path.cmp(b.path)
+    if paths != .Equal { return paths }
+    a.kind.cmp(b.kind)
+}
+
+priv fn valid_find_kind(kind: str) -> bool {
+    kind == "file" || kind == "directory" || kind == "symlink" || kind == "other"
+}
+
+pub fn encode_find_result(files: [FindEntry], truncated: bool) -> str {
+    let out = "{\"files\":["
+    for index in 0..files.len() {
+        if index > 0u64 { out.push(",") }
+        out.push(std.json.encode(files[index].clone()))
+    }
+    out.push("],\"truncated\":")
+    out.push(if truncated { "true" } else { "false" })
+    out.push("}")
+    out
+}
+
+pub fn finish_find(mut files: Vec<FindEntry>, limit: u64, truncated: bool) -> FindResult fails { std.sys.IoError } {
+    files.sort_by(compare_find_entries)
+    let unique = Vec.new<FindEntry>()
+    let collection_bytes = 0u64
+    for index in 0..files.len() {
+        let entry = std.mem.replace(mut files[index], FindEntry { path: "", kind: "other" })
+        let duplicate = unique.len() > 0u64 && unique[unique.len() - 1u64].path.cmp(entry.path) == .Equal
+        if duplicate {
+            if unique[unique.len() - 1u64].kind.cmp(entry.kind) != .Equal {
+                fail find_error(std.sys.IoKind.Invalid, "conflicting kinds for one find path")
+            }
+            let _ = move entry
+        } else {
+            collection_bytes += entry.path.len() + 64u64
+            if collection_bytes > MAX_FIND_COLLECT_BYTES {
+                fail find_error(std.sys.IoKind.Invalid, "find collection exceeds 64 MiB")
+            }
+            unique.push(move entry)
+        }
+    }
+    files = Vec.new<FindEntry>()
+    let total = unique.len()
+    let count = if total < limit { total } else { limit }
+    let selected = std.slice.to_vec(unique.view_of()[0..count])
+    let is_truncated = truncated || total > limit
+    let encoded = encode_find_result(selected.view_of(), is_truncated)
+    if encoded.len() + 1u64 > MAX_FIND_OUTPUT_BYTES {
+        fail find_error(std.sys.IoKind.Invalid, "find output exceeds 1 MiB")
+    }
+    FindResult { files: selected, truncated: is_truncated }
+}
+
+pub fn valid_find_encoding(encoded: [u8], limit: u64) -> bool {
+    if encoded.len() == 0u64 || encoded[encoded.len() - 1u64] != 10u8 { return false }
+    let line_bytes = encoded[0..encoded.len() - 1u64]
+    if std.bytes.find_byte(line_bytes, 0u64, line_bytes.len(), 10u8) < line_bytes.len() { return false }
+    let decoded_text: Option<str> = try std.text.from_utf8_slice(line_bytes)
+    let .Some(text) = decoded_text else { return false }
+    let decoded: Option<FindResult> = try std.json.decode<FindResult>(text)
+    let .Some(payload) = decoded else { return false }
+    if payload.files.len() > limit || payload.files.len() > MAX_FIND_FILES { return false }
+    if payload.truncated && payload.files.len() != limit { return false }
+    if encode_find_result(payload.files.view_of(), payload.truncated) != text { return false }
+    for index in 0..payload.files.len() {
+        if !valid_find_kind(payload.files[index].kind) { return false }
+        let normalized: Option<str> = try normalize_find_path(payload.files[index].path)
+        let .Some(normalized) = normalized else { return false }
+        if normalized != payload.files[index].path { return false }
+        if index > 0u64 {
+            if compare_find_entries(payload.files[index - 1u64], payload.files[index]) != .Less { return false }
+            if payload.files[index - 1u64].path == payload.files[index].path { return false }
+        }
+    }
+    true
+}
+
+pub fn render_find(options: FindOptions, result: FindResult) -> str fails { std.sys.IoError } {
+    let out = ""
+    if options.json {
+        out.push(encode_find_result(result.files.view_of(), result.truncated))
+        out.push("\n")
+    } else {
+        for entry in result.files.view_of() { out.push("${entry.path}\n") }
+        if result.truncated { out.push("... truncated\n") }
+    }
+    if out.len() > MAX_FIND_OUTPUT_BYTES {
+        fail find_error(std.sys.IoKind.Invalid, "find output exceeds 1 MiB")
+    }
+    out
+}
+
+pub fn find_usage() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(FIND_USAGE)
+    2u8
+}
+
+pub fn emit_find_error(options: FindOptions, err: std.sys.IoError) -> u8 needs { std.sys.Stdio } {
+    if options.json {
+        let written: Option<()> = try std.sys.Stdio.write_out("{\"error\":{\"kind\":${std.json.encode(err.kind.message())}}}\n")
+        if written.is_none() { return 1u8 }
+    } else {
+        std.sys.Stdio.eprintln(err.kind.message())
+    }
+    find_error_code(err.kind)
+}
+
+pub fn write_find_result(options: FindOptions, result: FindResult) -> u8 needs { std.sys.Stdio } {
+    let rendered: std.Result<str, std.sys.IoError> = try {
+        .Ok(render_find(options, result)?)
+    } catch {
+        err => .Err(err),
+    }
+    let output = match move rendered {
+        .Ok(output) => output,
+        .Err(err) => return emit_find_error(options, err),
+    }
+    let written: Option<()> = try std.sys.Stdio.write_out(output)
+    if written.is_some() { 0u8 } else { 1u8 }
+}

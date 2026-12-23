@@ -1,0 +1,182 @@
+namespace harness.find
+
+priv enum NativePattern {
+    All
+    Regex { matcher: regex.Matcher }
+    Glob
+    Fixed
+}
+
+priv struct NativeMatcher {
+    priv kind: NativePattern
+    priv pattern: str
+    priv folded_pattern: str
+    priv insensitive: bool
+}
+
+priv fn compile_matcher(options: harness.findcontract.FindOptions) -> NativeMatcher fails { std.sys.IoError } {
+    let insensitive = harness.findcontract.find_case_insensitive(options)
+    let folded_pattern = std.text.ascii_lower_str(options.pattern)
+    if options.pattern.is_empty() {
+        return NativeMatcher { kind: .All, pattern: options.pattern.clone(), folded_pattern, insensitive }
+    }
+    if options.pattern_kind is harness.findcontract.FindPattern.Glob {
+        return NativeMatcher { kind: .Glob, pattern: options.pattern.clone(), folded_pattern, insensitive }
+    }
+    if options.pattern_kind is harness.findcontract.FindPattern.Fixed {
+        return NativeMatcher { kind: .Fixed, pattern: options.pattern.clone(), folded_pattern, insensitive }
+    }
+    let pattern = if insensitive { "(?i)${options.pattern}" } else { options.pattern.clone() }
+    let compiled: Option<regex.Matcher> = try regex.Matcher.compile(pattern, regex.CompileOptions { budget: regex.BudgetMode.Runtime })
+    let .Some(matcher) = compiled else { fail harness.findcontract.find_error(std.sys.IoKind.Invalid, "invalid find regex") }
+    NativeMatcher { kind: .Regex { matcher }, pattern: options.pattern.clone(), folded_pattern, insensitive }
+}
+
+priv fn unicode_fixed_contains(name: str, pattern: str) -> bool {
+    let pattern_chars = std.text.char_count(pattern)
+    if pattern_chars == 0u64 { return true }
+    if pattern_chars > std.text.char_count(name) { return false }
+    let start = 0u64
+    while start < name.len() {
+        let end = start
+        let count = 0u64
+        while count < pattern_chars && end < name.len() {
+            let decoded = std.text.decode_char(name, end)
+            end += decoded.len
+            count += 1u64
+        }
+        if count == pattern_chars && std.text.eq_fold(name[start..end], pattern) { return true }
+        let first = std.text.decode_char(name, start)
+        start += first.len
+    }
+    false
+}
+
+priv fn matches_native(compiled: NativeMatcher, name: str) -> bool {
+    match compiled.kind {
+        .All => true,
+        .Regex { matcher } => matcher.is_match_bytes_at(std.bytes.of_str(name), 0u64),
+        .Glob => walk.glob_at_bytes(compiled.pattern, std.bytes.of_str(name), if compiled.insensitive { walk.CaseMode.Insensitive } else { walk.CaseMode.Sensitive }),
+        .Fixed => if compiled.insensitive {
+            if compiled.pattern.is_ascii() && name.is_ascii() {
+                std.text.ascii_lower_str(name).contains(compiled.folded_pattern)
+            } else {
+                unicode_fixed_contains(name, compiled.pattern)
+            }
+        } else {
+            name.contains(compiled.pattern)
+        },
+    }
+}
+
+priv fn native_kind(kind: std.sys.FileKind) -> str {
+    match kind {
+        std.sys.FileKind.File => "file",
+        std.sys.FileKind.Dir => "directory",
+        std.sys.FileKind.Symlink => "symlink",
+        std.sys.FileKind.Other => "other",
+    }
+}
+
+priv fn native_entry(move entry: walk.RawEntry) -> Option<(str, str, str)> {
+    let relative: Option<str> = try std.text.from_utf8_slice(entry.rel.view_of())
+    let name: Option<str> = try std.text.from_utf8_slice(entry.name.view_of())
+    let kind = native_kind(entry.kind)
+    let walk.RawEntry { path, rel, name: raw_name, kind: _, depth: _ } = move entry
+    let _ = move path
+    let _ = move rel
+    let _ = move raw_name
+    let .Some(relative) = relative else { return .None }
+    let .Some(name) = name else {
+        let _ = move relative
+        return .None
+    }
+    let normalized: Option<str> = try harness.findcontract.normalize_find_path(relative)
+    let .Some(path) = normalized else {
+        let _ = move relative
+        let _ = move name
+        return .None
+    }
+    let _ = move relative
+    .Some((path, name, kind))
+}
+
+priv fn collect_native(options: harness.findcontract.FindOptions, root: str, deadline: u64) -> harness.findcontract.FindResult needs { std.sys.Fs, std.sys.Env, std.os.Libc, walk.DarwinBulkSys } fails { std.sys.IoError } {
+    let matcher = compile_matcher(options)?
+    let raw = walk.RawOptions.from_strs([root.clone()])
+    raw.tool = walk.ToolIgnore.FdIgnore
+    raw.hidden = options.hidden
+    raw.no_ignore = options.no_ignore
+    raw.max_depth = options.max_depth
+    raw.sorted = false
+    raw.enter_git = options.hidden
+    raw.global_ignore = walk.resolve_global_ignore_env()
+    let walker = walk.RawWalk.new(raw)
+    let files = Vec.new<harness.findcontract.FindEntry>()
+    let collection_bytes = 0u64
+    loop {
+        if std.perf.now_ns() >= deadline { fail harness.findcontract.find_error(std.sys.IoKind.TimedOut, "find deadline exceeded") }
+        let next = walker.next()
+        let .Some(entry) = next else { break }
+        let .Some((path, name, kind)) = native_entry(move entry) else {
+            fail harness.findcontract.find_error(std.sys.IoKind.Invalid, "find path is not unambiguous UTF-8 and canonically confined")
+        }
+        let keep = harness.findcontract.find_type_matches(options.type_filter, kind) && matches_native(matcher, name)
+        let _ = move name
+        if keep {
+            collection_bytes += path.len() + 64u64
+            if collection_bytes > harness.findcontract.MAX_FIND_COLLECT_BYTES {
+                let _ = move path
+                let _ = move kind
+                fail harness.findcontract.find_error(std.sys.IoKind.Invalid, "find collection exceeds 64 MiB")
+            }
+            files.push(harness.findcontract.FindEntry { path, kind })
+        } else {
+            let _ = move path
+            let _ = move kind
+        }
+    }
+    if walker.all_errors().len() > 0u64 {
+        fail harness.findcontract.find_error(std.sys.IoKind.Invalid, "find traversal failed")
+    }
+    harness.findcontract.finish_find(mut files, options.limit, false)?
+}
+
+priv fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, walk.DarwinBulkSys } {
+    let .Some(options) = harness.findcontract.find_options(args.view_of()) else {
+        return harness.findcontract.find_usage()
+    }
+    if options.backend is harness.findcontract.FindBackend.Fd {
+        return harness.findcontract.emit_find_error(options, harness.findcontract.find_error(std.sys.IoKind.Invalid, "harness-find requires --backend native"))
+    }
+    let validation: std.Result<str, std.sys.IoError> = try {
+        .Ok(harness.findcontract.check_find_request(options)?)
+    } catch {
+        err => .Err(err),
+    }
+    let root = match move validation {
+        .Ok(root) => root,
+        .Err(err) => return harness.findcontract.emit_find_error(options, err),
+    }
+    let deadline = std.perf.now_ns() + options.timeout_ms * 1_000_000u64
+    let collected: std.Result<harness.findcontract.FindResult, std.sys.IoError> = try {
+        .Ok(collect_native(options, root, deadline)?)
+    } catch {
+        err => .Err(err),
+    }
+    let result = match move collected {
+        .Ok(result) => result,
+        .Err(err) => return harness.findcontract.emit_find_error(options, err),
+    }
+    harness.findcontract.write_find_result(options, result)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.os.Libc, walk.DarwinBulkSys } {
+        let user_args = std.os.args()
+        let args = Vec.new<str>()
+        args.push("find")
+        for arg in user_args.view_of() { args.push(arg.clone()) }
+        run(args)
+    }
+}

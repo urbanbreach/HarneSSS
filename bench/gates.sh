@@ -3,7 +3,9 @@ set -eu
 project=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 out=${1:-"$project/evidence/phase1"}
 mkdir -p "$out/logs"
-rm -f "$out/logs/gate-status.json" "$out/binary.json" "$out/manager-binary.json" "$out/native-binary.json"
+rm -f "$out/logs/gate-status.json" "$out/binary.json" "$out/manager-binary.json" "$out/native-binary.json" "$out/find-binary.json" "$out/find-fd-binary.json" \
+    "$out/search-core.json" "$out/search-native.json" "$out/search-modular.json" "$out/search-benchmark.json" \
+    "$out/find-conformance.json" "$out/find-modular.json" "$out/find-benchmark.json"
 cd "$project"
 plugin_dir=$(mktemp -d "${TMPDIR:-/tmp}/harnes-gate-plugin.XXXXXX")
 trap 'rm -rf "$plugin_dir"' EXIT HUP INT TERM
@@ -25,6 +27,8 @@ run test-release blood test --release --timeout 20
 run build blood build --lto thin --opt 3 harness.app.main -o harness
 run manager-build blood build --lto thin --opt 3 harness.manager.main -o harness-manager
 run native-build blood build --lto thin --opt 3 harness.native.main -o harness-native
+run find-build blood build --lto thin --opt 3 harness.find.main -o harness-find
+run find-fd-build blood build --lto thin --opt 3 harness.find_fd.main -o harness-find-fd
 version=$(blood --version)
 manager_size=$(stat -c %s harness-manager)
 manager_sha=$(sha256sum harness-manager | cut -d' ' -f1)
@@ -32,6 +36,12 @@ printf '{\n  "path": "harness-manager",\n  "size_bytes": %s,\n  "sha256": "%s",\
 native_size=$(stat -c %s harness-native)
 native_sha=$(sha256sum harness-native | cut -d' ' -f1)
 printf '{\n  "path": "harness-native",\n  "size_bytes": %s,\n  "sha256": "%s",\n  "build_command": "blood build --lto thin --opt 3 harness.native.main -o harness-native",\n  "blood_version": "%s"\n}\n' "$native_size" "$native_sha" "$version" > "$out/native-binary.json"
+find_size=$(stat -c %s harness-find)
+find_sha=$(sha256sum harness-find | cut -d' ' -f1)
+printf '{\n  "path": "harness-find",\n  "size_bytes": %s,\n  "sha256": "%s",\n  "build_command": "blood build --lto thin --opt 3 harness.find.main -o harness-find",\n  "blood_version": "%s"\n}\n' "$find_size" "$find_sha" "$version" > "$out/find-binary.json"
+find_fd_size=$(stat -c %s harness-find-fd)
+find_fd_sha=$(sha256sum harness-find-fd | cut -d' ' -f1)
+printf '{\n  "path": "harness-find-fd",\n  "size_bytes": %s,\n  "sha256": "%s",\n  "build_command": "blood build --lto thin --opt 3 harness.find_fd.main -o harness-find-fd",\n  "blood_version": "%s"\n}\n' "$find_fd_size" "$find_fd_sha" "$version" > "$out/find-fd-binary.json"
 size=$(stat -c %s harness)
 if [ "$size" -gt 2097152 ]; then
     printf 'core binary exceeds 2 MiB: %s bytes\n' "$size" >&2
@@ -53,6 +63,9 @@ run search-conformance-core python3 tests/search_conformance.py --harness ./harn
 run search-conformance-native python3 tests/search_conformance.py --harness ./harness-native --output "$out/search-native.json"
 run search-modular python3 tests/search_modular.py ./harness ./harness-native --output "$out/search-modular.json"
 run search-benchmark python3 bench/search.py "$out/search-benchmark.json" --harness ./harness --native ./harness-native --runs 30
+run find-conformance python3 tests/find_conformance.py --harness ./harness --native ./harness-find --fd ./harness-find-fd --stress --output "$out/find-conformance.json"
+run find-modular python3 tests/find_modular.py ./harness ./harness-find ./harness-find-fd --native-root ./harness-native --output "$out/find-modular.json"
+run find-benchmark python3 bench/find.py "$out/find-benchmark.json" --harness ./harness --native ./harness-find --fd ./harness-find-fd --runs 30
 cat > "$out/logs/gate-status.json" <<EOF
 {
   "check": {"command": ["blood", "check", "--all-errors"], "returncode": 0, "log": "$out/logs/check.log"},
@@ -62,6 +75,8 @@ cat > "$out/logs/gate-status.json" <<EOF
   "build": {"command": ["blood", "build", "--lto", "thin", "--opt", "3", "harness.app.main", "-o", "harness"], "returncode": 0, "log": "$out/logs/build.log"},
   "manager_build": {"command": ["blood", "build", "--lto", "thin", "--opt", "3", "harness.manager.main", "-o", "harness-manager"], "returncode": 0, "log": "$out/logs/manager-build.log"},
   "native_build": {"command": ["blood", "build", "--lto", "thin", "--opt", "3", "harness.native.main", "-o", "harness-native"], "returncode": 0, "log": "$out/logs/native-build.log"},
+  "find_build": {"command": ["blood", "build", "--lto", "thin", "--opt", "3", "harness.find.main", "-o", "harness-find"], "returncode": 0, "log": "$out/logs/find-build.log", "evidence": "$out/find-binary.json"},
+  "find_fd_build": {"command": ["blood", "build", "--lto", "thin", "--opt", "3", "harness.find_fd.main", "-o", "harness-find-fd"], "returncode": 0, "log": "$out/logs/find-fd-build.log", "evidence": "$out/find-fd-binary.json"},
   "ask_integration": {"returncode": 0, "log": "$out/logs/ask-integration.log"},
   "harness_integration": {"returncode": 0, "log": "$out/logs/harness-integration.log"},
   "echo_plugin": {"returncode": 0, "log": "$out/logs/echo-plugin.log"},
@@ -69,7 +84,10 @@ cat > "$out/logs/gate-status.json" <<EOF
   "search_conformance_core": {"returncode": 0, "log": "$out/logs/search-conformance-core.log", "evidence": "$out/search-core.json"},
   "search_conformance_native": {"returncode": 0, "log": "$out/logs/search-conformance-native.log", "evidence": "$out/search-native.json"},
   "search_modular": {"returncode": 0, "log": "$out/logs/search-modular.log", "evidence": "$out/search-modular.json"},
-  "search_benchmark": {"returncode": 0, "log": "$out/logs/search-benchmark.log", "evidence": "$out/search-benchmark.json"}
+  "search_benchmark": {"returncode": 0, "log": "$out/logs/search-benchmark.log", "evidence": "$out/search-benchmark.json"},
+  "find_conformance": {"returncode": 0, "log": "$out/logs/find-conformance.log", "evidence": "$out/find-conformance.json"},
+  "find_modular": {"returncode": 0, "log": "$out/logs/find-modular.log", "evidence": "$out/find-modular.json"},
+  "find_benchmark": {"returncode": 0, "log": "$out/logs/find-benchmark.log", "evidence": "$out/find-benchmark.json"}
 }
 EOF
 printf 'ok: all gates passed; evidence in %s\n' "$out"
