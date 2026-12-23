@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import fcntl, json, os, pty, select, signal, struct, subprocess, sys, tempfile, termios, threading, time
+import fcntl, json, os, pty, select, signal, stat, struct, subprocess, sys, tempfile, termios, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -12,7 +12,7 @@ ROOT = Path(TMP.name)
 
 def environment(base=None):
     env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8", "TERM": "xterm-256color",
-           "COLORTERM": "truecolor", "PWD": str(ROOT), "HOME": str(ROOT / "home"),
+           "COLORTERM": "truecolor", "PWD": "/not-the-workspace", "HOME": str(ROOT / "home"),
            "XDG_CONFIG_HOME": str(ROOT / "xdg-config"), "XDG_DATA_HOME": str(ROOT / "xdg-data"),
            "XDG_CACHE_HOME": str(ROOT / "xdg-cache"), "XDG_STATE_HOME": str(ROOT / "xdg-state")}
     if base:
@@ -107,6 +107,27 @@ class Tui:
             time.sleep(.01)
         raise AssertionError("TUI did not exit")
 
+    def descendant_cmdlines(self):
+        pids = [self.pid]
+        raw = bytearray()
+        for parent in pids:
+            try:
+                tasks = list(Path(f"/proc/{parent}/task").iterdir())
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            for task in tasks:
+                try:
+                    children = (task / "children").read_text().split()
+                except (FileNotFoundError, ProcessLookupError):
+                    continue
+                for child in children:
+                    pids.append(int(child))
+                    try:
+                        raw.extend(Path(f"/proc/{child}/cmdline").read_bytes())
+                    except (FileNotFoundError, ProcessLookupError):
+                        pass
+        return bytes(raw)
+
     def close(self):
         if self.status is None:
             try: os.kill(self.pid, signal.SIGKILL)
@@ -160,6 +181,11 @@ try:
     live = Tui(["tui"], environment(base))
     live.wait(b"HarneSSS")
     mark = len(live.out); live.send(b"hold\r"); live.wait(b"Reading", mark)
+    header = ROOT / "xdg-config" / "harness" / "providers" / "openai.header"
+    assert stat.S_IMODE(header.stat().st_mode) == 0o600
+    cmdlines = live.descendant_cmdlines()
+    assert b"test-key" not in cmdlines and b"hold" not in cmdlines
+    assert b"@-" in cmdlines and str(header).encode() in cmdlines
     live.send(b"\x1b"); live.wait(b"cancelled", mark); live.wait(b"ready |", mark)
     mark = len(live.out); live.send(b"inspect\r")
     for marker in (b"read_file", b"MIT", b"Done"): live.wait(marker, mark)

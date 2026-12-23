@@ -12,7 +12,7 @@ trap 'rm -rf "$tmp"' EXIT HUP INT TERM
 printf 'MIT\n' > "$tmp/LICENSE"
 
 set +e
-(cd "$tmp" && PWD="$tmp" "$bin" ask --json --fake inspect) > "$tmp/out" 2> "$tmp/err"
+(cd "$tmp" && PWD="/not-the-workspace" "$bin" ask --json --fake inspect) > "$tmp/out" 2> "$tmp/err"
 rc=$?
 set -e
 [ "$rc" -eq 0 ]

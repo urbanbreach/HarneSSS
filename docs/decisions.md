@@ -134,12 +134,42 @@ Phase 1 may start from this recorded baseline. Its first size task is to replace
 
 The complete distributions, raw runs, binary hash, commands, and limitations are indexed in `evidence/phase1/README.md`. HarneSSS beat the other acquired references on version/help but remained slower than R1; no fastest claim is made.
 
-## Explicit limits carried forward
+## Phase 1 explicit limits (historical)
 
-- The provider API key currently appears in curl argv and can be visible in `ps`. Phase 2 must move credentials out of argv and add secret redaction before release.
-- `status --json` is still a stub. Durable sessions, workspace trust, permissions, the second provider, and side files are Phase 2 requirements, not existing features.
-- `read_file` rejects lexical escapes and a final-component symlink, but Blood's `ReadNonBlockNoFollow` still traverses symlinked parent directories. Absolute `PWD` is accepted as a workspace hint, not verified as the process cwd. This is not yet a workspace sandbox; Phase 2 must establish the actual trusted cwd, enforce resolution beneath it, and add parent-symlink escape tests.
+These bullets describe the Phase 1 commit, not the current tree. The credential, actual-cwd, and parent-symlink items were addressed by the Phase 2 checkpoint recorded below; the other items remain forward requirements.
+
+- At Phase 1, the provider API key appeared in curl argv and could be visible in `ps`. Phase 2 must move credentials out of argv and add secret redaction before release.
+- At Phase 1, `status --json` was still a stub. Durable sessions, workspace trust, permissions, the second provider, and side files were Phase 2 requirements, not existing features.
+- At Phase 1, `read_file` rejected lexical escapes and a final-component symlink, but Blood's `ReadNonBlockNoFollow` still traversed symlinked parent directories. Absolute `PWD` was accepted as a workspace hint, not verified as the process cwd.
 - Blood TLS/cryptography remains unaudited and unused. The external curl stack still requires Phase 5 review.
 - Only Linux x86-64-v3 was built and tested. No macOS/Windows claim is made.
 - A logical row is capped at 65,535 cells to match the view's `u16` height domain; taller content is clipped rather than desynchronizing scroll geometry. Phase 4 must chunk such rows if full visibility is required.
 - Session restore must revalidate snapshot prefixes and sequence continuity; sidecar restore must validate magic before length reads and reset buffers after mid-frame errors. These pruned-spike findings remain Phase 2/3 acceptance items.
+
+# Phase 2 credential/workspace checkpoint
+
+This increment is verified and committed separately; it does **not** complete Phase 2.
+
+## Decisions and delivered behavior
+
+- **Credentials:** `app/credentials.blood` validates environment/header input and writes a single-line authorization header with `std.sys.AtomicFile`, setting mode 0600 before atomic commit. `ProviderConfig` stores `auth_file`, not an API key. Curl receives `--header @<protected-file>` and `--data-binary @-`; the provider writes the JSON body to child stdin and closes it. Neither secrets nor request bodies remain in curl argv.
+- **Workspace root:** the app adapters use `std.sys.cwd()` with `std.sys.FsSys`. Integration tests intentionally set `PWD=/not-the-workspace` while using a different real cwd, proving the hint is not trusted.
+- **Path handling:** `read_file` performs lexical checks, resolves root and candidate, repeats the escape check after resolution, and uses a bounded final-component no-follow read. Internal symlinks work; tested parent and final-component escapes are denied.
+- **Remaining race:** resolve-then-open is not race-free against concurrent path replacement. Phase 5 must use a component-wise descriptor walk with no-follow opens beneath a workspace descriptor and a least-privilege FFI boundary. This checkpoint is not claimed as a complete sandbox.
+
+## Checkpoint evidence
+
+| Metric | Result | Status |
+|---|---:|---|
+| Debug / release tests | 37/37 and 37/37; release executed all 37 | Pass |
+| Source code including tests/tools | **3,563 code lines**, 3,909 total lines, 35 files | Below the 5,000 Phase 2 ceiling; final count pending |
+| Optimized binary | 1,384,808 bytes; SHA-256 `16de2f7b3d8092fd9f4452e3263d85237f0e9de500515322dc3ce9b9bddb80bf` | Pass; hash/size independently matched |
+| `--version` median / p95 | 1.177449 / 1.314586 ms | Pass; R1 0.768537 / 1.031619 ms, so slower |
+| `--help` median / p95 | 1.202135 / 1.466152 ms | Pass; R1 0.883522 / 1.128978 ms, so slower |
+| Fresh-HOME `--version` median / p95 | 1.173083 / 1.471805 ms | Pass; warm page cache, not cold cache; R1 0.803887 / 0.946389 ms |
+| Maximum startup-section RSS | 2,628 KiB | Pass; ≤ 4,096 KiB |
+| Built-binary integration | Fake/live ask round trips and fake/live PTY flows; descendant cmdline and header-mode checks | Pass |
+
+`bench/gates.sh evidence/phase2` passed check, lint, both test modes, optimized build, and both integration drivers. HarneSSS remained faster than the other acquired references on equivalent version/help commands but slower than R1; no fastest claim is made. Full artifacts and reproduction commands are indexed in `evidence/phase2/README.md`.
+
+Durable sessions, Anthropic, list/edit/write/shell tools, the unified permission layer, complete secret redaction, XDG/project configuration, and recovery verification remain Phase 2 work.
