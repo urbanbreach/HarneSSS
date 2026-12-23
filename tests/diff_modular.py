@@ -93,6 +93,7 @@ def main():
         isolated.mkdir()
         core_only = isolated / "harness"
         shutil.copy2(harness, core_only)
+        shutil.copy2(harness.parent / "harness-manager", core_only.parent / "harness-manager")
         missing, _ = run(core_only, base("native"))
         check("missing fixed sibling fails closed",
               missing.returncode == 1 and missing.stdout == envelope(1) and not missing.stderr,
@@ -111,6 +112,7 @@ def main():
         bin_dir = root / "bin with spaces = ready"
         bin_dir.mkdir()
         shutil.copy2(harness, bin_dir / "harness")
+        shutil.copy2(harness.parent / "harness-manager", bin_dir / "harness-manager")
         shutil.copy2(diff, bin_dir / "harness-diff")
         for backend in ("native", "git"):
             spaced, _ = run(bin_dir / "harness", base(backend))
@@ -140,6 +142,7 @@ def main():
             folder = root / name
             folder.mkdir()
             shutil.copy2(harness, folder / "harness")
+            shutil.copy2(harness.parent / "harness-manager", folder / "harness-manager")
             sibling = folder / "harness-diff"
             if directory:
                 sibling.mkdir()
