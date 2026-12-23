@@ -66,6 +66,7 @@ def main():
             "long-lines": (long_lines, "ab", "smart", False, 8),
             "unicode": (unicode_items, "k", "insensitive", False, 32),
             "unicode-dotted-I": (["İ", "i", "İax", "iax", "x"], "İ", "insensitive", False, 32),
+            "unicode-ascii-literal": (["cafe", "café", "e", "éclair"], "cafe", "sensitive", True, 32),
             "empty-query": (wide[:1000], "", "smart", False, 32),
             "no-match": (wide, "absent-needle", "smart", False, 32),
             "duplicates": (duplicates, "alpha", "smart", True, 32),
@@ -152,7 +153,7 @@ def main():
                                                     for value in workload["delegated_comparison"]["paths"].values())
         report["gate_scope"] = "byte identity and independent expectations are gated; timing ratios select backends and are reported without a parity claim"
         report["expectation_source"] = "tests/pick_conformance.py independent Python matcher/canonicalizer (shared with conformance, not Blood)"
-        report["fzf_timing_includes"] = "fzf 0.75.0 runtime verification, bounded raw capture, and native match/reference comparison (ordered superset inclusion for the U+0130 compatibility path)"
+        report["fzf_timing_includes"] = "fzf 0.75.0 runtime verification, fixed-width ASCII scalar encoding, bounded raw capture, and ordered native-reference record inclusion"
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(json.dumps(report, indent=2, sort_keys=True, ensure_ascii=False) + "\n")
         print(f"all_output_verified={report['all_output_verified']} comparisons={report['cross_path_comparisons']}/{report['expected_cross_path_comparisons']}")

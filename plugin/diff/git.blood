@@ -1,0 +1,353 @@
+namespace harness.diff
+
+priv fn git_command(arguments: [str], cwd: str, deadline: u64) -> std.sys.Command fails { std.sys.IoError } {
+    let command = std.sys.command("/usr/bin/env")
+    for arg in ["-i", "PATH=/usr/bin:/bin", "HOME=/nonexistent", "LANG=C.UTF-8", "LC_ALL=C.UTF-8", "GIT_CONFIG_NOSYSTEM=1"] {
+        std.sys.arg(mut command, arg)
+    }
+    for arg in arguments { std.sys.arg(mut command, arg) }
+    std.sys.in_dir(mut command, cwd)
+    let now = std.perf.now_ns()
+    if now >= deadline { fail diff_error(std.sys.IoKind.TimedOut, "diff deadline exceeded") }
+    std.sys.timeout(mut command, deadline - now)
+    command
+}
+
+priv fn run_git(arguments: [str], cwd: str, deadline: u64, limit: u64) -> std.sys.BytesOutput needs { std.sys.Process } fails { std.sys.IoError } {
+    let command = git_command(arguments, cwd, deadline)?
+    let output = std.sys.run_bytes(command, limit)?
+    if output.timed_out { fail diff_error(std.sys.IoKind.TimedOut, "diff deadline exceeded") }
+    if output.truncated { fail diff_error(std.sys.IoKind.Invalid, "git output exceeds its bound") }
+    check_diff_deadline(deadline)?
+    output
+}
+
+priv fn check_git_version(cwd: str, deadline: u64) -> () needs { std.sys.Process } fails { std.sys.IoError } {
+    let output = run_git(["/usr/bin/git", "--version"], cwd, deadline, 4096u64)?
+    let expected = std.bytes.of_str("git version 2.56.1\n")
+    if output.status != (std.sys.Exit.Code { code: 0u8 }) || output.stderr.len() > 0u64 || !std.bytes.eq(output.stdout.view_of(), expected.view_of()) {
+        fail diff_error(std.sys.IoKind.Invalid, "unsupported git runtime; requires git version 2.56.1")
+    }
+}
+
+priv fn make_scratch() -> str needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let attempted: std.Result<str, std.os.Errno> = try {
+        .Ok(std.os.temp_dir("/tmp", "harness-diff")?)
+    } catch {
+        err => .Err(err),
+    }
+    let scratch = match move attempted {
+        .Ok(path) => path,
+        .Err(std.os.Errno { code }) => fail std.sys.io_of(code, "/tmp"),
+    }
+    let secured: std.Result<(), std.sys.IoError> = try {
+        let fd = std.sys.Fs.open(scratch, std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let stat = std.sys.Fs.stat_fd(fd)?
+        if !(stat.kind is std.sys.FileKind.Dir) { fail diff_error(std.sys.IoKind.Invalid, "diff scratch is not a directory") }
+        std.sys.set_file_mode(fd, 448u32)?
+        let verified = std.sys.Fs.stat_fd(fd)?
+        if verified.mode & 511u16 != 448u16 { fail diff_error(std.sys.IoKind.Invalid, "diff scratch mode is not 0700") }
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    match move secured {
+        .Ok(_) => scratch,
+        .Err(err) => {
+            cleanup_scratch(scratch)
+            fail err
+        },
+    }
+}
+
+priv fn cleanup_scratch(path: str) needs { std.os.Libc } {
+    let _ = (try std.os.remove_all(path)).ok()
+}
+
+priv fn write_private(path: str, bytes: [u8]) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreateNew)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let stat = std.sys.Fs.stat_fd(fd)?
+    if !(stat.kind is std.sys.FileKind.File) { fail diff_error(std.sys.IoKind.Invalid, "diff scratch input is not regular") }
+    std.sys.set_file_mode(fd, 384u32)?
+    std.sys.Fs.write_all(fd, bytes)?
+    let verified = std.sys.Fs.stat_fd(fd)?
+    if verified.mode & 511u16 != 384u16 || verified.len != bytes.len() {
+        fail diff_error(std.sys.IoKind.Invalid, "diff scratch input verification failed")
+    }
+}
+
+priv struct RawLines {
+    text: str
+    offset: u64
+}
+
+priv fn RawLines.next(mut lines: RawLines) -> Option<str> {
+    if lines.offset >= lines.text.len() { return .None }
+    let end = lines.offset
+    while end < lines.text.len() && lines.text.byte(end) != 10u8 { end += 1u64 }
+    if end >= lines.text.len() { return .None }
+    let view: view str = lines.text[lines.offset..end]
+    let line = view.to_owned()
+    lines.offset = end + 1u64
+    .Some(line)
+}
+
+priv fn RawLines.required(mut lines: RawLines) -> str fails { std.sys.IoError } {
+    let .Some(line) = lines.next() else { fail diff_error(std.sys.IoKind.Invalid, "truncated git output") }
+    line
+}
+
+priv fn decimal(text: str) -> Option<u64> {
+    if text.is_empty() || (text.len() > 1u64 && text.byte(0u64) == 48u8) { return .None }
+    for index in 0..text.len() {
+        let byte = text.byte(index)
+        if byte < 48u8 || byte > 57u8 { return .None }
+    }
+    try std.num.parse_u64(text)
+}
+
+priv fn parse_range(text: str) -> Option<(u64, u64)> {
+    let comma = text.len()
+    for index in 0..text.len() {
+        if text.byte(index) == 44u8 { comma = index; break }
+    }
+    let start_text = if comma < text.len() { text[0..comma] } else { text }
+    let .Some(start) = decimal(start_text) else { return .None }
+    if comma == text.len() { return .Some((start, 1u64)) }
+    let .Some(count) = decimal(text[comma + 1u64..text.len()]) else { return .None }
+    .Some((start, count))
+}
+
+priv fn parse_hunk(line: str) -> Option<(u64, u64, u64, u64)> {
+    if !line.starts_with("@@ -") { return .None }
+    let old_begin = 4u64
+    let old_end = old_begin
+    while old_end < line.len() && line.byte(old_end) != 32u8 { old_end += 1u64 }
+    if old_end >= line.len() || old_end + 1u64 >= line.len() || line.byte(old_end + 1u64) != 43u8 { return .None }
+    let new_begin = old_end + 2u64
+    let new_end = new_begin
+    while new_end < line.len() && line.byte(new_end) != 32u8 { new_end += 1u64 }
+    if new_end >= line.len() || new_end + 2u64 >= line.len() { return .None }
+    if line.byte(new_end + 1u64) != 64u8 || line.byte(new_end + 2u64) != 64u8 { return .None }
+    let after = new_end + 3u64
+    if after < line.len() && line.byte(after) != 32u8 { return .None }
+    let .Some((old_start, old_count)) = parse_range(line[old_begin..old_end]) else { return .None }
+    let .Some((new_start, new_count)) = parse_range(line[new_begin..new_end]) else { return .None }
+    .Some((old_start, old_count, new_start, new_count))
+}
+
+priv fn range_position(start: u64, count: u64, total: u64) -> Option<u64> {
+    if count == 0u64 {
+        if start > total { return .None }
+        return .Some(start)
+    }
+    if start == 0u64 { return .None }
+    let index = start - 1u64
+    if index > total || count > total - index { return .None }
+    .Some(index)
+}
+
+priv fn hex_digit(byte: u8) -> bool {
+    (byte >= 48u8 && byte <= 57u8) || (byte >= 97u8 && byte <= 102u8)
+}
+
+priv fn valid_index(line: str) -> bool {
+    // Git may report the scratch mode literally or normalize non-executable files.
+    if !line.starts_with("index ") || !(line.ends_with(" 100600") || line.ends_with(" 100644")) || line.len() < 22u64 { return false }
+    let body = line[6..line.len() - 7u64]
+    let separator = body.len()
+    for index in 0..body.len() - 1u64 {
+        if body.byte(index) == 46u8 && body.byte(index + 1u64) == 46u8 { separator = index; break }
+    }
+    if separator == body.len() || separator < 7u64 || body.len() - separator - 2u64 < 7u64 { return false }
+    for index in 0..body.len() {
+        if index == separator || index == separator + 1u64 { continue }
+        if !hex_digit(body.byte(index)) { return false }
+    }
+    true
+}
+
+priv fn old_terminated(old: DiffSnapshot, index: u64) -> bool {
+    index + 1u64 < old.lines.len() || old.final_newline
+}
+
+priv fn append_old(old: DiffSnapshot, index: u64, mut lines: Vec<str>, mut terminated: Vec<bool>) {
+    lines.push(old.lines[index].clone())
+    terminated.push(old_terminated(old, index))
+}
+
+priv fn check_pending(old: DiffSnapshot, open: bool, marked: bool, pending_old: Option<u64>) -> () fails { std.sys.IoError } {
+    if open && !marked {
+        if pending_old is .Some(index) {
+            if !old_terminated(old, index) { fail diff_error(std.sys.IoKind.Invalid, "missing git no-newline marker") }
+        }
+    }
+}
+
+priv fn reconstruct_git(old: DiffSnapshot, new: DiffSnapshot, raw: [u8], deadline: u64) -> () fails { std.sys.IoError } {
+    if raw.len() == 0u64 || raw.len() > MAX_DIFF_RAW_BYTES || raw[raw.len() - 1u64] != 10u8 {
+        fail diff_error(std.sys.IoKind.Invalid, "invalid git output framing")
+    }
+    for byte in raw { if byte == 0u8 { fail diff_error(std.sys.IoKind.Invalid, "git output contains NUL") } }
+    let decoded: Option<str> = try std.text.from_utf8_slice(raw)
+    let .Some(text) = decoded else { fail diff_error(std.sys.IoKind.Invalid, "git output is not UTF-8") }
+    let lines = RawLines { text, offset: 0u64 }
+    if lines.required()? != "diff --git a/old b/new" || !valid_index(lines.required()?) || lines.required()? != "--- a/old" || lines.required()? != "+++ b/new" {
+        fail diff_error(std.sys.IoKind.Invalid, "unsupported git header")
+    }
+    let old_cursor = 0u64
+    let new_lines = Vec.new<str>()
+    let new_terminated = Vec.new<bool>()
+    let old_remaining = 0u64
+    let new_remaining = 0u64
+    let in_hunk = false
+    let saw_hunk = false
+    let pending_open = false
+    let pending_marked = false
+    let pending_old: Option<u64> = .None
+    let pending_new: Option<u64> = .None
+    let steps = 0u64
+    loop {
+        let next = lines.next()
+        let .Some(line) = next else { break }
+        steps += 1u64
+        if steps % 128u64 == 0u64 { check_diff_deadline(deadline)? }
+        if line.starts_with("@@") {
+            check_pending(old, pending_open, pending_marked, pending_old)?
+            pending_open = false
+            pending_marked = false
+            pending_old = .None
+            pending_new = .None
+            if in_hunk && (old_remaining != 0u64 || new_remaining != 0u64) {
+                fail diff_error(std.sys.IoKind.Invalid, "git hunk count mismatch")
+            }
+            let .Some((old_start, old_count, new_start, new_count)) = parse_hunk(line) else {
+                fail diff_error(std.sys.IoKind.Invalid, "malformed git hunk header")
+            }
+            let .Some(old_index) = range_position(old_start, old_count, old.lines.len()) else {
+                fail diff_error(std.sys.IoKind.Invalid, "git old range is outside the snapshot")
+            }
+            let .Some(new_index) = range_position(new_start, new_count, new.lines.len()) else {
+                fail diff_error(std.sys.IoKind.Invalid, "git new range is outside the snapshot")
+            }
+            if old_index < old_cursor { fail diff_error(std.sys.IoKind.Invalid, "overlapping git hunks") }
+            while old_cursor < old_index {
+                append_old(old, old_cursor, mut new_lines, mut new_terminated)
+                old_cursor += 1u64
+            }
+            if new_index != new_lines.len() { fail diff_error(std.sys.IoKind.Invalid, "git new hunk position differs") }
+            old_remaining = old_count
+            new_remaining = new_count
+            in_hunk = true
+            saw_hunk = true
+            continue
+        }
+        if !in_hunk { fail diff_error(std.sys.IoKind.Invalid, "git metadata outside the fixed header") }
+        if line == "\\ No newline at end of file" {
+            if !pending_open || pending_marked { fail diff_error(std.sys.IoKind.Invalid, "orphan git no-newline marker") }
+            if pending_old is .Some(index) {
+                if old_terminated(old, index) { fail diff_error(std.sys.IoKind.Invalid, "false old no-newline marker") }
+            }
+            if pending_new is .Some(index) {
+                if index >= new_terminated.len() { fail diff_error(std.sys.IoKind.Invalid, "invalid new no-newline marker") }
+                new_terminated[index] = false
+            }
+            pending_marked = true
+            continue
+        }
+        check_pending(old, pending_open, pending_marked, pending_old)?
+        pending_open = false
+        pending_marked = false
+        pending_old = .None
+        pending_new = .None
+        if line.is_empty() { fail diff_error(std.sys.IoKind.Invalid, "empty git hunk line") }
+        let kind = line.byte(0u64)
+        if kind != 32u8 && kind != 45u8 && kind != 43u8 {
+            fail diff_error(std.sys.IoKind.Invalid, "unknown git hunk line")
+        }
+        let content_view: view str = line[1..line.len()]
+        let content = content_view.to_owned()
+        if kind == 32u8 {
+            if old_remaining == 0u64 || new_remaining == 0u64 || old_cursor >= old.lines.len() || old.lines[old_cursor] != content {
+                fail diff_error(std.sys.IoKind.Invalid, "git context differs from the old snapshot")
+            }
+            let old_index = old_cursor
+            let new_index = new_lines.len()
+            append_old(old, old_cursor, mut new_lines, mut new_terminated)
+            old_cursor += 1u64
+            old_remaining -= 1u64
+            new_remaining -= 1u64
+            pending_old = .Some(old_index)
+            pending_new = .Some(new_index)
+        } else if kind == 45u8 {
+            if old_remaining == 0u64 || old_cursor >= old.lines.len() || old.lines[old_cursor] != content {
+                fail diff_error(std.sys.IoKind.Invalid, "git deletion differs from the old snapshot")
+            }
+            pending_old = .Some(old_cursor)
+            old_cursor += 1u64
+            old_remaining -= 1u64
+        } else {
+            if new_remaining == 0u64 { fail diff_error(std.sys.IoKind.Invalid, "git insertion exceeds its hunk") }
+            let new_index = new_lines.len()
+            new_lines.push(content)
+            new_terminated.push(true)
+            new_remaining -= 1u64
+            pending_new = .Some(new_index)
+        }
+        pending_open = true
+    }
+    check_pending(old, pending_open, pending_marked, pending_old)?
+    if !saw_hunk || (in_hunk && (old_remaining != 0u64 || new_remaining != 0u64)) {
+        fail diff_error(std.sys.IoKind.Invalid, "incomplete git hunks")
+    }
+    while old_cursor < old.lines.len() {
+        append_old(old, old_cursor, mut new_lines, mut new_terminated)
+        old_cursor += 1u64
+        if old_cursor % 128u64 == 0u64 { check_diff_deadline(deadline)? }
+    }
+    if new_lines.len() != new.lines.len() || new_terminated.len() != new_lines.len() {
+        fail diff_error(std.sys.IoKind.Invalid, "git reconstruction line count differs")
+    }
+    for index in 0..new_lines.len() {
+        let expected = index + 1u64 < new_lines.len() || new.final_newline
+        if new_lines[index] != new.lines[index] || new_terminated[index] != expected {
+            fail diff_error(std.sys.IoKind.Invalid, "git reconstruction differs from the new snapshot")
+        }
+        if index % 128u64 == 0u64 { check_diff_deadline(deadline)? }
+    }
+    let reconstructed_final = new_lines.len() > 0u64 && new_terminated[new_lines.len() - 1u64]
+    let reconstructed = snapshot_bytes(new_lines.view_of(), reconstructed_final)
+    if !std.bytes.eq(reconstructed.view_of(), new.bytes.view_of()) {
+        fail diff_error(std.sys.IoKind.Invalid, "git reconstruction bytes differ")
+    }
+    check_diff_deadline(deadline)?
+}
+
+pub fn verify_git_capture(old: DiffSnapshot, new: DiffSnapshot, status: std.sys.Exit, stdout: [u8], stderr: [u8], deadline: u64) -> () fails { std.sys.IoError } {
+    if stderr.len() > 0u64 { fail diff_error(std.sys.IoKind.Invalid, "git wrote stderr") }
+    let identical = std.bytes.eq(old.bytes.view_of(), new.bytes.view_of())
+    let expected = if identical { 0u8 } else { 1u8 }
+    if status != (std.sys.Exit.Code { code: expected }) {
+        fail diff_error(std.sys.IoKind.Invalid, "git exit status differs from the snapshots")
+    }
+    if expected == 0u8 {
+        if stdout.len() != 0u64 { fail diff_error(std.sys.IoKind.Invalid, "identical git diff is nonempty") }
+        check_diff_deadline(deadline)?
+        return
+    }
+    reconstruct_git(old, new, stdout, deadline)?
+}
+
+pub fn verify_git_backend(old: DiffSnapshot, new: DiffSnapshot, deadline: u64) -> () needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
+    check_diff_deadline(deadline)?
+    let scratch = make_scratch()?
+    defer cleanup_scratch(scratch)
+    write_private(std.path.join(scratch, "old"), old.bytes.view_of())?
+    write_private(std.path.join(scratch, "new"), new.bytes.view_of())?
+    check_git_version(scratch, deadline)?
+    let output = run_git(["/usr/bin/git", "diff", "--no-index", "--no-renames", "--unified=3", "--", "old", "new"], scratch, deadline, MAX_DIFF_RAW_BYTES)?
+    verify_git_capture(old, new, output.status, output.stdout.view_of(), output.stderr.view_of(), deadline)?
+    check_diff_deadline(deadline)?
+}

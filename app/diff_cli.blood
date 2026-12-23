@@ -1,0 +1,176 @@
+namespace harness.app
+
+priv fn diff_core_message(code: u8) -> str {
+    if code == 2u8 { "Invalid argument" } else if code == 3u8 { "Permission denied" } else if code == 4u8 { "Operation timed out" } else { "I/O error" }
+}
+
+priv fn diff_core_json(args: [str]) -> bool {
+    let index = 1u64
+    while index < args.len() {
+        let arg = args[index]
+        if arg == "--json" { return true }
+        if arg == "--workspace" || arg == "--old" || arg == "--new" || arg == "--backend" || arg == "--timeout-ms" {
+            index += 2u64
+        } else {
+            index += 1u64
+        }
+    }
+    false
+}
+
+priv fn diff_core_error(args: [str], code: u8) -> u8 needs { std.sys.Stdio } {
+    let category = if code == 2u8 || code == 3u8 || code == 4u8 { code } else { 1u8 }
+    let message = diff_core_message(category)
+    if diff_core_json(args) {
+        let written: Option<()> = try std.sys.Stdio.write_out("{\"error\":{\"kind\":${std.json.encode(message)}}}\n")
+        if written.is_none() { return 1u8 }
+    } else {
+        std.sys.Stdio.eprintln(message)
+    }
+    category
+}
+
+priv fn diff_core_quote(text: str) -> str {
+    let encoded = std.json.encode(text)
+    if !encoded.contains("\x7f") { return encoded }
+    let out = ""
+    for scalar: u32 in encoded.chars() {
+        if scalar == 0x7fu32 { out.push("\\u007f") } else { std.text.push_scalar(mut out, scalar) }
+    }
+    out
+}
+
+priv struct DiffCoreCursor {
+    bytes: [u8]
+    at: u64
+}
+
+priv fn DiffCoreCursor.literal(mut cursor: DiffCoreCursor, text: str) -> bool {
+    if cursor.at + text.len() > cursor.bytes.len() { return false }
+    let expected = std.bytes.of_str(text)
+    if !std.bytes.eq(cursor.bytes[cursor.at..cursor.at + text.len()], expected.view_of()) { return false }
+    cursor.at += text.len()
+    true
+}
+
+priv fn DiffCoreCursor.string(mut cursor: DiffCoreCursor) -> Option<str> {
+    if !cursor.literal("\"") { return .None }
+    let start = cursor.at - 1u64
+    while cursor.at < cursor.bytes.len() {
+        let byte = cursor.bytes[cursor.at]
+        if byte == 34u8 {
+            let raw = cursor.bytes[start..cursor.at + 1u64]
+            cursor.at += 1u64
+            let text: Option<str> = try std.text.from_utf8_slice(raw)
+            let .Some(text) = text else { return .None }
+            let decoded: Option<str> = try std.json.decode<str>(text)
+            let .Some(decoded) = decoded else { return .None }
+            if !std.bytes.eq(std.bytes.of_str(diff_core_quote(decoded)).view_of(), raw) { return .None }
+            return .Some(decoded)
+        }
+        if byte == 92u8 {
+            if cursor.at + 1u64 >= cursor.bytes.len() { return .None }
+            cursor.at += 2u64
+        } else {
+            cursor.at += 1u64
+        }
+    }
+    .None
+}
+
+priv fn DiffCoreCursor.count(mut cursor: DiffCoreCursor) -> Option<u64> {
+    let start = cursor.at
+    if start >= cursor.bytes.len() || cursor.bytes[start] == 48u8 { return .None }
+    while cursor.at < cursor.bytes.len() && cursor.bytes[cursor.at] >= 48u8 && cursor.bytes[cursor.at] <= 57u8 {
+        cursor.at += 1u64
+    }
+    if cursor.at == start { return .None }
+    let text: Option<str> = try std.text.from_utf8_slice(cursor.bytes[start..cursor.at])
+    let .Some(text) = text else { return .None }
+    let parsed: Option<u64> = try std.num.parse_u64(text)
+    let .Some(count) = parsed else { return .None }
+    if count == 0u64 || text != "${count}" { return .None }
+    .Some(count)
+}
+
+priv fn DiffCoreCursor.boolean(mut cursor: DiffCoreCursor) -> Option<bool> {
+    if cursor.literal("true") { return .Some(true) }
+    if cursor.literal("false") { return .Some(false) }
+    .None
+}
+
+priv fn diff_core_operation(mut cursor: DiffCoreCursor) -> bool {
+    if !cursor.literal("{\"op\":") { return false }
+    let .Some(kind) = cursor.string() else { return false }
+    if kind == "=" {
+        if !cursor.literal(",\"count\":") { return false }
+        let .Some(_) = cursor.count() else { return false }
+        return cursor.literal("}")
+    }
+    if kind != "-" && kind != "+" { return false }
+    if !cursor.literal(",\"text\":") { return false }
+    let .Some(_) = cursor.string() else { return false }
+    cursor.literal("}")
+}
+
+priv fn diff_core_success(stdout: [u8], stderr: [u8]) -> bool {
+    if stderr.len() > 0u64 || stdout.len() == 0u64 || stdout.len() > 1024u64 * 1024u64 || stdout[stdout.len() - 1u64] != 10u8 { return false }
+    let body = stdout[0..stdout.len() - 1u64]
+    if std.bytes.find_byte(body, 0u64, body.len(), 10u8) < body.len() { return false }
+    let cursor = DiffCoreCursor { bytes: body, at: 0u64 }
+    if !cursor.literal("{\"operations\":[") { return false }
+    if !cursor.literal("]") {
+        loop {
+            if !diff_core_operation(mut cursor) { return false }
+            if cursor.literal("]") { break }
+            if !cursor.literal(",") { return false }
+        }
+    }
+    if !cursor.literal(",\"old_final_newline\":") { return false }
+    let .Some(_) = cursor.boolean() else { return false }
+    if !cursor.literal(",\"new_final_newline\":") { return false }
+    let .Some(_) = cursor.boolean() else { return false }
+    cursor.literal("}") && cursor.at == body.len()
+}
+
+/// The optional fixed sibling owns diff parsing, snapshots, and both backends.
+pub fn diff_main(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let executable: Option<str> = try std.sys.Process.self_path()
+    let .Some(executable) = executable else { return diff_core_error(args.view_of(), 1u8) }
+    let requested = std.path.join(std.path.parent(executable) ?? ".", "harness-diff")
+    let resolved: Option<str> = try std.sys.Fs.resolve(requested)
+    let .Some(dispatcher) = resolved else { return diff_core_error(args.view_of(), 1u8) }
+    let metadata: Option<std.sys.Stat> = try std.sys.Fs.stat(dispatcher)
+    let .Some(stat) = metadata else { return diff_core_error(args.view_of(), 1u8) }
+    if !(stat.kind is std.sys.FileKind.File) || stat.mode & 73u16 == 0u16 {
+        return diff_core_error(args.view_of(), 2u8)
+    }
+    let command = std.sys.command(dispatcher)
+    command.env = .Some(["PATH=/usr/bin:/bin", "HOME=/nonexistent", "LANG=C.UTF-8", "LC_ALL=C.UTF-8"])
+    for arg in args.view_of()[1..] { std.sys.arg(mut command, arg) }
+    std.sys.timeout(mut command, 65_000_000_000u64)
+    let outcome: std.Result<std.sys.BytesOutput, std.sys.IoError> = try {
+        .Ok(std.sys.run_bytes(command, 1024u64 * 1024u64)?)
+    } catch {
+        err => .Err(err),
+    }
+    let output = match move outcome {
+        .Ok(output) => output,
+        .Err(err) => {
+            let code = if err.kind is std.sys.IoKind.TimedOut { 4u8 } else if err.kind is std.sys.IoKind.Denied { 3u8 } else { 1u8 }
+            return diff_core_error(args.view_of(), code)
+        },
+    }
+    if output.timed_out { return diff_core_error(args.view_of(), 4u8) }
+    if output.truncated || output.stdout.len() + output.stderr.len() > 1024u64 * 1024u64 {
+        return diff_core_error(args.view_of(), 2u8)
+    }
+    let status = match output.status {
+        std.sys.Exit.Code { code } => code,
+        _ => 1u8,
+    }
+    if status != 0u8 { return diff_core_error(args.view_of(), status) }
+    if !diff_core_success(output.stdout.view_of(), output.stderr.view_of()) { return diff_core_error(args.view_of(), 2u8) }
+    let written: Option<()> = try std.sys.Stdio.write_out(output.stdout.view_of())
+    if written.is_some() { 0u8 } else { 1u8 }
+}

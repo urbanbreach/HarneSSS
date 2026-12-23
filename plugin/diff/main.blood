@@ -1,0 +1,229 @@
+namespace harness.diff
+
+pub const MAX_DIFF_INPUT_BYTES: u64 = 1024u64 * 1024u64
+pub const MAX_DIFF_OUTPUT_BYTES: u64 = 1024u64 * 1024u64
+pub const MAX_DIFF_RAW_BYTES: u64 = 8u64 * 1024u64 * 1024u64
+pub const MAX_DIFF_LINES: u64 = 65_536u64
+pub const MAX_DIFF_DP_CELLS: u64 = 1_000_000u64
+
+@derive(Eq, Copy)
+pub enum DiffBackend { Native, Git }
+
+@derive(Eq, Copy)
+pub enum DiffKind { Equal, Delete, Insert }
+
+pub struct DiffOptions {
+    pub backend: DiffBackend
+    pub workspace: str
+    pub old_path: str
+    pub new_path: str
+    pub timeout_ms: u64
+    pub permitted: bool
+    pub json: bool
+}
+
+pub struct DiffSnapshot {
+    pub bytes: Vec<u8>
+    pub lines: Vec<str>
+    pub final_newline: bool
+}
+
+pub struct DiffOperation {
+    pub kind: DiffKind
+    pub text: str
+    pub count: u64
+}
+
+pub struct DiffResult {
+    pub operations: Vec<DiffOperation>
+    pub old_final_newline: bool
+    pub new_final_newline: bool
+}
+
+pub fn diff_error(kind: std.sys.IoKind, message: str) -> std.sys.IoError {
+    harness.jsoncontract.json_error(kind, message)
+}
+
+pub fn check_diff_deadline(deadline: u64) -> () fails { std.sys.IoError } {
+    if std.perf.now_ns() >= deadline {
+        fail diff_error(std.sys.IoKind.TimedOut, "diff deadline exceeded")
+    }
+}
+
+priv fn parse_diff_backend(text: str) -> Option<DiffBackend> {
+    if text == "native" { return .Some(.Native) }
+    if text == "git" { return .Some(.Git) }
+    .None
+}
+
+priv fn diff_options(args: [str]) -> Option<DiffOptions> {
+    let backend = DiffBackend.Native
+    let workspace = ""
+    let old_path = ""
+    let new_path = ""
+    let timeout_ms = 30_000u64
+    let permitted = false
+    let json = false
+    let index = 1u64
+    while index < args.len() {
+        let arg = args[index]
+        if arg == "--yes" { permitted = true; index += 1u64; continue }
+        if arg == "--json" { json = true; index += 1u64; continue }
+        if index + 1u64 >= args.len() { return .None }
+        let value = args[index + 1u64]
+        if arg == "--backend" {
+            let .Some(parsed) = parse_diff_backend(value) else { return .None }
+            backend = parsed
+        } else if arg == "--workspace" { workspace = value.clone() }
+        else if arg == "--old" { old_path = value.clone() }
+        else if arg == "--new" { new_path = value.clone() }
+        else if arg == "--timeout-ms" {
+            let number: Option<u64> = try std.num.parse_u64(value)
+            let .Some(parsed) = number else { return .None }
+            timeout_ms = parsed
+        } else { return .None }
+        index += 2u64
+    }
+    if workspace.is_empty() || old_path.is_empty() || new_path.is_empty() { return .None }
+    .Some(DiffOptions { backend, workspace, old_path, new_path, timeout_ms, permitted, json })
+}
+
+priv fn diff_json_requested(args: [str]) -> bool {
+    let index = 1u64
+    while index < args.len() {
+        let arg = args[index]
+        if arg == "--json" { return true }
+        if arg == "--workspace" || arg == "--old" || arg == "--new" || arg == "--backend" || arg == "--timeout-ms" {
+            index += 2u64
+        } else {
+            index += 1u64
+        }
+    }
+    false
+}
+
+priv fn emit_diff_error_code(options: DiffOptions, code: u8) -> u8 needs { std.sys.Stdio } {
+    let category = harness.jsoncontract.json_category_code(code)
+    let message = harness.jsoncontract.json_category_message(category)
+    if options.json {
+        let written: Option<()> = try std.sys.Stdio.write_out("{\"error\":{\"kind\":${std.json.encode(message)}}}\n")
+        if written.is_none() { return 1u8 }
+    } else {
+        std.sys.Stdio.eprintln(message)
+    }
+    category
+}
+
+priv fn emit_diff_error(options: DiffOptions, err: std.sys.IoError) -> u8 needs { std.sys.Stdio } {
+    emit_diff_error_code(options, harness.jsoncontract.json_error_code(err.kind))
+}
+
+priv fn diff_usage(args: [str]) -> u8 needs { std.sys.Stdio } {
+    if diff_json_requested(args) {
+        return emit_diff_error_code(DiffOptions { backend: .Native, workspace: "", old_path: "", new_path: "", timeout_ms: 30_000u64, permitted: false, json: true }, 2u8)
+    }
+    std.sys.Stdio.eprintln("Invalid argument")
+    2u8
+}
+
+priv fn validate_diff_options(options: DiffOptions) -> () fails { std.sys.IoError } {
+    if !options.permitted { fail diff_error(std.sys.IoKind.Denied, "diff permission denied") }
+    if options.timeout_ms == 0u64 || options.timeout_ms > 60_000u64 {
+        fail diff_error(std.sys.IoKind.Invalid, "diff timeout must be between 1 and 60000 ms")
+    }
+}
+
+pub fn parse_diff_snapshot(move bytes: Vec<u8>) -> DiffSnapshot fails { std.sys.IoError } {
+    if bytes.len() > MAX_DIFF_INPUT_BYTES {
+        fail diff_error(std.sys.IoKind.Invalid, "diff input exceeds 1 MiB")
+    }
+    let raw = bytes.view_of()
+    if !std.bytes.is_valid_utf8(raw) {
+        fail diff_error(std.sys.IoKind.Invalid, "diff input is not strict UTF-8")
+    }
+    for byte in raw {
+        if byte == 0u8 { fail diff_error(std.sys.IoKind.Invalid, "diff input contains NUL") }
+    }
+    let final_newline = raw.len() > 0u64 && raw[raw.len() - 1u64] == 10u8
+    let lines = Vec.new<str>()
+    let start = 0u64
+    let index = 0u64
+    while index < raw.len() {
+        if raw[index] == 10u8 {
+            let decoded: Option<str> = try std.text.from_utf8_slice(raw[start..index])
+            let .Some(text) = decoded else { fail diff_error(std.sys.IoKind.Invalid, "diff line is not UTF-8") }
+            lines.push(text)
+            if lines.len() > MAX_DIFF_LINES { fail diff_error(std.sys.IoKind.Invalid, "diff input exceeds 65536 lines") }
+            start = index + 1u64
+        }
+        index += 1u64
+    }
+    if start < raw.len() {
+        let decoded: Option<str> = try std.text.from_utf8_slice(raw[start..raw.len()])
+        let .Some(text) = decoded else { fail diff_error(std.sys.IoKind.Invalid, "diff line is not UTF-8") }
+        lines.push(text)
+        if lines.len() > MAX_DIFF_LINES { fail diff_error(std.sys.IoKind.Invalid, "diff input exceeds 65536 lines") }
+    }
+    DiffSnapshot { bytes, lines, final_newline }
+}
+
+priv fn read_diff_snapshot(path: str) -> DiffSnapshot needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_DIFF_INPUT_BYTES + 1u64)?
+    if bytes.len() > MAX_DIFF_INPUT_BYTES { fail diff_error(std.sys.IoKind.Invalid, "diff input exceeds 1 MiB") }
+    parse_diff_snapshot(std.bytes.Bytes.into_vec(move bytes))?
+}
+
+priv fn duplicate_bytes(bytes: [u8]) -> Vec<u8> {
+    let copy = Vec.with_capacity<u8>(bytes.len())
+    for byte in bytes { copy.push(byte) }
+    copy
+}
+
+priv fn load_diff_snapshots(options: DiffOptions, deadline: u64) -> (DiffSnapshot, DiffSnapshot) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let old_path = harness.jsoncontract.resolve_json_path(options.workspace, options.old_path)?
+    check_diff_deadline(deadline)?
+    let new_path = harness.jsoncontract.resolve_json_path(options.workspace, options.new_path)?
+    check_diff_deadline(deadline)?
+    let old = read_diff_snapshot(old_path)?
+    check_diff_deadline(deadline)?
+    if old_path == new_path {
+        let new = parse_diff_snapshot(duplicate_bytes(old.bytes.view_of()))?
+        return (old, new)
+    }
+    let new = read_diff_snapshot(new_path)?
+    check_diff_deadline(deadline)?
+    (old, new)
+}
+
+priv fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc } {
+    let .Some(options) = diff_options(args.view_of()) else { return diff_usage(args.view_of()) }
+    let outcome: std.Result<str, std.sys.IoError> = try {
+        validate_diff_options(options)?
+        let deadline = std.perf.now_ns() + options.timeout_ms * 1_000_000u64
+        let (old, new) = load_diff_snapshots(options, deadline)?
+        let result = native_diff(old, new, deadline)?
+        if options.backend is DiffBackend.Git { verify_git_backend(old, new, deadline)? }
+        let rendered = encode_diff_result(result, deadline)?
+        check_diff_deadline(deadline)?
+        .Ok(rendered)
+    } catch {
+        err => .Err(err),
+    }
+    match move outcome {
+        .Ok(rendered) => {
+            let written: Option<()> = try std.sys.Stdio.write_out(rendered)
+            if written.is_some() { 0u8 } else { 1u8 }
+        },
+        .Err(err) => emit_diff_error(options, err),
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio, std.os.Libc } {
+        let user_args = std.os.args()
+        let args = Vec.new<str>()
+        args.push("diff")
+        for arg in user_args.view_of() { args.push(arg.clone()) }
+        run(args)
+    }
+}
