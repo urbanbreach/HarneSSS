@@ -1,0 +1,954 @@
+namespace harness.manager
+
+// Manager-owned, versioned text content. This format and trust root are
+// deliberately independent of extension manifests and extension locks.
+pub const CONTENT_FORMAT_VERSION: u64 = 1u64
+pub const TRUST_FORMAT_VERSION: u64 = 1u64
+pub const CONTENT_API_VERSION: u64 = 1u64
+pub const MAX_CONTENT_MANIFEST_BYTES: u64 = 65_536u64
+pub const MAX_CONTENT_BODY_BYTES: u64 = 65_536u64
+pub const MAX_CONTENT_LOCK_BYTES: u64 = 1024u64 * 1024u64
+pub const MAX_CONTENT_TRUST_BYTES: u64 = 65_536u64
+pub const MAX_CONTENT_BLOCKS: u64 = 16u64
+pub const MAX_AGENTS_BLOCKS: u64 = 32u64
+pub const MAX_FRAME_BODY_BYTES: u64 = 262_144u64
+pub const MAX_AGENTS_DIRECTORY_ENTRIES: u64 = 4096u64
+pub const MAX_AGENTS_TOTAL_ENTRIES: u64 = 65_536u64
+pub const MAX_AGENTS_DEPTH: u64 = 64u64
+pub const MAX_WORKSPACE_BYTES: u64 = 4096u64
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct ContentManifest {
+    pub id: str
+    pub version: str
+    pub api_version: u64
+    pub kind: str
+    pub name: str
+    pub description: str
+    pub entry_point: str
+    pub sha256: str
+}
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct LockedContent {
+    pub manifest: ContentManifest
+    pub enabled: bool
+    pub trusted: bool
+    pub selected: bool
+    pub origin: str
+}
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct ContentLock {
+    pub format_version: u64
+    pub contents: Vec<LockedContent>
+}
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct ContentTrust {
+    pub format_version: u64
+    pub roots: Vec<str>
+}
+
+priv struct ContentBlock {
+    kind: u8
+    body: std.bytes.Bytes
+}
+
+priv struct AgentFile {
+    path: str
+    relative: str
+}
+
+priv struct AgentDirectory {
+    relative: str
+    depth: u64
+}
+
+priv enum ContentFileState { Missing, Match, Differ }
+priv enum ContentMutation { Select, Deselect, Enable, Disable, Remove }
+
+priv fn clean_metadata(text: str, maximum: u64, allow_empty: bool) -> bool {
+    if text.len() > maximum || (!allow_empty && text.is_empty()) { return false }
+    for scalar in text.chars() {
+        let control = scalar < 0x20u32 || (scalar >= 0x7fu32 && scalar <= 0x9fu32)
+        let formatting = (scalar >= 0x200bu32 && scalar <= 0x200fu32) || (scalar >= 0x2028u32 && scalar <= 0x202eu32) || (scalar >= 0x2066u32 && scalar <= 0x2069u32) || scalar == 0xfeffu32
+        if control || formatting { return false }
+    }
+    true
+}
+
+pub fn normalize_content_workspace(path: str) -> str fails { std.sys.IoError } {
+    if path.is_empty() || path.len() > MAX_WORKSPACE_BYTES || !path.starts_with("/") || path.contains("\0") {
+        fail std.sys.io(std.sys.IoKind.Invalid, "workspace must be an absolute normalized path")
+    }
+    for byte in std.bytes.of_str(path) {
+        if byte < 32u8 || byte == 127u8 {
+            fail std.sys.io(std.sys.IoKind.Invalid, "workspace contains control characters")
+        }
+    }
+    let normalized = std.path.normalize(path)
+    if !normalized.starts_with("/") || normalized.len() > MAX_WORKSPACE_BYTES {
+        fail std.sys.io(std.sys.IoKind.Invalid, "workspace must be an absolute normalized path")
+    }
+    normalized
+}
+
+pub fn valid_content_origin(origin: str) -> bool {
+    if origin == "user" { return true }
+    if origin.is_empty() || origin.len() > MAX_WORKSPACE_BYTES || !origin.starts_with("/") || origin.contains("\0") { return false }
+    for byte in std.bytes.of_str(origin) {
+        if byte < 32u8 || byte == 127u8 { return false }
+    }
+    origin == std.path.normalize(origin)
+}
+
+pub fn valid_content_entry_point(path: str) -> bool {
+    if !valid_relative_path(path) { return false }
+    path != "content.json" && !path.starts_with("content.json/")
+}
+
+pub fn validate_content_manifest(move manifest: ContentManifest) -> ContentManifest fails { std.sys.IoError } {
+    if !valid_name(manifest.id) || !valid_name(manifest.version) || manifest.api_version != CONTENT_API_VERSION {
+        fail std.sys.io(std.sys.IoKind.Invalid, "invalid content identity, version, or API version")
+    }
+    if manifest.kind != "skill" && manifest.kind != "prompt" && manifest.kind != "theme" {
+        fail std.sys.io(std.sys.IoKind.Invalid, "invalid content kind")
+    }
+    if !clean_metadata(manifest.name, 256u64, false) || !clean_metadata(manifest.description, 4096u64, true) {
+        fail std.sys.io(std.sys.IoKind.Invalid, "invalid content name or description")
+    }
+    if !valid_content_entry_point(manifest.entry_point) || !valid_hash(manifest.sha256) {
+        fail std.sys.io(std.sys.IoKind.Invalid, "invalid content entry point or SHA-256")
+    }
+    manifest
+}
+
+pub fn validate_content_body(kind: str, bytes: [u8]) -> () fails { std.sys.IoError } {
+    if bytes.len() > MAX_CONTENT_BODY_BYTES { fail std.sys.io(std.sys.IoKind.Invalid, "content body is oversized") }
+    let decoded: Option<str> = try std.text.from_utf8_slice(bytes)
+    if decoded.is_none() { fail std.sys.io(std.sys.IoKind.Invalid, "content body is not UTF-8") }
+    for byte in bytes {
+        if byte == 0u8 { fail std.sys.io(std.sys.IoKind.Invalid, "content body contains NUL") }
+    }
+    if kind == "theme" && bytes != std.bytes.of_str("dark\n") && bytes != std.bytes.of_str("light\n") {
+        fail std.sys.io(std.sys.IoKind.Invalid, "theme body must be exactly dark\\n or light\\n")
+    }
+}
+
+priv fn content_allow_fields(root: std.json.Cursor, allowed: [str]) -> () fails { std.sys.IoError, std.json.Bad } {
+    let iter = root
+    let seen = Vec.new<str>()
+    loop {
+        let next = iter.next_field()?
+        let .Some(field) = next else { break }
+        let key = std.json.key_str(field.key_raw)?
+        let known = for candidate in allowed {
+            if candidate == key { break true }
+        } else {
+            false
+        }
+        if !known { fail std.sys.io(std.sys.IoKind.Invalid, "unknown content key ${key}") }
+        for previous in seen.view_of() {
+            if previous == key { fail std.sys.io(std.sys.IoKind.Invalid, "duplicate content key ${key}") }
+        }
+        seen.push(key)
+    }
+}
+
+priv fn content_manifest_fields(root: std.json.Cursor) -> () fails { std.sys.IoError, std.json.Bad } {
+    content_allow_fields(root, ["id", "version", "api_version", "kind", "name", "description", "entry_point", "sha256"])?
+}
+
+pub fn decode_content_manifest(bytes: [u8]) -> ContentManifest fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    if bytes.len() > MAX_CONTENT_MANIFEST_BYTES { fail std.sys.io(std.sys.IoKind.Invalid, "content manifest is oversized") }
+    let root = std.json.Cursor.new(bytes)
+    if root.kind()? != .Object || root.raw()?.len() != bytes.len() { fail std.sys.io(std.sys.IoKind.Invalid, "content manifest must be one JSON object") }
+    content_manifest_fields(root)?
+    validate_content_manifest(std.json.decode<ContentManifest>(std.text.from_utf8_slice(bytes)?)?)?
+}
+
+pub fn decode_content_lock(bytes: [u8]) -> ContentLock fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    if bytes.len() > MAX_CONTENT_LOCK_BYTES { fail std.sys.io(std.sys.IoKind.Invalid, "content lock is oversized") }
+    let root = std.json.Cursor.new(bytes)
+    if root.kind()? != .Object || root.raw()?.len() != bytes.len() { fail std.sys.io(std.sys.IoKind.Invalid, "content lock must be one JSON object") }
+    content_allow_fields(root, ["format_version", "contents"])?
+    let items = root.field("contents")?
+    let iter = items
+    loop {
+        let next = iter.next_elem()?
+        let .Some(item) = next else { break }
+        content_allow_fields(item, ["manifest", "enabled", "trusted", "selected", "origin"])?
+        content_manifest_fields(item.field("manifest")?)?
+    }
+    let lock = std.json.decode<ContentLock>(std.text.from_utf8_slice(bytes)?)?
+    if lock.format_version != CONTENT_FORMAT_VERSION { fail std.sys.io(std.sys.IoKind.Invalid, "unsupported content lock version") }
+    for index in 0..lock.contents.len() {
+        let row = lock.contents[index]
+        validate_content_manifest(row.manifest.clone())?
+        if !valid_content_origin(row.origin) { fail std.sys.io(std.sys.IoKind.Invalid, "invalid content origin") }
+        for previous in 0..index {
+            if lock.contents[previous].manifest.id == row.manifest.id { fail std.sys.io(std.sys.IoKind.Invalid, "duplicate content identity") }
+        }
+    }
+    lock
+}
+
+pub fn decode_content_trust(bytes: [u8]) -> ContentTrust fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    if bytes.len() > MAX_CONTENT_TRUST_BYTES { fail std.sys.io(std.sys.IoKind.Invalid, "content trust file is oversized") }
+    let root = std.json.Cursor.new(bytes)
+    if root.kind()? != .Object || root.raw()?.len() != bytes.len() { fail std.sys.io(std.sys.IoKind.Invalid, "content trust must be one JSON object") }
+    content_allow_fields(root, ["format_version", "roots"])?
+    let trust = std.json.decode<ContentTrust>(std.text.from_utf8_slice(bytes)?)?
+    if trust.format_version != TRUST_FORMAT_VERSION { fail std.sys.io(std.sys.IoKind.Invalid, "unsupported content trust version") }
+    for index in 0..trust.roots.len() {
+        let root_path = trust.roots[index]
+        if !valid_content_origin(root_path) || root_path == "user" || root_path != std.path.normalize(root_path) {
+            fail std.sys.io(std.sys.IoKind.Invalid, "invalid content trust root")
+        }
+        for previous in 0..index {
+            if trust.roots[previous] == root_path { fail std.sys.io(std.sys.IoKind.Invalid, "duplicate content trust root") }
+        }
+    }
+    trust
+}
+
+pub fn empty_content_lock() -> ContentLock {
+    ContentLock { format_version: CONTENT_FORMAT_VERSION, contents: [] }
+}
+
+pub fn empty_content_trust() -> ContentTrust {
+    ContentTrust { format_version: TRUST_FORMAT_VERSION, roots: [] }
+}
+
+pub fn content_root() -> str needs { std.sys.Env } fails { std.sys.IoError } {
+    std.path.join(config_home()?, "harness/content")
+}
+
+pub fn content_lock_path() -> str needs { std.sys.Env } fails { std.sys.IoError } {
+    std.path.join(content_root()?, "lock.json")
+}
+
+pub fn content_guard_path() -> str needs { std.sys.Env } fails { std.sys.IoError } {
+    std.path.join(content_root()?, "guard.lock")
+}
+
+pub fn content_trust_path() -> str needs { std.sys.Env } fails { std.sys.IoError } {
+    std.path.join(config_home()?, "harness/trust.json")
+}
+
+pub fn content_id_dir(id: str) -> str needs { std.sys.Env } fails { std.sys.IoError } {
+    if !valid_name(id) { fail std.sys.io(std.sys.IoKind.Invalid, "invalid content id") }
+    std.path.join(content_root()?, id)
+}
+
+pub fn content_manifest_path(id: str, version: str) -> str needs { std.sys.Env } fails { std.sys.IoError } {
+    if !valid_name(id) || !valid_name(version) { fail std.sys.io(std.sys.IoKind.Invalid, "invalid content identity or version") }
+    let directory = std.path.join(content_root()?, std.path.join(id, version))
+    std.path.join(directory, "content.json")
+}
+
+pub fn content_body_path(manifest: ContentManifest) -> str needs { std.sys.Env } fails { std.sys.IoError } {
+    if !valid_name(manifest.id) || !valid_name(manifest.version) || !valid_content_entry_point(manifest.entry_point) {
+        fail std.sys.io(std.sys.IoKind.Invalid, "invalid content body path")
+    }
+    let directory = std.path.join(content_root()?, std.path.join(manifest.id, manifest.version))
+    std.path.join(directory, manifest.entry_point)
+}
+
+/// Read one bounded regular-file snapshot without following a final symlink.
+/// The before/after identity check detects pathname replacement during the
+/// read. Private store files additionally must have exactly mode 0600.
+priv fn read_content_snapshot(path: str, limit: u64, private: bool) -> Option<std.bytes.Bytes> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let outcome: Option<std.bytes.Bytes> = try {
+        let before = std.sys.Fs.lstat(path)?
+        if !(before.kind is std.sys.FileKind.File) { fail std.sys.io(std.sys.IoKind.Invalid, "content input is not a regular non-symlink file") }
+        if private && before.mode & 511u16 != 384u16 { fail std.sys.io(std.sys.IoKind.Denied, "content file must have mode 0600") }
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, limit)?
+        let after = std.sys.Fs.lstat(path)?
+        if !(after.kind is std.sys.FileKind.File) { fail std.sys.io(std.sys.IoKind.Invalid, "content input changed during reading") }
+        if private && after.mode & 511u16 != 384u16 { fail std.sys.io(std.sys.IoKind.Denied, "content file must have mode 0600") }
+        if std.sys.Stat.file_id(before) != std.sys.Stat.file_id(after) { fail std.sys.io(std.sys.IoKind.Invalid, "content input changed during reading") }
+        .Some(bytes)
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => .None,
+        err => fail err,
+    }
+    outcome
+}
+
+priv fn read_required_content_snapshot(path: str, limit: u64, private: bool, message: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = read_content_snapshot(path, limit, private)?
+    let .Some(bytes) = bytes else { fail std.sys.io(std.sys.IoKind.NotFound, message) }
+    bytes
+}
+
+pub fn load_content_lock() -> ContentLock needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = read_content_snapshot(content_lock_path()?, MAX_CONTENT_LOCK_BYTES, true)?
+    let .Some(bytes) = bytes else { return empty_content_lock() }
+    let decoded: Option<ContentLock> = try decode_content_lock(bytes.view_of())
+    let .Some(lock) = decoded else { fail std.sys.io(std.sys.IoKind.Invalid, "content lock is invalid") }
+    lock
+}
+
+pub fn load_content_trust() -> ContentTrust needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = read_content_snapshot(content_trust_path()?, MAX_CONTENT_TRUST_BYTES, true)?
+    let .Some(bytes) = bytes else { return empty_content_trust() }
+    let decoded: Option<ContentTrust> = try decode_content_trust(bytes.view_of())
+    let .Some(trust) = decoded else { fail std.sys.io(std.sys.IoKind.Invalid, "content trust file is invalid") }
+    trust
+}
+
+priv fn ensure_content_root() -> () needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let root = content_root()?
+    if !std.sys.Fs.exists(root)? { std.sys.Fs.make_dir_all(root)? }
+    let stat = std.sys.Fs.lstat(root)?
+    if !(stat.kind is std.sys.FileKind.Dir) { fail std.sys.io(std.sys.IoKind.Invalid, "content root must be a non-symlink directory") }
+}
+
+/// Create or verify each destination component beneath the already checked
+/// content root. Existing symlinks are refused rather than followed.
+priv fn ensure_content_directories(root: str, relative: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !valid_relative_path(relative) { fail std.sys.io(std.sys.IoKind.Invalid, "invalid content destination directory") }
+    let current = root.clone()
+    for component in std.text.split(relative, "/") {
+        current = std.path.join(current, component)
+        if !std.sys.Fs.exists(current)? { std.sys.Fs.create_dir_mode(current, 448u32)? }
+        let stat = std.sys.Fs.lstat(current)?
+        if !(stat.kind is std.sys.FileKind.Dir) { fail std.sys.io(std.sys.IoKind.Invalid, "content destination contains a non-directory or symlink") }
+    }
+}
+
+/// The stable guard is never renamed. Lock and trust replacement therefore
+/// cannot invalidate the inode on which writers and resolvers synchronize.
+pub fn acquire_content_guard(mode: std.os.FlockMode) -> std.os.Fd needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    ensure_content_root()?
+    let path = content_guard_path()?
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreateNoFollow)?
+    let failure: Option<std.sys.IoError> = try {
+        let stat = std.sys.Fs.stat_fd(fd)?
+        if !(stat.kind is std.sys.FileKind.File) { fail std.sys.io(std.sys.IoKind.Invalid, path) }
+        let _ = provide { std.os.Libc } {
+            std.os.fchmod(fd.borrow().raw_fd(), 384u32)?
+        }
+        std.sys.Fs.lock(fd, mode)?
+        .None
+    } catch {
+        std.sys.IoError { kind, path: error_path } => .Some(std.sys.io(kind, error_path)),
+        std.os.Errno { code } => .Some(std.sys.io_of(code, path)),
+    }
+    match move failure {
+        .Some(err) => {
+            std.sys.Fs.close_quiet(move fd)
+            fail err
+        },
+        .None => fd,
+    }
+}
+
+pub fn release_content_guard(move fd: std.os.Fd) needs { std.sys.Fs } {
+    std.sys.Fs.close_quiet(move fd)
+}
+
+priv fn save_content_lock(move lock: ContentLock) -> ContentLock needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let encoded = std.bytes.of_str(std.json.encode(lock))
+    let validated: Option<ContentLock> = try decode_content_lock(encoded.view_of())
+    if validated.is_none() { fail std.sys.io(std.sys.IoKind.Invalid, "refusing to write an invalid content lock") }
+    ensure_content_root()?
+    write_private(content_lock_path()?, encoded.view_of(), 384u32)?
+    lock
+}
+
+priv fn save_content_trust(move trust: ContentTrust) -> ContentTrust needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let encoded = std.bytes.of_str(std.json.encode(trust))
+    let validated: Option<ContentTrust> = try decode_content_trust(encoded.view_of())
+    if validated.is_none() { fail std.sys.io(std.sys.IoKind.Invalid, "refusing to write invalid content trust") }
+    let path = content_trust_path()?
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+    write_private(path, encoded.view_of(), 384u32)?
+    trust
+}
+
+priv fn find_content_index(lock: ContentLock, id: str) -> Option<u64> {
+    for index in 0..lock.contents.len() {
+        if lock.contents[index].manifest.id == id { return .Some(index) }
+    }
+    .None
+}
+
+pub fn locked_content(lock: ContentLock, id: str) -> Option<LockedContent> {
+    let index = find_content_index(lock, id)
+    let .Some(index) = index else { return .None }
+    .Some(lock.contents[index].clone())
+}
+
+priv fn content_trust_contains(trust: ContentTrust, root: str) -> bool {
+    for candidate in trust.roots.view_of() {
+        if candidate == root { return true }
+    }
+    false
+}
+
+priv fn content_file_state(path: str, expected: [u8], limit: u64) -> ContentFileState needs { std.sys.Fs } fails { std.sys.IoError } {
+    let existing = read_content_snapshot(path, limit, true)?
+    let .Some(existing) = existing else { return .Missing }
+    if existing == expected { return .Match }
+    .Differ
+}
+
+/// Install authenticated in-memory snapshots while holding the exclusive
+/// guard. Existing files are immutable; only missing counterparts are healed.
+/// There is no claim of multi-file or concurrent-writer rollback.
+pub fn install_content(manifest_path: str, body_path: str, project_workspace: Option<str>, trust_project: bool) -> ContentLock needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
+    if project_workspace.is_some() && !trust_project { fail std.sys.io(std.sys.IoKind.Denied, "project content requires --trust-project") }
+    if project_workspace.is_none() && trust_project { fail std.sys.io(std.sys.IoKind.Invalid, "--trust-project requires --project") }
+    let manifest_bytes = read_required_content_snapshot(manifest_path, MAX_CONTENT_MANIFEST_BYTES, false, "content manifest is missing or unreadable")?
+    let decoded: Option<ContentManifest> = try decode_content_manifest(manifest_bytes.view_of())
+    let .Some(manifest) = decoded else { fail std.sys.io(std.sys.IoKind.Invalid, "content manifest is invalid") }
+    let body = read_required_content_snapshot(body_path, MAX_CONTENT_BODY_BYTES, false, "content body is missing or unreadable")?
+    validate_content_body(manifest.kind, body.view_of())?
+    // Hash the exact authenticated slice with the manager's external sha256sum;
+    // no pre-alpha Blood crypto result is relied upon for content trust.
+    if sha256_bytes(body.view_of())? != manifest.sha256 { fail std.sys.io(std.sys.IoKind.Invalid, "content SHA-256 mismatch") }
+    let origin = match project_workspace {
+        .Some(workspace) => normalize_content_workspace(workspace)?,
+        .None => "user",
+    }
+
+    let guard = acquire_content_guard(std.os.FlockMode.Exclusive)?
+    defer release_content_guard(move guard)
+    let lock = load_content_lock()?
+    let trust = load_content_trust()?
+    let existing = find_content_index(lock, manifest.id)
+    if existing is .Some(index) {
+        let current = lock.contents[index]
+        if current.manifest != manifest || current.origin != origin {
+            fail std.sys.io(std.sys.IoKind.Exists, "immutable content lock has different content; remove ID before changing version or origin")
+        }
+    }
+
+    let destination_manifest = content_manifest_path(manifest.id, manifest.version)?
+    let destination_body = content_body_path(manifest)?
+    let manifest_state = content_file_state(destination_manifest, manifest_bytes.view_of(), MAX_CONTENT_MANIFEST_BYTES)?
+    let body_state = content_file_state(destination_body, body.view_of(), MAX_CONTENT_BODY_BYTES)?
+    if manifest_state is .Differ || body_state is .Differ {
+        fail std.sys.io(std.sys.IoKind.Exists, "immutable content version has different bytes")
+    }
+    let matches = manifest_state is .Match && body_state is .Match
+    let needs_trust = origin != "user" && !content_trust_contains(trust, origin)
+    if existing.is_some() && matches && !needs_trust { return lock }
+
+    let root = content_root()?
+    if body_state is .Missing {
+        let parent = std.path.parent(manifest.entry_point) ?? "."
+        let relative = if parent == "." {
+            std.path.join(manifest.id, manifest.version)
+        } else {
+            std.path.join(std.path.join(manifest.id, manifest.version), parent)
+        }
+        ensure_content_directories(root, relative)?
+        write_private(destination_body, body.view_of(), 384u32)?
+    }
+    if manifest_state is .Missing {
+        ensure_content_directories(root, std.path.join(manifest.id, manifest.version))?
+        write_private(destination_manifest, manifest_bytes.view_of(), 384u32)?
+    }
+    if needs_trust {
+        trust.roots.push(origin.clone())
+        let _ = save_content_trust(trust)?
+    }
+    if existing.is_some() { return lock }
+
+    lock.contents.push(LockedContent {
+        manifest,
+        enabled: true,
+        trusted: true,
+        selected: false,
+        origin,
+    })
+    save_content_lock(lock)?
+}
+
+priv fn mutate_content(id: str, operation: ContentMutation) -> ContentLock needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    if !valid_name(id) { fail std.sys.io(std.sys.IoKind.Invalid, "invalid content id") }
+    let guard = acquire_content_guard(std.os.FlockMode.Exclusive)?
+    defer release_content_guard(move guard)
+    let lock = load_content_lock()?
+    let index = find_content_index(lock, id)
+    let .Some(index) = index else { fail std.sys.io(std.sys.IoKind.NotFound, "content is not installed") }
+
+    if operation is .Remove {
+        let directory = content_id_dir(id)?
+        let exists = std.sys.Fs.exists(directory)?
+        if exists {
+            let stat = std.sys.Fs.lstat(directory)?
+            if !(stat.kind is std.sys.FileKind.Dir) { fail std.sys.io(std.sys.IoKind.Invalid, "content id directory is not a non-symlink directory") }
+        }
+        let removed: Option<LockedContent> = try lock.contents.remove(index)
+        if removed.is_none() { fail std.sys.io(std.sys.IoKind.NotFound, "content is not installed") }
+        let saved = save_content_lock(lock)?
+        // Deletion happens only after the lock commit and only beneath the
+        // validated id directory. Failure is reported without rollback claims.
+        if exists { std.sys.Fs.remove_tree(directory)? }
+        return saved
+    }
+
+    let changed = match operation {
+        .Select => !lock.contents[index].selected,
+        .Deselect => lock.contents[index].selected,
+        .Enable => !lock.contents[index].enabled,
+        .Disable => lock.contents[index].enabled,
+        .Remove => false,
+    }
+    match operation {
+        .Select => lock.contents[index].selected = true,
+        .Deselect => lock.contents[index].selected = false,
+        .Enable => lock.contents[index].enabled = true,
+        .Disable => lock.contents[index].enabled = false,
+        .Remove => (),
+    }
+    if !changed { return lock }
+    save_content_lock(lock)?
+}
+
+pub fn mutate_content_trust(workspace: str, add: bool) -> ContentTrust needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let root = normalize_content_workspace(workspace)?
+    let guard = acquire_content_guard(std.os.FlockMode.Exclusive)?
+    defer release_content_guard(move guard)
+    let trust = load_content_trust()?
+    let existing = false
+    for candidate in trust.roots.view_of() {
+        if candidate == root { existing = true }
+    }
+    if add {
+        if existing { return trust }
+        trust.roots.push(root)
+        return save_content_trust(trust)?
+    }
+    if !existing { fail std.sys.io(std.sys.IoKind.NotFound, "content trust root is not granted") }
+    let roots = Vec.new<str>()
+    for candidate in move trust.roots {
+        if candidate != root { roots.push(candidate) }
+    }
+    save_content_trust(ContentTrust { format_version: TRUST_FORMAT_VERSION, roots })?
+}
+
+priv fn content_kind_byte(kind: str) -> u8 fails { std.sys.IoError } {
+    if kind == "skill" { return 1u8 }
+    if kind == "prompt" { return 2u8 }
+    if kind == "theme" { return 4u8 }
+    fail std.sys.io(std.sys.IoKind.Invalid, "invalid content frame kind")
+}
+
+priv fn encode_content_frame(blocks: [ContentBlock]) -> std.bytes.Bytes fails { std.sys.IoError } {
+    let payload = std.bytes.Bytes.new()
+    let content_count = 0u64
+    let agents_count = 0u64
+    let total = 0u64
+    for block in blocks {
+        if block.kind < 1u8 || block.kind > 4u8 { fail std.sys.io(std.sys.IoKind.Invalid, "invalid content frame block kind") }
+        if block.body.len() > MAX_CONTENT_BODY_BYTES { fail std.sys.io(std.sys.IoKind.Invalid, "content frame block is oversized") }
+        if block.kind == 3u8 {
+            agents_count += 1u64
+            if agents_count > MAX_AGENTS_BLOCKS { fail std.sys.io(std.sys.IoKind.Invalid, "too many AGENTS content blocks") }
+            validate_content_body("agents", block.body.view_of())?
+        } else {
+            content_count += 1u64
+            if content_count > MAX_CONTENT_BLOCKS { fail std.sys.io(std.sys.IoKind.Invalid, "too many selected content blocks") }
+            let kind = if block.kind == 1u8 { "skill" } else if block.kind == 2u8 { "prompt" } else { "theme" }
+            validate_content_body(kind, block.body.view_of())?
+        }
+        if block.body.len() > MAX_FRAME_BODY_BYTES - total { fail std.sys.io(std.sys.IoKind.Invalid, "content frame body bytes exceed the aggregate limit") }
+        total += block.body.len()
+        payload.push_byte(block.kind)
+        payload.push_u64_le(block.body.len())
+        payload.push_bytes(block.body.view_of())
+    }
+    let encoded: Option<std.bytes.Bytes> = try harness.frame.encode(payload.view_of())
+    let .Some(encoded) = encoded else { fail std.sys.io(std.sys.IoKind.Invalid, "content frame encoding failed") }
+    encoded
+}
+
+/// Enumerate at most MAX_AGENTS_DIRECTORY_ENTRIES names with a fixed-size
+/// streaming buffer. The caller still uses path-based lstat/read operations;
+/// this bound does not claim descriptor-walk race hardening.
+priv fn list_agents_names_os(path: str) -> Vec<str> needs { std.os.Libc } fails { std.os.Errno, std.sys.IoError } {
+    let dir = std.os.DirFd.open_dir(path)?
+    defer dir.close_quiet()
+    let cursor = std.os.DirCursor.new()
+    let buffer = std.bytes.Bytes.new()
+    let names = Vec.new<str>()
+    loop {
+        let next = cursor.next(dir, mut buffer, 4096u64)?
+        let .Some(raw) = next else { break }
+        if names.len() >= MAX_AGENTS_DIRECTORY_ENTRIES { fail std.sys.io(std.sys.IoKind.Invalid, "workspace directory has too many entries") }
+        let name_bytes = buffer.view_of()[raw.name_off..raw.name_off + raw.name_len]
+        let decoded: Option<str> = try std.text.from_utf8_slice(name_bytes)
+        let .Some(name) = decoded else { fail std.sys.io(std.sys.IoKind.Invalid, "workspace contains a non-UTF-8 directory entry") }
+        names.push(name)
+    }
+    names.sort()
+    names
+}
+
+priv fn list_agents_names(path: str) -> Option<Vec<str>> needs { std.os.Libc } {
+    try list_agents_names_os(path)
+}
+
+/// Discover AGENTS.md files in deterministic depth-first root-to-leaf order.
+/// Each directory's own file precedes child directories, and siblings are
+/// visited in sorted relative-path order. This remains a path-based walk;
+/// descriptor-walk race hardening is intentionally a later phase.
+priv fn discover_agents(workspace: str) -> Vec<AgentFile> needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let root_stat = std.sys.Fs.lstat(workspace)?
+    if !(root_stat.kind is std.sys.FileKind.Dir) { fail std.sys.io(std.sys.IoKind.Invalid, "workspace must be a non-symlink directory") }
+    let files = Vec.new<AgentFile>()
+    let pending = Vec.new<AgentDirectory>()
+    pending.push(AgentDirectory { relative: "", depth: 0u64 })
+    let total_entries = 0u64
+    while pending.len() > 0u64 {
+        let popped: Option<AgentDirectory> = try pending.pop()
+        let .Some(current) = popped else { break }
+        let directory = if current.relative.is_empty() { workspace } else { std.path.join(workspace, current.relative) }
+        let listed = list_agents_names(directory)
+        let .Some(names) = listed else { fail std.sys.io(std.sys.IoKind.Invalid, "workspace directory listing failed or exceeded its bound") }
+        total_entries += names.len()
+        if total_entries > MAX_AGENTS_TOTAL_ENTRIES { fail std.sys.io(std.sys.IoKind.Invalid, "workspace walk has too many entries") }
+        let children = Vec.new<AgentDirectory>()
+        for name in names.view_of() {
+            if name == ".git" { continue }
+            let path = std.path.join(directory, name)
+            let stat = std.sys.Fs.lstat(path)?
+            if stat.kind is std.sys.FileKind.Symlink { continue }
+            let relative = if current.relative.is_empty() { name.clone() } else { "${current.relative}/${name}" }
+            if stat.kind is std.sys.FileKind.Dir {
+                if current.depth >= MAX_AGENTS_DEPTH { fail std.sys.io(std.sys.IoKind.Invalid, "workspace AGENTS walk is too deep") }
+                children.push(AgentDirectory { relative, depth: current.depth + 1u64 })
+            } else if stat.kind is std.sys.FileKind.File && name == "AGENTS.md" {
+                files.push(AgentFile { path, relative })
+            }
+        }
+        let index = children.len()
+        while index > 0u64 {
+            index -= 1u64
+            pending.push(children[index].clone())
+        }
+    }
+    if files.len() > MAX_AGENTS_BLOCKS { fail std.sys.io(std.sys.IoKind.Invalid, "too many workspace AGENTS.md files") }
+    files
+}
+
+priv struct EffectiveContent {
+    row: LockedContent
+    override_selection: bool
+}
+
+/// Resolve into one complete frame while holding the shared guard. No bytes
+/// are emitted until every selected body and AGENTS.md file has been verified.
+pub fn resolve_content(workspace: str, select: Option<str>) -> std.bytes.Bytes needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
+    let workspace = normalize_content_workspace(workspace)?
+    let guard = acquire_content_guard(std.os.FlockMode.Shared)?
+    defer release_content_guard(move guard)
+    // Both documents are deliberately read only after acquiring the guard.
+    let lock = load_content_lock()?
+    let trust = load_content_trust()?
+    let agents = discover_agents(workspace)?
+    if !agents.is_empty() && !content_trust_contains(trust, workspace) {
+        fail std.sys.io(std.sys.IoKind.Denied, "workspace AGENTS.md requires an exact trust grant")
+    }
+
+    let targets = Vec.new<EffectiveContent>()
+    match select {
+        .Some(id) => {
+            if !valid_name(id) { fail std.sys.io(std.sys.IoKind.Invalid, "invalid content id") }
+            let row = locked_content(lock, id)
+            let .Some(row) = row else { fail std.sys.io(std.sys.IoKind.NotFound, "content is not installed") }
+            targets.push(EffectiveContent { row, override_selection: true })
+        },
+        .None => {
+            for row in lock.contents.view_of() {
+                if row.selected { targets.push(EffectiveContent { row: row.clone(), override_selection: false }) }
+            }
+        },
+    }
+    if targets.len() > MAX_CONTENT_BLOCKS { fail std.sys.io(std.sys.IoKind.Invalid, "too many selected content blocks") }
+
+    let blocks = Vec.new<ContentBlock>()
+    let total = 0u64
+    for target in targets.view_of() {
+        // Re-read and recheck immediately before every body read. Cooperating
+        // mutations are excluded by the shared guard; these reads also fail
+        // closed on non-cooperating replacement or revocation.
+        let current_lock = load_content_lock()?
+        let current_trust = load_content_trust()?
+        let current = locked_content(current_lock, target.row.manifest.id)
+        let .Some(current) = current else { fail std.sys.io(std.sys.IoKind.NotFound, "selected content is missing") }
+        if current.manifest != target.row.manifest || current.origin != target.row.origin {
+            fail std.sys.io(std.sys.IoKind.Invalid, "selected content changed during resolve")
+        }
+        if !current.enabled || !current.trusted || (!target.override_selection && !current.selected) {
+            fail std.sys.io(std.sys.IoKind.Denied, "selected content is disabled, untrusted, or deselected")
+        }
+        if current.origin != "user" && !content_trust_contains(current_trust, current.origin) {
+            fail std.sys.io(std.sys.IoKind.Denied, "project content origin is not trusted")
+        }
+        let path = content_body_path(current.manifest)?
+        let body = read_required_content_snapshot(path, MAX_CONTENT_BODY_BYTES, true, "selected content body is missing or unreadable")?
+        validate_content_body(current.manifest.kind, body.view_of())?
+        // Verification stays inside the shared guard and uses the exact bytes
+        // later framed. The external helper avoids unaudited Blood crypto;
+        // its process window is bounded by the existing 30-second deadline.
+        if sha256_bytes(body.view_of())? != current.manifest.sha256 {
+            fail std.sys.io(std.sys.IoKind.Invalid, "selected content SHA-256 mismatch")
+        }
+        if body.len() > MAX_FRAME_BODY_BYTES - total { fail std.sys.io(std.sys.IoKind.Invalid, "content frame body bytes exceed the aggregate limit") }
+        total += body.len()
+        blocks.push(ContentBlock { kind: content_kind_byte(current.manifest.kind)?, body })
+    }
+
+    for agent in agents.view_of() {
+        let current_trust = load_content_trust()?
+        if !content_trust_contains(current_trust, workspace) {
+            fail std.sys.io(std.sys.IoKind.Denied, "workspace AGENTS.md trust was revoked")
+        }
+        let body = read_required_content_snapshot(agent.path, MAX_CONTENT_BODY_BYTES, false, "workspace AGENTS.md is missing or unreadable")?
+        validate_content_body("agents", body.view_of())?
+        if body.len() > MAX_FRAME_BODY_BYTES - total { fail std.sys.io(std.sys.IoKind.Invalid, "content frame body bytes exceed the aggregate limit") }
+        total += body.len()
+        blocks.push(ContentBlock { kind: 3u8, body })
+    }
+    encode_content_frame(blocks.view_of())?
+}
+
+/// Read-only doctor inspection. Expected state problems are returned as
+/// issues; the caller aggregates them into its existing issues array.
+pub fn content_doctor_issues() -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let issues = Vec.new<str>()
+    let lock_path = content_lock_path()?
+    let trust_path = content_trust_path()?
+    let guard_path = content_guard_path()?
+    if std.sys.Fs.exists(guard_path)? && !file_mode_is(guard_path, 384u16) {
+        issues.push("content guard must be a regular non-symlink file with mode 0600")
+    }
+    let lock_present = std.sys.Fs.exists(lock_path)?
+    if lock_present && !file_mode_is(lock_path, 384u16) {
+        issues.push("content lock must be a regular non-symlink file with mode 0600")
+    }
+    let trust_present = std.sys.Fs.exists(trust_path)?
+    if trust_present && !file_mode_is(trust_path, 384u16) {
+        issues.push("content trust must be a regular non-symlink file with mode 0600")
+    }
+
+    let lock = empty_content_lock()
+    let lock_valid = false
+    if !lock_present || file_mode_is(lock_path, 384u16) {
+        let loaded: Option<ContentLock> = try load_content_lock()
+        match move loaded {
+            .Some(value) => {
+                lock = value
+                lock_valid = true
+            },
+            .None => issues.push("content lock is malformed, oversized, or unreadable"),
+        }
+    }
+    let trust = empty_content_trust()
+    let trust_valid = false
+    if !trust_present || file_mode_is(trust_path, 384u16) {
+        let loaded: Option<ContentTrust> = try load_content_trust()
+        match move loaded {
+            .Some(value) => {
+                trust = value
+                trust_valid = true
+            },
+            .None => issues.push("content trust is malformed, oversized, or unreadable"),
+        }
+    }
+    if !lock_valid { return issues }
+
+    for row in lock.contents.view_of() {
+        let manifest = row.manifest
+        let identity = "${manifest.id}@${manifest.version}"
+        if !row.trusted { issues.push("content ${identity} is not trusted") }
+        if row.origin != "user" && trust_valid && !content_trust_contains(trust, row.origin) {
+            issues.push("content ${identity} project origin is not trusted")
+        }
+        let manifest_path = content_manifest_path(manifest.id, manifest.version)?
+        if !file_mode_is(manifest_path, 384u16) {
+            issues.push("content ${identity} content.json must be a regular non-symlink file with mode 0600")
+        } else {
+            let bytes: Option<std.bytes.Bytes> = try read_required_content_snapshot(manifest_path, MAX_CONTENT_MANIFEST_BYTES, true, "content.json is unreadable")
+            match move bytes {
+                .Some(bytes) => {
+                    let decoded: Option<ContentManifest> = try decode_content_manifest(bytes.view_of())
+                    match move decoded {
+                        .Some(decoded) => {
+                            if decoded != manifest { issues.push("content ${identity} content.json differs from the lock") }
+                        },
+                        .None => issues.push("content ${identity} content.json is invalid"),
+                    }
+                },
+                .None => issues.push("content ${identity} content.json is missing or unreadable"),
+            }
+        }
+        let body_path = content_body_path(manifest)?
+        if !file_mode_is(body_path, 384u16) {
+            issues.push("content ${identity} body must be a regular non-symlink file with mode 0600")
+            continue
+        }
+        let body: Option<std.bytes.Bytes> = try read_required_content_snapshot(body_path, MAX_CONTENT_BODY_BYTES, true, "content body is unreadable")
+        let .Some(body) = body else {
+            issues.push("content ${identity} body is missing or unreadable")
+            continue
+        }
+        let valid_body: Option<()> = try validate_content_body(manifest.kind, body.view_of())
+        if valid_body.is_none() { issues.push("content ${identity} body is invalid UTF-8, contains NUL, or has an invalid theme value") }
+        if sha256_bytes(body.view_of())? != manifest.sha256 { issues.push("content ${identity} SHA-256 mismatch") }
+    }
+    issues
+}
+
+priv fn content_usage() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: harness content list [--json] | install MANIFEST BODY [--project WORKSPACE --trust-project] [--json] | select|deselect|enable|disable|remove ID | trust add|remove WORKSPACE | resolve --workspace PATH [--select ID] --frames\nversion/origin changes: harness content remove ID before install")
+    2u8
+}
+
+priv fn content_error(err: std.sys.IoError) -> u8 needs { std.sys.Stdio } {
+    if err.path.is_empty() {
+        std.sys.Stdio.eprintln("harness content: ${err.kind.message()}")
+    } else {
+        std.sys.Stdio.eprintln("harness content: ${err.path}")
+    }
+    1u8
+}
+
+priv fn content_list_text(lock: ContentLock) -> str {
+    let out = ""
+    for row in lock.contents.view_of() {
+        let manifest = row.manifest
+        out.push("${manifest.id}@${manifest.version} ${manifest.kind} ${manifest.name} ${manifest.description} enabled=${row.enabled} trusted=${row.trusted} selected=${row.selected} origin=${row.origin}\n")
+    }
+    out
+}
+
+priv fn content_install_options(args: [str]) -> Option<(Option<str>, bool, bool)> {
+    if args.len() < 4u64 { return .None }
+    let project: Option<str> = .None
+    let trust = false
+    let json = false
+    let index = 4u64
+    while index < args.len() {
+        let arg = args[index]
+        if arg == "--json" && !json {
+            json = true
+            index += 1u64
+            continue
+        }
+        if arg == "--trust-project" && !trust {
+            trust = true
+            index += 1u64
+            continue
+        }
+        if arg == "--project" && project.is_none() && index + 1u64 < args.len() {
+            project = .Some(args[index + 1u64].clone())
+            index += 2u64
+            continue
+        }
+        return .None
+    }
+    if project.is_some() != trust { return .None }
+    .Some((project, trust, json))
+}
+
+priv fn content_resolve_options(args: [str]) -> Option<(str, Option<str>)> {
+    let workspace = ""
+    let select: Option<str> = .None
+    let frames = false
+    let index = 2u64
+    while index < args.len() {
+        let arg = args[index]
+        if arg == "--frames" && !frames {
+            frames = true
+            index += 1u64
+            continue
+        }
+        if index + 1u64 >= args.len() { return .None }
+        let value = args[index + 1u64]
+        if arg == "--workspace" && workspace.is_empty() {
+            workspace = value.clone()
+        } else if arg == "--select" && select.is_none() {
+            select = .Some(value.clone())
+        } else {
+            return .None
+        }
+        index += 2u64
+    }
+    if workspace.is_empty() || !frames { return .None }
+    .Some((workspace, select))
+}
+
+priv fn content_dispatch(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc, std.sys.Stdio } fails { std.sys.IoError } {
+    if args.len() < 2u64 { return content_usage() }
+    let operation = args[1]
+    if operation == "list" {
+        if args.len() > 3u64 || (args.len() == 3u64 && args[2] != "--json") { return content_usage() }
+        let lock = load_content_lock()?
+        let out = if args.len() == 3u64 { "${std.json.encode(lock)}\n" } else { content_list_text(lock) }
+        std.sys.Stdio.write_out(out)?
+        return 0u8
+    }
+    if operation == "install" {
+        let parsed = content_install_options(args)
+        let .Some((project, trust_project, json)) = parsed else { return content_usage() }
+        let lock = install_content(args[2].clone(), args[3].clone(), project, trust_project)?
+        if json {
+            std.sys.Stdio.write_out("${std.json.encode(lock)}\n")?
+        } else {
+            std.sys.Stdio.write_out("install ok\n")?
+        }
+        return 0u8
+    }
+    if operation == "select" || operation == "deselect" || operation == "enable" || operation == "disable" || operation == "remove" {
+        if args.len() != 3u64 { return content_usage() }
+        let mutation = match operation {
+            "select" => ContentMutation.Select,
+            "deselect" => ContentMutation.Deselect,
+            "enable" => ContentMutation.Enable,
+            "disable" => ContentMutation.Disable,
+            _ => ContentMutation.Remove,
+        }
+        let _ = mutate_content(args[2].clone(), mutation)?
+        std.sys.Stdio.write_out("${operation} ${args[2]}\n")?
+        return 0u8
+    }
+    if operation == "trust" {
+        if args.len() != 4u64 || (args[2] != "add" && args[2] != "remove") { return content_usage() }
+        let trust = mutate_content_trust(args[3].clone(), args[2] == "add")?
+        let _ = trust
+        std.sys.Stdio.write_out("trust ${args[2]} ${args[3]}\n")?
+        return 0u8
+    }
+    if operation == "resolve" {
+        let parsed = content_resolve_options(args)
+        let .Some((workspace, select)) = parsed else { return content_usage() }
+        let frame = resolve_content(workspace, select)?
+        std.sys.Stdio.write_out(frame.view_of())?
+        return 0u8
+    }
+    content_usage()
+}
+
+pub fn content_main(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc, std.sys.Stdio } {
+    let outcome: std.Result<u8, std.sys.IoError> = try {
+        .Ok(content_dispatch(args.view_of())?)
+    } catch {
+        err => .Err(err),
+    }
+    match move outcome {
+        .Ok(code) => code,
+        .Err(err) => content_error(err),
+    }
+}

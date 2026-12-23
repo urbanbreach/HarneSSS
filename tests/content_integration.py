@@ -1,0 +1,764 @@
+#!/usr/bin/env python3
+"""Focused end-to-end tests for the manager-only versioned content store.
+
+Usage: python3 tests/content_integration.py ./harness
+
+All state is isolated below /tmp. No network or real credentials are used.
+"""
+
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+
+BIN = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else "harness")
+MANAGER = BIN + "-manager"
+TMP = tempfile.TemporaryDirectory(prefix="harnes-content-integration-", dir="/tmp")
+ROOT = Path(TMP.name)
+CASE_ID = 0
+FIXTURE_ID = 0
+
+
+def expect(result, code=0):
+    codes = (code,) if isinstance(code, int) else tuple(code)
+    assert result.returncode in codes, (
+        result.args,
+        result.returncode,
+        result.stdout[:1000],
+        result.stderr[:1000],
+    )
+    return result
+
+
+def require(condition, detail):
+    if not condition:
+        raise AssertionError(detail)
+
+
+def passed(label):
+    print(f"ok: {label}", flush=True)
+
+
+class Case:
+    def __init__(self, label):
+        global CASE_ID
+        CASE_ID += 1
+        self.label = label
+        self.root = ROOT / f"{CASE_ID} {label} with spaces"
+        self.config = self.root / "config home"
+        self.home = self.root / "home"
+        self.workspace = self.root / "workspace"
+        self.config.mkdir(parents=True)
+        self.home.mkdir()
+        self.workspace.mkdir()
+        self.content = self.config / "harness/content"
+        self.lock_path = self.content / "lock.json"
+        self.guard_path = self.content / "guard.lock"
+        self.trust_path = self.config / "harness/trust.json"
+        self.extension_lock_path = self.config / "harness/extensions/lock.json"
+        self.env = {
+            "PATH": "/usr/local/bin:/usr/bin:/bin",
+            "LANG": "C.UTF-8",
+            "LC_ALL": "C.UTF-8",
+            "HOME": str(self.home),
+            "XDG_CONFIG_HOME": str(self.config),
+            "XDG_STATE_HOME": str(self.root / "state"),
+            "HARNESS_MANAGER": MANAGER,
+        }
+
+    def run(self, *args, env=None, timeout=15):
+        return subprocess.run(
+            [BIN, *map(str, args)],
+            cwd=self.root,
+            env=env or self.env,
+            capture_output=True,
+            timeout=timeout,
+        )
+
+    def start_manager(self, *args):
+        return subprocess.Popen(
+            [MANAGER, *map(str, args)],
+            cwd=self.root,
+            env=self.env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+
+    def lock(self):
+        return json.loads(self.lock_path.read_text())
+
+    def row(self, content_id):
+        return next(row for row in self.lock()["contents"] if row["manifest"]["id"] == content_id)
+
+    def write_lock(self, value):
+        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        data = value if isinstance(value, bytes) else json.dumps(value, separators=(",", ":")).encode()
+        self.lock_path.write_bytes(data)
+        self.lock_path.chmod(0o600)
+
+    def trust(self):
+        return json.loads(self.trust_path.read_text())
+
+    def write_trust(self, value):
+        self.trust_path.parent.mkdir(parents=True, exist_ok=True)
+        data = value if isinstance(value, bytes) else json.dumps(value, separators=(",", ":")).encode()
+        self.trust_path.write_bytes(data)
+        self.trust_path.chmod(0o600)
+
+    def install(self, fixture, *flags, code=0):
+        result = self.run("content", "install", fixture["manifest"], fixture["body"], *flags)
+        return expect(result, code)
+
+    def resolve(self, workspace=None, select=None, code=0):
+        args = ["content", "resolve", "--workspace", workspace or self.workspace]
+        if select is not None:
+            args += ["--select", select]
+        args += ["--frames"]
+        return expect(self.run(*args), code)
+
+    def stored_body(self, fixture):
+        row = fixture["row"]
+        return self.content / row["id"] / row["version"] / row["entry_point"]
+
+    def stored_manifest(self, fixture):
+        row = fixture["row"]
+        return self.content / row["id"] / row["version"] / "content.json"
+
+
+def fixture(case, content_id, body, kind="skill", version="1.0.0", entry_point="body.txt", name=None, description=None):
+    global FIXTURE_ID
+    FIXTURE_ID += 1
+    source = case.root / f"source {FIXTURE_ID} {content_id} with spaces"
+    source.mkdir(parents=True)
+    body_path = source / "body input.txt"
+    body_path.write_bytes(body)
+    row = {
+        "id": content_id,
+        "version": version,
+        "api_version": 1,
+        "kind": kind,
+        "name": name or f"Name {content_id}",
+        "description": description if description is not None else f"Description {content_id}",
+        "entry_point": entry_point,
+        "sha256": hashlib.sha256(body).hexdigest(),
+    }
+    manifest_path = source / "manifest input.json"
+    manifest_path.write_text(json.dumps(row, separators=(",", ":")))
+    return {"row": row, "body": body_path, "manifest": manifest_path}
+
+
+def rewrite_fixture(item, body=None, **changes):
+    if body is not None:
+        item["body"].write_bytes(body)
+        item["row"]["sha256"] = hashlib.sha256(body).hexdigest()
+    item["row"].update(changes)
+    item["manifest"].write_text(json.dumps(item["row"], separators=(",", ":")))
+
+
+def mode(path):
+    return stat.S_IMODE(path.stat().st_mode)
+
+
+def snapshot(path):
+    st = path.stat()
+    return path.read_bytes(), st.st_mtime_ns, mode(path)
+
+
+CRC_TABLE = []
+for value in range(256):
+    crc = value
+    for _ in range(8):
+        crc = (crc >> 1) ^ (0x82F63B78 if crc & 1 else 0)
+    CRC_TABLE.append(crc)
+
+
+def crc32c(data):
+    crc = 0xFFFFFFFF
+    for byte in data:
+        crc = CRC_TABLE[(crc ^ byte) & 0xFF] ^ (crc >> 8)
+    return crc ^ 0xFFFFFFFF
+
+
+def parse_frame(data):
+    require(len(data) >= 20, ("short frame", data))
+    magic, version, reserved, payload_len, checksum = struct.unpack("<4sB3sQI", data[:20])
+    require(magic == b"HNS1" and version == 1 and reserved == b"\0\0\0", "bad frame header")
+    payload = data[20:]
+    require(len(payload) == payload_len, ("trailing or truncated frame", len(payload), payload_len))
+    require(crc32c(payload) == checksum, "frame checksum mismatch")
+    blocks = []
+    offset = 0
+    while offset < len(payload):
+        require(offset + 9 <= len(payload), "truncated block header")
+        kind = payload[offset]
+        length = struct.unpack_from("<Q", payload, offset + 1)[0]
+        offset += 9
+        require(kind in (1, 2, 3, 4), ("bad block kind", kind))
+        require(length <= 65536 and offset + length <= len(payload), ("bad block length", length))
+        body = payload[offset:offset + length]
+        offset += length
+        body.decode("utf-8")
+        require(b"\0" not in body, "NUL in frame body")
+        blocks.append((kind, body))
+    require(offset == len(payload), "trailing payload bytes")
+    require(sum(len(body) for _, body in blocks) <= 262144, "aggregate body cap")
+    require(sum(kind != 3 for kind, _ in blocks) <= 16, "content block cap")
+    require(sum(kind == 3 for kind, _ in blocks) <= 32, "AGENTS block cap")
+    return blocks
+
+
+def resolved(case, workspace=None, select=None):
+    return parse_frame(case.resolve(workspace, select).stdout)
+
+
+def doctor(case, code=0):
+    result = expect(case.run("doctor", "--json"), code)
+    return json.loads(result.stdout), result
+
+
+def test_install_lazy_idempotent_and_immutable():
+    case = Case("install lazy idempotent")
+    empty = expect(case.run("content", "list", "--json"))
+    require(json.loads(empty.stdout) == {"format_version": 1, "contents": []}, empty.stdout)
+    direct = subprocess.run([MANAGER, "content", "list", "--json"], cwd=case.root, env=case.env, capture_output=True, timeout=10)
+    expect(direct)
+    require(direct.stdout == empty.stdout, "direct manager and delegate disagree")
+    help_result = expect(case.run("--help"))
+    require(b"harness content resolve --workspace PATH" in help_result.stdout, "content resolve missing from HELP")
+
+    # A valid extension lock is a canary: no content operation may rewrite it.
+    case.extension_lock_path.parent.mkdir(parents=True)
+    extension_bytes = b'{"format_version":1,"extensions":[]}'
+    case.extension_lock_path.write_bytes(extension_bytes)
+    case.extension_lock_path.chmod(0o600)
+    status_before = expect(case.run("status", "--json")).stdout
+
+    item = fixture(case, "lazy", "skill \u2603\n".encode(), entry_point="nested/body.txt")
+    installed = case.install(item, "--json")
+    lock = json.loads(installed.stdout)
+    require(lock["format_version"] == 1 and len(lock["contents"]) == 1, lock)
+    row = lock["contents"][0]
+    require(row["enabled"] is True and row["trusted"] is True and row["selected"] is False, row)
+    require(row["origin"] == "user" and row["manifest"]["api_version"] == 1, row)
+    stored_body = case.stored_body(item)
+    stored_manifest = case.stored_manifest(item)
+    require(stored_body.read_bytes() == item["body"].read_bytes(), "body bytes changed")
+    require(stored_manifest.read_bytes() == item["manifest"].read_bytes(), "manifest was not stored verbatim")
+    for path in (stored_body, stored_manifest, case.lock_path, case.guard_path):
+        require(mode(path) == 0o600, (path, oct(mode(path))))
+    require(not case.trust_path.exists(), "user install created project trust")
+
+    tracked = (stored_body, stored_manifest, case.lock_path)
+    before = {path: snapshot(path) for path in tracked}
+    case.install(item, "--json")
+    after = {path: snapshot(path) for path in tracked}
+    require(before == after, ("idempotent install rewrote state", before, after))
+
+    # List reads lock metadata only. The atime canary makes any body read
+    # observable under relatime; missing counterparts prove independence too.
+    os.utime(stored_body, ns=(1_000_000_000, 2_000_000_000))
+    listed = expect(case.run("content", "list"))
+    require(b"lazy@1.0.0 skill Name lazy Description lazy" in listed.stdout, listed.stdout)
+    require(b"enabled=true trusted=true selected=false origin=user" in listed.stdout, listed.stdout)
+    expect(case.run("content", "list", "--json"))
+    require(stored_body.stat().st_atime_ns == 1_000_000_000, "content list read the body")
+    stored_body.unlink()
+    listed = expect(case.run("content", "list"))
+    require(b"lazy@1.0.0" in listed.stdout, listed.stdout)
+    expect(case.run("content", "list", "--json"))
+    missing = case.resolve(select="lazy", code=1)
+    require(missing.stdout == b"" and b"missing or unreadable" in missing.stderr, missing.stderr)
+    case.install(item, "--json")
+    require(stored_body.read_bytes() == item["body"].read_bytes() and mode(stored_body) == 0o600, "body was not healed")
+    stored_manifest.unlink()
+    expect(case.run("content", "list", "--json"))
+    case.install(item, "--json")
+    require(stored_manifest.read_bytes() == item["manifest"].read_bytes(), "manifest was not healed")
+
+    # Existing differing bytes are never overwritten.
+    stored_body.write_bytes(b"tampered\n")
+    stored_body.chmod(0o600)
+    mismatch = case.install(item, "--json", code=1)
+    require(b"different bytes" in mismatch.stderr, mismatch.stderr)
+    require(stored_body.read_bytes() == b"tampered\n", "immutable mismatch was overwritten")
+    require(case.extension_lock_path.read_bytes() == extension_bytes, "extension lock changed")
+    require(expect(case.run("status", "--json")).stdout == status_before, "status output changed")
+    passed("install, lazy list, idempotence, counterpart healing, immutability, and extension isolation")
+
+
+def test_install_rejections():
+    case = Case("install rejections")
+    bad_hash = fixture(case, "badhash", b"body\n")
+    bad_hash["row"]["sha256"] = "0" * 64
+    bad_hash["manifest"].write_text(json.dumps(bad_hash["row"], separators=(",", ":")))
+    result = case.install(bad_hash, "--json", code=1)
+    require(b"SHA-256 mismatch" in result.stderr, result.stderr)
+    require(not (case.content / "badhash").exists(), "hash mismatch left a content directory")
+
+    for content_id, body, kind in (
+        ("nul", b"a\0b", "prompt"),
+        ("utf8", b"\xff", "prompt"),
+        ("oversized", b"x" * 65537, "prompt"),
+        ("badtheme", b"dark", "theme"),
+    ):
+        item = fixture(case, content_id, body, kind=kind)
+        case.install(item, "--json", code=1)
+        require(not (case.content / content_id).exists(), content_id)
+
+    for content_id, name in (("csi", "escape\u009b31m"), ("bidi", "bidi\u202eoverride")):
+        item = fixture(case, content_id, b"x\n", name=name)
+        case.install(item, "--json", code=1)
+        require(not (case.content / content_id).exists(), content_id)
+
+    for index, (content_id, entry_point) in enumerate((("escape", "../escape"), ("absolute", "/tmp/escape"), ("collision", "content.json"))):
+        item = fixture(case, content_id, b"x\n", entry_point=entry_point)
+        case.install(item, "--json", code=1)
+        require(not (case.content / content_id).exists(), (content_id, entry_point))
+    traversal = fixture(case, "../escape", b"x\n")
+    case.install(traversal, "--json", code=1)
+    require(not (case.root / "escape").exists(), "identity traversal escaped the store")
+
+    source = fixture(case, "source-link", b"linked\n")
+    target = case.root / "linked target.txt"
+    target.write_bytes(source["body"].read_bytes())
+    source["body"].unlink()
+    source["body"].symlink_to(target)
+    case.install(source, "--json", code=1)
+
+    manifest_link = fixture(case, "manifest-link", b"manifest link\n")
+    real_manifest = manifest_link["manifest"].read_bytes()
+    target_manifest = case.root / "manifest target.json"
+    target_manifest.write_bytes(real_manifest)
+    manifest_link["manifest"].unlink()
+    manifest_link["manifest"].symlink_to(target_manifest)
+    case.install(manifest_link, "--json", code=1)
+
+    destination = fixture(case, "destination-link", b"destination\n")
+    destination_body = case.stored_body(destination)
+    destination_body.parent.mkdir(parents=True)
+    destination_body.symlink_to(destination["body"])
+    case.install(destination, "--json", code=1)
+    require(destination_body.is_symlink(), "destination symlink was replaced")
+
+    original = fixture(case, "immutable", b"original\n")
+    case.install(original, "--json")
+    stored = case.stored_body(original)
+    original_bytes = stored.read_bytes()
+    rewrite_fixture(original, body=b"replacement\n", description="changed")
+    case.install(original, "--json", code=1)
+    require(stored.read_bytes() == original_bytes, "changed source replaced immutable bytes")
+    other_version = fixture(case, "immutable", b"version two\n", version="2.0.0")
+    case.install(other_version, "--json", code=1)
+    require(case.row("immutable")["manifest"]["version"] == "1.0.0", "ambiguous version replacement was accepted")
+
+    # The sanctioned upgrade flow is explicit remove + reinstall, not an
+    # ambiguous in-place version replacement. Prove the complete round trip.
+    expect(case.run("content", "remove", "immutable"))
+    require(not (case.content / "immutable").exists(), "remove left the old version directory")
+    case.install(other_version, "--json")
+    expect(case.run("content", "select", "immutable"))
+    require(case.row("immutable")["manifest"]["version"] == "2.0.0", "reinstall did not pin version two")
+    require(resolved(case, select="immutable") == [(1, b"version two\n")], "version two did not resolve")
+    require(not (case.content / "immutable" / "1.0.0").exists(), "old version returned after reinstall")
+    passed("hash, body, traversal, symlink, immutable identity, and remove/reinstall upgrade round trip")
+
+
+def test_metadata_mutations_and_frames():
+    case = Case("metadata and frames")
+    skill = fixture(case, "skill", b"SKILL\n", kind="skill")
+    prompt = fixture(case, "prompt", b"PROMPT\n", kind="prompt")
+    theme = fixture(case, "theme", b"dark\n", kind="theme")
+    for item in (skill, prompt, theme):
+        case.install(item, "--json")
+    require(resolved(case) == [], "default selection was not false")
+    require(resolved(case, select="skill") == [(1, b"SKILL\n")], "one-process --select failed")
+
+    expect(case.run("content", "select", "skill"))
+    expect(case.run("content", "select", "theme"))
+    require(case.row("skill")["selected"] is True and case.row("prompt")["selected"] is False, "select mutated the wrong row")
+    require(resolved(case) == [(1, b"SKILL\n"), (4, b"dark\n")], "selected frame order or kinds differ")
+    require(resolved(case, select="prompt") == [(2, b"PROMPT\n")], "--select did not isolate one ID")
+
+    expect(case.run("content", "deselect", "skill"))
+    require(resolved(case) == [(4, b"dark\n")], "deselect failed")
+    expect(case.run("content", "select", "skill"))
+    expect(case.run("content", "disable", "skill"))
+    disabled = case.resolve(code=1)
+    require(disabled.stdout == b"" and b"disabled" in disabled.stderr, disabled.stderr)
+    expect(case.run("content", "enable", "skill"))
+    require(resolved(case) == [(1, b"SKILL\n"), (4, b"dark\n")], "enable failed")
+
+    lock = case.lock()
+    lock["contents"][0]["trusted"] = False
+    case.write_lock(lock)
+    case.resolve(code=1)
+    lock["contents"][0]["trusted"] = True
+    case.write_lock(lock)
+
+    body_path = case.stored_body(skill)
+    body_path.write_bytes(b"TAMPER\n")
+    body_path.chmod(0o600)
+    mismatch = case.resolve(code=1)
+    require(mismatch.stdout == b"" and b"SHA-256 mismatch" in mismatch.stderr, mismatch.stderr)
+    body_path.write_bytes(b"SKILL\n")
+    body_path.chmod(0o600)
+    require(resolved(case)[0] == (1, b"SKILL\n"), "restored body did not resolve")
+
+    expect(case.run("content", "deselect", "theme"))
+    expect(case.run("content", "disable", "theme"))
+    require(resolved(case) == [(1, b"SKILL\n")], "unselected disabled content was not ignored")
+    expect(case.run("content", "remove", "prompt"))
+    require(not (case.content / "prompt").exists(), "remove left the prompt directory")
+    require((case.content / "skill").is_dir() and (case.content / "theme").is_dir(), "remove deleted another ID")
+    require(all(row["manifest"]["id"] != "prompt" for row in case.lock()["contents"]), "remove left a lock row")
+    expect(case.run("content", "remove", "../escape"), 1)
+    expect(case.run("content", "select", "missing"), 1)
+    passed("select/deselect/enable/disable/remove, trust flags, hash checks, and exact frames")
+
+
+def test_project_trust_and_revoke():
+    case = Case("project trust")
+    item = fixture(case, "project", b"PROJECT\n")
+    case.install(item, "--project", case.workspace, "--json", code=2)
+    case.install(item, "--trust-project", "--json", code=2)
+    spelled = f"{case.workspace}/./"
+    case.install(item, "--project", spelled, "--trust-project", "--json")
+    require(case.row("project")["origin"] == str(case.workspace), case.row("project"))
+    require(case.trust() == {"format_version": 1, "roots": [str(case.workspace)]}, case.trust())
+    require(mode(case.trust_path) == 0o600, oct(mode(case.trust_path)))
+    expect(case.run("content", "select", "project"))
+    require(resolved(case) == [(1, b"PROJECT\n")], "trusted project did not resolve")
+
+    before = snapshot(case.trust_path)
+    expect(case.run("content", "trust", "add", spelled))
+    require(snapshot(case.trust_path) == before, "duplicate trust grant rewrote trust.json")
+    expect(case.run("content", "trust", "remove", spelled))
+    require(case.trust()["roots"] == [], "trust revocation failed")
+    revoked = case.resolve(code=1)
+    require(revoked.stdout == b"" and b"origin is not trusted" in revoked.stderr, revoked.stderr)
+    expect(case.run("content", "trust", "add", case.workspace))
+    require(resolved(case) == [(1, b"PROJECT\n")], "re-grant did not restore resolve")
+    expect(case.run("content", "trust", "remove", case.workspace))
+    case.install(item, "--project", case.workspace, "--trust-project", "--json")
+    require(case.trust()["roots"] == [str(case.workspace)], "project reinstall did not restore its explicit grant")
+    require(resolved(case) == [(1, b"PROJECT\n")], "project reinstall did not heal trust")
+    passed("project origin normalization, explicit grant, idempotence, revocation, and re-grant")
+
+
+def write_agents(root, relative, body):
+    path = root / relative
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(body)
+
+
+def test_agents_precedence_trust_and_bounds():
+    case = Case("nested AGENTS")
+    selected = fixture(case, "selected", b"SELECTED\n")
+    case.install(selected, "--json")
+    expect(case.run("content", "select", "selected"))
+    workspace = case.workspace
+    write_agents(workspace, "AGENTS.md", b"ROOT\n")
+    write_agents(workspace, "a/AGENTS.md", b"A\n")
+    write_agents(workspace, "a/nested/AGENTS.md", b"NESTED\n")
+    write_agents(workspace, "b/AGENTS.md", b"B\n")
+    write_agents(workspace, ".git/AGENTS.md", b"GIT\n")
+    outside = case.root / "outside"
+    write_agents(outside, "AGENTS.md", b"OUTSIDE\n")
+    (workspace / "linked").symlink_to(outside, target_is_directory=True)
+    (workspace / "c").mkdir()
+    (workspace / "c/AGENTS.md").symlink_to(outside / "AGENTS.md")
+
+    refused = case.resolve(code=1)
+    require(refused.stdout == b"" and b"exact trust grant" in refused.stderr, refused.stderr)
+    other = case.root / "other"
+    other.mkdir()
+    expect(case.run("content", "trust", "add", other))
+    case.resolve(code=1)
+    expect(case.run("content", "trust", "add", f"{workspace}/./"))
+    blocks = resolved(case)
+    require(blocks == [
+        (1, b"SELECTED\n"),
+        (3, b"ROOT\n"),
+        (3, b"A\n"),
+        (3, b"NESTED\n"),
+        (3, b"B\n"),
+    ], blocks)
+    expect(case.run("content", "trust", "remove", workspace))
+    case.resolve(code=1)
+
+    many = case.root / "many agents"
+    for index in range(33):
+        write_agents(many, f"d{index:02d}/AGENTS.md", b"x\n")
+    expect(case.run("content", "trust", "add", many))
+    case.resolve(many, code=1)
+
+    large = case.root / "large agents"
+    for index in range(5):
+        write_agents(large, f"d{index}/AGENTS.md", b"x" * 65536)
+    expect(case.run("content", "trust", "add", large))
+    case.resolve(large, code=1)
+
+    entries = case.root / "bounded entries"
+    entries.mkdir()
+    for index in range(4097):
+        (entries / f"f{index:04d}").touch()
+    case.resolve(entries, code=1)
+
+    invalid = case.root / "invalid agents"
+    write_agents(invalid, "AGENTS.md", b"\xff")
+    expect(case.run("content", "trust", "add", invalid))
+    case.resolve(invalid, code=1)
+    passed("nested AGENTS precedence, symlink/.git skipping, exact trust, revocation, and walk/frame bounds")
+
+
+def test_content_count_and_aggregate_caps():
+    case = Case("content caps")
+    items = [fixture(case, f"c{index:02d}", b"x\n") for index in range(17)]
+    for item in items:
+        case.install(item, "--json")
+        expect(case.run("content", "select", item["row"]["id"]))
+    case.resolve(code=1)
+    expect(case.run("content", "deselect", "c16"))
+    require(len(resolved(case)) == 16, "16 selected content blocks were not accepted")
+
+    large_case = Case("aggregate cap")
+    for index in range(5):
+        item = fixture(large_case, f"large{index}", b"x" * 65536)
+        large_case.install(item, "--json")
+        expect(large_case.run("content", "select", item["row"]["id"]))
+    large_case.resolve(code=1)
+    passed("16-content-block limit and 262144-byte aggregate limit")
+
+
+def test_malformed_modes_doctor_and_status():
+    case = Case("doctor and malformed state")
+    baseline, _ = doctor(case)
+    require(baseline["ok"] is True, baseline)
+    require(not case.content.exists() and not case.trust_path.exists(), "read-only doctor created content state")
+    status_before = expect(case.run("status", "--json")).stdout
+    require(json.loads(status_before)["status_version"] == 1, "status_version changed")
+
+    item = fixture(case, "doctored", b"DOCTOR\n")
+    case.install(item, "--json")
+    expect(case.run("content", "select", "doctored"))
+    expect(case.run("content", "trust", "add", case.workspace))
+    valid_lock = case.lock_path.read_bytes()
+    valid_trust = case.trust_path.read_bytes()
+    body_path = case.stored_body(item)
+    manifest_path = case.stored_manifest(item)
+    valid_body = body_path.read_bytes()
+    valid_manifest = manifest_path.read_bytes()
+    require(expect(case.run("status", "--json")).stdout == status_before, "content changed status bytes")
+
+    for malformed in (b"{", b" " * (1024 * 1024 + 1)):
+        case.write_lock(malformed)
+        expect(case.run("content", "list", "--json"), 1)
+        case.resolve(code=1)
+        report, _ = doctor(case, 1)
+        require(any(issue.startswith("content:") and "lock" in issue for issue in report["issues"]), report)
+    duplicate = json.loads(valid_lock)
+    duplicate["contents"].append(duplicate["contents"][0])
+    case.write_lock(duplicate)
+    expect(case.run("content", "list"), 1)
+    case.write_lock(valid_lock)
+
+    case.lock_path.chmod(0o644)
+    expect(case.run("content", "list"), 1)
+    report, _ = doctor(case, 1)
+    require(any("content lock" in issue and "0600" in issue for issue in report["issues"]), report)
+    case.lock_path.chmod(0o600)
+
+    body_path.chmod(0o644)
+    expect(case.run("content", "list", "--json"))
+    case.resolve(code=1)
+    report, _ = doctor(case, 1)
+    require(any("body" in issue and "0600" in issue for issue in report["issues"]), report)
+    body_path.chmod(0o600)
+
+    body_path.write_bytes(b"TAMPER\n")
+    body_path.chmod(0o600)
+    case.resolve(code=1)
+    report, _ = doctor(case, 1)
+    require(any("SHA-256 mismatch" in issue for issue in report["issues"]), report)
+    body_path.write_bytes(valid_body)
+    body_path.chmod(0o600)
+
+    manifest_path.chmod(0o644)
+    report, _ = doctor(case, 1)
+    require(any("content.json" in issue and "0600" in issue for issue in report["issues"]), report)
+    manifest_path.chmod(0o600)
+    require(manifest_path.read_bytes() == valid_manifest, "doctor modified content.json")
+
+    case.trust_path.chmod(0o644)
+    case.resolve(code=1)
+    report, _ = doctor(case, 1)
+    require(any("content trust" in issue and "0600" in issue for issue in report["issues"]), report)
+    case.trust_path.chmod(0o600)
+    case.write_trust(b"{")
+    case.resolve(code=1)
+    report, _ = doctor(case, 1)
+    require(any("content trust" in issue for issue in report["issues"]), report)
+    case.write_trust(valid_trust)
+
+    case.guard_path.chmod(0o644)
+    report, _ = doctor(case, 1)
+    require(any("content guard" in issue and "0600" in issue for issue in report["issues"]), report)
+    case.guard_path.chmod(0o600)
+
+    text = expect(case.run("doctor"), 0)
+    # The current state is healthy, so create one final read-only finding for text output.
+    require(text.returncode == 0, "unexpected healthy doctor result")
+    body_path.write_bytes(b"BAD\n")
+    body_path.chmod(0o600)
+    text = expect(case.run("doctor"), 1)
+    require(b"content:" in text.stderr and b"SHA-256 mismatch" in text.stderr, (text.stdout, text.stderr))
+    body_path.write_bytes(valid_body)
+    body_path.chmod(0o600)
+    report, _ = doctor(case)
+    require(report["ok"] is True, report)
+    require(expect(case.run("status", "--json")).stdout == status_before, "status_version output changed")
+    passed("malformed/oversized locks, wrong modes, hash/doctor text+JSON, read-only doctor, and stable status")
+
+
+def guard(case, operation):
+    fd = os.open(case.guard_path, os.O_RDWR)
+    fcntl.flock(fd, operation)
+    return fd
+
+
+def release_guard(fd):
+    try:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def wait_for_flock(process):
+    deadline = time.monotonic() + 8
+    machine = platform.machine()
+    flock_syscalls = {"73"} if machine == "x86_64" else {"32"}
+    details = ""
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            out, err = process.communicate()
+            raise AssertionError(("process exited before flock", process.args, process.returncode, out, err))
+        try:
+            fields = Path(f"/proc/{process.pid}/syscall").read_text().split()
+            wchan = Path(f"/proc/{process.pid}/wchan").read_text()
+            details = f"syscall={fields[:1]} wchan={wchan}"
+            if fields and fields[0] in flock_syscalls:
+                return
+            if "flock" in wchan or "locks_lock" in wchan:
+                return
+        except (FileNotFoundError, ProcessLookupError):
+            pass
+        time.sleep(0.01)
+    raise AssertionError(("process did not block in flock", process.args, details))
+
+
+def finish(process, code=0):
+    try:
+        out, err = process.communicate(timeout=10)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        out, err = process.communicate()
+        raise AssertionError(("child did not exit", process.args, out, err))
+    result = subprocess.CompletedProcess(process.args, process.returncode, out, err)
+    return expect(result, code)
+
+
+def stop(process):
+    if process.poll() is None:
+        process.kill()
+    process.communicate()
+
+
+def test_guarded_resolve_and_recheck():
+    case = Case("guard recheck")
+    item = fixture(case, "guarded", b"GUARDED\n")
+    case.install(item, "--json")
+    expect(case.run("content", "select", "guarded"))
+
+    shared = guard(case, fcntl.LOCK_SH)
+    try:
+        # A resolver takes the same shared lock and therefore makes progress.
+        require(resolved(case) == [(1, b"GUARDED\n")], "shared resolve did not progress")
+    finally:
+        release_guard(shared)
+
+    # An exclusive writer waits until the external shared holder releases it.
+    shared = guard(case, fcntl.LOCK_SH)
+    process = case.start_manager("content", "disable", "guarded")
+    try:
+        try:
+            wait_for_flock(process)
+            require(case.row("guarded")["enabled"] is True, "writer mutated before acquiring the guard")
+        finally:
+            release_guard(shared)
+        finish(process)
+    finally:
+        stop(process)
+    require(case.row("guarded")["enabled"] is False, "writer did not mutate after guard release")
+    expect(case.run("content", "enable", "guarded"))
+
+    # Block a resolver before its first lock read, change the lock while the
+    # exclusive guard is held, and prove the post-acquisition read sees it.
+    valid_lock = case.lock_path.read_bytes()
+    exclusive = guard(case, fcntl.LOCK_EX)
+    process = case.start_manager("content", "resolve", "--workspace", case.workspace, "--frames")
+    try:
+        try:
+            wait_for_flock(process)
+            changed = json.loads(valid_lock)
+            changed["contents"][0]["enabled"] = False
+            case.write_lock(changed)
+        finally:
+            release_guard(exclusive)
+        result = finish(process, 1)
+        require(result.stdout == b"" and b"disabled" in result.stderr, result.stderr)
+    finally:
+        stop(process)
+    case.write_lock(valid_lock)
+
+    project_case = Case("guard trust recheck")
+    project = fixture(project_case, "project-guard", b"PROJECT GUARD\n")
+    project_case.install(project, "--project", project_case.workspace, "--trust-project", "--json")
+    expect(project_case.run("content", "select", "project-guard"))
+    exclusive = guard(project_case, fcntl.LOCK_EX)
+    process = project_case.start_manager("content", "resolve", "--workspace", project_case.workspace, "--frames")
+    try:
+        try:
+            wait_for_flock(process)
+            project_case.write_trust({"format_version": 1, "roots": []})
+        finally:
+            release_guard(exclusive)
+        result = finish(process, 1)
+        require(result.stdout == b"" and b"origin is not trusted" in result.stderr, result.stderr)
+    finally:
+        stop(process)
+    passed("shared resolve, exclusive mutation, and post-guard lock/trust re-reads")
+
+
+def main():
+    require(Path(BIN).is_file() and Path(MANAGER).is_file(), (BIN, MANAGER))
+    test_install_lazy_idempotent_and_immutable()
+    test_install_rejections()
+    test_metadata_mutations_and_frames()
+    test_project_trust_and_revoke()
+    test_agents_precedence_trust_and_bounds()
+    test_content_count_and_aggregate_caps()
+    test_malformed_modes_doctor_and_status()
+    test_guarded_resolve_and_recheck()
+    print(f"ok: all content integration cases passed ({CASE_ID} isolated cases)", flush=True)
+
+
+if __name__ == "__main__":
+    main()
