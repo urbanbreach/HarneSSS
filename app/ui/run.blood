@@ -13,13 +13,146 @@ priv fn send_command(commands: std.sync.Channel<Command>, waker: terminal.Waker,
     sent
 }
 
+priv fn command_candidates() -> Vec<str> {
+    let out = Vec.new<str>()
+    for command in ["/help", "/clear", "/quit", "/q", "/pick", "/search", "/next", "/prev", "/copy", "/paste"] {
+        out.push(command.clone())
+    }
+    out
+}
+
+priv fn command_argument(text: str, command: str) -> Option<str> {
+    if text == command { return .Some("") }
+    let prefix = "${command} "
+    if text.starts_with(prefix) { return .Some(text[prefix.len()..].clone()) }
+    .None
+}
+
+priv fn completion_query(text: str) -> str {
+    if text.starts_with("/") { return text.clone() }
+    let at: Option<u64> = try text.rfind(" ")
+    let .Some(at) = at else { return text.clone() }
+    text[at + 1u64..].clone()
+}
+
+priv fn base64_byte(value: u32) -> u8 {
+    let normalized = value & 63u32
+    if normalized < 26u32 { return (65u32 + normalized).to_u8() }
+    if normalized < 52u32 { return (71u32 + normalized).to_u8() }
+    if normalized < 62u32 { return (normalized - 4u32).to_u8() }
+    if normalized == 62u32 { 43u8 } else { 47u8 }
+}
+
+priv fn osc52_sequence(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    let out = std.bytes.Bytes.with_capacity(((text.len() + 2u64) / 3u64) * 4u64 + 8u64)
+    out.push_str("\u{1b}]52;c;")
+    let index = 0u64
+    while index + 3u64 <= bytes.len() {
+        let a = bytes[index].to_u32()
+        let b = bytes[index + 1u64].to_u32()
+        let c = bytes[index + 2u64].to_u32()
+        out.push_byte(base64_byte(a >> 2u32))
+        out.push_byte(base64_byte(((a & 3u32) << 4u32) | (b >> 4u32)))
+        out.push_byte(base64_byte(((b & 15u32) << 2u32) | (c >> 6u32)))
+        out.push_byte(base64_byte(c))
+        index += 3u64
+    }
+    if index < bytes.len() {
+        let a = bytes[index].to_u32()
+        out.push_byte(base64_byte(a >> 2u32))
+        if index + 1u64 < bytes.len() {
+            let b = bytes[index + 1u64].to_u32()
+            out.push_byte(base64_byte(((a & 3u32) << 4u32) | (b >> 4u32)))
+            out.push_byte(base64_byte((b & 15u32) << 2u32))
+            out.push_byte(61u8)
+        } else {
+            out.push_byte(base64_byte((a & 3u32) << 4u32))
+            out.push_byte(61u8)
+            out.push_byte(61u8)
+        }
+    }
+    out.push_byte(7u8)
+    out.into_str_lossy()
+}
+
+priv fn terminal_caps() -> terminal.Caps needs { std.sys.Env } {
+    let tmux = match std.sys.Env.var("TMUX") {
+        .Some(value) => value.len > 0u64,
+        .None => false,
+    }
+    let zellij = std.sys.Env.var("ZELLIJ").is_some()
+        || std.sys.Env.var("ZELLIJ_SESSION_NAME").is_some()
+        || std.sys.Env.var("ZELLIJ_PANE_ID").is_some()
+    let remote = std.sys.Env.var("SSH_CONNECTION").is_some()
+        || std.sys.Env.var("SSH_CLIENT").is_some()
+        || std.sys.Env.var("SSH_TTY").is_some()
+        || std.sys.Env.var("MOSH_CONNECTION").is_some()
+    terminal.caps_from_term_env(terminal.Env {
+        term_name: std.sys.Env.var("TERM") ?? "",
+        colorterm: std.sys.Env.var("COLORTERM") ?? "",
+        glyph: std.sys.Env.var("HARNESS_GLYPHS"),
+        program: std.sys.Env.var("TERM_PROGRAM"),
+        program_version: std.sys.Env.var("TERM_PROGRAM_VERSION"),
+        no_color: std.sys.Env.var("NO_COLOR").is_some(),
+        has_tmux: tmux,
+        has_sty: std.sys.Env.var("STY").is_some(),
+        has_zellij: zellij,
+        remote,
+    })
+}
+
+priv fn copy_selection(mut s: ViewState, requested: Option<u64>) needs { std.sys.Stdio } {
+    let candidate = copy_candidate(s, requested)
+    let .Some(text) = candidate else {
+        s.notice = "no transcript row to copy"
+        return
+    }
+    if text.len() > MAX_COPY_BYTES {
+        s.notice = "copy exceeds 1 MiB; no bytes copied"
+        return
+    }
+    s.clipboard_text = text.clone()
+    if !s.caps.osc52 || !(s.caps.mux is terminal.Mux.None) {
+        s.notice = "copied internally; OSC52 unavailable for this terminal | /paste"
+        return
+    }
+    let sequence = osc52_sequence(text)
+    // The callback runs on the UI thread between runtime flushes, so this
+    // direct write cannot interleave a frame. Muxes use the internal path.
+    let written: Option<()> = try std.sys.Stdio.write_out(sequence)
+    if written.is_none() {
+        s.notice = "clipboard write failed; internal copy retained | /paste"
+        return
+    }
+    s.notice = "copied ${text.len()} bytes | /paste internal"
+}
+
+priv fn complete_input(mut s: ViewState) needs { std.sys.Fs } {
+    let query = completion_query(s.input.text())
+    let opened: Option<()> = try {
+        if s.input.text().starts_with("/") {
+            s.picker.open_candidates(command_candidates(), query, " commands ")?
+        } else {
+            s.picker.open(s.workspace)?
+            s.picker.recompute(query)?
+        }
+        ()
+    }
+    if opened.is_none() {
+        s.picker.close()
+        s.notice = "completion is unavailable"
+    }
+}
+
 priv fn on_message(mut s: ViewState, move event: harness.agent.AgentEvent) -> tui.Action {
     if event is .Pending { return tui.Action.None }
     apply_event(mut s, move event)
     tui.Action.Redraw
 }
 
-priv fn submission(mut s: ViewState, move text: str, commands: std.sync.Channel<Command>, waker: terminal.Waker) -> tui.Action needs { std.sys.Fs, terminal.TermWakeSys } {
+priv fn submission(mut s: ViewState, move text: str, commands: std.sync.Channel<Command>, waker: terminal.Waker) -> tui.Action needs { std.sys.Fs, std.sys.Stdio, terminal.TermWakeSys } {
+    s.notice = ""
     if text == "/quit" || text == "/q" {
         let _ = send_command(commands, waker, .Quit)
         return tui.Action.Quit
@@ -33,7 +166,7 @@ priv fn submission(mut s: ViewState, move text: str, commands: std.sync.Channel<
         return tui.Action.Redraw
     }
     if text == "/help" {
-        push_row(mut s, .Status, "enter send | shift-enter newline | up/down history | pgup/pgdn scroll | esc cancel | /pick | /clear | /quit")
+        push_row(mut s, .Status, "enter send | shift-enter newline | tab complete | up/down history | pgup/pgdn scroll | /search TEXT | /next | /prev | /copy [ROW] | /paste | /pick | /clear | /quit")
         return tui.Action.Redraw
     }
     if text == "/pick" {
@@ -46,6 +179,51 @@ priv fn submission(mut s: ViewState, move text: str, commands: std.sync.Channel<
             s.input.clear()
         } else {
             push_row(mut s, .Error, "picker could not list the workspace")
+        }
+        return tui.Action.Redraw
+    }
+    let search = command_argument(text, "/search")
+    if search is .Some(query) {
+        if query.is_empty() || query.len() > MAX_SEARCH_QUERY_BYTES || query.contains("\0") {
+            s.notice = "usage: /search TEXT (1..256 bytes)"
+            return tui.Action.Redraw
+        }
+        let count = search_transcript(mut s, query)
+        s.notice = if count == 0u64 { "no matches" } else { "${count} matches | /next /prev /copy" }
+        return tui.Action.Redraw
+    }
+    if text == "/next" || text == "/prev" {
+        if !search_step(mut s, text == "/next") {
+            s.notice = "no active search matches"
+            return tui.Action.Redraw
+        }
+        s.notice = "match ${s.search_at + 1u64}/${s.search_matches.len()} | /copy"
+        return tui.Action.Redraw
+    }
+    let copy = command_argument(text, "/copy")
+    if copy is .Some(raw) {
+        let requested: Option<u64> = .None
+        if !raw.trim().is_empty() {
+            let parsed: Option<u64> = try std.num.parse_u64(raw.trim())
+            let .Some(row) = parsed else {
+                s.notice = "usage: /copy [ONE-BASED ROW]"
+                return tui.Action.Redraw
+            }
+            if row == 0u64 {
+                s.notice = "usage: /copy [ONE-BASED ROW]"
+                return tui.Action.Redraw
+            }
+            requested = .Some(row - 1u64)
+        }
+        copy_selection(mut s, requested)
+        return tui.Action.Redraw
+    }
+    if text == "/paste" {
+        if s.clipboard_text.is_empty() {
+            s.notice = "internal clipboard is empty"
+        } else {
+            let _ = s.input.paste(s.clipboard_text.clone())
+            s.notice = "pasted internal copy"
         }
         return tui.Action.Redraw
     }
@@ -64,7 +242,7 @@ priv fn submission(mut s: ViewState, move text: str, commands: std.sync.Channel<
 }
 
 priv fn picker_filter(mut s: ViewState) -> bool {
-    let filtered: Option<()> = try s.picker.recompute(s.input.text())
+    let filtered: Option<()> = try s.picker.recompute(completion_query(s.input.text()))
     if filtered.is_some() { return true }
     s.picker.close()
     push_row(mut s, .Error, "picker filter failed")
@@ -74,7 +252,14 @@ priv fn picker_filter(mut s: ViewState) -> bool {
 priv fn picker_submit(mut s: ViewState) {
     let selected = s.picker.selected_candidate()
     if selected is .Some(candidate) {
-        s.input.set_text(candidate)
+        let current = s.input.text()
+        if current.starts_with("/") {
+            s.input.set_text(candidate)
+        } else {
+            let query = completion_query(current)
+            let start = current.len() - query.len()
+            let _ = s.input.replace_range(start, current.len(), candidate)
+        }
         s.picker.close()
     }
 }
@@ -83,7 +268,11 @@ priv fn picker_key(mut s: ViewState, code: u32, mods: u8, kind: u8) -> tui.Actio
     let ctrl = (mods & terminal.MOD_CTRL) != 0u8
     if (ctrl && code == 'c') || code == 3u32 || code == terminal.KEY_ESCAPE {
         s.picker.close()
-        s.input.clear()
+        return tui.Action.Redraw
+    }
+    if code == terminal.KEY_TAB {
+        let delta = if (mods & terminal.MOD_SHIFT) != 0u8 { -1i64 } else { 1i64 }
+        s.picker.move_selection(delta)
         return tui.Action.Redraw
     }
     if mods == 0u8 && code == terminal.KEY_UP {
@@ -111,7 +300,6 @@ priv fn picker_key(mut s: ViewState, code: u32, mods: u8, kind: u8) -> tui.Actio
         },
         .Cancel => {
             s.picker.close()
-            s.input.clear()
             tui.Action.Redraw
         },
         .Submit => {
@@ -121,7 +309,8 @@ priv fn picker_key(mut s: ViewState, code: u32, mods: u8, kind: u8) -> tui.Actio
     }
 }
 
-priv fn on_event(mut s: ViewState, ev: terminal.Event, rx: [u8], commands: std.sync.Channel<Command>, waker: terminal.Waker) -> tui.Action needs { std.sys.Fs, terminal.TermWakeSys } {
+priv fn on_event(mut s: ViewState, ev: terminal.Event, rx: [u8], commands: std.sync.Channel<Command>, waker: terminal.Waker) -> tui.Action needs { std.sys.Fs, std.sys.Stdio, terminal.TermWakeSys } {
+    let _ = s.caps.apply_event(ev)
     match ev {
         terminal.Event.Key { code, mods, kind, .. } => {
             if kind == terminal.KEY_RELEASE { return tui.Action.None }
@@ -138,13 +327,16 @@ priv fn on_event(mut s: ViewState, ev: terminal.Event, rx: [u8], commands: std.s
             if s.permission && mods == 0u8 && (code == 'y' || code == 'n') {
                 let approve = code == 'y'
                 let sent = send_command(commands, waker, .Decision { approve })
-                s.permission = false
                 if sent {
+                    s.permission = false
                     push_row(mut s, .Status, if approve { "approved" } else { "rejected" })
                 } else {
-                    s.busy = false
-                    push_row(mut s, .Error, "worker unavailable")
+                    push_row(mut s, .Error, "worker unavailable; decision still pending")
                 }
+                return tui.Action.Redraw
+            }
+            if code == terminal.KEY_TAB && mods == 0u8 {
+                if !s.busy { complete_input(mut s) }
                 return tui.Action.Redraw
             }
             if code == terminal.KEY_PAGE_UP {
@@ -170,7 +362,10 @@ priv fn on_event(mut s: ViewState, ev: terminal.Event, rx: [u8], commands: std.s
             let action = s.input.handle_key(tui.KeyEvent { code, mods, kind })
             match action {
                 .None => tui.Action.Redraw,
-                .Changed => tui.Action.Redraw,
+                .Changed => {
+                    s.notice = ""
+                    tui.Action.Redraw
+                },
                 .Cancel => {
                     if s.busy {
                         let _ = send_command(commands, waker, .Cancel)
@@ -455,12 +650,11 @@ pub fn tui_main(move config: harness.provider.ProviderConfig, move workspace: st
         return 1u8
     }
     let waker = wch.waker()
-    let term = std.sys.Env.var("TERM") ?? ""
-    let color = std.sys.Env.var("COLORTERM") ?? ""
-    let caps = terminal.caps_for_env(term, color, std.sys.Env.var("HARNESS_GLYPHS"), std.sys.Env.var("TERM_PROGRAM"), std.sys.Env.var("NO_COLOR").is_some())
+    let caps = terminal_caps()
     let rt = tui.Runtime.new<harness.agent.AgentEvent>(80u16, 24u16, ui.tokens.Theme.Dark, caps, tui.RunConfig {})
     let state = ViewState.new()
     state.workspace = workspace.clone()
+    state.caps = caps
     let rc = 1i32
     scope {
         let task = fork {

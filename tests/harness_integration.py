@@ -642,7 +642,9 @@ try:
 
     for name in ("pick-alpha", "pick-alphabet", "pick-beta"):
         (ROOT / name).write_text(name)
-    fake = Tui(["tui", "--fake"], environment())
+    fake_env = environment()
+    fake_env["TERM_PROGRAM"] = "ghostty"
+    fake = Tui(["tui", "--fake"], fake_env)
     fake.wait(b"HarneSSS")
     mark = len(fake.out); fake.send(b"inspect\r")
     for marker in (b"Reading", b"read_file", b"MIT", b"Done"): fake.wait(marker, mark)
@@ -657,13 +659,36 @@ try:
     fake.send(b"\x1b"); time.sleep(.1)
     mark = len(fake.out); fake.send(b"/pick\r"); fake.wait(b"matches | enter insert | esc cancel", mark)
     fake.send(b"\x1b"); fake.wait(b"ready |", mark)
+    mark = len(fake.out); fake.send(b"/search i\r"); fake.wait(b"matches |", mark)
+    mark = len(fake.out); fake.send(b"/next\r"); fake.wait(b"match 2/", mark)
+    mark = len(fake.out); fake.send(b"/copy\r"); fake.wait(b"copied ", mark)
+    assert b"\x1b]52;c;" in fake.out[mark:], bytes(fake.out[mark:][-1000:])
+    mark = len(fake.out); fake.send(b"/paste\r"); fake.wait(b"pasted internal copy", mark)
+    fake.send(b"\x1b"); time.sleep(.1)
+    mark = len(fake.out); fake.send(b"/se"); fake.send(b"\t"); fake.wait(b"commands", mark); fake.wait(b"2 matches", mark)
+    fake.send(b"\r"); fake.wait(b"/search", mark); fake.send(b"\x1b"); time.sleep(.1)
     mark = len(fake.out); fake.resize(100, 30); time.sleep(.2); fake.read(); assert len(fake.out) > mark
     fake.send(b"/quit\r")
     assert fake.exit() == 0
     assert b"\x1b[?1049l" in fake.out and b"\x1b[?2004l" in fake.out
     save("tui-fake.ansi", fake.out)
-    checks.append("PTY fake stream, multiline paste, help, history, native picker insert/cancel, resize, slash quit and cleanup")
+    checks.append("PTY fake stream, multiline paste, help, history, native picker, transcript search/navigation, OSC52 copy/internal paste, Tab completion, resize, slash quit and cleanup")
     fake.close(); fake = None
+
+    mux_env = environment()
+    mux_env["TERM_PROGRAM"] = "ghostty"
+    mux_env["TMUX"] = "/tmp/harnes-test-tmux,123,0"
+    mux = Tui(["tui", "--fake"], mux_env)
+    mux.wait(b"HarneSSS")
+    mark = len(mux.out); mux.send(b"inspect\r")
+    for marker in (b"Reading", b"read_file", b"MIT", b"Done"): mux.wait(marker, mark)
+    mark = len(mux.out); mux.send(b"/copy\r"); mux.wait(b"copied internally", mark)
+    assert b"\x1b]52;c;" not in mux.out[mark:], bytes(mux.out[mark:][-1000:])
+    mux.send(b"/quit\r")
+    assert mux.exit() == 0
+    save("tui-mux.ansi", mux.out)
+    checks.append("PTY tmux environment suppresses direct OSC52 while retaining internal copy")
+    mux.close(); mux = None
     for name in ("pick-alpha", "pick-alphabet", "pick-beta"):
         (ROOT / name).unlink(missing_ok=True)
 
@@ -715,8 +740,8 @@ try:
     live.wait(b"wrote ", mark); live.wait(b"Done", mark); live.wait(b"ready |", mark)
     assert note.read_text() == "written"
     note.write_text("one")
-    mark = len(live.out); live.send(b"write\r")
-    live.wait(b"permission", mark); live.wait(b"written", mark)
+    mark = len(live.out); live.send(b"fixture-edit\r")
+    live.wait(b"permission", mark); live.wait(b"OLD:", mark); live.wait(b"NEW:", mark); live.wait(b"second", mark)
     assert note.read_text() == "one"
     live.send(b"n")
     live.wait(b"ERROR permission denied", mark); live.wait(b"Done", mark); live.wait(b"ready |", mark)
@@ -724,7 +749,7 @@ try:
     live.send(b"\x03")
     assert live.exit() == 0
     save("tui-permissions.ansi", live.out)
-    checks.append("PTY exact-action y approval and n rejection with independent file verification")
+    checks.append("PTY exact-action write diff, y approval and n rejection with independent file verification")
     live.close(); live = None
 
     note.unlink(missing_ok=True)
