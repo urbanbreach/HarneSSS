@@ -728,6 +728,47 @@ try:
     checks.append("PTY OpenAI cancellation, ready recovery, second tool round trip and Ctrl-C quit")
     live.close(); live = None
 
+    before = len(STATE["requests"])
+    live = Tui(["tui", "--session", "tui-model"], environment(base))
+    live.wait(b"HarneSSS"); live.wait(b"openai/test-model")
+    mark = len(live.out); live.send(b"inspect\r")
+    for marker in (b"read_file", b"MIT", b"Done"): live.wait(marker, mark)
+    live.wait(b"ready |", mark)
+    assert len(STATE["requests"]) == before + 2
+    first_request = STATE["requests"][before]
+    assert first_request["model"] == "test-model"
+    mark = len(live.out); live.send(b"/model bad model\r"); live.wait(b"usage: /model", mark)
+    assert len(STATE["requests"]) == before + 2
+    mark = len(live.out); live.send(b"/model switched-model\r"); live.send(b"inspect\r")
+    live.wait(b"model switched-model | process local", mark)
+    for marker in (b"read_file", b"MIT", b"Done"): live.wait(marker, mark)
+    live.wait(b"ready |", mark)
+    assert len(STATE["requests"]) == before + 4
+    switched = STATE["requests"][before + 2:before + 4]
+    assert all(request["model"] == "switched-model" for request in switched)
+    assert len(switched[0]["messages"]) > len(first_request["messages"])
+    assert any(message.get("role") == "tool" for message in switched[0]["messages"])
+    live.send(b"/quit\r")
+    assert live.exit() == 0
+    save("tui-model.ansi", live.out)
+    live.close(); live = None
+
+    live = Tui(["tui", "--session", "tui-model", "--resume"], environment(base))
+    live.wait(b"HarneSSS"); live.wait(b"openai/test-model")
+    mark = len(live.out); live.send(b"inspect\r")
+    for marker in (b"read_file", b"MIT", b"Done"): live.wait(marker, mark)
+    live.wait(b"ready |", mark)
+    assert len(STATE["requests"]) == before + 6
+    resumed = STATE["requests"][before + 4:before + 6]
+    assert all(request["model"] == "test-model" for request in resumed)
+    assert any(message.get("role") == "tool" for message in resumed[0]["messages"])
+    live.send(b"/quit\r")
+    assert live.exit() == 0
+    save("tui-model-resume.ansi", live.out)
+    checks.append("PTY displays provider/model, queues switch before submit, and resumes configured model with history continuity")
+    live.close(); live = None
+    expected_requests += 6
+
     live = Tui(["tui"], environment(base, "anthropic"))
     live.wait(b"HarneSSS")
     mark = len(live.out); live.send(b"hold\r"); live.wait(b"Reading", mark)
