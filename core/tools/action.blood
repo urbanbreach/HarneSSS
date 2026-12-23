@@ -5,6 +5,7 @@ pub enum ActionKind {
     Read { path: ResolvedPath }
     List { path: ResolvedPath, limit: u64 }
     Write { path: ResolvedPath, content: str, old_str: Option<str> }
+    Shell { cwd: ResolvedPath, command: str, env: Vec<EnvEntry>, timeout_ms: u64, max_output_bytes: u64 }
 }
 
 @derive(Eq)
@@ -19,6 +20,11 @@ pub struct Action {
 pub struct Completion {
     pub content: str
     pub uncertain: bool
+}
+
+pub enum ActionStart {
+    Complete { completion: Completion }
+    Running { shell: ShellSession }
 }
 
 priv fn allow_fields(root: std.json.Cursor, allowed: [str]) -> () fails { std.sys.IoError, std.json.Bad } {
@@ -60,6 +66,31 @@ priv fn required_path(root: std.json.Cursor) -> str fails { std.sys.IoError, std
     path
 }
 
+priv fn parse_env(root: std.json.Cursor) -> Vec<EnvEntry> fails { std.sys.IoError, std.json.Bad } {
+    if root.kind()? != .Object {
+        fail std.sys.io(std.sys.IoKind.Invalid, "shell env must be an object")
+    }
+    let out = Vec.new<EnvEntry>()
+    let iter = root
+    let count = 0u64
+    loop {
+        let next = iter.next_field()?
+        let .Some(field) = next else { break }
+        let key = std.json.key_str(field.key_raw)?
+        let value = field.value.as_str()?
+        if !valid_env_key(key) || shell_has_nul(key) || shell_has_nul(value) {
+            fail std.sys.io(std.sys.IoKind.Invalid, "shell environment key or value is invalid")
+        }
+        out.push(EnvEntry { key, value })
+        count += 1u64
+        if count > 16u64 {
+            fail std.sys.io(std.sys.IoKind.Invalid, "shell env accepts at most 16 entries")
+        }
+    }
+    out.sort_by(|a: EnvEntry, b: EnvEntry| -> Ordering { a.key.cmp(b.key) })
+    out
+}
+
 pub fn parse_action(workspace: str, name: str, arguments: str) -> Action needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
     let clean = arguments.trim()
     let bytes = std.bytes.of_str(clean)
@@ -98,6 +129,33 @@ pub fn parse_action(workspace: str, name: str, arguments: str) -> Action needs {
             "write_file ${path.resolved}\n${content}"
         }
         return Action { name: "write_file", exact, ask: true, kind: .Write { path, content, old_str } }
+    }
+    if name == "shell" {
+        allow_fields(root, ["command", "cwd", "env", "timeout_ms", "max_output_bytes"])?
+        let command = root.field("command")?.as_str()?
+        if command.is_empty() || command.len() > MAX_SHELL_COMMAND || shell_has_nul(command) {
+            fail std.sys.io(std.sys.IoKind.Invalid, "shell command is empty, too large, or contains NUL")
+        }
+        let raw_cwd = (optional_string(root, "cwd")?) ?? "."
+        let cwd = resolve_action_path(workspace, raw_cwd, name)?
+        let timeout_ms = optional_u64(root, "timeout_ms", 10_000u64)?
+        if timeout_ms == 0u64 || timeout_ms > MAX_SHELL_TIMEOUT_MS {
+            fail std.sys.io(std.sys.IoKind.Invalid, "shell timeout must be between 1 and 60000 ms")
+        }
+        let max_output_bytes = optional_u64(root, "max_output_bytes", 65_536u64)?
+        if max_output_bytes == 0u64 || max_output_bytes > MAX_SHELL_OUTPUT {
+            fail std.sys.io(std.sys.IoKind.Invalid, "shell output limit must be between 1 and 1048576 bytes")
+        }
+        let env = match root.get_field("env")? {
+            .None => Vec.new<EnvEntry>(),
+            .Some(value) => parse_env(value)?,
+        }
+        let environment = ""
+        for entry in env.view_of() {
+            environment.push("${entry.key}=${entry.value}\n")
+        }
+        let exact = "shell cwd=${cwd.resolved} timeout_ms=${timeout_ms} max_output_bytes=${max_output_bytes}\n${environment}${command}"
+        return Action { name: "shell", exact, ask: true, kind: .Shell { cwd, command, env, timeout_ms, max_output_bytes } }
     }
     fail std.sys.io(std.sys.IoKind.Invalid, "unsupported tool ${name}")
 }
@@ -141,16 +199,29 @@ priv fn write_action(workspace: str, move path: ResolvedPath, move content: str,
     Completion { content: "${verb} ${result.path} (${result.bytes} bytes)", uncertain: false }
 }
 
+priv fn shell_action(workspace: str, move cwd: ResolvedPath, move command: str, env: Vec<EnvEntry>, timeout_ms: u64, max_output_bytes: u64) -> ActionStart needs { std.sys.Process, std.sys.Fs } {
+    if !same_resolution(workspace, cwd, "shell") {
+        return .Complete { completion: Completion { content: "ERROR shell cwd changed after approval", uncertain: false } }
+    }
+    let session = try {
+        start_shell(cwd.resolved, move command, env, timeout_ms, max_output_bytes)?
+    } catch {
+        std.sys.IoError { kind, path: error_path } => return .Complete { completion: Completion { content: "ERROR ${kind.message()}: ${error_path}", uncertain: false } },
+    }
+    .Running { shell: session }
+}
+
 /// Execute only after the per-action decision. `approved` is deliberately required even though
 /// the agent state machine also checks it, so a missed UI/CLI decision fails closed.
-pub fn start_action(workspace: str, move action: Action, approved: bool) -> Completion needs { std.sys.Fs } {
+pub fn start_action(workspace: str, move action: Action, approved: bool) -> ActionStart needs { std.sys.Process, std.sys.Fs } {
     if action.ask && !approved {
-        return Completion { content: "ERROR permission denied", uncertain: false }
+        return .Complete { completion: Completion { content: "ERROR permission denied", uncertain: false } }
     }
     let Action { kind, .. } = move action
     match move kind {
-        .Read { path } => read_action(workspace, move path),
-        .List { path, limit } => list_action(workspace, move path, limit),
-        .Write { path, content, old_str } => write_action(workspace, move path, move content, move old_str),
+        .Read { path } => .Complete { completion: read_action(workspace, move path) },
+        .List { path, limit } => .Complete { completion: list_action(workspace, move path, limit) },
+        .Write { path, content, old_str } => .Complete { completion: write_action(workspace, move path, move content, move old_str) },
+        .Shell { cwd, command, env, timeout_ms, max_output_bytes } => shell_action(workspace, move cwd, move command, env, timeout_ms, max_output_bytes),
     }
 }

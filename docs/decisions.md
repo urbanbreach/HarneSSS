@@ -56,7 +56,7 @@ These are measured gates on the recorded host, not estimates. A missed gate bloc
 | Frame round-trip | Record baseline and prevent regression | 81.466 ns median, 82.135 ns p95; 2 allocations, 96 heap bytes, 0 copies per timed iteration | Baseline recorded |
 | Sidecar transport spike | p95 ≤ 5 ms, excluding tool work | 11.194 µs p95; 9.755 µs median; 30/30 checksums | Spike passes; production dispatch gate remains forward |
 | In-process framing comparison | Record baseline | 0.134 µs p95; 0.117 µs median | Sidecar/in-process median ratio: 83.43x; keep hot paths in process |
-| Native tool dispatch overhead | p95 ≤ 100 µs, excluding tool work | Not implemented | Forward gate |
+| Native tool dispatch overhead | p95 ≤ 100 µs, excluding tool work | 11.935 µs p95 for the complete warm parse+resolve+dispatch+read path, including tool work; two validated 100-iteration runs | Pass; conservative full-path measurement |
 | Snapshot plus tail resume | p95 ≤ 50 ms; no full-history replay | Correctness/tail-read spike only; no performance run | Forward gate |
 | Search backends | Within 10% of fastest correct backend on identical fixtures | Not implemented | Forward gate |
 | Total source code including tests/tools | Phase 1 ≤ 3500; Phase 2 ≤ 10000 (recorded re-baselines below); Phase 3 ≤ 8000; Phase 4 ≤ 11000; release ≤ 13000 lines | **2761 code lines**, 3130 total lines, 36 files | Phase 0 recorded; later gates forward |
@@ -218,3 +218,12 @@ The Phase 2 ceiling is therefore transparently re-baselined to **10,000 code lin
 - **Size and performance:** **6,994 code lines**, 7,598 total lines, 48 files, leaving 3,006 beneath the 10,000 Phase 2 ceiling. Binary: **1,643,880 bytes**, SHA-256 `3de63c2a5180c2057ce3ba7f1e1353af59c35c2fcf45763987377ac5fd96aba2`. Version median/p95 is 1.199114/1.408395 ms versus R1 0.801574/1.012049 ms; help is 1.224532/1.341073 ms versus R1 0.874434/0.991594 ms. Maximum startup RSS is 2,716 KiB. Absolute gates pass; R1 remains faster.
 
 Evidence and reproduction commands are in `evidence/phase2/file-tools/README.md`. Shell execution, configuration/redaction, and production recovery remain pending.
+
+## Phase 2 shell execution checkpoint
+
+- **Decision:** shell is a native, explicitly approved action in the same parser/executor and shared provider schema as file tools. It uses a minimal `/usr/bin/env -i` environment, resolved/revalidated cwd, bounded streaming output, a deadline, and process-group abort. Arbitrary user commands are allowed only after approval; this is not a legacy-tool provider catalog.
+- **Ownership:** the running child occupies a separate linear `Agent.shell` field. Nesting it in `ToolState` was rejected by the compiler and is not restored. `Agent.close` is mandatory on every production/test exit, and cancellation/resume/follow-up convert unfinished calls to explicit uncertain results without intentional replay.
+- **Verification:** 105/105 debug and 105/105 release tests pass. Thirty-four built-product loopback requests cover both providers, headless denial/approval, raw Anthropic shell input, cwd/environment isolation, output order and limits, timeout, PTY decisions, and descendant cleanup.
+- **Size and performance:** **8,047 code lines**, 8,728 total lines, 52 files, leaving 1,953 code lines beneath the 10,000 Phase 2 ceiling. Binary: **1,702,832 bytes**, SHA-256 `72cfb9d6c920ef0b4c8c5af21b0ad2afaf524c8118e35a3b599f285ca1d1fe80`. The full warm native read action, including tool work, measured 11.935 µs p95. Large-tail resume measured 12.111 µs p95 and read 2,106 bytes from a 4,313,088-byte log. Version median/p95 is 1.182043/1.324926 ms versus R1 0.760851/1.156984 ms; help is 1.264953/1.410529 ms versus R1 0.825773/1.103142 ms. Maximum startup RSS is 2,736 KiB. Absolute gates pass; R1 remains faster.
+
+Evidence and reproduction commands are in `evidence/phase2/shell/README.md`. Configuration/redaction and production recovery remain pending.

@@ -1,0 +1,184 @@
+namespace harness.tools
+
+pub const MAX_SHELL_OUTPUT: u64 = 1024u64 * 1024u64
+pub const MAX_SHELL_COMMAND: u64 = 64u64 * 1024u64
+pub const MAX_SHELL_TIMEOUT_MS: u64 = 60_000u64
+priv const SHELL_POLL_NS: u64 = 5_000_000u64
+
+@derive(Eq)
+pub struct EnvEntry {
+    pub key: str
+    pub value: str
+}
+
+pub enum ShellSession {
+    Idle
+    Running { child: std.sys.IoChild, output: std.bytes.Bytes, max_bytes: u64 }
+}
+
+@derive(Eq)
+pub enum ShellPoll {
+    Pending
+    Complete { content: str, uncertain: bool }
+}
+
+pub fn shell_has_nul(text: str) -> bool {
+    for byte in std.bytes.of_str(text) {
+        if byte == 0u8 { return true }
+    }
+    false
+}
+
+pub fn valid_env_key(key: str) -> bool {
+    if key.is_empty() { return false }
+    for i in 0..key.len() {
+        let byte = key.byte(i)
+        let alpha = (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z')
+        let digit = byte >= '0' && byte <= '9'
+        if !(alpha || byte == '_' || (i > 0u64 && digit)) { return false }
+    }
+    if key.starts_with("LD_") || key.starts_with("DYLD_") || key.starts_with("HARNESS_") || key.starts_with("BLOOD_") {
+        return false
+    }
+    for reserved in ["PATH", "HOME", "TMPDIR", "LANG", "TZ", "ENV", "BASH_ENV", "IFS", "SHELLOPTS", "PS4"] {
+        if key == reserved { return false }
+    }
+    true
+}
+
+pub fn start_shell(cwd: str, move command: str, env: Vec<EnvEntry>, timeout_ms: u64, max_bytes: u64) -> ShellSession needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    if command.is_empty() || command.len() > MAX_SHELL_COMMAND || shell_has_nul(command) {
+        fail std.sys.io(std.sys.IoKind.Invalid, "shell command is empty, too large, or contains NUL")
+    }
+    if timeout_ms == 0u64 || timeout_ms > MAX_SHELL_TIMEOUT_MS {
+        fail std.sys.io(std.sys.IoKind.Invalid, "shell timeout must be between 1 and 60000 ms")
+    }
+    if max_bytes == 0u64 || max_bytes > MAX_SHELL_OUTPUT {
+        fail std.sys.io(std.sys.IoKind.Invalid, "shell output limit must be between 1 and 1048576 bytes")
+    }
+    let stat = std.sys.Fs.stat(cwd)?
+    if !(stat.kind is std.sys.FileKind.Dir) {
+        fail std.sys.io(std.sys.IoKind.NotDir, cwd)
+    }
+    let args = Vec.new<str>()
+    args.push("-i")
+    args.push("PATH=/usr/local/bin:/usr/bin:/bin")
+    args.push("HOME=${cwd}")
+    args.push("TMPDIR=/tmp")
+    args.push("LANG=C.UTF-8")
+    args.push("TZ=UTC")
+    for entry in env {
+        if !valid_env_key(entry.key) || shell_has_nul(entry.key) || shell_has_nul(entry.value) {
+            fail std.sys.io(std.sys.IoKind.Invalid, "shell environment key or value is invalid")
+        }
+        args.push("${entry.key}=${entry.value}")
+    }
+    args.push("/bin/sh")
+    args.push("-c")
+    args.push("eval \"$1\" 2>&1")
+    args.push("harness-shell")
+    args.push(move command)
+    let cmd = harness.process.command("/usr/bin/env", args.view_of())
+    std.sys.in_dir(mut cmd, cwd)
+    std.sys.timeout(mut cmd, timeout_ms * 1_000_000u64)
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    child.close_stdin()
+    .Running { child, output: std.bytes.Bytes.new(), max_bytes }
+}
+
+pub fn ShellSession.abort(move session: ShellSession) needs { std.sys.Process } {
+    match move session {
+        .Idle => (),
+        .Running { child, .. } => child.abort(),
+    }
+}
+
+priv fn error_content(move output: std.bytes.Bytes, message: str, max_bytes: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("ERROR ${message}\n")
+    let remaining = if out.len() < max_bytes { max_bytes - out.len() } else { 0u64 }
+    let count = if output.len() < remaining { output.len() } else { remaining }
+    out.push_bytes(output.view_of()[0..count])
+    if out.len() > max_bytes {
+        let truncated = std.bytes.Bytes.new()
+        truncated.push_bytes(out.view_of()[0..max_bytes])
+        return truncated.into_str_lossy()
+    }
+    out.into_str_lossy()
+}
+
+priv fn exit_content(move output: std.bytes.Bytes, status: std.sys.Exit, timed_out: bool, max_bytes: u64) -> str {
+    if timed_out {
+        return error_content(output, "shell timeout", max_bytes)
+    }
+    match status {
+        std.sys.Exit.Code { code: 0u8 } => (),
+        std.sys.Exit.Code { code } => output.push_str("\nERROR shell exit code ${code}\n"),
+        std.sys.Exit.Signal { number } => output.push_str("\nERROR shell signal ${number}\n"),
+        std.sys.Exit.Unknown => output.push_str("\nERROR shell returned unknown exit status\n"),
+    }
+    if output.len() > max_bytes {
+        let truncated = std.bytes.Bytes.new()
+        truncated.push_bytes(output.view_of()[0..max_bytes])
+        return truncated.into_str_lossy()
+    }
+    output.into_str_lossy()
+}
+
+priv fn finish_shell(move child: std.sys.IoChild, move output: std.bytes.Bytes, max_bytes: u64) -> (ShellSession, ShellPoll) needs { std.sys.Process } {
+    let closed = try {
+        child.close()?
+    } catch {
+        err => return (.Idle, .Complete { content: error_content(output, "shell close failed: ${err.kind.message()}", max_bytes), uncertain: true }),
+    }
+    let std.sys.Output { status, stdout, stderr, timed_out, .. } = closed
+    output.push_str(stdout)
+    output.push_str(stderr)
+    if output.len() > max_bytes {
+        return (.Idle, .Complete { content: error_content(output, "shell output limit exceeded", max_bytes), uncertain: false })
+    }
+    let uncertain = timed_out
+    let content = exit_content(output, status, timed_out, max_bytes)
+    (.Idle, .Complete { content, uncertain })
+}
+
+pub fn ShellSession.poll(move session: ShellSession) -> (ShellSession, ShellPoll) needs { std.sys.Process } {
+    match move session {
+        .Idle => (.Idle, .Complete { content: "ERROR shell is not running", uncertain: false }),
+        .Running { child, output, max_bytes } => {
+            let chunk = std.bytes.Bytes.new()
+            let read = try {
+                child.read_stdout_within(mut chunk, SHELL_POLL_NS)?
+            } catch {
+                err => {
+                    if !(err.kind is std.sys.IoKind.TimedOut) {
+                        child.abort()
+                        return (.Idle, .Complete { content: error_content(output, "shell read failed: ${err.kind.message()}", max_bytes), uncertain: true })
+                    }
+                    let exited = try {
+                        child.wait_within(0u64)?
+                    } catch {
+                        wait_err => {
+                            child.abort()
+                            let message = if wait_err.kind is std.sys.IoKind.TimedOut { "shell timeout" } else { "shell wait failed: ${wait_err.kind.message()}" }
+                            return (.Idle, .Complete { content: error_content(output, message, max_bytes), uncertain: true })
+                        }
+                    }
+                    if exited is .None {
+                        return (.Running { child, output, max_bytes }, .Pending)
+                    }
+                    return finish_shell(move child, move output, max_bytes)
+                }
+            }
+            if read > 0u64 {
+                if output.len() + chunk.len() > max_bytes {
+                    child.abort()
+                    return (.Idle, .Complete { content: error_content(output, "shell output limit exceeded", max_bytes), uncertain: true })
+                }
+                output.push_bytes(chunk.view_of())
+                return (.Running { child, output, max_bytes }, .Pending)
+            }
+            finish_shell(move child, move output, max_bytes)
+        }
+    }
+}

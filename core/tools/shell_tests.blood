@@ -1,0 +1,134 @@
+namespace harness.tools
+
+priv fn run_shell(cwd: str, move command: str, env: Vec<EnvEntry>, timeout_ms: u64, max_bytes: u64) -> (str, bool) needs { std.sys.Process, std.sys.Fs } {
+    let session = try {
+        start_shell(cwd, move command, env, timeout_ms, max_bytes)?
+    } catch {
+        err => return ("ERROR ${err.kind.message()}: ${err.path}", false),
+    }
+    let deadline = std.perf.now_ns() + 10_000_000_000u64
+    loop {
+        if std.perf.now_ns() >= deadline {
+            session.abort()
+            return ("ERROR test shell deadline", true)
+        }
+        let (next, poll) = session.poll()
+        session = next
+        match move poll {
+            .Pending => (),
+            .Complete { content, uncertain } => {
+                session.abort()
+                return (content, uncertain)
+            },
+        }
+    }
+}
+
+priv fn text_or_empty(path: str) -> str needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => "ERROR ${kind.message()}",
+        std.Malformed { .. } => "ERROR malformed UTF-8",
+    }
+}
+
+priv fn pid_valid(pid: str) -> bool {
+    !pid.is_empty() && !pid.starts_with("ERROR")
+}
+
+priv fn process_state(pid: str) -> str needs { std.sys.Process } {
+    let cmd = harness.process.command("/bin/ps", ["-o", "stat=", "-p", pid.clone()])
+    let output: Option<std.sys.Output> = try std.sys.Process.run_status(cmd)
+    match output {
+        .Some(value) => value.stdout.trim(),
+        .None => "",
+    }
+}
+
+priv fn process_running(pid: str) -> bool needs { std.sys.Process } {
+    let state = process_state(pid)
+    !state.is_empty() && !state.starts_with("Z")
+}
+
+test "shell merges output ordering and reports exit status" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("harness-shell-order")?
+        defer temp.close()?
+        let (content, uncertain) = run_shell(temp.path(), "printf 'out1\\n'; printf 'err1\\n' >&2; printf 'out2\\n'; exit 7", [], 10_000u64, 4096u64)
+        assert !uncertain
+        assert content == "out1\nerr1\nout2\n\nERROR shell exit code 7\n"
+    }
+}
+
+test "shell uses approved cwd and a minimal explicit environment" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("harness-shell-env")?
+        defer temp.close()?
+        let cwd = temp.join("cwd")?
+        std.sys.Fs.make_dir_all(cwd)?
+        let env = std.slice.to_vec([EnvEntry { key: "FOO", value: "bar" }])
+        let (content, uncertain) = run_shell(cwd, "pwd; printf 'FOO=%s\\n' \"$$FOO\"; env", env, 10_000u64, 16_384u64)
+        assert !uncertain
+        assert content.starts_with("${cwd}\nFOO=bar\n")
+        assert content.contains("PATH=/usr/local/bin:/usr/bin:/bin")
+        assert content.contains("LANG=C.UTF-8")
+        assert !content.contains("HARNESS_ANTHROPIC_API_KEY")
+        assert !content.contains("HARNESS_OPENAI_API_KEY")
+    }
+}
+
+test "shell deadline aborts and reports uncertainty" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("harness-shell-timeout")?
+        defer temp.close()?
+        let started = std.perf.now_ns()
+        let (content, uncertain) = run_shell(temp.path(), "sleep 5; printf done", [], 50u64, 4096u64)
+        assert uncertain && content.contains("shell timeout")
+        assert std.perf.now_ns() - started < 2_000_000_000u64
+    }
+}
+
+test "shell output limit is enforced while streaming" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("harness-shell-output")?
+        defer temp.close()?
+        let (content, uncertain) = run_shell(temp.path(), "python3 -c 'import sys; sys.stdout.write(\"x\" * 200000)'", [], 10_000u64, 1024u64)
+        assert uncertain && content.contains("shell output limit exceeded")
+        assert std.bytes.of_str(content).len() <= 1024u64
+    }
+}
+
+test "shell abort kills the shell process group" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("harness-shell-cancel")?
+        defer temp.close()?
+        let shell_path = std.path.join(temp.path(), "shell.pid")
+        let child_path = std.path.join(temp.path(), "child.pid")
+        let session = start_shell(temp.path(), "printf '%s' \"$$\" > shell.pid; sleep 30 & printf '%s' \"$!\" > child.pid; wait", [], 5_000u64, 4096u64)?
+        let shell_pid = ""
+        let child_pid = ""
+        let deadline = std.perf.now_ns() + 2_000_000_000u64
+        loop {
+            let (next, poll) = session.poll()
+            session = next
+            shell_pid = text_or_empty(shell_path)
+            child_pid = text_or_empty(child_path)
+            if pid_valid(shell_pid) && pid_valid(child_pid) { break }
+            if std.perf.now_ns() >= deadline || poll is .Complete {
+                session.abort()
+                assert false
+                break
+            }
+        }
+        session.abort()
+        let deadline = std.perf.now_ns() + 2_000_000_000u64
+        loop {
+            let running = process_running(shell_pid) || process_running(child_pid)
+            if !running || std.perf.now_ns() >= deadline { break }
+        }
+        assert !process_running(shell_pid)
+        assert !process_running(child_pid)
+    }
+}

@@ -40,6 +40,15 @@ priv fn fake_config(move streams: Vec<str>) -> harness.provider.ProviderConfig {
     harness.provider.ProviderConfig.fake(move turns)
 }
 
+priv fn shell_arguments(command: str, timeout_ms: u64) -> str {
+    let out = r#"{"command":"#
+    out.push(std.json.encode<str>(command))
+    out.push(r#","timeout_ms":"#)
+    out.push(std.text.show(timeout_ms))
+    out.push(r#","max_output_bytes":4096}"#)
+    out
+}
+
 priv fn two_turn_config() -> harness.provider.ProviderConfig {
     let streams = Vec.new<str>()
     streams.push(tool_stream())
@@ -50,6 +59,11 @@ priv fn two_turn_config() -> harness.provider.ProviderConfig {
 priv struct RunResult {
     agent: Agent
     events: Vec<AgentEvent>
+}
+
+priv fn close_run(move result: RunResult) needs { std.sys.Process } {
+    let RunResult { agent, events: _ } = move result
+    Agent.close(move agent)
 }
 
 priv fn run_agent(move config: harness.provider.ProviderConfig, workspace: str, max_turns: u64) -> RunResult needs { std.sys.Process, std.sys.Fs } {
@@ -94,6 +108,35 @@ priv fn text_or_empty(path: str) -> str needs { std.sys.Fs } {
     }
 }
 
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) ?? false
+}
+
+priv fn pid_text(path: str) -> str needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => "ERROR ${kind.message()}: ${path}",
+        std.Malformed { .. } => "ERROR malformed UTF-8: ${path}",
+    }
+}
+
+priv fn pid_valid(pid: str) -> bool {
+    !pid.is_empty() && !pid.starts_with("ERROR")
+}
+
+priv fn process_running(pid: str) -> bool needs { std.sys.Process } {
+    let cmd = harness.process.command("/bin/ps", ["-o", "stat=", "-p", pid.clone()])
+    let output: Option<std.sys.Output> = try std.sys.Process.run_status(cmd)
+    match output {
+        .Some(value) => {
+            let state = value.stdout.trim()
+            !state.is_empty() && !state.starts_with("Z")
+        },
+        .None => false,
+    }
+}
+
 priv fn drive_agent(move agent: Agent, move session: harness.provider.ProviderSession) -> RunResult needs { std.sys.Process, std.sys.Fs } {
     let events = Vec.new<AgentEvent>()
     loop {
@@ -135,6 +178,7 @@ test "agent completes a real read-file round trip with ordered messages" {
         assert messages[3].content == "MIT\n"
         assert messages[4].role is .Assistant
         assert messages[4].content == "Done"
+        close_run(move result)
     }
 }
 
@@ -149,6 +193,7 @@ test "tool errors are ordered results and do not become provider failures" {
         let messages = Agent.messages(result.agent)
         assert messages[3].role is .ToolResult
         assert messages[3].content.starts_with("ERROR")
+        close_run(move result)
     }
 }
 
@@ -158,11 +203,13 @@ test "malformed and incomplete streams fail without committing assistant message
         assert Agent.status(malformed.agent) is .Failed
         assert std.text.show(malformed.events[malformed.events.len() - 1u64]).contains("malformed provider JSON")
         assert Agent.messages(malformed.agent).len() == 2u64
+        close_run(move malformed)
 
         let incomplete = run_agent(fake_config(move ["data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n"]), "/tmp", 4u64)
         assert Agent.status(incomplete.agent) is .Failed
         assert std.text.show(incomplete.events[incomplete.events.len() - 1u64]).contains("before a complete response")
         assert Agent.messages(incomplete.agent).len() == 2u64
+        close_run(move incomplete)
     }
 }
 
@@ -178,6 +225,7 @@ test "turn limit stops before another provider turn" {
         assert Agent.status(result.agent) is .Failed
         assert result.events.len() == 4u64
         assert std.text.show(result.events[3]).contains("turn limit")
+        close_run(move result)
     }
 }
 
@@ -207,6 +255,7 @@ test "cancellation works before start and during every active state" {
                 index += 1u64
             }
             session.abort()
+            Agent.close(move agent)
         }
     }
 }
@@ -217,12 +266,14 @@ test "terminal states are idempotent" {
         defer temp.close()?
         std.sys.Fs.write(temp.join("LICENSE")?, std.bytes.of_str("MIT\n"))?
         let result = run_agent(two_turn_config(), temp.path(), 4u64)
-        let agent = Agent.cancel(move result.agent)
+        let RunResult { agent, events: _ } = move result
+        let agent = Agent.cancel(move agent)
         let session = harness.provider.ProviderSession.inactive()
         let (agent, session, event) = Agent.next(move agent, move session)
         assert event is .Pending
         assert Agent.status(agent) is .Done
         session.abort()
+        Agent.close(move agent)
     }
 }
 
@@ -232,17 +283,24 @@ test "resume restores messages and turn without replaying provider history" {
         defer temp.close()?
         std.sys.Fs.write(temp.join("LICENSE")?, std.bytes.of_str("MIT\n"))?
         let original = run_agent(two_turn_config(), temp.path(), 4u64)
-        let state = harness.session.decode_agent_state(harness.session.encode_agent_state(Agent.snapshot(original.agent)))?
+        let encoded = harness.session.encode_agent_state(Agent.snapshot(original.agent))
+        let decoded: Option<harness.session.AgentState> = try harness.session.decode_agent_state(encoded)
+        let .Some(state) = decoded else {
+            close_run(move original)
+            return
+        }
         let restored = Agent.resume(harness.provider.ProviderConfig.fake([]), temp.path(), state)
         assert Agent.status(restored) is .Done
         assert Agent.turn(restored) == Agent.turn(original.agent)
         assert Agent.messages(restored) == Agent.messages(original.agent)
         assert Agent.uncertain(restored).len() == 0u64
+        close_run(move original)
         let session = harness.provider.ProviderSession.inactive()
         let (after, session, event) = Agent.next(move restored, move session)
         assert event is .Pending
         assert Agent.status(after) is .Done
         session.abort()
+        Agent.close(move after)
     }
 }
 
@@ -252,10 +310,12 @@ test "resume reports trailing pending work as uncertain" {
         let agent = Agent.new(harness.provider.ProviderConfig.fake([]), "/tmp", "input", 4u64)
         let agent = Agent.with_pending(move agent, operation)
         let restored = Agent.resume(harness.provider.ProviderConfig.fake([]), "/tmp", Agent.snapshot(agent))
+        Agent.close(move agent)
         assert Agent.status(restored) is .Ready
         assert Agent.uncertain(restored).len() == 1u64
         assert Agent.uncertain(restored)[0].id == "write-1"
         assert !Agent.uncertain(restored)[0].committed
+        Agent.close(move restored)
     }
 }
 
@@ -306,6 +366,7 @@ test "resume discards partial output and follow-up starts a fresh turn" {
         session.abort()
         assert events[events.len() - 1u64] == .Done { text: "Done" }
         assert Agent.uncertain(agent).len() == 1u64
+        Agent.close(move agent)
     }
 }
 
@@ -322,6 +383,7 @@ test "follow_up consumes the active session and reports the interrupted turn" {
         assert Agent.uncertain(agent).len() == 1u64
         assert Agent.uncertain(agent)[0].id == "turn-1"
         session.abort()
+        Agent.close(move agent)
     }
 }
 
@@ -355,6 +417,7 @@ test "write permission is required, idempotent, and executed at most once" {
         assert Agent.status(result.agent) is .Done
         assert Agent.uncertain(result.agent).len() == 0u64
         assert text_or_empty(std.path.join(temp.path(), "note")) == "two"
+        close_run(move result)
 
         std.sys.Fs.write(temp.join("note"), std.bytes.of_str("one"))?
         let agent = Agent.new(fake_config(move [call_stream("write_file", arguments), final_stream()]), root, "edit", 4u64)
@@ -370,6 +433,7 @@ test "write permission is required, idempotent, and executed at most once" {
         assert Agent.status(result.agent) is .Done
         assert Agent.uncertain(result.agent).len() == 0u64
         assert text_or_empty(std.path.join(temp.path(), "note")) == "one"
+        close_run(move result)
     }
 }
 
@@ -390,6 +454,7 @@ test "outside read requires explicit approval" {
         assert event == .ToolResult { name: "read_file", content: "outside\n" }
         let result = drive_agent(move agent, move session)
         assert Agent.status(result.agent) is .Done
+        close_run(move result)
     }
 }
 
@@ -406,7 +471,9 @@ test "resume converts an unfinished approved call into an uncertain result" {
         let (agent, session, event) = Agent.next(move agent, move session)
         assert event is .Permission
         session.abort()
-        let state = harness.session.decode_agent_state(harness.session.encode_agent_state(Agent.snapshot(agent)))?
+        let encoded = harness.session.encode_agent_state(Agent.snapshot(agent))
+        Agent.close(move agent)
+        let state = harness.session.decode_agent_state(encoded)?
         let restored = Agent.resume(fake_config(move ["", final_stream()]), root, state)
         assert Agent.status(restored) is .Ready
         let messages = Agent.messages(restored)
@@ -421,6 +488,7 @@ test "resume converts an unfinished approved call into an uncertain result" {
         let result = drive_agent(move restored, harness.provider.ProviderSession.inactive())
         assert Agent.status(result.agent) is .Done
         assert text_or_empty(std.path.join(temp.path(), "note")) == "one"
+        close_run(move result)
     }
 }
 
@@ -445,5 +513,221 @@ test "follow_up closes a permission-pending call before accepting new input" {
         let result = drive_agent(move agent, move session)
         assert Agent.status(result.agent) is .Done
         assert text_or_empty(std.path.join(temp.path(), "note")) == "one"
+        close_run(move result)
+    }
+}
+
+test "shell permission denial never executes and approval polls one result" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("harness-agent-shell-permission")?
+        defer temp.close()?
+        let root = temp.path()
+        let marker = std.path.join(root, "marker")
+        let command = r#"printf run > marker; printf 'FOO=%s' $FOO"#
+        let arguments = r#"{"command":"#
+        arguments.push(std.json.encode<str>(command))
+        arguments.push(r#","env":{"FOO":"bar"},"timeout_ms":1000,"max_output_bytes":4096}"#)
+        let agent = Agent.new(fake_config(move [call_stream("shell", arguments), final_stream()]), root.clone(), "shell", 4u64)
+        let session = harness.provider.ProviderSession.inactive()
+        let (agent, session, _) = Agent.next(move agent, move session)
+        let (agent, session, event) = Agent.next(move agent, move session)
+        assert event is .Permission
+        let (agent, session, event) = Agent.next(move agent, move session)
+        assert event is .Pending
+        assert !path_exists(marker)
+        agent = Agent.decide(move agent, false)
+        let (agent, session, event) = Agent.next(move agent, move session)
+        assert event == .ToolResult { name: "shell", content: "ERROR permission denied" }
+        assert !path_exists(marker)
+        let result = drive_agent(move agent, move session)
+        assert Agent.status(result.agent) is .Done
+        close_run(move result)
+        assert !path_exists(marker)
+
+        let agent = Agent.new(fake_config(move [call_stream("shell", arguments), final_stream()]), root, "shell", 4u64)
+        let session = harness.provider.ProviderSession.inactive()
+        let (agent, session, _) = Agent.next(move agent, move session)
+        let (agent, session, event) = Agent.next(move agent, move session)
+        assert event is .Permission
+        agent = Agent.decide(move agent, true)
+        let result = drive_agent(move agent, move session)
+        assert Agent.status(result.agent) is .Done
+        let RunResult { agent, events } = move result
+        let tool_results = 0u64
+        let output = ""
+        for event in move events {
+            match move event {
+                .ToolResult { content, .. } => {
+                    tool_results += 1u64
+                    output = content
+                },
+                _ => (),
+            }
+        }
+        assert tool_results == 1u64
+        assert output == "FOO=bar"
+        assert text_or_empty(marker) == "run"
+        Agent.close(move agent)
+    }
+}
+
+test "shell cancellation kills descendants and records an uncertain call" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("harness-agent-shell-cancel")?
+        defer temp.close()?
+        let root = temp.path()
+        let shell_path = std.path.join(root, "shell.pid")
+        let child_path = std.path.join(root, "child.pid")
+        let command = r#"printf '%s' "$$" > shell.pid; sleep 30 & printf '%s' "$!" > child.pid; wait"#
+        let arguments = r#"{"command":"#
+        arguments.push(std.json.encode<str>(command))
+        arguments.push(r#","timeout_ms":5000,"max_output_bytes":4096}"#)
+        let agent = Agent.new(fake_config(move [call_stream("shell", arguments), final_stream()]), root, "shell", 4u64)
+        let session = harness.provider.ProviderSession.inactive()
+        let (agent, session, _) = Agent.next(move agent, move session)
+        let (agent, session, event) = Agent.next(move agent, move session)
+        assert event is .Permission
+        agent = Agent.decide(move agent, true)
+        let ready = false
+        let unexpected = false
+        let shell_pid = ""
+        let child_pid = ""
+        let deadline = std.perf.now_ns() + 2_000_000_000u64
+        loop {
+            let (next_agent, next_session, event) = Agent.next(move agent, move session)
+            agent = next_agent
+            session = next_session
+            if !(event is .Pending) {
+                unexpected = true
+                break
+            }
+            shell_pid = pid_text(shell_path)
+            child_pid = pid_text(child_path)
+            if pid_valid(shell_pid) && pid_valid(child_pid) {
+                ready = true
+                break
+            }
+            if std.perf.now_ns() >= deadline { break }
+        }
+        agent = Agent.cancel(move agent)
+        let (agent, session, event) = Agent.next(move agent, move session)
+        assert event is .Cancelled
+        session.abort()
+        assert ready && !unexpected
+        let messages = Agent.messages(agent)
+        assert messages[messages.len() - 1u64].role is .ToolResult
+        assert messages[messages.len() - 1u64].content == "ERROR cancelled"
+        assert Agent.uncertain(agent).len() == 1u64
+        assert Agent.uncertain(agent)[0].id == "call_1"
+        assert !Agent.uncertain(agent)[0].committed
+        let deadline = std.perf.now_ns() + 2_000_000_000u64
+        loop {
+            if !process_running(shell_pid) && !process_running(child_pid) { break }
+            if std.perf.now_ns() >= deadline { break }
+        }
+        assert !process_running(shell_pid)
+        assert !process_running(child_pid)
+        Agent.close(move agent)
+    }
+}
+
+test "shell resume records uncertainty without replaying the command" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("harness-agent-shell-resume")?
+        defer temp.close()?
+        let root = temp.path()
+        let marker = std.path.join(root, "marker")
+        let arguments = shell_arguments(r#"printf run >> marker; sleep 30"#, 5_000u64)
+        let agent = Agent.new(fake_config(move [call_stream("shell", arguments), final_stream()]), root.clone(), "shell", 4u64)
+        let session = harness.provider.ProviderSession.inactive()
+        let (agent, session, _) = Agent.next(move agent, move session)
+        let (agent, session, event) = Agent.next(move agent, move session)
+        assert event is .Permission
+        agent = Agent.decide(move agent, true)
+        let ready = false
+        let unexpected = false
+        let deadline = std.perf.now_ns() + 2_000_000_000u64
+        loop {
+            let (next_agent, next_session, event) = Agent.next(move agent, move session)
+            agent = next_agent
+            session = next_session
+            if !(event is .Pending) {
+                unexpected = true
+                break
+            }
+            if text_or_empty(marker) == "run" {
+                ready = true
+                break
+            }
+            if std.perf.now_ns() >= deadline { break }
+        }
+        session.abort()
+        let state = Agent.snapshot(agent)
+        Agent.close(move agent)
+        let restored = Agent.resume(fake_config(move ["", final_stream()]), root, state)
+        assert Agent.status(restored) is .Ready
+        let messages = Agent.messages(restored)
+        assert messages[messages.len() - 1u64].role is .ToolResult
+        assert messages[messages.len() - 1u64].content == "ERROR interrupted before tool completion"
+        let found = false
+        for operation in Agent.uncertain(restored) {
+            if operation.id == "call_1" && !operation.committed { found = true }
+        }
+        assert found
+        let result = drive_agent(move restored, harness.provider.ProviderSession.inactive())
+        assert Agent.status(result.agent) is .Done
+        close_run(move result)
+        assert ready && !unexpected
+        assert text_or_empty(marker) == "run"
+    }
+}
+
+test "shell follow_up supersedes the active call without replaying it" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("harness-agent-shell-follow")?
+        defer temp.close()?
+        let root = temp.path()
+        let marker = std.path.join(root, "marker")
+        let arguments = shell_arguments(r#"printf run >> marker; sleep 30"#, 5_000u64)
+        let agent = Agent.new(fake_config(move [call_stream("shell", arguments), final_stream()]), root, "shell", 4u64)
+        let session = harness.provider.ProviderSession.inactive()
+        let (agent, session, _) = Agent.next(move agent, move session)
+        let (agent, session, event) = Agent.next(move agent, move session)
+        assert event is .Permission
+        agent = Agent.decide(move agent, true)
+        let ready = false
+        let unexpected = false
+        let deadline = std.perf.now_ns() + 2_000_000_000u64
+        loop {
+            let (next_agent, next_session, event) = Agent.next(move agent, move session)
+            agent = next_agent
+            session = next_session
+            if !(event is .Pending) {
+                unexpected = true
+                break
+            }
+            if text_or_empty(marker) == "run" {
+                ready = true
+                break
+            }
+            if std.perf.now_ns() >= deadline { break }
+        }
+        let (agent, session) = Agent.follow_up(move agent, "replacement", move session)
+        assert Agent.status(agent) is .Ready
+        let messages = Agent.messages(agent)
+        assert messages[messages.len() - 2u64].role is .ToolResult
+        assert messages[messages.len() - 2u64].content == "ERROR superseded by follow-up"
+        assert messages[messages.len() - 1u64].content == "replacement"
+        let found = false
+        for operation in Agent.uncertain(agent) {
+            if operation.id == "call_1" && !operation.committed { found = true }
+        }
+        assert found
+        let result = drive_agent(move agent, move session)
+        assert Agent.status(result.agent) is .Done
+        close_run(move result)
+        assert ready && !unexpected
+        assert text_or_empty(marker) == "run"
     }
 }

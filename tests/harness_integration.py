@@ -8,6 +8,7 @@ EVIDENCE = os.environ.get("HARNESS_EVIDENCE_DIR")
 TMP = tempfile.TemporaryDirectory(prefix="harnes-integration-", dir="/tmp")
 ROOT = Path(TMP.name)
 (ROOT / "LICENSE").write_text("MIT\n")
+(ROOT / "subdir").mkdir()
 
 
 def environment(base=None, provider="openai"):
@@ -34,6 +35,28 @@ FINAL = sse({"content": "Done"}, "stop") + b"data: [DONE]\n\n"
 WRITE_ARGUMENTS = json.dumps({"path": "note", "content": "written"}, separators=(",", ":"))
 WRITE_TOOL = sse({"tool_calls": [{"index": 0, "id": "call_1", "type": "function", "function": {
     "name": "write_file", "arguments": WRITE_ARGUMENTS}}]}, "tool_calls") + b"data: [DONE]\n\n"
+
+SHELL_SPECS = {
+    "shell": {
+        "command": "printf run > shell-marker; pwd; printf 'out1\\n'; printf 'err1\\n' >&2; printf 'out2\\n'; printf 'FOO=%s\\n' \"$FOO\"; env; exit 7",
+        "cwd": "subdir", "env": {"FOO": "bar"}, "timeout_ms": 10000, "max_output_bytes": 65536,
+    },
+    "shell-tui": {
+        "command": "printf run > tui-marker; printf 'TUI=%s' \"$FOO\"",
+        "env": {"FOO": "bar"}, "timeout_ms": 1000, "max_output_bytes": 4096,
+    },
+    "shell-timeout": {
+        "command": "sleep 5; printf done > timeout-marker", "timeout_ms": 50, "max_output_bytes": 4096,
+    },
+    "shell-output": {
+        "command": "python3 -c 'import sys; sys.stdout.write(\"x\" * 200000)'",
+        "timeout_ms": 10000, "max_output_bytes": 1024,
+    },
+    "shell-hold": {
+        "command": "printf '%s' \"$$\" > shell.pid; sleep 30 & printf '%s' \"$!\" > child.pid; wait",
+        "timeout_ms": 5000, "max_output_bytes": 4096,
+    },
+}
 
 
 def anth_event(row):
@@ -63,6 +86,23 @@ ANTH_FINAL += anth_event({"type": "content_block_start", "index": 0, "content_bl
 ANTH_FINAL += anth_event({"type": "content_block_stop", "index": 0})
 ANTH_FINAL += anth_event({"type": "message_delta", "delta": {"stop_reason": "end_turn"}})
 ANTH_FINAL += anth_event({"type": "message_stop"})
+
+
+def shell_opening(prompt, anthropic):
+    arguments = json.dumps(SHELL_SPECS[prompt], separators=(",", ":"))
+    if not anthropic:
+        return sse({"tool_calls": [{"index": 0, "id": "call_1", "type": "function", "function": {
+            "name": "shell", "arguments": arguments}}]}, "tool_calls") + b"data: [DONE]\n\n"
+    opening = anth_event({"type": "message_start", "message": {"id": "msg_1"}})
+    opening += anth_event({"type": "content_block_start", "index": 0, "content_block": {
+        "type": "tool_use", "id": "call_1", "name": "shell", "input": {}}})
+    opening += anth_event({"type": "content_block_delta", "index": 0, "delta": {
+        "type": "input_json_delta", "partial_json": arguments}})
+    opening += anth_event({"type": "content_block_stop", "index": 0})
+    opening += anth_event({"type": "message_delta", "delta": {"stop_reason": "tool_use"}})
+    return opening + anth_event({"type": "message_stop"})
+
+
 STATE = {"requests": [], "paths": [], "release": threading.Event()}
 
 
@@ -97,6 +137,8 @@ class Handler(BaseHTTPRequestHandler):
             reading, final, opening = sse({"content": "Reading"}), FINAL, sse({"content": "Reading"}) + TOOL
         if prompt == "write" and not has_tool:
             opening = ANTH_WRITE_TOOL if anthropic else WRITE_TOOL
+        if prompt in SHELL_SPECS and not has_tool:
+            opening = shell_opening(prompt, anthropic)
         try:
             if prompt == "hold" and not has_tool:
                 self.wfile.write(reading); self.wfile.flush()
@@ -201,7 +243,23 @@ server.daemon_threads = True
 thread = threading.Thread(target=server.serve_forever, daemon=True)
 thread.start()
 base = f"http://127.0.0.1:{server.server_port}/v1"
+
+
+def ask(prompt, provider="openai", approve=False):
+    args = [BIN, "ask", "--json"] + (["--yes"] if approve else []) + [prompt]
+    return subprocess.run(args, cwd=ROOT, env=environment(base, provider), capture_output=True, timeout=10)
+
+
+def pid_running(pid):
+    try:
+        text = Path(f"/proc/{int(pid)}/stat").read_text()
+        return text.rsplit(") ", 1)[1].split()[0] != "Z"
+    except (FileNotFoundError, ProcessLookupError, ValueError, IndexError):
+        return False
+
+
 checks = []
+expected_requests = 19
 fake = live = None
 try:
     asked = subprocess.run([BIN, "ask", "--json", "inspect"], cwd=ROOT, env=environment(base),
@@ -266,6 +324,62 @@ try:
     assert isinstance(anth_write_use["input"], dict)
     save("ask-anthropic-write-approved.ndjson", anth_approved.stdout)
     checks.append("Anthropic headless approval preserves raw write input and one file effect")
+
+    shell_marker = ROOT / "subdir" / "shell-marker"
+    for provider in ("openai", "anthropic"):
+        shell_marker.unlink(missing_ok=True)
+        before = len(STATE["requests"])
+        denied_shell = ask("shell", provider)
+        assert denied_shell.returncode == 3, (provider, denied_shell.stdout, denied_shell.stderr)
+        denied_shell_rows = [json.loads(line) for line in denied_shell.stdout.splitlines()]
+        assert len(denied_shell_rows) == 1 and denied_shell_rows[0]["event"] == "permission"
+        assert "shell" in denied_shell_rows[0]["action"] and not shell_marker.exists()
+        assert len(STATE["requests"]) == before + 1
+        approved_shell = ask("shell", provider, approve=True)
+        assert approved_shell.returncode == 0, (provider, approved_shell.stdout, approved_shell.stderr)
+        approved_shell_rows = [json.loads(line) for line in approved_shell.stdout.splitlines()]
+        assert [row["event"] for row in approved_shell_rows] == ["permission", "tool_result", "text", "done"]
+        shell_result = approved_shell_rows[1]
+        assert shell_result["name"] == "shell"
+        shell_content = shell_result["content"]
+        assert "out1\nerr1\nout2\n" in shell_content
+        assert "FOO=bar" in shell_content and str(ROOT / "subdir") in shell_content
+        assert "ERROR shell exit code 7" in shell_content
+        assert "test-key" not in shell_content and "HARNESS_" not in shell_content
+        assert shell_marker.read_text() == "run"
+        assert len(STATE["requests"]) == before + 3
+        if provider == "anthropic":
+            shell_use = STATE["requests"][-1]["messages"][-2]["content"][-1]
+            assert shell_use["type"] == "tool_use" and shell_use["input"] == SHELL_SPECS["shell"]
+        else:
+            assert "\"name\":\"shell\"" in json.dumps(STATE["requests"][-1], separators=(",", ":"))
+        save(f"ask-shell-{provider}.ndjson", denied_shell.stdout + approved_shell.stdout)
+        checks.append(f"{provider} headless shell denial/approval, cwd/env isolation, output order and exit status")
+        expected_requests += 3
+
+    before = len(STATE["requests"])
+    started = time.monotonic()
+    timeout_shell = ask("shell-timeout", approve=True)
+    assert timeout_shell.returncode == 0, timeout_shell.stderr
+    timeout_rows = [json.loads(line) for line in timeout_shell.stdout.splitlines()]
+    assert "shell timeout" in timeout_rows[1]["content"]
+    assert not (ROOT / "timeout-marker").exists() and time.monotonic() - started < 2
+    assert len(STATE["requests"]) == before + 2
+    save("ask-shell-timeout.ndjson", timeout_shell.stdout)
+    checks.append("built-binary shell deadline kills the command and reports uncertainty")
+    expected_requests += 2
+
+    before = len(STATE["requests"])
+    output_shell = ask("shell-output", approve=True)
+    assert output_shell.returncode == 0, output_shell.stderr
+    output_rows = [json.loads(line) for line in output_shell.stdout.splitlines()]
+    output_content = output_rows[1]["content"]
+    assert "shell output limit exceeded" in output_content
+    assert len(output_content.encode()) <= SHELL_SPECS["shell-output"]["max_output_bytes"]
+    assert len(STATE["requests"]) == before + 2
+    save("ask-shell-output.ndjson", output_shell.stdout)
+    checks.append("built-binary shell output cap is enforced while streaming")
+    expected_requests += 2
 
     fake = Tui(["tui", "--fake"], environment())
     fake.wait(b"HarneSSS")
@@ -340,9 +454,66 @@ try:
     save("tui-permissions.ansi", live.out)
     checks.append("PTY exact-action y approval and n rejection with independent file verification")
     live.close(); live = None
-    assert len(STATE["requests"]) == 19, len(STATE["requests"])
+
+    tui_marker = ROOT / "tui-marker"
+    tui_marker.unlink(missing_ok=True)
+    live = Tui(["tui"], environment(base))
+    live.wait(b"HarneSSS")
+    mark = len(live.out); live.send(b"shell-tui\r")
+    live.wait(b"permission", mark)
+    assert not tui_marker.exists()
+    live.send(b"n")
+    live.wait(b"ERROR permission denied", mark); live.wait(b"Done", mark); live.wait(b"ready |", mark)
+    assert not tui_marker.exists()
+    mark = len(live.out); live.send(b"shell-tui\r")
+    live.wait(b"permission", mark)
+    assert not tui_marker.exists()
+    live.send(b"y")
+    live.wait(b"TUI=bar", mark); live.wait(b"Done", mark); live.wait(b"ready |", mark)
+    assert tui_marker.read_text() == "run"
+    live.send(b"\x03")
+    assert live.exit() == 0
+    save("tui-shell-permissions.ansi", live.out)
+    checks.append("PTY shell n/y decisions have exactly one approved marker effect")
+    live.close(); live = None
+    expected_requests += 4
+
+    shell_pid_path = ROOT / "shell.pid"
+    child_pid_path = ROOT / "child.pid"
+    shell_pid_path.unlink(missing_ok=True); child_pid_path.unlink(missing_ok=True)
+    live = Tui(["tui"], environment(base))
+    live.wait(b"HarneSSS")
+    mark = len(live.out); live.send(b"shell-hold\r")
+    live.wait(b"permission", mark); live.send(b"y")
+    deadline = time.monotonic() + 3
+    shell_pid = child_pid = ""
+    while time.monotonic() < deadline:
+        live.read()
+        try:
+            shell_pid = shell_pid_path.read_text().strip()
+            child_pid = child_pid_path.read_text().strip()
+        except FileNotFoundError:
+            pass
+        if shell_pid.isdigit() and child_pid.isdigit(): break
+        time.sleep(.01)
+    assert shell_pid.isdigit() and child_pid.isdigit(), (shell_pid, child_pid, bytes(live.out[-800:]))
+    mark = len(live.out); live.send(b"\x1b")
+    live.wait(b"cancelled", mark); live.wait(b"ready |", mark)
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline and (pid_running(shell_pid) or pid_running(child_pid)):
+        time.sleep(.01)
+    assert not pid_running(shell_pid) and not pid_running(child_pid), (shell_pid, child_pid)
+    live.send(b"\x03")
+    assert live.exit() == 0
+    save("tui-shell-cancellation.ansi", live.out)
+    checks.append("PTY shell cancellation kills the shell and background descendant")
+    live.close(); live = None
+    expected_requests += 1
+
+    assert len(STATE["requests"]) == expected_requests, (len(STATE["requests"]), expected_requests)
     save("integration.json", json.dumps({"ok": True, "checks": checks,
-        "provider_requests": len(STATE["requests"]), "provider_paths": STATE["paths"]}, indent=2).encode() + b"\n")
+        "provider_requests": len(STATE["requests"]), "expected_requests": expected_requests,
+        "provider_paths": STATE["paths"]}, indent=2).encode() + b"\n")
     print("ok: " + "; ".join(checks))
 finally:
     STATE["release"].set()
