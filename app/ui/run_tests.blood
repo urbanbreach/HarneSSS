@@ -11,7 +11,7 @@ test "worker and CLI emit the identical fake NDJSON trace" {
         let wch = terminal.WakeChannel.open()
         assert wch.is_open()
         let agent = harness.agent.Agent.new(harness.app.fake_provider(), temp.path().clone(), "inspect", 4u64)
-        let (quit, agent, _) = run_agent(move agent, harness.provider.ProviderSession.inactive(), harness.app.SessionStore.disabled(), commands, events, wch.waker())
+        let (quit, agent, _) = run_agent(move agent, harness.provider.ProviderSession.inactive(), harness.app.SessionStore.disabled_with_secrets([]), commands, events, wch.waker())
         harness.agent.Agent.close(move agent)
         let trace = std.sync.Channel.into_vec<harness.agent.AgentEvent>(move events)
         std.sync.Channel.release<Command>(move commands)
@@ -208,5 +208,311 @@ test "copy refuses payloads over one MiB before clipboard mutation" {
         copy_selection(mut s, .None)
         assert s.clipboard_text.is_empty()
         assert s.notice.contains("exceeds 1 MiB")
+    }
+}
+
+priv fn recovery_turn(stream: str) -> harness.provider.FakeTurn {
+    let chunks = Vec.new<std.bytes.Bytes>()
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(stream)
+    chunks.push(bytes)
+    harness.provider.FakeTurn { chunks }
+}
+
+priv fn recovery_final_stream() -> str {
+    "data: {\"choices\":[{\"delta\":{\"content\":\"Done test-key\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+}
+
+priv fn recovery_provider() -> harness.provider.ProviderConfig {
+    let permission = ""
+    permission.push(r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"write_file","arguments":"#)
+    permission.push(std.json.encode<str>("{\"path\":\"note\",\"content\":\"test-key\"}"))
+    permission.push(r#"}}]},"finish_reason":"tool_calls"}]}"#)
+    permission.push("\n\ndata: [DONE]\n\n")
+    let turns = Vec.new<harness.provider.FakeTurn>()
+    turns.push(recovery_turn(permission))
+    turns.push(recovery_turn(recovery_final_stream()))
+    harness.provider.ProviderConfig.fake(move turns)
+}
+
+priv fn recovery_final_provider() -> harness.provider.ProviderConfig {
+    let turns = Vec.new<harness.provider.FakeTurn>()
+    for _ in 0..2u64 { turns.push(recovery_turn(recovery_final_stream())) }
+    harness.provider.ProviderConfig.fake(move turns)
+}
+
+priv fn sabotaged_store(root: str, name: str, move agent: harness.agent.Agent) -> Option<(harness.agent.Agent, harness.app.SessionStore)> needs { std.sys.Process, std.sys.Fs } {
+    let log = std.path.join(root, name)
+    let snapshot = std.path.join(root, "${name}.snapshot")
+    let opened: Option<(harness.app.SessionStore, Option<harness.session.AgentState>)> = try harness.app.SessionStore.open(log, snapshot, ["test-key"])
+    let .Some((store, _)) = opened else {
+        harness.agent.Agent.close(move agent)
+        return .None
+    }
+    let initialized: Option<harness.app.SessionStore> = try store.initialize(agent)
+    let .Some(store) = initialized else {
+        harness.agent.Agent.close(move agent)
+        return .None
+    }
+    let sabotaged: Option<bool> = try {
+        std.sys.Fs.remove(log)?
+        std.sys.Fs.make_dir_all(log)?
+        .Some(true)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    if sabotaged is .None {
+        harness.agent.Agent.close(move agent)
+        return .None
+    }
+    .Some((agent, store))
+}
+
+priv fn snapshot_sabotaged_store(root: str, name: str, move agent: harness.agent.Agent) -> Option<(harness.agent.Agent, harness.app.SessionStore)> needs { std.sys.Process, std.sys.Fs } {
+    let log = std.path.join(root, name)
+    let snapshot = std.path.join(root, "${name}.snapshot")
+    let opened: Option<(harness.app.SessionStore, Option<harness.session.AgentState>)> = try harness.app.SessionStore.open(log, snapshot, ["test-key"])
+    let .Some((store, _)) = opened else {
+        harness.agent.Agent.close(move agent)
+        return .None
+    }
+    let initialized: Option<harness.app.SessionStore> = try store.initialize(agent)
+    let .Some(store) = initialized else {
+        harness.agent.Agent.close(move agent)
+        return .None
+    }
+    let sabotaged: Option<bool> = try {
+        std.sys.Fs.remove(snapshot)?
+        std.sys.Fs.make_dir_all(snapshot)?
+        .Some(true)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    if sabotaged is .None {
+        harness.agent.Agent.close(move agent)
+        return .None
+    }
+    .Some((agent, store))
+}
+
+test "session flush failure preserves redaction and accepts a follow-up" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { std.sys.Host, terminal.TermWakeSys, terminal.TermWakeCtlSys, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-ui-persistence-recovery")?
+        defer temp.close()?
+        let agent = harness.agent.Agent.new(recovery_provider(), temp.path().clone(), "first", 4u64)
+        let opened = sabotaged_store(temp.path(), "active.log", move agent)
+        let .Some((agent, store)) = opened else { assert false; return }
+        let commands = std.sync.Channel.new<Command>(4u64)
+        let events = std.sync.Channel.new<harness.agent.AgentEvent>(16u64)
+        let wch = terminal.WakeChannel.open()
+        assert wch.is_open()
+        let waker = wch.waker()
+        let (quit, agent, store) = run_agent(move agent, harness.provider.ProviderSession.inactive(), move store, commands, events, waker)
+        assert !quit
+        let status = harness.agent.Agent.status(agent)
+        assert status is .Cancelled || status is .Done
+        assert store.secrets().len() == 1u64 && store.secrets()[0] == "test-key"
+        let (agent, session) = harness.agent.Agent.follow_up(move agent, "second", harness.provider.ProviderSession.inactive())
+        let (quit, agent, store) = run_agent(move agent, move session, move store, commands, events, waker)
+        assert !quit
+        harness.agent.Agent.close(move agent)
+        let note_exists: Option<bool> = try std.sys.Fs.exists(std.path.join(temp.path(), "note"))
+        assert note_exists == .Some(false)
+        let trace = std.sync.Channel.into_vec<harness.agent.AgentEvent>(move events)
+        std.sync.Channel.release<Command>(move commands)
+        terminal.WakeChannel.close(move wch)
+        let notices = 0u64
+        let redacted = 0u64
+        for event in trace {
+            match event {
+                .Permission { .. } => assert false,
+                .Error { message } => {
+                    assert message == SESSION_PERSISTENCE_NOTICE
+                    notices += 1u64
+                },
+                .Text { delta } => {
+                    assert !delta.contains("test-key") && delta.contains("[REDACTED]")
+                    redacted += 1u64
+                },
+                .Done { text } => {
+                    assert !text.contains("test-key") && text.contains("[REDACTED]")
+                    redacted += 1u64
+                },
+                _ => (),
+            }
+        }
+        assert notices == 1u64 && redacted >= 2u64
+    }
+}
+
+test "flush failure still emits non-permission events" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { std.sys.Host, terminal.TermWakeSys, terminal.TermWakeCtlSys, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-ui-event-persistence")?
+        defer temp.close()?
+        let agent = harness.agent.Agent.new(recovery_final_provider(), temp.path().clone(), "first", 4u64)
+        let opened = sabotaged_store(temp.path(), "event.log", move agent)
+        let .Some((agent, store)) = opened else { assert false; return }
+        let commands = std.sync.Channel.new<Command>(4u64)
+        let events = std.sync.Channel.new<harness.agent.AgentEvent>(16u64)
+        let wch = terminal.WakeChannel.open()
+        assert wch.is_open()
+        let (quit, agent, store) = run_agent(move agent, harness.provider.ProviderSession.inactive(), move store, commands, events, wch.waker())
+        assert !quit && store.secrets().len() == 1u64 && store.secrets()[0] == "test-key"
+        harness.agent.Agent.close(move agent)
+        let trace = std.sync.Channel.into_vec<harness.agent.AgentEvent>(move events)
+        std.sync.Channel.release<Command>(move commands)
+        terminal.WakeChannel.close(move wch)
+        let notices = 0u64
+        let visible = 0u64
+        for event in trace {
+            match event {
+                .Permission { .. } => assert false,
+                .Error { message } => {
+                    assert message == SESSION_PERSISTENCE_NOTICE
+                    notices += 1u64
+                },
+                .Text { delta } => {
+                    assert !delta.contains("test-key") && delta.contains("[REDACTED]")
+                    visible += 1u64
+                },
+                .Done { text } => {
+                    assert !text.contains("test-key") && text.contains("[REDACTED]")
+                    visible += 1u64
+                },
+                _ => (),
+            }
+        }
+        assert notices == 1u64 && visible >= 1u64
+    }
+}
+
+test "snapshot failure disables persistence after append" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("harness-ui-snapshot-persistence")?
+        defer temp.close()?
+        let agent = harness.agent.Agent.new(recovery_final_provider(), temp.path().clone(), "initial", 4u64)
+        let opened = snapshot_sabotaged_store(temp.path(), "snapshot.log", move agent)
+        let .Some((agent, store)) = opened else { assert false; return }
+        let (agent, session) = harness.agent.Agent.follow_up(move agent, "second", harness.provider.ProviderSession.inactive())
+        let stored = store.record(agent)
+        let (store, ok) = stored.flush(agent, true)
+        assert !ok && store.secrets().len() == 1u64 && store.secrets()[0] == "test-key"
+        session.abort()
+        harness.agent.Agent.close(move agent)
+        let log_text: Option<str> = try {
+            let bytes = std.sys.Fs.read(std.path.join(temp.path(), "snapshot.log"))?
+            let text = std.text.from_utf8_lossy(bytes.view_of())
+            text
+        }
+        assert log_text is .Some(text) && text.contains("second")
+    }
+}
+
+test "worker turns continues to later commands after follow-up flush failure" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { std.sys.Host, terminal.TermWakeSys, terminal.TermWakeCtlSys, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-ui-worker-persistence")?
+        defer temp.close()?
+        let agent = harness.agent.Agent.new(recovery_provider(), temp.path().clone(), "initial", 4u64)
+        let opened = sabotaged_store(temp.path(), "worker.log", move agent)
+        let .Some((agent, store)) = opened else { assert false; return }
+        let commands = std.sync.Channel.new<Command>(4u64)
+        let events = std.sync.Channel.new<harness.agent.AgentEvent>(16u64)
+        let wch = terminal.WakeChannel.open()
+        assert wch.is_open()
+        assert commands.try_send(.Submit { text: "first" }).is_ok()
+        assert commands.try_send(.Quit).is_ok()
+        worker_turns(move agent, move store, commands, events, wch.waker())
+        match commands.try_recv() {
+            .Err(.Empty) => (),
+            _ => assert false,
+        }
+        let trace = std.sync.Channel.into_vec<harness.agent.AgentEvent>(move events)
+        std.sync.Channel.release<Command>(move commands)
+        terminal.WakeChannel.close(move wch)
+        assert trace.len() == 1u64
+        match trace[0] {
+            .Error { message } => assert message == SESSION_PERSISTENCE_NOTICE,
+            _ => assert false,
+        }
+    }
+}
+
+priv fn sabotaged_open_store(root: str, name: str) -> Option<harness.app.SessionStore> needs { std.sys.Fs } {
+    let log = std.path.join(root, name)
+    let snapshot = std.path.join(root, "${name}.snapshot")
+    let opened: Option<(harness.app.SessionStore, Option<harness.session.AgentState>)> = try harness.app.SessionStore.open(log, snapshot, ["test-key"])
+    let .Some((store, _)) = opened else { return .None }
+    let made: Option<bool> = try {
+        std.sys.Fs.make_dir_all(log)?
+        .Some(true)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    if made is .None { return .None }
+    .Some(store)
+}
+
+test "worker survives first-turn initialization failure" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { std.sys.Host, terminal.TermWakeSys, terminal.TermWakeCtlSys, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-ui-initial-persistence")?
+        defer temp.close()?
+        let opened = sabotaged_open_store(temp.path(), "initial.log")
+        let .Some(store) = opened else { assert false; return }
+        let commands = std.sync.Channel.new<Command>(4u64)
+        let events = std.sync.Channel.new<harness.agent.AgentEvent>(16u64)
+        let wch = terminal.WakeChannel.open()
+        assert wch.is_open()
+        assert commands.try_send(.Submit { text: "first" }).is_ok()
+        assert commands.try_send(.Quit).is_ok()
+        worker(commands, events, wch.waker(), recovery_provider(), temp.path().clone(), store, .None)
+        match commands.try_recv() {
+            .Err(.Empty) => (),
+            _ => assert false,
+        }
+        let trace = std.sync.Channel.into_vec<harness.agent.AgentEvent>(move events)
+        std.sync.Channel.release<Command>(move commands)
+        terminal.WakeChannel.close(move wch)
+        assert trace.len() == 1u64
+        match trace[0] {
+            .Error { message } => assert message == SESSION_PERSISTENCE_NOTICE,
+            _ => assert false,
+        }
+    }
+}
+
+test "worker survives resumed preflight flush failure" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { std.sys.Host, terminal.TermWakeSys, terminal.TermWakeCtlSys, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-ui-resume-persistence")?
+        defer temp.close()?
+        let agent = harness.agent.Agent.new(recovery_provider(), temp.path().clone(), "initial", 4u64)
+        let opened = sabotaged_store(temp.path(), "resumed.log", move agent)
+        let .Some((agent, store)) = opened else { assert false; return }
+        let state = harness.agent.Agent.snapshot(agent)
+        harness.agent.Agent.close(move agent)
+        let commands = std.sync.Channel.new<Command>(4u64)
+        let events = std.sync.Channel.new<harness.agent.AgentEvent>(16u64)
+        let wch = terminal.WakeChannel.open()
+        assert wch.is_open()
+        assert commands.try_send(.Submit { text: "second" }).is_ok()
+        assert commands.try_send(.Quit).is_ok()
+        worker(commands, events, wch.waker(), recovery_provider(), temp.path().clone(), store, .Some(state))
+        match commands.try_recv() {
+            .Err(.Empty) => (),
+            _ => assert false,
+        }
+        let trace = std.sync.Channel.into_vec<harness.agent.AgentEvent>(move events)
+        std.sync.Channel.release<Command>(move commands)
+        terminal.WakeChannel.close(move wch)
+        assert trace.len() == 1u64
+        match trace[0] {
+            .Error { message } => assert message == SESSION_PERSISTENCE_NOTICE,
+            _ => assert false,
+        }
     }
 }

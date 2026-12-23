@@ -689,6 +689,23 @@ try:
     save("tui-mux.ansi", mux.out)
     checks.append("PTY tmux environment suppresses direct OSC52 while retaining internal copy")
     mux.close(); mux = None
+
+    recovery = Tui(["tui", "--fake", "--session", "tui-recovery"], environment())
+    recovery.wait(b"HarneSSS")
+    recovery_log = session_dir("tui-recovery") / "session.log"
+    recovery_log.parent.mkdir(parents=True, exist_ok=True)
+    recovery_log.mkdir()
+    mark = len(recovery.out); recovery.send(b"inspect\r")
+    recovery.wait(b"session persistence disabled", mark)
+    assert b"session initialization failed" not in recovery.out[mark:]
+    mark = len(recovery.out); recovery.send(b"inspect\r")
+    for marker in (b"Reading", b"read_file", b"MIT", b"Done"): recovery.wait(marker, mark)
+    recovery.send(b"/quit\r")
+    assert recovery.exit() == 0
+    assert recovery_log.is_dir()
+    save("tui-persistence-recovery.ansi", recovery.out)
+    checks.append("PTY session initialization failure stays recoverable and a second submit completes")
+    recovery.close(); recovery = None
     for name in ("pick-alpha", "pick-alphabet", "pick-beta"):
         (ROOT / name).unlink(missing_ok=True)
 
@@ -797,6 +814,20 @@ try:
     for artifact in session_dir("tui-secret").iterdir():
         assert b"test-key" not in artifact.read_bytes(), artifact
     checks.append("PTY redacts model/tool text and persisted session artifacts")
+    expected_requests += 2
+
+    before = len(STATE["requests"])
+    live = Tui(["tui"], environment(base))
+    live.wait(b"HarneSSS")
+    mark = len(live.out); live.send(b"secret\r")
+    live.wait(b"[REDACTED]", mark); live.wait(b"Done", mark); live.wait(b"ready |", mark)
+    assert b"test-key" not in live.out
+    live.send(b"\x03")
+    assert live.exit() == 0
+    save("tui-nonsession-redaction.ansi", live.out)
+    live.close(); live = None
+    assert len(STATE["requests"]) == before + 2
+    checks.append("PTY redacts model/tool text without a session store")
     expected_requests += 2
 
     tui_marker = ROOT / "tui-marker"

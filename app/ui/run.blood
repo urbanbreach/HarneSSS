@@ -147,6 +147,12 @@ priv fn complete_input(mut s: ViewState) needs { std.sys.Fs } {
 
 priv fn on_message(mut s: ViewState, move event: harness.agent.AgentEvent) -> tui.Action {
     if event is .Pending { return tui.Action.None }
+    match event {
+        .Error { message } => {
+            if message == SESSION_PERSISTENCE_NOTICE { s.persistence_disabled = true }
+        },
+        _ => (),
+    }
     apply_event(mut s, move event)
     tui.Action.Redraw
 }
@@ -438,6 +444,14 @@ priv fn redacted_event(move event: harness.agent.AgentEvent, secrets: [str]) -> 
     }
 }
 
+priv fn degrade_session(move agent: harness.agent.Agent, move session: harness.provider.ProviderSession, move store: harness.app.SessionStore, events: std.sync.Channel<harness.agent.AgentEvent>, waker: terminal.Waker) -> (harness.agent.Agent, harness.app.SessionStore) needs { std.sys.Process, std.sys.Fs, terminal.TermWakeSys } {
+    agent = harness.agent.Agent.cancel(move agent)
+    let (next_agent, next_session, _) = harness.agent.Agent.next(move agent, move session)
+    next_session.abort()
+    let _ = emit(events, waker, .Error { message: SESSION_PERSISTENCE_NOTICE })
+    (next_agent, store)
+}
+
 priv fn run_agent(move agent: harness.agent.Agent, move session: harness.provider.ProviderSession, move store: harness.app.SessionStore, commands: std.sync.Channel<Command>, events: std.sync.Channel<harness.agent.AgentEvent>, waker: terminal.Waker) -> (bool, harness.agent.Agent, harness.app.SessionStore) needs { std.sys.Process, std.sys.Fs, terminal.TermWakeSys } {
     let quit = false
     loop {
@@ -461,13 +475,16 @@ priv fn run_agent(move agent: harness.agent.Agent, move session: harness.provide
         store = store.record(agent)
         let terminal = event is .Done || event is .Error || event is .Cancelled
         let force = terminal || event is .Permission || event is .ToolResult
-        let flushed: Option<harness.app.SessionStore> = try store.flush(agent, force)
-        let .Some(next_store) = flushed else {
-            session.abort()
-            let _ = emit(events, waker, .Error { message: "session persistence failed" })
-            return (true, agent, harness.app.SessionStore.disabled())
-        }
+        let (next_store, flushed) = store.flush(agent, force)
         store = next_store
+        if !flushed {
+            if !(event is .Permission) && !(event is .Pending) {
+                let visible = redacted_event(event.clone(), store.secrets())
+                let _ = emit(events, waker, move visible)
+            }
+            let (next_agent, next_store) = degrade_session(move agent, move session, move store, events, waker)
+            return (quit, next_agent, next_store)
+        }
         if event is .Pending { continue }
         let event = redacted_event(move event, store.secrets())
         if !emit(events, waker, move event) {
@@ -480,7 +497,7 @@ priv fn run_agent(move agent: harness.agent.Agent, move session: harness.provide
     (quit, agent, store)
 }
 
-priv fn start_initial(move config: harness.provider.ProviderConfig, workspace: str, move text: str, move store: harness.app.SessionStore, move resume_state: Option<harness.session.AgentState>) -> Option<(harness.agent.Agent, harness.provider.ProviderSession, harness.app.SessionStore)> needs { std.sys.Process, std.sys.Fs } {
+priv fn start_initial(move config: harness.provider.ProviderConfig, workspace: str, move text: str, move store: harness.app.SessionStore, move resume_state: Option<harness.session.AgentState>) -> (harness.agent.Agent, harness.provider.ProviderSession, harness.app.SessionStore, bool) needs { std.sys.Process, std.sys.Fs } {
     let resumed = resume_state.is_some()
     let max_turns = config.max_turns
     let (agent, session) = match move resume_state {
@@ -490,18 +507,18 @@ priv fn start_initial(move config: harness.provider.ProviderConfig, workspace: s
         },
         .None => (harness.agent.Agent.new(move config, workspace.clone(), move text, max_turns), harness.provider.ProviderSession.inactive()),
     }
-    let initialized: Option<harness.app.SessionStore> = if resumed {
+    if resumed {
         let recorded = store.record(agent)
-        try recorded.flush(agent, false)
-    } else {
-        try store.initialize(agent)
+        let (next_store, ok) = recorded.flush(agent, false)
+        return (agent, session, next_store, ok)
     }
-    let .Some(store) = initialized else {
-        session.abort()
-        harness.agent.Agent.close(move agent)
-        return .None
+    let secrets = Vec.new<str>()
+    for secret in store.secrets() { secrets.push(secret.clone()) }
+    let initialized: Option<harness.app.SessionStore> = try store.initialize(agent)
+    match move initialized {
+        .Some(next_store) => (agent, session, next_store, true),
+        .None => (agent, session, harness.app.SessionStore.disabled_with_secrets(move secrets), false),
     }
-    .Some((agent, session, store))
 }
 
 priv fn worker_turns(move agent: harness.agent.Agent, move store: harness.app.SessionStore, commands: std.sync.Channel<Command>, events: std.sync.Channel<harness.agent.AgentEvent>, waker: terminal.Waker) -> () needs { std.sys.Process, std.sys.Fs, terminal.TermWakeSys } {
@@ -519,14 +536,14 @@ priv fn worker_turns(move agent: harness.agent.Agent, move store: harness.app.Se
                 let (next_agent, session) = harness.agent.Agent.follow_up(move agent, move text, harness.provider.ProviderSession.inactive())
                 agent = next_agent
                 let recorded = store.record(agent)
-                let started: Option<harness.app.SessionStore> = try recorded.flush(agent, false)
-                let .Some(next_store) = started else {
-                    session.abort()
-                    harness.agent.Agent.close(move agent)
-                    let _ = emit(events, waker, .Error { message: "session persistence failed" })
-                    return
-                }
+                let (next_store, started) = recorded.flush(agent, false)
                 store = next_store
+                if !started {
+                    let (next_agent, next_store) = degrade_session(move agent, move session, move store, events, waker)
+                    agent = next_agent
+                    store = next_store
+                    continue
+                }
                 let (quit, next_agent, next_store) = run_agent(agent, session, store, commands, events, waker)
                 agent = next_agent
                 store = next_store
@@ -540,7 +557,9 @@ priv fn worker_turns(move agent: harness.agent.Agent, move store: harness.app.Se
                 return
             },
             .Decision { .. } => (),
-            .Cancel => (),
+            .Cancel => {
+                let _ = emit(events, waker, .Cancelled)
+            },
         }
     }
 }
@@ -554,9 +573,10 @@ priv fn worker(commands: std.sync.Channel<Command>, events: std.sync.Channel<har
         }
         match move command {
             .Submit { text } => {
-                let started = start_initial(config.clone(), workspace, move text, store.clone(), resume_state.clone())
-                let .Some((agent, session, next_store)) = started else {
-                    let _ = emit(events, waker, .Error { message: "session initialization failed" })
+                let (agent, session, next_store, started) = start_initial(config.clone(), workspace, move text, store.clone(), resume_state.clone())
+                if !started {
+                    let (agent, next_store) = degrade_session(move agent, move session, move next_store, events, waker)
+                    worker_turns(agent, next_store, commands, events, waker)
                     return
                 }
                 let (quit, agent, next_store) = run_agent(agent, session, next_store, commands, events, waker)
