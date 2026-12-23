@@ -138,6 +138,48 @@ pub fn extension_lock_path() -> str needs { std.sys.Env } fails { std.sys.IoErro
     std.path.join(extension_root()?, "lock.json")
 }
 
+pub fn extension_guard_path() -> str needs { std.sys.Env } fails { std.sys.IoError } {
+    std.path.join(extension_root()?, "guard.lock")
+}
+
+/// lock.json is atomically replaced, so locking its inode cannot protect writers. This stable
+/// guard is never renamed: calls hold it shared until resident cleanup, mutations hold it exclusive.
+pub fn acquire_extension_guard(mode: std.os.FlockMode) -> std.os.Fd needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let path = extension_guard_path()?
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreateNoFollow)?
+    let failure: Option<std.sys.IoError> = try {
+        let stat = std.sys.Fs.stat_fd(fd)?
+        if !(stat.kind is std.sys.FileKind.File) { fail std.sys.io(std.sys.IoKind.Invalid, path) }
+        let _ = provide { std.os.Libc } {
+            std.os.fchmod(fd.borrow().raw_fd(), 384u32)?
+        }
+        std.sys.Fs.lock(fd, mode)?
+        .None
+    } catch {
+        std.sys.IoError { kind, path: error_path } => .Some(std.sys.io(kind, error_path)),
+        std.os.Errno { code } => .Some(std.sys.io_of(code, path)),
+    }
+    match move failure {
+        .Some(err) => {
+            std.sys.Fs.close_quiet(move fd)
+            fail err
+        },
+        .None => fd,
+    }
+}
+
+pub fn release_extension_guard(move fd: std.os.Fd) needs { std.sys.Fs } {
+    std.sys.Fs.close_quiet(move fd)
+}
+
+pub fn release_extension_guard_option(move guard: Option<std.os.Fd>) needs { std.sys.Fs } {
+    match move guard {
+        .Some(fd) => release_extension_guard(move fd),
+        .None => (),
+    }
+}
+
 pub fn extension_entry_path(manifest: ExtensionManifest) -> str needs { std.sys.Env } fails { std.sys.IoError } {
     let directory = std.path.join(extension_root()?, std.path.join(manifest.id, manifest.version))
     std.path.join(directory, manifest.entry_point)
@@ -182,7 +224,7 @@ priv fn write_private(path: str, bytes: [u8], mode: u32) needs { std.sys.Fs, std
     }
 }
 
-pub fn save_lock(move lock: ExtensionLock) -> ExtensionLock needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+priv fn save_lock(move lock: ExtensionLock) -> ExtensionLock needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
     let encoded = std.bytes.of_str(std.json.encode(lock))
     let validated: Option<ExtensionLock> = try decode_lock(encoded.view_of())
     if validated.is_none() { fail std.sys.io(std.sys.IoKind.Invalid, "refusing to write an invalid extension lock") }
@@ -239,6 +281,12 @@ priv fn files_match(entry_path: str, manifest_path: str, entry: [u8], manifest: 
 }
 
 pub fn install_extension(manifest_path: str, entry_path: str, project: bool, trust_project: bool) -> ExtensionLock needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let guard = acquire_extension_guard(std.os.FlockMode.Exclusive)?
+    defer release_extension_guard(move guard)
+    install_extension_unlocked(manifest_path, entry_path, project, trust_project)?
+}
+
+priv fn install_extension_unlocked(manifest_path: str, entry_path: str, project: bool, trust_project: bool) -> ExtensionLock needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
     if project && !trust_project { fail std.sys.io(std.sys.IoKind.Denied, "project extensions require explicit trust") }
     let manifest_bytes = std.sys.Fs.read_regular_bounded_nofollow(manifest_path, MAX_MANIFEST_BYTES)?
     let decoded: Option<ExtensionManifest> = try decode_manifest(manifest_bytes.view_of())
@@ -283,15 +331,19 @@ pub fn install_extension(manifest_path: str, entry_path: str, project: bool, tru
 }
 
 pub fn update_extension(manifest_path: str, entry_path: str, project: bool, trust_project: bool) -> ExtensionLock needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let guard = acquire_extension_guard(std.os.FlockMode.Exclusive)?
+    defer release_extension_guard(move guard)
     let bytes = std.sys.Fs.read_regular_bounded_nofollow(manifest_path, MAX_MANIFEST_BYTES)?
     let decoded: Option<ExtensionManifest> = try decode_manifest(bytes.view_of())
     let .Some(manifest) = decoded else { fail std.sys.io(std.sys.IoKind.Invalid, "invalid extension manifest") }
     let lock = load_lock()?
     if find_extension(lock, manifest.id).is_none() { fail std.sys.io(std.sys.IoKind.NotFound, "extension is not installed") }
-    install_extension(manifest_path, entry_path, project, trust_project)?
+    install_extension_unlocked(manifest_path, entry_path, project, trust_project)?
 }
 
 pub fn set_extension_enabled(id: str, enabled: bool) -> ExtensionLock needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let guard = acquire_extension_guard(std.os.FlockMode.Exclusive)?
+    defer release_extension_guard(move guard)
     let lock = load_lock()?
     let index = find_extension(lock, id)
     let .Some(index) = index else { fail std.sys.io(std.sys.IoKind.NotFound, "extension is not installed") }
@@ -301,6 +353,8 @@ pub fn set_extension_enabled(id: str, enabled: bool) -> ExtensionLock needs { st
 }
 
 pub fn remove_extension(id: str) -> ExtensionLock needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let guard = acquire_extension_guard(std.os.FlockMode.Exclusive)?
+    defer release_extension_guard(move guard)
     let lock = load_lock()?
     check_dependents(lock, id)?
     let index = find_extension(lock, id)

@@ -8,7 +8,7 @@ import time
 
 MAX_PAYLOAD = 64 * 1024 * 1024
 mode = sys.argv[1] if len(sys.argv) > 1 else "echo"
-PROTOCOL_MODES = {"protocol", "flaky", "wrong-id", "wrong-version", "malformed-call", "oversized-call", "stuck-call", "bad-handshake"}
+PROTOCOL_MODES = {"protocol", "flaky", "wrong-id", "wrong-version", "malformed-call", "oversized-call", "stuck-call", "stuck-send", "bad-handshake"}
 
 
 def crc32c(data):
@@ -61,6 +61,9 @@ while True:
             version = 2 if mode == "bad-handshake" else 1
             send_json({"version": version, "id": 0, "ok": True,
                        "payload": json.dumps(["echo", "search"], separators=(",", ":")), "error": ""})
+            if mode == "stuck-send":
+                time.sleep(30)
+                sys.exit(0)
             continue
         if mode == "flaky" and not os.path.exists(sys.argv[2]):
             open(sys.argv[2], "w").close()

@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
+import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 
 BIN = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else "harness")
 EVIDENCE = os.environ.get("HARNESS_EVIDENCE_DIR")
@@ -62,6 +65,172 @@ def lock():
 def ok(result, code=0):
     assert result.returncode == code, (result.args, result.returncode, result.stdout, result.stderr)
     return result
+
+
+def start(*args, env=None):
+    return subprocess.Popen(
+        [BIN, *args], cwd=ROOT, env=env or ENV,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
+    )
+
+
+def process_details(root_pid):
+    rows = {}
+    proc = Path("/proc")
+    if not proc.exists():
+        return []
+    for entry in proc.iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            text = (entry / "stat").read_text()
+            fields = text[text.rfind(")") + 2:].split()
+            rows[int(entry.name)] = {"ppid": int(fields[1]), "pgid": int(fields[2])}
+        except (FileNotFoundError, ProcessLookupError, IndexError, ValueError):
+            continue
+    selected = {}
+    frontier = [root_pid]
+    while frontier:
+        pid = frontier.pop()
+        if pid in selected or pid not in rows:
+            continue
+        selected[pid] = rows[pid]
+        frontier.extend(child for child, row in rows.items() if row["ppid"] == pid)
+    details = []
+    for pid, row in selected.items():
+        try:
+            wchan = Path(f"/proc/{pid}/wchan").read_text().strip()
+        except FileNotFoundError:
+            wchan = ""
+        try:
+            syscall = int(Path(f"/proc/{pid}/syscall").read_text().split()[0])
+        except (FileNotFoundError, IndexError, ValueError):
+            syscall = None
+        details.append(dict(row, pid=pid, wchan=wchan, syscall=syscall))
+    return details
+
+
+def stop(process):
+    if process is None:
+        return
+    groups = {row["pgid"] for row in process_details(process.pid)}
+    try:
+        groups.add(os.getpgid(process.pid))
+    except ProcessLookupError:
+        pass
+    for group in groups:
+        if group <= 0 or group == os.getpgrp():
+            continue
+        try:
+            os.killpg(group, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    try:
+        process.communicate(timeout=5)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.communicate(timeout=5)
+
+
+def wait_for_flock(process):
+    started = time.monotonic()
+    if not sys.platform.startswith("linux"):
+        time.sleep(0.25)
+        assert process.poll() is None, "mutation did not wait for the active call"
+        return {"proof": "observation-window", "observed_seconds": time.monotonic() - started}
+    deadline = started + 5
+    details = []
+    while time.monotonic() < deadline:
+        details = process_details(process.pid)
+        for row in details:
+            if row["syscall"] == 73 or "flock" in row["wchan"]:
+                return {
+                    "proof": "linux-flock-syscall",
+                    "pid": row["pid"],
+                    "syscall": row["syscall"],
+                    "wchan": row["wchan"],
+                    "observed_seconds": time.monotonic() - started,
+                }
+        if process.poll() is not None:
+            break
+        time.sleep(0.01)
+    raise AssertionError(f"mutation did not block in flock: {details}")
+
+
+def wait_for_payload(path, expected, process):
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        if path.exists() and path.read_text() == expected:
+            return
+        if process.poll() is not None:
+            stdout, stderr = process.communicate()
+            raise AssertionError((process.args, process.returncode, stdout, stderr))
+        time.sleep(0.01)
+    raise AssertionError(f"plugin did not mark active call: {path}")
+
+
+def guard_probe(exclusive):
+    path = CONFIG / "harness/extensions/guard.lock"
+    with path.open("rb") as stream:
+        operation = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+        try:
+            fcntl.flock(stream, operation | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        fcntl.flock(stream, fcntl.LOCK_UN)
+        return True
+
+
+def active_mutation(action):
+    extension_id = f"hang{action}"
+    payload = f"active-{action}"
+    content = (Path(__file__).parent / "fixtures/hang_plugin.py").read_bytes()
+    entry, manifest, _ = fixture(extension_id, "1.0.0", content)
+    ok(run("extension", "install", str(manifest), str(entry), "--json"))
+    guard_path = CONFIG / "harness/extensions/guard.lock"
+    assert stat.S_IMODE(guard_path.stat().st_mode) == 0o600
+    marker = ROOT / f"{action} call marker"
+    release = ROOT / f"{action} release"
+    call_env = dict(ENV, HARNESS_TEST_MARKER=str(marker), HARNESS_TEST_RELEASE=str(release))
+    call = start("extension", "call", extension_id, "echo", "echo", payload, "--json", env=call_env)
+    mutation = None
+    try:
+        wait_for_payload(marker, payload, call)
+        assert guard_probe(exclusive=False), "active call does not hold a shared guard"
+        assert not guard_probe(exclusive=True), "active call permits an exclusive mutation"
+        mutation = start("extension", action, extension_id, "--json")
+        wait_proof = wait_for_flock(mutation)
+        assert mutation.poll() is None, f"{action} did not wait for the active call"
+        release.write_text("release\n")
+        call_stdout, call_stderr = call.communicate(timeout=5)
+        assert call.returncode == 0, (call.args, call.returncode, call_stdout, call_stderr)
+        assert json.loads(call_stdout)["payload"] == payload
+        mutation_stdout, mutation_stderr = mutation.communicate(timeout=5)
+        assert mutation.returncode == 0, (mutation.args, mutation.returncode, mutation_stdout, mutation_stderr)
+        assert guard_probe(exclusive=True), "guard remained locked after both processes exited"
+        rows = lock()["extensions"]
+        if action == "disable":
+            row = next(row for row in rows if row["manifest"]["id"] == extension_id)
+            assert row["enabled"] is False
+            blocked = ok(run("extension", "call", extension_id, "echo", "echo", "blocked", "--json"), 1)
+            assert b"disabled or untrusted" in blocked.stderr
+            ok(run("extension", "remove", extension_id, "--json"))
+        else:
+            assert all(row["manifest"]["id"] != extension_id for row in rows)
+            assert not (CONFIG / "harness/extensions" / extension_id).exists()
+        save(f"extension-active-{action}.json", json.dumps({
+            "action": action,
+            "call_payload_verified": payload,
+            "shared_guard_held": True,
+            "exclusive_guard_refused_during_call": True,
+            "mutation_wait": wait_proof,
+            "mutation_completed_after_call": True,
+            "guard_released_after_processes_exit": True,
+        }, indent=2).encode() + b"\n")
+        CHECKS.append(f"{action} waits for an active installed call before taking effect")
+    finally:
+        stop(call)
+        stop(mutation)
 
 
 try:
@@ -151,6 +320,9 @@ try:
         blood_binary.write_bytes(plugin_bytes)
         ok(run("extension", "call", "bloodecho", "echo", "echo", "restored", "--json"))
         CHECKS.append("installed Blood plugin executes only while enabled, trusted, and hash-pinned")
+
+    active_mutation("disable")
+    active_mutation("remove")
 
     project_binary = CONFIG / "harness/extensions/project/1.0.0/bin/plugin binary"
     project_binary.write_bytes(b"corrupt")
