@@ -1,0 +1,316 @@
+namespace harness.manager
+
+@derive(std.Json, Eq)
+pub struct DoctorReport {
+    pub ok: bool
+    pub config_present: bool
+    pub profile: str
+    pub issues: Vec<str>
+    pub notes: Vec<str>
+    pub tools: Vec<ToolDetection>
+    pub extension_issues: Vec<str>
+}
+
+priv fn doctor_usage() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: harness doctor [--json] [--catalog PATH]")
+    2u8
+}
+
+/// Build a health report from the recorded config, detected tools, and the
+/// real extension lock. Read-only: nothing here writes, repairs, or removes
+/// state. Condition problems are reported as issues; only unexpected inspection
+/// failures are converted into an issue by doctor_main.
+priv fn build_report(catalog: Catalog) -> DoctorReport needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let issues = Vec.new<str>()
+    let notes = Vec.new<str>()
+    let extension_issues = Vec.new<str>()
+    let config_path = installer_config_path()?
+    let raw = read_optional(config_path, MAX_CONFIG_BYTES)?
+    let config_present = raw.is_some()
+    let config = empty_config()
+    let config_valid = false
+    if raw is .Some(bytes) {
+        if !config_mode_ok() { issues.push("config file must be a regular non-symlink file with mode 0600") }
+        let decoded: Option<InstallerConfig> = try decode_config(bytes.view_of())
+        match move decoded {
+            .Some(d) => {
+                config = d
+                config_valid = true
+            },
+            .None => issues.push("config file is malformed"),
+        }
+    } else {
+        notes.push("no installer config present; capability defaults are unrecorded")
+    }
+
+    let detections = detect_tools(catalog.capabilities.view_of())
+    if config_valid {
+        for selection in config.selections.view_of() {
+            let capability = find_capability(catalog.capabilities.view_of(), selection.capability)
+            let .Some(capability) = capability else {
+                issues.push("config references unknown capability '${selection.capability}'")
+                continue
+            }
+            let backend = find_backend(capability.backends.view_of(), selection.backend)
+            let .Some(backend) = backend else {
+                issues.push("config references unknown backend '${selection.backend}' for '${selection.capability}'")
+                continue
+            }
+            if !harness.app.default_backend_allowed(selection.capability, selection.backend) {
+                issues.push("config backend '${selection.backend}' for '${selection.capability}' is not supported by the runtime")
+                continue
+            }
+            if selection.capability == "web-search" && selection.backend != "off" {
+                let configured = false
+                if config.profile == "custom" && selection.backend == "curl" {
+                    configured = web_search_configuration_valid()
+                }
+                if !configured {
+                    issues.push("config enables web-search '${selection.backend}' without the explicit Custom endpoint and 0600 auth configuration")
+                    continue
+                }
+            }
+            if config.profile == "minimal" && backend.kind == "tool" {
+                issues.push("minimal config selects non-native backend '${selection.backend}' for '${selection.capability}'")
+                continue
+            }
+            if backend.kind == "tool" {
+                let detection = find_detection(detections.view_of(), backend.tool)
+                let .Some(detection) = detection else {
+                    issues.push("tool '${backend.tool}' for '${selection.capability}' was not detected")
+                    continue
+                }
+                if !detection.present {
+                    issues.push("tool '${backend.tool}' for '${selection.capability}' is missing")
+                } else if !version_at_least(detection.version, backend.min_version) {
+                    issues.push("tool '${backend.tool}' for '${selection.capability}' is ${detection.version}, requires >= ${backend.min_version}")
+                }
+            }
+        }
+    }
+
+    // Aggregate the existing extension doctor rather than maintaining a
+    // separate, inert artifact store. Also check that installer pins agree
+    // with the lock, so a hand-edited or stale config is visible.
+    let lock_path = harness.app.extension_lock_path()?
+    if std.sys.Fs.exists(lock_path)? && !file_mode_is(lock_path, 384u16) {
+        issues.push("extension lock must be a regular non-symlink file with mode 0600")
+    }
+    let lock: Option<harness.app.ExtensionLock> = try harness.app.load_lock()
+    let config_plugins = Vec.new<str>()
+    let inspect_locked = Vec.new<str>()
+    match move lock {
+        .Some(lock) => {
+            if config_valid {
+                for plugin in config.plugins.view_of() {
+                    config_plugins.push(plugin.id.clone())
+                    let curated = find_plugin(catalog.plugins.view_of(), plugin.id, plugin.version)
+                    match move curated {
+                        .Some(curated) => {
+                            if curated.sha256 != plugin.sha256 || curated.manifest_sha256 != plugin.manifest_sha256 {
+                                issues.push("config plugin '${plugin.id}@${plugin.version}' does not match the selected catalog pins")
+                            }
+                        },
+                        .None => issues.push("config plugin '${plugin.id}@${plugin.version}' is absent from the selected catalog"),
+                    }
+                    if config.profile == "minimal" {
+                        issues.push("minimal config contains optional plugin '${plugin.id}@${plugin.version}'")
+                        inspect_locked.push(plugin.id.clone())
+                        continue
+                    }
+                    if !valid_name(plugin.id) || !valid_name(plugin.version) || !valid_hash(plugin.sha256) || !valid_hash(plugin.manifest_sha256) {
+                        issues.push("config contains an invalid plugin identity, version, or digest pin")
+                        continue
+                    }
+                    let locked = harness.app.locked_extension(lock, plugin.id)
+                    let .Some(locked) = locked else {
+                        issues.push("config plugin '${plugin.id}@${plugin.version}' is absent from the extension lock")
+                        continue
+                    }
+                    if locked.manifest.version != plugin.version || locked.manifest.sha256 != plugin.sha256 {
+                        issues.push("config plugin '${plugin.id}@${plugin.version}' does not match the extension lock pin")
+                        inspect_locked.push(plugin.id.clone())
+                        continue
+                    }
+                    let manifest_path: Option<str> = try extension_manifest_install_path(plugin.id, plugin.version)
+                    let .Some(manifest_path) = manifest_path else {
+                        issues.push("config plugin '${plugin.id}@${plugin.version}' manifest path could not be resolved")
+                        continue
+                    }
+                    if !file_mode_is(manifest_path, 384u16) {
+                        issues.push("config plugin '${plugin.id}@${plugin.version}' installed manifest is not a regular 0600 file")
+                        continue
+                    }
+                    let manifest_bytes: Option<std.bytes.Bytes> = try read_verified(manifest_path, plugin.manifest_sha256, harness.app.MAX_MANIFEST_BYTES)
+                    let .Some(manifest_bytes) = manifest_bytes else {
+                        issues.push("config plugin '${plugin.id}@${plugin.version}' installed manifest failed exact-byte or permission verification")
+                        continue
+                    }
+                    let decoded: Option<harness.app.ExtensionManifest> = try harness.app.decode_manifest(manifest_bytes.view_of())
+                    let .Some(decoded) = decoded else {
+                        issues.push("config plugin '${plugin.id}@${plugin.version}' installed manifest is invalid")
+                        continue
+                    }
+                    if std.json.encode(decoded) != std.json.encode(locked.manifest) {
+                        issues.push("config plugin '${plugin.id}@${plugin.version}' installed manifest differs from the lock")
+                    }
+                    let entry_path: Option<str> = try harness.app.extension_entry_path(locked.manifest)
+                    let .Some(entry_path) = entry_path else {
+                        issues.push("config plugin '${plugin.id}@${plugin.version}' entry path could not be resolved")
+                        continue
+                    }
+                    if !file_mode_is(entry_path, 448u16) {
+                        issues.push("config plugin '${plugin.id}@${plugin.version}' installed entry is not a regular 0700 file")
+                        continue
+                    }
+                    let entry_bytes: Option<std.bytes.Bytes> = try read_verified(entry_path, plugin.sha256, MAX_ARTIFACT_BYTES)
+                    if entry_bytes.is_none() {
+                        issues.push("config plugin '${plugin.id}@${plugin.version}' installed entry failed exact-byte or permission verification")
+                    }
+                }
+            }
+            // Avoid duplicating config-loop failures or claiming that a
+            // config-listed plugin has no pin. Lock/config version mismatches
+            // still receive a semantic inspection under the actual lock identity.
+            // Genuinely lock-only plugins get entry mode/hash and manifest
+            // mode/schema/semantic checks plus an explicit provenance note.
+            for locked in lock.extensions.view_of() {
+                let manifest = locked.manifest
+                let config_listed = for id in config_plugins.view_of() {
+                    if id == manifest.id { break true }
+                } else {
+                    false
+                }
+                let needs_lock_inspection = for id in inspect_locked.view_of() {
+                    if id == manifest.id { break true }
+                } else {
+                    false
+                }
+                if config_listed && !needs_lock_inspection { continue }
+                if !config_listed {
+                    notes.push("locked plugin '${manifest.id}@${manifest.version}' has no verified installer manifest pin")
+                }
+                let entry_path: Option<str> = try harness.app.extension_entry_path(manifest)
+                let .Some(entry_path) = entry_path else {
+                    issues.push("locked plugin '${manifest.id}@${manifest.version}' entry path could not be resolved")
+                    continue
+                }
+                if !file_mode_is(entry_path, 448u16) {
+                    issues.push("locked plugin '${manifest.id}@${manifest.version}' installed entry is not a regular 0700 file")
+                } else {
+                    let entry_bytes: Option<std.bytes.Bytes> = try read_verified(entry_path, manifest.sha256, MAX_ARTIFACT_BYTES)
+                    if entry_bytes.is_none() {
+                        issues.push("locked plugin '${manifest.id}@${manifest.version}' installed entry failed exact-byte or permission verification")
+                    }
+                }
+                let manifest_path: Option<str> = try extension_manifest_install_path(manifest.id, manifest.version)
+                let .Some(manifest_path) = manifest_path else {
+                    issues.push("locked plugin '${manifest.id}@${manifest.version}' manifest path could not be resolved")
+                    continue
+                }
+                if !file_mode_is(manifest_path, 384u16) {
+                    issues.push("locked plugin '${manifest.id}@${manifest.version}' installed manifest is not a regular 0600 file")
+                    continue
+                }
+                let manifest_bytes: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded_nofollow(manifest_path, harness.app.MAX_MANIFEST_BYTES)
+                let .Some(manifest_bytes) = manifest_bytes else {
+                    issues.push("locked plugin '${manifest.id}@${manifest.version}' installed manifest is missing or unreadable")
+                    continue
+                }
+                let decoded: Option<harness.app.ExtensionManifest> = try harness.app.decode_manifest(manifest_bytes.view_of())
+                let .Some(decoded) = decoded else {
+                    issues.push("locked plugin '${manifest.id}@${manifest.version}' installed manifest is invalid")
+                    continue
+                }
+                if std.json.encode(decoded) != std.json.encode(manifest) {
+                    issues.push("locked plugin '${manifest.id}@${manifest.version}' installed manifest differs from the lock")
+                }
+            }
+        },
+        .None => issues.push("extension lock is invalid"),
+    }
+    let extension_result: Option<Vec<str>> = try harness.app.doctor_extensions()
+    match move extension_result {
+        .Some(found) => {
+            for issue in found.view_of() {
+                extension_issues.push(issue.clone())
+                issues.push("extension: ${issue}")
+            }
+        },
+        .None => {
+            extension_issues.push("extension lock/plugin inspection failed")
+            issues.push("extension: extension lock/plugin inspection failed")
+        },
+    }
+
+    let ok = issues.is_empty()
+    DoctorReport { ok, config_present, profile: config.profile.clone(), issues, notes, tools: detections, extension_issues }
+}
+
+pub fn doctor_main(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let json = false
+    let catalog_path = ""
+    let index = 1u64
+    while index < args.len() {
+        let arg = args[index]
+        if arg == "--json" { json = true; index += 1u64; continue }
+        if arg == "--catalog" {
+            if index + 1u64 >= args.len() { return doctor_usage() }
+            catalog_path = args[index + 1u64].clone()
+            index += 2u64
+            continue
+        }
+        return doctor_usage()
+    }
+
+    let catalog = default_catalog()
+    if !catalog_path.is_empty() {
+        let loaded: Option<LoadedCatalog> = try load_catalog_file(catalog_path)
+        let .Some(loaded) = loaded else {
+            std.sys.Stdio.eprintln("harness doctor: failed to load a valid catalog")
+            return 1u8
+        }
+        let LoadedCatalog { catalog: loaded_catalog, dir: _ } = move loaded
+        catalog = loaded_catalog
+    }
+
+    let outcome: std.Result<DoctorReport, std.sys.IoError> = try {
+        .Ok(build_report(catalog)?)
+    } catch {
+        err => .Err(err),
+    }
+    let report = match move outcome {
+        .Ok(report) => report,
+        .Err(err) => {
+            let issues = Vec.new<str>()
+            issues.push("inspection failed: ${err.kind.message()}")
+            DoctorReport { ok: false, config_present: false, profile: "", issues, notes: Vec.new<str>(), tools: Vec.new<ToolDetection>(), extension_issues: Vec.new<str>() }
+        },
+    }
+    let code = if report.ok { 0u8 } else { 1u8 }
+    if json {
+        let written: Option<()> = try std.sys.Stdio.write_out("${std.json.encode(report)}\n")
+        if written.is_none() { return 1u8 }
+        return code
+    }
+    let out = "doctor: "
+    if report.ok { out.push("ok\n") } else { out.push("issues found\n") }
+    if report.config_present { out.push("config profile: ${report.profile}\n") }
+    for tool in report.tools.view_of() {
+        if tool.present {
+            out.push("  tool ${tool.tool}: ${tool.version}\n")
+        } else {
+            out.push("  tool ${tool.tool}: missing\n")
+        }
+    }
+    if report.extension_issues.is_empty() {
+        out.push("extension lock/plugin health: ok\n")
+    } else {
+        out.push("extension lock/plugin health: issues found\n")
+    }
+    for note in report.notes.view_of() { out.push("note: ${note}\n") }
+    let written: Option<()> = try std.sys.Stdio.write_out(out)
+    if written.is_none() { return 1u8 }
+    for issue in report.issues.view_of() { std.sys.Stdio.eprintln("issue: ${issue}") }
+    code
+}

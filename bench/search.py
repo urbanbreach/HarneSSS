@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Correctness-checked, interleaved benchmark for direct and delegated search paths."""
+"""Correctness-checked, interleaved benchmark for direct, delegated, and installed search paths."""
 import argparse
 import json
 import os
@@ -9,7 +9,8 @@ import subprocess
 import tempfile
 import time
 
-PATHS = ("native-direct", "ripgrep-direct", "native-delegated", "ripgrep-delegated")
+PATHS = ("native-direct", "ripgrep-direct", "native-delegated", "ripgrep-delegated",
+         "native-installed", "ripgrep-installed")
 
 
 def percentile(values, fraction):
@@ -36,18 +37,45 @@ def ratio_summary(summary, paths):
     return {"fastest": min(paths, key=lambda path: summary[path]["median_ns"]), "paths": ratios}
 
 
+def installed_environment(base, root, harness, native, backend):
+    config = root / f"config-{backend}"
+    home = root / f"home-{backend}"
+    state = root / f"state-{backend}"
+    for directory in (config, home, state):
+        directory.mkdir(parents=True)
+    backends = {"search": backend, "find": "native", "json": "native",
+                "pick": "native", "diff": "native", "web-search": "off"}
+    selections = [{"capability": capability, "backend": selected}
+                  for capability, selected in backends.items()]
+    path = config / "harness" / "installer" / "config.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"format_version": 1, "profile": "recommended",
+                                "selections": selections, "plugins": []}, separators=(",", ":")))
+    path.chmod(0o600)
+    env = base.copy()
+    env.update({"HOME": str(home), "XDG_CONFIG_HOME": str(config), "XDG_STATE_HOME": str(state),
+                "HARNESS_MANAGER": str(harness.parent / "harness-manager"),
+                "HARNESS_NATIVE": str(native)})
+    return env
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("output", type=Path)
     parser.add_argument("--harness", type=Path, default=Path("./harness"))
     parser.add_argument("--native", type=Path, default=Path("./harness-native"))
     parser.add_argument("--runs", type=int, default=30)
+    parser.add_argument("--default-backend", choices=("native", "ripgrep"), default="ripgrep")
     args = parser.parse_args()
     if args.runs < 1:
         raise SystemExit("--runs must be positive")
     harness = args.harness.resolve()
     native = args.native.resolve()
-    with tempfile.TemporaryDirectory(prefix="harness-search-bench-") as temporary:
+    manager = harness.parent / "harness-manager"
+    if not manager.is_file():
+        raise SystemExit(f"installed-path benchmark requires {manager}")
+    with tempfile.TemporaryDirectory(prefix="harness-search-bench-") as temporary, \
+            tempfile.TemporaryDirectory(prefix="harness-search-installed-") as installed_temporary:
         root = Path(temporary)
         # 13,824,664 bytes, 128 files, deterministic content, eight rare matches and one regex workload.
         block = ("lorem ipsum dolor sit amet " * 1000) + "\n"
@@ -64,37 +92,58 @@ def main():
         report = {
             "harness": str(harness),
             "native": str(native),
+            "manager": str(manager),
             "runs": args.runs,
+            "warmup_rounds": 1,
+            "default_backend": args.default_backend,
+            "output_comparison": "raw stdout bytes and parsed JSON across all six paths",
             "fixture_bytes": sum(p.stat().st_size for p in root.iterdir()),
             "expected_match_counts": {name: expected for name, (_, expected) in workloads.items()},
             "cross_path_comparisons": 0,
             "workloads": {},
         }
+        installed_root = Path(installed_temporary)
         env = os.environ.copy()
-        env["HARNESS_NATIVE"] = str(native)
+        for marker in ("HARNESS_MANAGER_DELEGATING", "HARNESS_NATIVE_DELEGATING"):
+            env.pop(marker, None)
+        isolated_home = installed_root / "isolated-home"
+        isolated_config = installed_root / "isolated-config"
+        isolated_state = installed_root / "isolated-state"
+        for directory in (isolated_home, isolated_config, isolated_state):
+            directory.mkdir()
+        env.update({"HOME": str(isolated_home), "XDG_CONFIG_HOME": str(isolated_config),
+                    "XDG_STATE_HOME": str(isolated_state), "HARNESS_NATIVE": str(native),
+                    "HARNESS_MANAGER": str(manager)})
+        installed_envs = {backend: installed_environment(env, installed_root, harness, native, backend)
+                          for backend in ("native", "ripgrep")}
         for name, (pattern, expected_count) in workloads.items():
             samples = {path: [] for path in PATHS}
             verification = {path: {"runs": 0, "matches": 0, "stdout_bytes": 0} for path in PATHS}
-            for run_index in range(args.runs):
-                rotation = run_index % len(PATHS)
+            positions = {path: [0] * len(PATHS) for path in PATHS}
+            for round_index in range(args.runs + 1):
+                warmup = round_index == 0
+                rotation = 0 if warmup else (round_index - 1) % len(PATHS)
                 order = PATHS[rotation:] + PATHS[:rotation]
-                if run_index % 2:
-                    order = tuple(reversed(order))
                 payloads = {}
-                for path in order:
+                raw_payloads = {}
+                for position, path in enumerate(order):
                     direct = path.endswith("-direct")
+                    installed = path.endswith("-installed")
                     binary = native if direct else harness
                     backend = "native" if path.startswith("native-") else "ripgrep"
-                    command = [str(binary), "search", "--workspace", str(root), "--pattern", pattern,
-                               "--backend", backend, "--yes", "--json", "--limit", "512"]
+                    command = [str(binary), "search", "--workspace", str(root), "--pattern", pattern]
+                    if not installed:
+                        command.extend(["--backend", backend])
+                    command.extend(["--yes", "--json", "--limit", "512"])
+                    run_env = installed_envs[backend] if installed else env
                     started = time.perf_counter_ns()
-                    completed = subprocess.run(command, capture_output=True, env=env, timeout=60)
+                    completed = subprocess.run(command, capture_output=True, env=run_env, timeout=60)
                     elapsed = time.perf_counter_ns() - started
                     try:
                         payload = json.loads(completed.stdout)
                     except json.JSONDecodeError:
                         payload = None
-                    if completed.returncode != 0 or not isinstance(payload, dict) or set(payload) != {"matches", "truncated"}:
+                    if completed.returncode != 0 or completed.stderr or not isinstance(payload, dict) or set(payload) != {"matches", "truncated"}:
                         raise SystemExit(f"{name} {path} failed: code={completed.returncode} "
                                          f"stdout={completed.stdout[:500]!r} stderr={completed.stderr[:500]!r}")
                     matches = payload["matches"]
@@ -102,19 +151,30 @@ def main():
                         raise SystemExit(f"{name} {path} returned incorrect results: expected {expected_count} "
                                          f"untruncated matches, got {len(matches)} truncated={payload['truncated']}")
                     payloads[path] = payload
-                    samples[path].append(elapsed)
-                    verification[path]["runs"] += 1
-                    verification[path]["matches"] += len(matches)
-                    verification[path]["stdout_bytes"] += len(completed.stdout)
+                    raw_payloads[path] = completed.stdout
+                    if not warmup:
+                        positions[path][position] += 1
+                        samples[path].append(elapsed)
+                        verification[path]["runs"] += 1
+                        verification[path]["matches"] += len(matches)
+                        verification[path]["stdout_bytes"] += len(completed.stdout)
                 reference = payloads[order[0]]
                 if any(payloads[path] != reference for path in order[1:]):
-                    raise SystemExit(f"{name} run {run_index} produced different JSON across execution paths")
-                report["cross_path_comparisons"] += 1
+                    raise SystemExit(f"{name} round {round_index} produced different JSON across execution paths")
+                raw_reference = raw_payloads[order[0]]
+                if any(raw_payloads[path] != raw_reference for path in order[1:]):
+                    raise SystemExit(f"{name} round {round_index} produced different raw stdout across execution paths")
+                if not warmup:
+                    report["cross_path_comparisons"] += 1
             summary = {path: summarize(samples[path]) for path in PATHS}
             for path in PATHS:
                 summary[path]["output_verification"] = verification[path]
             direct_comparison = ratio_summary(summary, ("native-direct", "ripgrep-direct"))
             delegated_comparison = ratio_summary(summary, ("native-delegated", "ripgrep-delegated"))
+            installed_comparison = ratio_summary(summary, ("native-installed", "ripgrep-installed"))
+            other_backend = "ripgrep" if args.default_backend == "native" else "native"
+            default_not_slower = (summary[f"{args.default_backend}-installed"]["median_ns"]
+                                  <= summary[f"{other_backend}-installed"]["median_ns"])
             delegate_overhead = {
                 backend: summary[f"{backend}-delegated"]["median_ns"] / summary[f"{backend}-direct"]["median_ns"]
                 for backend in ("native", "ripgrep")
@@ -123,20 +183,35 @@ def main():
                 "paths": summary,
                 "direct_comparison": direct_comparison,
                 "delegated_comparison": delegated_comparison,
+                "installed_comparison": installed_comparison,
+                "installed_default_not_slower": default_not_slower,
+                "position_counts": positions,
                 "delegate_median_overhead_ratio": delegate_overhead,
             }
             print(name, {path: round(summary[path]["median_ns"] / 1e6, 3) for path in PATHS})
-            print("  direct ratios", {path: round(v["median_ratio_to_fastest"], 3)
-                                      for path, v in direct_comparison["paths"].items()})
-            print("  delegated ratios", {path: round(v["median_ratio_to_fastest"], 3)
-                                         for path, v in delegated_comparison["paths"].items()})
+            for label, comparison in (("direct", direct_comparison), ("delegated", delegated_comparison),
+                                      ("installed", installed_comparison)):
+                print(f"  {label} ratios", {path: round(v["median_ratio_to_fastest"], 3)
+                                            for path, v in comparison["paths"].items()})
             print("  delegate overhead", {path: round(value, 3) for path, value in delegate_overhead.items()})
         direct_comparisons = [workload["direct_comparison"] for workload in report["workloads"].values()]
         delegated_comparisons = [workload["delegated_comparison"] for workload in report["workloads"].values()]
-        report["gate_scope"] = "direct native versus direct ripgrep; core-delegated overhead is reported separately"
+        installed_comparisons = [workload["installed_comparison"] for workload in report["workloads"].values()]
+        report["gate_scope"] = ("direct backend parity plus the selected Recommended backend not slower on every "
+                                "installer-configured workload; other delegated/installed parity is informational")
         report["all_within_10_percent"] = all(value["within_10_percent"] for comparison in direct_comparisons
                                                for value in comparison["paths"].values())
+        report["installed_default_not_slower"] = all(workload["installed_default_not_slower"]
+                                                      for workload in report["workloads"].values())
+        report["installed_native_over_ripgrep_geometric_mean"] = statistics.geometric_mean(
+            workload["paths"]["native-installed"]["median_ns"] / workload["paths"]["ripgrep-installed"]["median_ns"]
+            for workload in report["workloads"].values())
+        report["positions_balanced"] = all(min(counts) >= 1 and max(counts) - min(counts) <= 1
+                                            for workload in report["workloads"].values()
+                                            for counts in workload["position_counts"].values())
         report["delegated_within_10_percent"] = all(value["within_10_percent"] for comparison in delegated_comparisons
+                                                     for value in comparison["paths"].values())
+        report["installed_within_10_percent"] = all(value["within_10_percent"] for comparison in installed_comparisons
                                                      for value in comparison["paths"].values())
         report["all_output_verified"] = all(
             verification["runs"] == args.runs and verification["matches"] == args.runs * report["expected_match_counts"][name]
@@ -147,8 +222,13 @@ def main():
         args.output.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
         print(f"all_output_verified={report['all_output_verified']} cross_path_comparisons={report['cross_path_comparisons']}")
         print(f"all_within_10_percent={report['all_within_10_percent']} (direct backends)")
-        print(f"delegated_within_10_percent={report['delegated_within_10_percent']} (informational sidecar comparison)")
-        return 0 if report["all_within_10_percent"] and report["all_output_verified"] else 2
+        print(f"delegated_within_10_percent={report['delegated_within_10_percent']} (informational core-delegated comparison)")
+        print(f"installed_within_10_percent={report['installed_within_10_percent']} (informational non-default parity)")
+        print(f"installed_default_not_slower={report['installed_default_not_slower']} (backend={args.default_backend})")
+        print(f"installed_native_over_ripgrep_geometric_mean={report['installed_native_over_ripgrep_geometric_mean']}")
+        print(f"positions_balanced={report['positions_balanced']}")
+        return 0 if (report["all_within_10_percent"] and report["all_output_verified"]
+                     and report["installed_default_not_slower"] and report["positions_balanced"]) else 2
 
 
 if __name__ == "__main__":

@@ -54,6 +54,8 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--output", required=True)
     parser.add_argument("--tokei", default=os.environ.get("TOKEI", "tokei"))
+    parser.add_argument("--max-code", type=int, default=None,
+                        help="fail after writing the report if total code lines exceed this ceiling")
     args = parser.parse_args()
     files = sources()
     blood_files = [path for path in files if path.suffix == ".blood"]
@@ -92,12 +94,19 @@ def main():
         "languages": languages,
         "total": total,
     }
+    if args.max_code is not None:
+        if args.max_code < 0:
+            parser.error("--max-code must be non-negative")
+        result["code_ceiling"] = args.max_code
+        result["within_code_ceiling"] = total["code"] <= args.max_code
     output = Path(args.output)
     if not output.is_absolute():
         output = ROOT / output
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(result, indent=2) + "\n")
     print(json.dumps({"total": total, "languages": {name: {key: value[key] for key in ("files", "lines", "code")} for name, value in languages.items()}}, indent=2))
+    if args.max_code is not None and total["code"] > args.max_code:
+        raise SystemExit(f"code-line ceiling exceeded: {total['code']} > {args.max_code}; report: {output}")
 
 
 if __name__ == "__main__":

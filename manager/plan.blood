@@ -1,0 +1,350 @@
+namespace harness.manager
+
+@derive(std.Json, Eq)
+pub struct PlanItem {
+    pub capability: str
+    pub backend: str
+    pub kind: str
+    pub tool: str
+    pub required_version: str
+    pub detected_version: str
+    pub present: bool
+    pub status: str
+}
+
+@derive(std.Json, Eq)
+pub struct PlanPlugin {
+    pub id: str
+    pub version: str
+    pub sha256: str
+    pub manifest_sha256: str
+    pub project: bool
+    pub status: str
+    pub manifest: str
+    pub artifact: str
+}
+
+@derive(std.Json, Eq)
+pub struct InstallPlan {
+    pub profile: str
+    pub ok: bool
+    pub items: Vec<PlanItem>
+    pub plugins: Vec<PlanPlugin>
+    pub notes: Vec<str>
+    pub issues: Vec<str>
+}
+
+pub fn valid_profile(profile: str) -> bool {
+    profile == "minimal" || profile == "recommended" || profile == "blood-only" || profile == "classic" || profile == "custom"
+}
+
+priv fn web_config_text(value: str) -> bool {
+    if value.is_empty() || value.len() > 4096u64 { return false }
+    for byte in std.bytes.of_str(value) {
+        if byte < 32u8 || byte == 127u8 { return false }
+    }
+    true
+}
+
+/// Return true only for the explicit web-search gate: a runtime-valid base URL
+/// and an absolute, regular, non-symlink 0600 auth file. Only auth metadata is
+/// inspected; its contents are never read, printed, or recorded. Main owns any
+/// top-level runtime injection for the recorded web-search selection.
+pub fn web_search_configuration_valid() -> bool needs { std.sys.Env, std.sys.Fs } {
+    let base: Option<str> = std.sys.Env.var("HARNESS_WEB_SEARCH_BASE_URL")
+    let .Some(base) = base else { return false }
+    if !harness.webcontract.valid_url(base, true) { return false }
+    let auth: Option<str> = std.sys.Env.var("HARNESS_WEB_SEARCH_AUTH_FILE")
+    let .Some(auth) = auth else { return false }
+    if !auth.starts_with("/") || !web_config_text(auth) { return false }
+    let stat: Option<std.sys.Stat> = try std.sys.Fs.lstat(auth)
+    let .Some(stat) = stat else { return false }
+    if stat.kind is std.sys.FileKind.Symlink { return false }
+    if !(stat.kind is std.sys.FileKind.File) { return false }
+    stat.mode & 511u16 == 384u16
+}
+
+/// Map a profile and capability to a backend id. Every profile defaults
+/// web-search off. Recommended uses the fastest measured end-to-end Linux
+/// x86-64 path: ripgrep search plus native find/json/pick/diff. Classic selects
+/// the established modern executables; minimal/blood-only/custom default native.
+priv fn profile_backend(profile: str, capability: str) -> str {
+    if capability == "web-search" { return "off" }
+    if profile == "classic" {
+        if capability == "search" { return "ripgrep" }
+        if capability == "find" { return "fd" }
+        if capability == "json" { return "jq" }
+        if capability == "pick" { return "fzf" }
+        if capability == "diff" { return "git" }
+        return "native"
+    }
+    if profile == "recommended" && capability == "search" {
+        return "ripgrep"
+    }
+    "native"
+}
+
+priv fn plugin_result(id: str, version: str, sha256: str, manifest_sha256: str, project: bool, status: str, manifest: str, artifact: str) -> PlanPlugin {
+    PlanPlugin {
+        id: id.clone(),
+        version: version.clone(),
+        sha256: sha256.clone(),
+        manifest_sha256: manifest_sha256.clone(),
+        project,
+        status: status.clone(),
+        manifest: manifest.clone(),
+        artifact: artifact.clone(),
+    }
+}
+
+/// Compute the installation plan: resolve each capability's selected backend
+/// (profile default, overridden by --set), annotate tool backends with
+/// detection results, and verify each --plugin pin's manifest and entry
+/// SHA-256 against the catalog. The current extension lock is read-only input:
+/// identical pins are no-ops, while updates are rejected because the extension
+/// API cannot roll an update back to the previous version safely.
+pub fn compute_plan(catalog: Catalog, profile: str, sets: Vec<InstallerSelection>, plugin_pins: Vec<InstallerPlugin>, detections: Vec<ToolDetection>, catalog_dir: str, trust_project: bool, lock: harness.app.ExtensionLock) -> InstallPlan needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let items = Vec.new<PlanItem>()
+    let plugins = Vec.new<PlanPlugin>()
+    let notes = Vec.new<str>()
+    let issues = Vec.new<str>()
+    let ok = true
+    for capability in catalog.capabilities.view_of() {
+        let selected = profile_backend(profile, capability.id)
+        for set in sets.view_of() {
+            if set.capability == capability.id { selected = set.backend.clone() }
+        }
+        let backend = find_backend(capability.backends.view_of(), selected)
+        let .Some(backend) = backend else {
+            ok = false
+            issues.push("unknown backend '${selected}' for capability '${capability.id}'")
+            items.push(PlanItem { capability: capability.id.clone(), backend: selected.clone(), kind: "unknown", tool: "", required_version: "", detected_version: "", present: false, status: "unknown-backend" })
+            continue
+        }
+        if !harness.app.default_backend_allowed(capability.id, backend.id) {
+            ok = false
+            issues.push("backend '${backend.id}' for capability '${capability.id}' is not supported by the runtime")
+            items.push(PlanItem { capability: capability.id.clone(), backend: backend.id.clone(), kind: backend.kind.clone(), tool: backend.tool.clone(), required_version: backend.min_version.clone(), detected_version: "", present: false, status: "unsupported-runtime-backend" })
+            continue
+        }
+        if capability.id == "web-search" && selected != "off" {
+            let configured = false
+            if profile == "custom" && selected == "curl" {
+                configured = web_search_configuration_valid()
+            }
+            if !configured {
+                ok = false
+                issues.push("web-search backend '${selected}' requires an explicit Custom selection, a valid base URL, and a regular 0600 auth file")
+                items.push(PlanItem { capability: capability.id.clone(), backend: backend.id.clone(), kind: backend.kind.clone(), tool: backend.tool.clone(), required_version: backend.min_version.clone(), detected_version: "", present: false, status: "gated" })
+                continue
+            }
+        }
+        if profile == "minimal" && backend.kind == "tool" {
+            ok = false
+            issues.push("minimal profile is native core only; tool backend '${backend.id}' is not allowed")
+            items.push(PlanItem { capability: capability.id.clone(), backend: backend.id.clone(), kind: backend.kind.clone(), tool: backend.tool.clone(), required_version: backend.min_version.clone(), detected_version: "", present: false, status: "profile-denied" })
+            continue
+        }
+        if backend.kind == "none" {
+            items.push(PlanItem { capability: capability.id.clone(), backend: backend.id.clone(), kind: "none", tool: "", required_version: "", detected_version: "", present: false, status: "off" })
+            continue
+        }
+        if backend.kind == "native" {
+            items.push(PlanItem { capability: capability.id.clone(), backend: backend.id.clone(), kind: "native", tool: "", required_version: "", detected_version: "", present: true, status: "ok" })
+            continue
+        }
+        let detection = find_detection(detections.view_of(), backend.tool)
+        let present = false
+        let detected_version = ""
+        let status = "missing"
+        match detection {
+            .Some(found) => {
+                if found.present {
+                    present = true
+                    detected_version = found.version.clone()
+                    status = if version_at_least(found.version, backend.min_version) { "ok" } else { "version-mismatch" }
+                }
+            },
+            .None => (),
+        }
+        if status != "ok" {
+            ok = false
+            if status == "missing" {
+                issues.push("capability '${capability.id}' backend '${backend.id}' requires tool '${backend.tool}' which was not found")
+            } else {
+                issues.push("capability '${capability.id}' backend '${backend.id}' requires ${backend.tool} >= ${backend.min_version} but found ${detected_version}")
+            }
+        }
+        items.push(PlanItem { capability: capability.id.clone(), backend: backend.id.clone(), kind: "tool", tool: backend.tool.clone(), required_version: backend.min_version.clone(), detected_version: detected_version.clone(), present, status: status.clone() })
+    }
+    // A typo in --set must never be silently ignored.
+    for index in 0..sets.len() {
+        let set = sets[index]
+        if find_capability(catalog.capabilities.view_of(), set.capability).is_none() {
+            ok = false
+            issues.push("unknown capability '${set.capability}' in --set")
+        }
+        for previous in 0..index {
+            if sets[previous].capability == set.capability {
+                ok = false
+                issues.push("duplicate --set capability '${set.capability}'")
+            }
+        }
+    }
+    for index in 0..plugin_pins.len() {
+        for previous in 0..index {
+            if plugin_pins[previous].id == plugin_pins[index].id {
+                ok = false
+                issues.push("duplicate plugin selection '${plugin_pins[index].id}'")
+            }
+        }
+    }
+    for plugin in plugin_pins.view_of() {
+        if profile == "minimal" {
+            ok = false
+            issues.push("minimal profile is native core only; --plugin selections are not allowed")
+            plugins.push(plugin_result(plugin.id, plugin.version, "", "", false, "profile-denied", "", ""))
+            continue
+        }
+        let found = find_plugin(catalog.plugins.view_of(), plugin.id, plugin.version)
+        let .Some(found) = found else {
+            ok = false
+            issues.push("unknown plugin '${plugin.id}@${plugin.version}'")
+            plugins.push(plugin_result(plugin.id, plugin.version, "", "", false, "unknown-plugin", "", ""))
+            continue
+        }
+        if found.project && !trust_project {
+            ok = false
+            issues.push("plugin '${found.id}@${found.version}' is a project plugin and requires explicit trust (--trust-project)")
+            plugins.push(plugin_result(found.id, found.version, found.sha256, found.manifest_sha256, true, "untrusted", "", ""))
+            continue
+        }
+        let manifest_path: Option<str> = try resolve_artifact(catalog_dir, found.manifest)
+        let .Some(manifest_path) = manifest_path else {
+            ok = false
+            issues.push("plugin '${found.id}@${found.version}' manifest is not a local verified path (network is default-denied)")
+            plugins.push(plugin_result(found.id, found.version, found.sha256, found.manifest_sha256, found.project, "network-denied", "", ""))
+            continue
+        }
+        let artifact_path: Option<str> = try resolve_artifact(catalog_dir, found.artifact)
+        let .Some(artifact_path) = artifact_path else {
+            ok = false
+            issues.push("plugin '${found.id}@${found.version}' artifact is not a local verified path (network is default-denied)")
+            plugins.push(plugin_result(found.id, found.version, found.sha256, found.manifest_sha256, found.project, "network-denied", "", ""))
+            continue
+        }
+        let verified: Option<std.bytes.Bytes> = try read_verified(artifact_path, found.sha256, MAX_ARTIFACT_BYTES)
+        if verified.is_none() {
+            ok = false
+            issues.push("plugin '${found.id}@${found.version}' artifact failed exact-byte SHA-256 or permission verification")
+            plugins.push(plugin_result(found.id, found.version, found.sha256, found.manifest_sha256, found.project, "hash-mismatch", manifest_path, artifact_path))
+            continue
+        }
+        let manifest_bytes: Option<std.bytes.Bytes> = try read_verified(manifest_path, found.manifest_sha256, harness.app.MAX_MANIFEST_BYTES)
+        let .Some(manifest_bytes) = manifest_bytes else {
+            ok = false
+            issues.push("plugin '${found.id}@${found.version}' manifest failed exact-byte SHA-256 or permission verification")
+            plugins.push(plugin_result(found.id, found.version, found.sha256, found.manifest_sha256, found.project, "manifest-hash-mismatch", manifest_path, artifact_path))
+            continue
+        }
+        let decoded: Option<harness.app.ExtensionManifest> = try harness.app.decode_manifest(manifest_bytes.view_of())
+        let .Some(manifest) = decoded else {
+            ok = false
+            issues.push("plugin '${found.id}@${found.version}' has an invalid extension manifest")
+            plugins.push(plugin_result(found.id, found.version, found.sha256, found.manifest_sha256, found.project, "manifest-invalid", manifest_path, artifact_path))
+            continue
+        }
+        if manifest.id != found.id || manifest.version != found.version || manifest.sha256 != found.sha256 {
+            ok = false
+            issues.push("plugin '${found.id}@${found.version}' manifest identity, version, or SHA-256 does not match the catalog pin")
+            plugins.push(plugin_result(found.id, found.version, found.sha256, found.manifest_sha256, found.project, "manifest-mismatch", manifest_path, artifact_path))
+            continue
+        }
+        let existing = harness.app.locked_extension(lock, found.id)
+        if existing is .Some(locked) {
+            if locked.manifest.version != found.version {
+                ok = false
+                issues.push("plugin '${found.id}' is already installed at ${locked.manifest.version}; installer updates are unsupported (remove and reinstall the pinned version explicitly)")
+                plugins.push(plugin_result(found.id, found.version, found.sha256, found.manifest_sha256, found.project, "update-rejected", manifest_path, artifact_path))
+                continue
+            }
+            if std.json.encode(manifest) != std.json.encode(locked.manifest) {
+                ok = false
+                issues.push("plugin '${found.id}@${found.version}' immutable manifest has different content")
+                plugins.push(plugin_result(found.id, found.version, found.sha256, found.manifest_sha256, found.project, "immutable-conflict", manifest_path, artifact_path))
+                continue
+            }
+            let installed_path: Option<str> = try extension_manifest_install_path(found.id, found.version)
+            let .Some(installed_path) = installed_path else {
+                ok = false
+                issues.push("plugin '${found.id}@${found.version}' installed manifest path could not be resolved")
+                plugins.push(plugin_result(found.id, found.version, found.sha256, found.manifest_sha256, found.project, "installed-manifest-mismatch", manifest_path, artifact_path))
+                continue
+            }
+            if !file_mode_is(installed_path, 384u16) {
+                ok = false
+                issues.push("plugin '${found.id}@${found.version}' installed manifest is not a regular 0600 file")
+                plugins.push(plugin_result(found.id, found.version, found.sha256, found.manifest_sha256, found.project, "installed-manifest-mismatch", manifest_path, artifact_path))
+                continue
+            }
+            let installed_bytes: Option<std.bytes.Bytes> = try read_verified(installed_path, found.manifest_sha256, harness.app.MAX_MANIFEST_BYTES)
+            let .Some(installed_bytes) = installed_bytes else {
+                ok = false
+                issues.push("plugin '${found.id}@${found.version}' installed manifest failed exact-byte or permission verification")
+                plugins.push(plugin_result(found.id, found.version, found.sha256, found.manifest_sha256, found.project, "installed-manifest-mismatch", manifest_path, artifact_path))
+                continue
+            }
+            if !std.bytes.eq(installed_bytes.view_of(), manifest_bytes.view_of()) {
+                ok = false
+                issues.push("plugin '${found.id}@${found.version}' installed manifest bytes differ from the catalog snapshot")
+                plugins.push(plugin_result(found.id, found.version, found.sha256, found.manifest_sha256, found.project, "installed-manifest-mismatch", manifest_path, artifact_path))
+                continue
+            }
+            let installed_entry_path: Option<str> = try harness.app.extension_entry_path(locked.manifest)
+            let .Some(installed_entry_path) = installed_entry_path else {
+                ok = false
+                issues.push("plugin '${found.id}@${found.version}' installed entry path could not be resolved")
+                plugins.push(plugin_result(found.id, found.version, found.sha256, found.manifest_sha256, found.project, "installed-entry-mismatch", manifest_path, artifact_path))
+                continue
+            }
+            if !file_mode_is(installed_entry_path, 448u16) {
+                ok = false
+                issues.push("plugin '${found.id}@${found.version}' installed entry is not a regular 0700 file")
+                plugins.push(plugin_result(found.id, found.version, found.sha256, found.manifest_sha256, found.project, "installed-entry-mismatch", manifest_path, artifact_path))
+                continue
+            }
+            let installed_entry: Option<std.bytes.Bytes> = try read_verified(installed_entry_path, found.sha256, MAX_ARTIFACT_BYTES)
+            if installed_entry.is_none() {
+                ok = false
+                issues.push("plugin '${found.id}@${found.version}' installed entry failed exact-byte verification")
+                plugins.push(plugin_result(found.id, found.version, found.sha256, found.manifest_sha256, found.project, "installed-entry-mismatch", manifest_path, artifact_path))
+                continue
+            }
+            plugins.push(plugin_result(found.id, found.version, found.sha256, found.manifest_sha256, found.project, "already-installed", manifest_path, artifact_path))
+            continue
+        }
+        plugins.push(plugin_result(found.id, found.version, found.sha256, found.manifest_sha256, found.project, "verified", manifest_path, artifact_path))
+    }
+    notes.push("web-search defaults off for every profile; only explicit Custom curl with a valid base URL and regular 0600 auth file can enable it")
+    if profile == "minimal" {
+        notes.push("minimal is native core only and rejects optional plugins")
+    }
+    if profile == "recommended" {
+        notes.push("recommended uses measured end-to-end Linux x86-64 medians: search=ripgrep and find/json/pick/diff=native; blood-only retains native search")
+    }
+    if profile == "classic" {
+        notes.push("classic selects established modern executables; web-search remains gated")
+    }
+    if profile == "custom" {
+        notes.push("custom choices are independent and plugins require explicit --plugin pins")
+    }
+    if profile == "blood-only" {
+        notes.push("blood-only native choices are gate-scoped to the current Linux x86-64 checks; no unmeasured parity is claimed")
+        for item in items.view_of() {
+            if item.kind == "tool" {
+                notes.push("external fallback explicitly selected for ${item.capability}: ${item.backend} (${item.tool}); parity is not claimed")
+            }
+        }
+    }
+    InstallPlan { profile: profile.clone(), ok, items, plugins, notes, issues }
+}

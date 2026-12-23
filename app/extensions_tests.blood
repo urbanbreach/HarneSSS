@@ -47,10 +47,42 @@ test "manifest and lock validation rejects hostile contracts" {
     let encoded_lock = std.bytes.of_str(std.json.encode(lock))
     assert decode_lock(encoded_lock.view_of())? == lock
 
+    let manifest_text = std.text.from_utf8_slice(encoded.view_of())?
+    let unknown_manifest = std.bytes.of_str(manifest_text.replace("{\"id\":", "{\"token\":\"do-not-store\",\"id\":"))
+    let unknown_manifest_result: Option<ExtensionManifest> = try decode_manifest(unknown_manifest.view_of())
+    assert unknown_manifest_result.is_none()
+    let lock_text = std.text.from_utf8_slice(encoded_lock.view_of())?
+    for raw in [
+        lock_text.replace("{\"format_version\":", "{\"token\":\"do-not-store\",\"format_version\":"),
+        lock_text.replace("{\"manifest\":", "{\"token\":\"do-not-store\",\"manifest\":"),
+        lock_text.replace("{\"id\":", "{\"token\":\"do-not-store\",\"id\":"),
+    ] {
+        let unknown_bytes = std.bytes.of_str(raw)
+        let unknown_lock_result: Option<ExtensionLock> = try decode_lock(unknown_bytes.view_of())
+        assert unknown_lock_result.is_none()
+    }
+
     let invalid = Vec.new<ExtensionManifest>()
     let traversal = base_manifest()
     traversal.entry_point = "../escape"
     invalid.push(traversal)
+    for path in ["..", "a/./b", "a//b", "a\\b"] {
+        let candidate = base_manifest()
+        candidate.entry_point = path.clone()
+        invalid.push(candidate)
+    }
+    let dot_id = base_manifest()
+    dot_id.id = "."
+    invalid.push(dot_id)
+    let dotdot_id = base_manifest()
+    dotdot_id.id = ".."
+    invalid.push(dotdot_id)
+    let dot_version = base_manifest()
+    dot_version.version = "."
+    invalid.push(dot_version)
+    let dotdot_version = base_manifest()
+    dotdot_version.version = ".."
+    invalid.push(dotdot_version)
     let absolute = base_manifest()
     absolute.entry_point = "/bin/plugin"
     invalid.push(absolute)
@@ -149,6 +181,12 @@ test "project trust and failed updates preserve the previous working version" {
         assert conflict.is_none() && load_lock()?.extensions[0].manifest.sha256 == manifest_v2.sha256
         assert std.sys.Fs.read_text(extension_entry_path(manifest_v2)?)? == "version-two"
 
+        let (entry_v1_conflict, manifest_v1_conflict_path, _) = source_fixture(sources, "echo", "1.0.0", "version-one-conflict", [])?
+        let downgrade: Option<ExtensionLock> = try install_extension(manifest_v1_conflict_path, entry_v1_conflict, false, false)
+        assert downgrade.is_none() && load_lock()?.extensions[0].manifest.version == "2.0.0"
+        assert std.sys.Fs.read_text(extension_entry_path(manifest_v1)?)? == "version-one"
+        assert std.sys.Fs.read_text(extension_entry_path(manifest_v2)?)? == "version-two"
+
         let (project_entry, project_manifest_path, _) = source_fixture(sources, "project", "1.0.0", "project", [])?
         let project_denied: Option<ExtensionLock> = try install_extension(project_manifest_path, project_entry, true, false)
         assert project_denied.is_none()
@@ -182,5 +220,58 @@ test "dependency pins protect enabled dependents and doctor reports breakage" {
         let (orphan_entry, orphan_manifest, _) = source_fixture(sources, "orphan", "1.0.0", "orphan", ["missing@1.0.0"])?
         let orphan: Option<ExtensionLock> = try install_extension(orphan_manifest, orphan_entry, false, false)
         assert orphan.is_none()
+    }
+}
+
+test "byte-installed manifests stay verbatim and pathname updates cannot rewrite them" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-extension-byte-pins")?
+        defer temp.close()?
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", temp.path())
+        let sources = temp.join("sources")?
+        std.sys.Fs.make_dir_all(sources)?
+        let (entry, manifest_path, manifest) = source_fixture(sources, "echo", "1.0.0", "byte-pinned", [])?
+        let canonical = std.json.encode(manifest)
+        let noncanonical = canonical.replace("\":\"", "\": \"")
+        assert noncanonical != canonical
+        let raw = std.bytes.of_str(noncanonical)
+        std.sys.Fs.write(manifest_path, raw.clone())?
+        let entry_bytes = std.sys.Fs.read(entry)?
+        install_extension_bytes(raw.view_of(), entry_bytes.view_of(), false, false)?
+        let installed_path = extension_manifest_path(manifest.id, manifest.version)?
+        assert std.sys.Fs.read(installed_path)? == raw
+        let conflict: Option<ExtensionLock> = try update_extension(manifest_path, entry, false, false)
+        assert conflict.is_none()
+        assert std.sys.Fs.read(installed_path)? == raw
+    }
+}
+
+test "interrupted version writes heal only the missing counterpart" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-extension-partial-recovery")?
+        defer temp.close()?
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", temp.path())
+        let sources = temp.join("sources")?
+        std.sys.Fs.make_dir_all(sources)?
+
+        let (entry, manifest_path, manifest) = source_fixture(sources, "echo", "1.0.0", "entry-present", [])?
+        let destination_entry = extension_entry_path(manifest)?
+        std.sys.Fs.make_dir_all(std.path.parent(destination_entry) ?? ".")?
+        write_private(destination_entry, std.bytes.of_str("entry-present"), 448u32)?
+        install_extension(manifest_path, entry, false, false)?
+        assert std.sys.Fs.read_text(destination_entry)? == "entry-present"
+        assert std.sys.Fs.exists(extension_manifest_path(manifest.id, manifest.version)?)?
+
+        let (different_entry, different_manifest_path, _) = source_fixture(sources, "echo", "1.0.0", "different", [])?
+        let conflict: Option<ExtensionLock> = try install_extension(different_manifest_path, different_entry, false, false)
+        assert conflict.is_none()
+        assert std.sys.Fs.read_text(destination_entry)? == "entry-present"
+
+        let (reverse_entry, reverse_manifest_path, reverse_manifest) = source_fixture(sources, "reverse", "1.0.0", "manifest-present", [])?
+        let destination_manifest = extension_manifest_path(reverse_manifest.id, reverse_manifest.version)?
+        std.sys.Fs.make_dir_all(std.path.parent(destination_manifest) ?? ".")?
+        write_private(destination_manifest, std.bytes.of_str(std.json.encode(reverse_manifest)), 384u32)?
+        install_extension(reverse_manifest_path, reverse_entry, false, false)?
+        assert std.sys.Fs.read_text(extension_entry_path(reverse_manifest)?)? == "manifest-present"
     }
 }

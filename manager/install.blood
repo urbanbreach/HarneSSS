@@ -1,0 +1,348 @@
+namespace harness.manager
+
+priv struct InstallOptions {
+    dry_run: bool
+    json: bool
+    yes: bool
+    trust_project: bool
+    profile: str
+    catalog_path: str
+    sets: Vec<InstallerSelection>
+    plugins: Vec<InstallerPlugin>
+}
+
+priv fn install_usage() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: harness install [--dry-run] [--json] [--yes] [--profile minimal|recommended|blood-only|classic|custom] [--set capability=backend] [--plugin id@version] [--catalog PATH] [--trust-project]")
+    2u8
+}
+
+priv fn parse_set(text: str) -> Option<InstallerSelection> {
+    let at: Option<u64> = try text.find("=")
+    let .Some(at) = at else { return .None }
+    if at == 0u64 || at + 1u64 >= text.len() { return .None }
+    let capability = text[0..at].clone()
+    let backend = text[at + 1u64..].clone()
+    if !valid_name(capability) || !valid_name(backend) { return .None }
+    .Some(InstallerSelection { capability, backend })
+}
+
+priv fn parse_plugin(text: str) -> Option<InstallerPlugin> {
+    let at: Option<u64> = try text.rfind("@")
+    let .Some(at) = at else { return .None }
+    if at == 0u64 || at + 1u64 >= text.len() { return .None }
+    let id = text[0..at].clone()
+    let version = text[at + 1u64..].clone()
+    if !valid_name(id) || !valid_name(version) { return .None }
+    .Some(InstallerPlugin { id, version, sha256: "", manifest_sha256: "" })
+}
+
+priv fn parse_install_options(args: [str]) -> Option<InstallOptions> {
+    let options = InstallOptions { dry_run: false, json: false, yes: false, trust_project: false, profile: "recommended", catalog_path: "", sets: Vec.new<InstallerSelection>(), plugins: Vec.new<InstallerPlugin>() }
+    let index = 1u64
+    while index < args.len() {
+        let arg = args[index]
+        if arg == "--dry-run" { options.dry_run = true; index += 1u64; continue }
+        if arg == "--json" { options.json = true; index += 1u64; continue }
+        if arg == "--yes" { options.yes = true; index += 1u64; continue }
+        if arg == "--trust-project" { options.trust_project = true; index += 1u64; continue }
+        if index + 1u64 >= args.len() { return .None }
+        let value = args[index + 1u64]
+        if arg == "--profile" {
+            if !valid_profile(value) { return .None }
+            options.profile = value.clone()
+        } else if arg == "--catalog" {
+            options.catalog_path = value.clone()
+        } else if arg == "--set" {
+            let parsed = parse_set(value)
+            let .Some(selection) = parsed else { return .None }
+            options.sets.push(selection)
+        } else if arg == "--plugin" {
+            let parsed = parse_plugin(value)
+            let .Some(plugin) = parsed else { return .None }
+            options.plugins.push(plugin)
+        } else {
+            return .None
+        }
+        index += 2u64
+    }
+    .Some(options)
+}
+
+/// Interactive confirmation on stdin. Returns false on EOF, decline, or any
+/// read/parse failure, so unattended runs without --yes fail closed.
+priv fn confirm_apply() -> bool needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("harness install: apply this plan? [y/N]")
+    let buffer = std.bytes.Bytes.new()
+    let count: Option<u64> = try std.sys.Stdio.read_in(mut buffer)
+    let .Some(count) = count else { return false }
+    if count == 0u64 { return false }
+    let text: Option<str> = try buffer.to_str()
+    let .Some(text) = text else { return false }
+    let answer = std.text.ascii_lower_str(text.trim())
+    answer == "y" || answer == "yes"
+}
+
+priv fn emit_plan(plan: InstallPlan, json: bool, dry_run: bool) -> u8 needs { std.sys.Stdio } {
+    let code = if plan.ok { 0u8 } else { 1u8 }
+    if json {
+        let written: Option<()> = try std.sys.Stdio.write_out("${std.json.encode(plan)}\n")
+        if written.is_none() { return 1u8 }
+        return code
+    }
+    let out = "profile: ${plan.profile}${if dry_run { " (dry-run)" } else { "" }}\n"
+    for item in plan.items.view_of() {
+        if item.kind == "tool" {
+            out.push("  ${item.capability} -> ${item.backend} [${item.status}] tool=${item.tool} detected=${item.detected_version} required>=${item.required_version}\n")
+        } else {
+            out.push("  ${item.capability} -> ${item.backend} [${item.status}]\n")
+        }
+    }
+    for plugin in plan.plugins.view_of() {
+        out.push("  plugin ${plugin.id}@${plugin.version} [${plugin.status}] manifest_sha256=${plugin.manifest_sha256} manifest=${plugin.manifest} artifact=${plugin.artifact}\n")
+    }
+    for note in plan.notes.view_of() { out.push("note: ${note}\n") }
+    let written: Option<()> = try std.sys.Stdio.write_out(out)
+    if written.is_none() { return 1u8 }
+    for issue in plan.issues.view_of() { std.sys.Stdio.eprintln("issue: ${issue}") }
+    code
+}
+
+/// Remove one fresh id through the extension API. If a failed install left a
+/// partial directory but no lock entry, clean that residual directory only
+/// after confirming the id is still absent from the current lock. IDs passed
+/// here were checked to have no destination directory immediately before their
+/// install attempt. The lock recheck and residual cleanup are not one guarded
+/// transaction, so concurrent writers can still race; incomplete rollback is
+/// reported and no concurrent rollback safety is claimed.
+priv fn rollback_one(id: str) -> bool needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let outcome: Option<harness.app.ExtensionLock> = try harness.app.remove_extension(id)
+    if outcome.is_some() { return true }
+    let lock: Option<harness.app.ExtensionLock> = try harness.app.load_lock()
+    let .Some(lock) = lock else { return false }
+    if harness.app.locked_extension(lock, id).is_some() { return false }
+    let directory: Option<str> = try extension_install_dir(id)
+    let .Some(directory) = directory else { return false }
+    let exists: Option<bool> = try std.sys.Fs.exists(directory)
+    let .Some(exists) = exists else { return false }
+    if !exists { return true }
+    let removed: Option<()> = try std.sys.Fs.remove_tree(directory)
+    removed.is_some()
+}
+
+/// Remove only plugins installed by this apply, in reverse order. Every
+/// removal is attempted; a false result is reported to the caller rather than
+/// silently claiming that rollback completed.
+priv fn rollback_plugins(installed: [str]) -> bool needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let complete = true
+    let index = installed.len()
+    while index > 0u64 {
+        index -= 1u64
+        if !rollback_one(installed[index].clone()) { complete = false }
+    }
+    complete
+}
+
+/// Remove a lock file created by this apply only when the current lock is
+/// valid and empty. A non-empty or invalid current lock is left untouched and
+/// reported as incomplete rollback. The stable guard file and parent directories
+/// may remain; no concurrent rollback safety is claimed.
+priv fn remove_new_empty_lock() -> bool needs { std.sys.Env, std.sys.Fs } {
+    let path: Option<str> = try harness.app.extension_lock_path()
+    let .Some(path) = path else { return false }
+    let lock: Option<harness.app.ExtensionLock> = try harness.app.load_lock()
+    let .Some(lock) = lock else { return false }
+    if !lock.extensions.is_empty() { return false }
+    let exists: Option<bool> = try std.sys.Fs.exists(path)
+    let .Some(exists) = exists else { return false }
+    if !exists { return true }
+    let removed: Option<()> = try std.sys.Fs.remove(path)
+    removed.is_some()
+}
+
+priv fn rollback_error(move err: std.sys.IoError, installed: [str], lock_was_present: bool) -> std.sys.IoError needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    if !rollback_plugins(installed) {
+        return std.sys.io(std.sys.IoKind.Invalid, "installation failed and plugin rollback was incomplete")
+    }
+    if !lock_was_present {
+        if !remove_new_empty_lock() {
+            return std.sys.io(std.sys.IoKind.Invalid, "installation failed and plugin rollback was incomplete")
+        }
+    }
+    err
+}
+
+/// Read and authenticate both plugin inputs as exact byte snapshots. The
+/// manifest identity and entry pin are checked again at apply time; no source
+/// pathname is passed to the extension installer after these reads.
+priv fn plugin_snapshots(plugin: PlanPlugin) -> (std.bytes.Bytes, std.bytes.Bytes) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let manifest_bytes = read_verified(plugin.manifest, plugin.manifest_sha256, harness.app.MAX_MANIFEST_BYTES)?
+    let entry_bytes = read_verified(plugin.artifact, plugin.sha256, MAX_ARTIFACT_BYTES)?
+    let decoded: Option<harness.app.ExtensionManifest> = try harness.app.decode_manifest(manifest_bytes.view_of())
+    let .Some(manifest) = decoded else { fail std.sys.io(std.sys.IoKind.Invalid, "plugin manifest is invalid during apply") }
+    if manifest.id != plugin.id || manifest.version != plugin.version || manifest.sha256 != plugin.sha256 {
+        fail std.sys.io(std.sys.IoKind.Invalid, "plugin manifest identity or entry pin changed during apply")
+    }
+    (manifest_bytes, entry_bytes)
+}
+
+/// Apply a viable plan through the byte-oriented extension installer. Fresh
+/// plugin installs are tracked and rolled back in reverse order if a later
+/// plugin or the final private config write fails. Identical pins are plan-level
+/// no-ops; updates are rejected because remove_extension cannot restore an older
+/// version. No artifact is ever executed by this installer.
+priv fn apply_plan(plan: InstallPlan, trust_project: bool) -> () needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process } fails { std.sys.IoError } {
+    let selections = Vec.new<InstallerSelection>()
+    for item in plan.items.view_of() {
+        selections.push(InstallerSelection { capability: item.capability.clone(), backend: item.backend.clone() })
+    }
+    let plugins = Vec.new<InstallerPlugin>()
+    for plugin in plan.plugins.view_of() {
+        if plugin.status == "verified" || plugin.status == "already-installed" {
+            plugins.push(InstallerPlugin { id: plugin.id.clone(), version: plugin.version.clone(), sha256: plugin.sha256.clone(), manifest_sha256: plugin.manifest_sha256.clone() })
+        }
+    }
+    let new_config = InstallerConfig { format_version: INSTALLER_FORMAT_VERSION, profile: plan.profile.clone(), selections, plugins }
+    let new_bytes = std.bytes.of_str(std.json.encode(new_config))
+    let decoded: Option<InstallerConfig> = try decode_config(new_bytes.view_of())
+    let runtime: Option<harness.app.InstallerDefault> = try harness.app.parse_installer_default(new_bytes.view_of(), "")
+    if decoded.is_none() || runtime.is_none() {
+        fail std.sys.io(std.sys.IoKind.Invalid, "refusing to write an installer config the runtime rejects")
+    }
+    let config_path = installer_config_path()?
+    let existing_config = read_optional(config_path, MAX_CONFIG_BYTES)?
+    let lock_path = harness.app.extension_lock_path()?
+    let lock_was_present = std.sys.Fs.exists(lock_path)?
+    let before_lock = harness.app.load_lock()?
+    let installed = Vec.new<str>()
+    let web_selected = false
+    for item in plan.items.view_of() {
+        if item.capability == "web-search" && item.backend != "off" { web_selected = true }
+    }
+    // Revalidate the explicit Custom web gate at apply time and again before
+    // the config commit. Auth contents are never read or recorded.
+    if web_selected {
+        if !web_search_configuration_valid() {
+            fail std.sys.io(std.sys.IoKind.Denied, "web-search configuration is missing or unsafe during apply")
+        }
+    }
+
+    // Concurrency boundary: install_extension_bytes takes and releases the
+    // exclusive extension guard per plugin. Holding it across this loop would
+    // deadlock on the next plugin. Plan/apply/rollback is therefore not one
+    // concurrent transaction; rollback rechecks state and reports incomplete
+    // rollback, but no safety against concurrent extension writers is claimed.
+    for plugin in plan.plugins.view_of() {
+        if plugin.status != "verified" { continue }
+        if harness.app.locked_extension(before_lock, plugin.id).is_some() {
+            fail rollback_error(std.sys.io(std.sys.IoKind.Exists, "plugin was installed concurrently"), installed.view_of(), lock_was_present)
+        }
+        let snapshots: Option<(std.bytes.Bytes, std.bytes.Bytes)> = try plugin_snapshots(plugin)
+        let .Some((manifest_bytes, entry_bytes)) = snapshots else {
+            fail rollback_error(std.sys.io(std.sys.IoKind.Invalid, "plugin snapshots failed exact-byte verification during apply"), installed.view_of(), lock_was_present)
+        }
+        let directory: Option<str> = try extension_install_dir(plugin.id)
+        let .Some(directory) = directory else {
+            fail rollback_error(std.sys.io(std.sys.IoKind.Invalid, "extension destination could not be resolved"), installed.view_of(), lock_was_present)
+        }
+        let destination_exists: Option<bool> = try std.sys.Fs.exists(directory)
+        let .Some(destination_exists) = destination_exists else {
+            fail rollback_error(std.sys.io(std.sys.IoKind.Invalid, "extension destination could not be inspected"), installed.view_of(), lock_was_present)
+        }
+        if destination_exists {
+            fail rollback_error(std.sys.io(std.sys.IoKind.Exists, "unlocked extension destination already exists"), installed.view_of(), lock_was_present)
+        }
+        // Include the current attempt so a failure after a partial entry or
+        // manifest write is cleaned up as well as earlier successful installs.
+        installed.push(plugin.id.clone())
+        let outcome: Option<std.sys.IoError> = try {
+            let _ = harness.app.install_extension_bytes(manifest_bytes.view_of(), entry_bytes.view_of(), plugin.project, trust_project)?
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        match move outcome {
+            .None => (),
+            .Some(err) => fail rollback_error(err, installed.view_of(), lock_was_present),
+        }
+    }
+
+    // Record the config last, only when it changed (idempotence). It is the
+    // commit record; until this succeeds, fresh extensions are rolled back.
+    if web_selected {
+        if !web_search_configuration_valid() {
+            fail rollback_error(std.sys.io(std.sys.IoKind.Denied, "web-search auth metadata changed during apply"), installed.view_of(), lock_was_present)
+        }
+    }
+    if existing_config is .Some(current) {
+        if std.bytes.eq(current.view_of(), new_bytes.view_of()) { return () }
+    }
+    let outcome: Option<std.sys.IoError> = try {
+        std.sys.Fs.make_dir_all(std.path.parent(config_path) ?? ".")?
+        write_private(config_path, new_bytes.view_of(), 384u32)?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    let .Some(err) = outcome else { return () }
+    fail rollback_error(err, installed.view_of(), lock_was_present)
+}
+
+pub fn install_main(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Stdio } {
+    let parsed = parse_install_options(args.view_of())
+    let .Some(options) = parsed else { return install_usage() }
+
+    let catalog = default_catalog()
+    let catalog_dir = ""
+    if options.catalog_path.is_empty() {
+        let directory: Option<str> = try default_catalog_dir()
+        let .Some(directory) = directory else {
+            std.sys.Stdio.eprintln("harness install: cannot resolve the built-in catalog directory")
+            return 1u8
+        }
+        catalog_dir = directory
+    } else {
+        if is_network_location(options.catalog_path) {
+            std.sys.Stdio.eprintln("harness install: network catalog is default-denied; pass a local --catalog PATH")
+            return 1u8
+        }
+        let loaded: Option<LoadedCatalog> = try load_catalog_file(options.catalog_path)
+        let .Some(loaded) = loaded else {
+            std.sys.Stdio.eprintln("harness install: failed to load a valid catalog")
+            return 1u8
+        }
+        let LoadedCatalog { catalog: loaded_catalog, dir } = move loaded
+        catalog = loaded_catalog
+        catalog_dir = dir
+    }
+
+    let lock: Option<harness.app.ExtensionLock> = try harness.app.load_lock()
+    let .Some(lock) = lock else {
+        std.sys.Stdio.eprintln("harness install: extension lock is invalid")
+        return 1u8
+    }
+    let detections = detect_tools(catalog.capabilities.view_of())
+    let plan = compute_plan(catalog, options.profile, options.sets, options.plugins, detections, catalog_dir, options.trust_project, lock)
+
+    if options.dry_run { return emit_plan(plan, options.json, true) }
+    if !plan.ok { return emit_plan(plan, options.json, false) }
+    if !options.yes {
+        if !confirm_apply() {
+            std.sys.Stdio.eprintln("harness install: aborted (re-run with --yes to apply unattended)")
+            return 1u8
+        }
+    }
+    let outcome: Option<std.sys.IoError> = try {
+        apply_plan(plan, options.trust_project)?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    match move outcome {
+        .None => emit_plan(plan, options.json, false),
+        .Some(err) => {
+            let detail = if err.path.is_empty() { err.kind.message() } else { err.path.clone() }
+            std.sys.Stdio.eprintln("harness install: apply failed: ${detail}")
+            1u8
+        },
+    }
+}

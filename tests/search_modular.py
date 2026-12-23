@@ -90,6 +90,16 @@ def main():
               valid.returncode == 0 and canonical_success(valid_payload) and marker.exists(),
               [valid.returncode, valid_payload, valid.stderr, marker.exists()])
 
+        equals = root / "delegate=stub"
+        equals.write_bytes(stub.read_bytes())
+        equals.chmod(0o755)
+        equals_env = dict(stub_env, HARNESS_NATIVE=str(equals))
+        marker.unlink(missing_ok=True)
+        equal_result, equal_payload, _ = run(harness, *base, "--backend", "native", env=equals_env)
+        check("native delegate path containing equals is refused before spawn",
+              equal_result.returncode == 2 and not marker.exists() and isinstance(equal_payload, dict) and "error" in equal_payload,
+              [equal_result.returncode, equal_payload, equal_result.stderr, marker.exists()])
+
         validation_cases = [
             ("permission", ["search", "--workspace", str(root), "--pattern", "foo", "--backend", "native", "--json"], 3),
             ("zero limit", [*base, "--backend", "native", "--limit", "0"], 2),

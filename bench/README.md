@@ -36,7 +36,7 @@ bench/gates.sh evidence/phase1
 python3 bench/reference_loc.py evidence/phase0/reference-loc.json
 ```
 
-`bench/gates.sh` is the sequential final gate: check, lint, debug/release tests, optimized build and binary identity, shell/Python/C syntax, and both built-binary integration drivers. `bench/reference_loc.py` verifies clean reference clones and reproduces all-tracked totals while proving every counted path is tracked. The Phase 1 `bench_tui` benchmarks exercise the real hosted UI model; the Phase 0 generic row-demo result is historical and its original no-op variant is invalid.
+`bench/gates.sh` is the sequential final gate: check, lint, debug/release tests, optimized builds and binary identity, the 2 MiB core ceiling, positive/negative core-reachability markers, automated LOC ceiling (`HARNESS_LOC_LIMIT`, default 30000 for Phase 3), shell/Python/C syntax, built-binary integration drivers, extension/backend conformance, installer/web matrices, and output-verified benchmarks. Search uses 90 balanced measured rounds plus one warmup because a preserved 30-round preliminary report crossed the direct-parity boundary; the 10% threshold itself is unchanged. `bench/reference_loc.py` verifies clean reference clones and reproduces all-tracked totals while proving every counted path is tracked. The Phase 1 `bench_tui` benchmarks exercise the real hosted UI model; the Phase 0 generic row-demo result is historical and its original no-op variant is invalid.
 
 Do not use `blood bench` `peak_rss_bytes` for process comparisons: the benchmark child can inherit the compiler's high-water mark. Use current RSS, the external runner, and the reported per-iteration allocation counters.
 

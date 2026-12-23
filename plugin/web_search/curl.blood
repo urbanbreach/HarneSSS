@@ -1,0 +1,290 @@
+namespace harness.web_search
+
+pub const MAX_RAW_CAPTURE_BYTES: u64 = harness.webcontract.MAX_OUTPUT_BYTES + 3u64
+pub const DEFAULT_TIMEOUT_MS: u64 = 5000u64
+pub const MAX_TIMEOUT_MS: u64 = 10_000u64
+
+priv struct Auth {
+    secrets: Vec<str>
+    fd: std.os.Fd
+    header_path: str
+}
+
+priv struct Snapshot {
+    directory: str
+    fd: std.os.Fd
+}
+
+priv fn close_auth(move auth: Auth) needs { std.os.Libc } {
+    let Auth { fd, .. } = move auth
+    std.os.close_quiet(move fd)
+}
+
+priv fn Snapshot.abort(move snapshot: Snapshot) needs { std.os.Libc } {
+    let Snapshot { directory, fd } = move snapshot
+    std.os.close_quiet(move fd)
+    let _ = try std.os.remove_all(directory)
+}
+
+/// Snapshot exactly the bytes validated by read_auth. The directory and file
+/// are private, then unlinked before curl starts; only the inherited descriptor
+/// remains. Non-Linux targets fail closed because /proc/self/fd is required.
+priv fn snapshot_auth(bytes: [u8], move secrets: Vec<str>) -> Option<Auth> needs { std.os.Libc } {
+    if !std.os.linux() { return .None }
+    let directory: Option<str> = try std.os.temp_dir("/tmp", "harness-web-search")
+    let .Some(directory) = directory else { return .None }
+    let path = std.path.join(directory, "auth.header")
+    let descriptor: Option<std.os.Fd> = try std.os.open(path, std.os.O_RDWR | std.os.O_CREAT | std.os.O_EXCL, 384u32)
+    let .Some(fd) = descriptor else {
+        let _ = try std.os.remove_all(directory)
+        return .None
+    }
+    let snapshot = Snapshot { directory, fd }
+    let ready: Option<str> = try {
+        std.os.fchmod(snapshot.fd.borrow().raw_fd(), 384u32)?
+        std.os.write_all(snapshot.fd, bytes)?
+        let _ = snapshot.fd.lseek(0i64, 0i32)?
+        std.os.unlink(path)?
+        std.os.rmdir(snapshot.directory)?
+        let raw = snapshot.fd.borrow().raw_fd()
+        let flags = std.os.Libc.fcntl(raw, 1i32, 0i32)?
+        let _ = std.os.Libc.fcntl(raw, std.os.F_SETFD, flags & ~std.os.FD_CLOEXEC)?
+        "/proc/self/fd/${raw}"
+    }
+    let header_path = match move ready {
+        .Some(path) => path,
+        .None => {
+            snapshot.abort()
+            return .None
+        },
+    }
+    let Snapshot { fd, .. } = move snapshot
+    .Some(Auth { secrets, fd, header_path })
+}
+
+priv struct CurlOutput {
+    status: std.sys.Exit
+    stdout: std.bytes.Bytes
+}
+
+priv struct Capture {
+    child: std.sys.IoChild
+    stdout: std.bytes.Bytes
+    eof: bool
+    deadline: u64
+}
+
+priv fn web_invalid() -> std.sys.IoError {
+    std.sys.io(std.sys.IoKind.Invalid, "invalid web-search backend response")
+}
+
+priv fn web_denied() -> std.sys.IoError {
+    std.sys.io(std.sys.IoKind.Denied, "web-search backend is disabled or denied")
+}
+
+priv fn web_timeout() -> std.sys.IoError {
+    std.sys.io(std.sys.IoKind.TimedOut, "web-search backend timeout")
+}
+
+priv fn web_backend() -> std.sys.IoError {
+    std.sys.io(std.sys.IoKind.Other { code: 1 }, "web-search backend failed")
+}
+
+priv fn auth_path_valid(path: str) -> bool {
+    if path.is_empty() || path.len() > 4096u64 { return false }
+    for byte in std.bytes.of_str(path) {
+        if byte < 32u8 || byte == 127u8 { return false }
+    }
+    for component in std.text.split(path, "/") {
+        if component == ".." { return false }
+    }
+    true
+}
+
+priv fn auth_parents_safe(path: str) -> bool needs { std.sys.Fs } {
+    let current = std.path.parent(path) ?? ""
+    while !current.is_empty() && current != "." && current != "/" {
+        let metadata: Option<std.sys.Stat> = try std.sys.Fs.lstat(current)
+        if metadata is .Some(stat) && stat.kind is std.sys.FileKind.Symlink { return false }
+        let next = std.path.parent(current) ?? ""
+        if next == current { break }
+        current = next
+    }
+    true
+}
+
+priv fn read_auth(path: str) -> Auth needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    if !auth_path_valid(path) || !auth_parents_safe(path) { fail web_denied() }
+    let metadata: Option<std.sys.Stat> = try std.sys.Fs.lstat(path)
+    let .Some(stat) = metadata else { fail web_denied() }
+    if stat.kind is std.sys.FileKind.Symlink || !(stat.kind is std.sys.FileKind.File) || stat.mode & 511u16 != 384u16 {
+        fail web_denied()
+    }
+    let bytes: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded_nofollow(path, harness.webcontract.MAX_AUTH_BYTES)
+    let .Some(bytes) = bytes else { fail web_denied() }
+    let source: Option<str> = try std.text.from_utf8_slice(bytes.view_of())
+    let .Some(source) = source else { fail web_denied() }
+    if source.len() < 3u64 || !source.ends_with("\n") || source.contains("\r") || source[0..source.len() - 1u64].contains("\n") {
+        fail web_denied()
+    }
+    let line = source[0..source.len() - 1u64].clone()
+    let colon: Option<u64> = try line.find(":")
+    let .Some(colon) = colon else { fail web_denied() }
+    let name = line[0..colon].trim()
+    let value = line[colon + 1u64..].trim()
+    if name.is_empty() || value.is_empty() { fail web_denied() }
+    for scalar in name.chars() {
+        let valid = scalar == '-' || (scalar >= 'a' && scalar <= 'z') || (scalar >= 'A' && scalar <= 'Z') || (scalar >= '0' && scalar <= '9')
+        if !valid { fail web_denied() }
+    }
+    let secrets = Vec.new<str>()
+    secrets.push(value.clone())
+    if value.starts_with("Bearer ") && value.len() > 7u64 { secrets.push(value[7..].clone()) }
+    let snapshot = snapshot_auth(bytes.view_of(), move secrets)
+    let .Some(auth) = snapshot else { fail web_denied() }
+    auth
+}
+
+priv fn Capture.abort(move capture: Capture) needs { std.sys.Process } {
+    capture.child.abort()
+}
+
+priv fn Capture.wait_ready(mut capture: Capture) -> std.sys.Exit needs { std.sys.Clock } fails { std.sys.IoError } {
+    loop {
+        let now = std.perf.now_ns()
+        if now >= capture.deadline { fail web_timeout() }
+        if !capture.eof {
+            let count = capture.child.read_stdout_within(mut capture.stdout, capture.deadline - now)?
+            if count == 0u64 { capture.eof = true }
+            if capture.stdout.len() > MAX_RAW_CAPTURE_BYTES { fail web_invalid() }
+        }
+        let exited = capture.child.try_wait()?
+        if capture.eof {
+            let .Some(status) = exited else {
+                std.time.sleep(std.time.millis(1))
+                continue
+            }
+            return status
+        }
+        if exited.is_some() && capture.stdout.len() > MAX_RAW_CAPTURE_BYTES { fail web_invalid() }
+        std.time.sleep(std.time.millis(1))
+    }
+}
+
+priv fn execute_curl(command: std.sys.Command, body: [u8], deadline: u64) -> CurlOutput needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let options = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Pipe,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Null,
+        // Stay in the resident's group so resident cancellation also kills curl.
+        own_group: false,
+        reset_sigpipe: true,
+    }
+    let child = std.sys.spawn_io(command, options)?
+    let capture = Capture { child, stdout: std.bytes.Bytes.new(), eof: false, deadline }
+    let ready: std.Result<std.sys.Exit, std.sys.IoError> = try {
+        capture.child.write_all(body)?
+        capture.child.close_stdin()
+        .Ok(capture.wait_ready()?)
+    } catch {
+        err => .Err(err),
+    }
+    let status = match move ready {
+        .Ok(status) => status,
+        .Err(err) => {
+            capture.abort()
+            fail err
+        },
+    }
+    let Capture { child, stdout, .. } = move capture
+    let close_status = child.close_exit()?
+    if close_status != status { fail web_backend() }
+    CurlOutput { status, stdout }
+}
+
+priv fn endpoint(base: str) -> str {
+    if base.ends_with("/search/") { return base[0..base.len() - 1u64].clone() }
+    if base.ends_with("/search") { return base.clone() }
+    if base.ends_with("/") { return "${base}search" }
+    "${base}/search"
+}
+
+priv fn timeout_ns() -> u64 needs { std.sys.Env } fails { std.sys.IoError } {
+    let milliseconds = DEFAULT_TIMEOUT_MS
+    match std.sys.Env.var("HARNESS_WEB_SEARCH_TIMEOUT_MS") {
+        .Some(text) => {
+            let parsed: Option<u64> = try std.num.parse_u64(text)
+            let .Some(value) = parsed else { fail web_invalid() }
+            if value == 0u64 || value > MAX_TIMEOUT_MS { fail web_invalid() }
+            milliseconds = value
+        },
+        .None => (),
+    }
+    milliseconds * 1_000_000u64
+}
+
+priv fn curl_command(url: str, header_path: str, timeout: u64) -> std.sys.Command {
+    // header_path is only the inherited /proc/self/fd/N snapshot, never the
+    // user-supplied auth pathname. The header value is never an argument.
+    let args = Vec.new<str>()
+    for arg in [
+        "-i", "PATH=/usr/bin:/bin", "HOME=/nonexistent", "LANG=C.UTF-8", "LC_ALL=C.UTF-8",
+        "/usr/bin/curl", "--disable", "--globoff", "--silent", "--show-error", "--no-buffer",
+        "--noproxy", "*", "--request", "POST", "--header", "Content-Type: application/json",
+        "--header", "@${header_path}", "--data-binary", "@-", "--max-redirs", "0",
+        "--connect-timeout", "2", "--max-time", "10", "--write-out", "%{http_code}", url.clone(),
+    ] {
+        args.push(arg.clone())
+    }
+    let command = std.sys.command("/usr/bin/env")
+    for arg in args.view_of() { std.sys.arg(mut command, arg) }
+    std.sys.timeout(mut command, timeout)
+    command
+}
+
+/// Execute only the explicitly configured trusted endpoint. The original auth
+/// pathname is used only by read_auth; curl receives an unlinked fd snapshot.
+pub fn curl_search(request: harness.webcontract.WebSearchRequest) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
+    let base: Option<str> = std.sys.Env.var("HARNESS_WEB_SEARCH_BASE_URL")
+    let .Some(base) = base else { fail web_denied() }
+    let auth_file: Option<str> = std.sys.Env.var("HARNESS_WEB_SEARCH_AUTH_FILE")
+    let .Some(auth_file) = auth_file else { fail web_denied() }
+    if !harness.webcontract.valid_url(base, true) { fail web_denied() }
+    let auth = read_auth(auth_file)?
+    curl_search_with_auth(request, base, move auth)?
+}
+
+/// All errors are category-only; upstream bodies and curl stderr are never
+/// copied to errors. close_auth runs on every success, error, and timeout path.
+priv fn curl_search_with_auth(request: harness.webcontract.WebSearchRequest, base: str, move auth: Auth) -> str needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
+    defer close_auth(move auth)
+    let timeout = timeout_ns()?
+    let body = harness.webcontract.encode_request(request)?
+    let now = std.perf.now_ns()
+    if now >= std.u64.MAX - timeout { fail web_timeout() }
+    let output = execute_curl(curl_command(endpoint(base), auth.header_path.clone(), timeout), std.bytes.of_str(body), now + timeout)?
+    let CurlOutput { status, stdout } = move output
+    let code = match move status {
+        std.sys.Exit.Code { code } => code,
+        std.sys.Exit.Signal { .. } => fail web_backend(),
+        std.sys.Exit.Unknown => fail web_backend(),
+    }
+    if code == 28u8 { fail web_timeout() }
+    if code != 0u8 { fail web_backend() }
+    let raw = stdout.view_of()
+    if raw.len() < 3u64 { fail web_invalid() }
+    let split = raw.len() - 3u64
+    let status_text: Option<str> = try std.text.from_utf8_slice(raw[split..])
+    let .Some(status_text) = status_text else { fail web_invalid() }
+    let http: Option<u64> = try std.num.parse_u64(status_text)
+    let .Some(http) = http else { fail web_invalid() }
+    if http >= 300u64 && http < 400u64 { fail web_denied() }
+    if http == 401u64 || http == 403u64 { fail web_denied() }
+    if http < 200u64 || http >= 300u64 { fail web_backend() }
+    let decoded: Option<harness.webcontract.WebSearchResponse> = try harness.webcontract.decode_response(raw[0..split])
+    let .Some(decoded) = decoded else { fail web_invalid() }
+    let redacted = harness.webcontract.redact_response(move decoded, auth.secrets.view_of())
+    let encoded: Option<str> = try harness.webcontract.encode_response(redacted)
+    let .Some(encoded) = encoded else { fail web_invalid() }
+    encoded
+}

@@ -1,10 +1,37 @@
 namespace harness.app
 
+pub const NETWORK_PERMISSION_DENIED: str = "extension network permission denied; pass --yes"
+
+priv fn permissions_require_network(permissions: [str]) -> bool {
+    for permission in permissions {
+        if permission == "network" { return true }
+    }
+    false
+}
+
+priv fn capability_is_web_search(capability: str) -> bool {
+    capability == "web-search"
+}
+
+priv fn trusted_web_value(name: str, value: str) -> bool {
+    if value.is_empty() || value.len() > 4096u64 { return false }
+    for byte in std.bytes.of_str(value) {
+        if byte < 32u8 || byte == 127u8 { return false }
+    }
+    !(name == "HARNESS_WEB_SEARCH_BASE_URL" && value.contains("@"))
+}
+
 priv fn runtime_error(kind: harness.extension.ClientErrorKind, message: str) -> (Option<Resident>, Option<harness.extension.Response>, Option<harness.extension.ClientError>) {
     (.None, .None, .Some(harness.extension.ClientError { kind, message: message.clone() }))
 }
 
+/// Compatibility entry point: callers which do not explicitly approve network
+/// or web-search access still reach the same runtime choke point and are denied.
 pub fn call_extension(id: str, capability: str, operation: str, payload: str, timeout_ns: u64) -> (Option<Resident>, Option<harness.extension.Response>, Option<harness.extension.ClientError>) needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock } {
+    call_extension_with_permission(id, capability, operation, payload, timeout_ns, false)
+}
+
+pub fn call_extension_with_permission(id: str, capability: str, operation: str, payload: str, timeout_ns: u64, approved: bool) -> (Option<Resident>, Option<harness.extension.Response>, Option<harness.extension.ClientError>) needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock } {
     let guard: Option<std.os.Fd> = try acquire_extension_guard(std.os.FlockMode.Shared)
     defer release_extension_guard_option(move guard)
     if guard.is_none() { return runtime_error(.Remote, "extension guard is unavailable") }
@@ -19,17 +46,58 @@ pub fn call_extension(id: str, capability: str, operation: str, payload: str, ti
         if candidate == capability { permitted = true }
     }
     if !permitted { return runtime_error(.Remote, "extension capability is not provided") }
+    let network = permissions_require_network(manifest.permissions.view_of())
+    let web_search = capability_is_web_search(capability)
+    // web-search is network-equivalent even if a malformed/legacy manifest
+    // omits the grant. Approval and scrubbing therefore never depend on it.
+    // This is deliberately before entry reads and Resident.new: denial cannot
+    // spawn a sidecar or any helper, and needs no payload-controlled decision.
+    if (network || web_search) && !approved { return runtime_error(.Remote, NETWORK_PERMISSION_DENIED) }
     let path: Option<str> = try extension_entry_path(manifest)
     let .Some(path) = path else { return runtime_error(.Protocol, "extension entry path is invalid") }
+    if web_search && path.contains("=") { return runtime_error(.Remote, "invalid: extension entry path contains unsupported equals") }
     let bytes: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded_nofollow(path, MAX_ENTRY_BYTES)
     let .Some(bytes) = bytes else { return runtime_error(.Transport, "extension entry is missing or unreadable") }
     if extension_sha256(bytes.view_of()) != manifest.sha256 { return runtime_error(.Transport, "extension SHA-256 mismatch") }
+    let program = path.clone()
+    let args = Vec.new<str>()
+    if web_search {
+        program = "/usr/bin/env"
+        for arg in ["-i", "PATH=/usr/bin:/bin", "HOME=/nonexistent", "LANG=C.UTF-8", "LC_ALL=C.UTF-8"] {
+            args.push(arg.clone())
+        }
+        // Only trusted, non-secret configuration crosses the scrub boundary.
+        // The auth file is a path; its contents are read only by the sidecar.
+        for name in ["HARNESS_WEB_SEARCH_BASE_URL", "HARNESS_WEB_SEARCH_AUTH_FILE", "HARNESS_WEB_SEARCH_TIMEOUT_MS"] {
+            match std.sys.Env.var(name) {
+                .Some(value) => {
+                    if trusted_web_value(name, value) { args.push("${name}=${value}") }
+                },
+                .None => (),
+            }
+        }
+        if std.sys.Env.var("HARNESS_MANAGER_DELEGATING") == .Some("1") {
+            args.push("HARNESS_MANAGER_DELEGATING=1")
+        }
+        args.push(path.clone())
+    }
     let transferred = std.mem.replace<Option<std.os.Fd>>(mut guard, .None)
     let resident = match move transferred {
-        .Some(fd) => Resident.new(path, [], 10u64, .Some(move fd)),
+        .Some(fd) => Resident.new(program, args, 10u64, .Some(move fd)),
         .None => return runtime_error(.Remote, "extension guard is unavailable"),
     }
     let outcome = Resident.call(move resident, capability.clone(), operation.clone(), payload.clone(), timeout_ns)
     let ResidentOutcome { resident, response, error } = move outcome
     (.Some(resident), response, error)
+}
+
+test "network and web-search capabilities require explicit approval" {
+    assert permissions_require_network(["fs.read", "network"])
+    assert !permissions_require_network(["fs.read", "process"])
+    assert !permissions_require_network([])
+    assert capability_is_web_search("web-search")
+    assert !capability_is_web_search("echo")
+    assert trusted_web_value("HARNESS_WEB_SEARCH_AUTH_FILE", "/tmp/auth header")
+    assert !trusted_web_value("HARNESS_WEB_SEARCH_BASE_URL", "http://user:secret@127.0.0.1")
+    assert !trusted_web_value("HARNESS_WEB_SEARCH_AUTH_FILE", "bad\npath")
 }

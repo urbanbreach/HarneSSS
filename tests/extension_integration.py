@@ -242,6 +242,34 @@ try:
     assert direct.returncode == 0 and json.loads(direct.stdout) == json.loads(empty.stdout)
     CHECKS.append("delegate failure and direct manager agree with empty discover")
 
+    # A real manager-spawned entry inherits the environment marker but not the
+    # manager's internal argv flag. Both core and manager must refuse re-entry.
+    for target in ("manager", "core"):
+        marker = ROOT / f"recursion-{target}-marker"
+        variable = "HARNESS_MANAGER" if target == "manager" else "HARNESS_CORE"
+        arguments = "catalog --json" if target == "manager" else "--version"
+        script = f"#!/bin/sh\nexec \"${{{variable}}}\" {arguments} 2>\"$HARNESS_RECURSION_MARKER\"\n".encode()
+        entry, manifest, _ = fixture(f"recursion-{target}", "1.0.0", script)
+        recursive_env = dict(
+            ENV,
+            HARNESS_MANAGER=BIN + "-manager",
+            HARNESS_CORE=BIN,
+            HARNESS_RECURSION_MARKER=str(marker),
+        )
+        ok(run("extension", "install", str(manifest), str(entry), "--json", env=recursive_env))
+        process = start("extension", "call", f"recursion-{target}", "echo", "echo", "x", "--json", env=recursive_env)
+        try:
+            stdout, stderr = process.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            stop(process)
+            raise
+        finally:
+            stop(process)
+        assert process.returncode == 1, (target, process.returncode, stdout, stderr)
+        assert marker.read_text().count("recursive manager delegate refused") == 1, (target, marker.read_text())
+        ok(run("extension", "remove", f"recursion-{target}", "--json"))
+    CHECKS.append("manager-spawned entries cannot re-enter core or manager")
+
     entry_v1, manifest_v1, row_v1 = fixture("echo", "1.0.0", b"version-one")
     installed = ok(run("extension", "install", str(manifest_v1), str(entry_v1), "--json"))
     installed_lock = json.loads(installed.stdout)
@@ -291,6 +319,43 @@ try:
     ok(run("extension", "update", str(missing_manifest), str(missing_entry), "--json"), 1)
     CHECKS.append("immutable conflict and missing update are rejected")
 
+    # Deterministically replace the source manifest immediately after its first
+    # close. The update must install the first verified snapshot, not reopen the
+    # pathname and install the replacement. The interposer is test-only and is
+    # inherited through the real core -> manager delegate boundary.
+    swap_v1_entry, swap_v1_manifest, _ = fixture("swap", "1.0.0", b"swap-one")
+    ok(run("extension", "install", str(swap_v1_manifest), str(swap_v1_entry), "--json"))
+    swap_v2_entry, swap_v2_manifest, _ = fixture("swap", "2.0.0", b"swap-two")
+    _, swap_v3_manifest, _ = fixture("swap", "3.0.0", b"swap-two")
+    swap_v3_bytes = swap_v3_manifest.read_bytes()
+    with tempfile.TemporaryDirectory(prefix="harnes-swap-", dir="/tmp") as swap_tmp:
+        interposer = Path(swap_tmp) / "swap.so"
+        compiled = subprocess.run([
+            "/usr/bin/clang", "-shared", "-fPIC", "-O2", "-Wall", "-Wextra", "-Werror",
+            str(Path(__file__).parent / "fixtures/extension_update_swap.c"),
+            "-o", str(interposer), "-ldl",
+        ], capture_output=True, timeout=30)
+        assert compiled.returncode == 0, compiled.stderr
+        swap_env = dict(
+            ENV,
+            LD_PRELOAD=str(interposer),
+            HARNESS_SWAP_TARGET=str(swap_v2_manifest),
+            HARNESS_SWAP_REPLACEMENT=str(swap_v3_manifest),
+        )
+        updated = run("extension", "update", str(swap_v2_manifest), str(swap_v2_entry), "--json", env=swap_env)
+        ok(updated)
+        swap_row = next(row for row in lock()["extensions"] if row["manifest"]["id"] == "swap")
+        installed_v2_manifest = CONFIG / "harness/extensions/swap/2.0.0/manifest.json"
+        installed_v2_entry = CONFIG / "harness/extensions/swap/2.0.0/bin/plugin binary"
+        assert swap_v2_manifest.read_bytes() == swap_v3_bytes and not swap_v3_manifest.exists()
+        assert swap_row["manifest"]["version"] == "2.0.0"
+        assert json.loads(installed_v2_manifest.read_text())["version"] == "2.0.0"
+        assert installed_v2_entry.read_bytes() == b"swap-two"
+        assert not (CONFIG / "harness/extensions/swap/3.0.0").exists()
+        save("extension-update-snapshot.json", updated.stdout)
+    ok(run("extension", "remove", "swap", "--json"))
+    CHECKS.append("update installs the identity-checked snapshot across a deterministic pathname swap")
+
     project_entry, project_manifest, _ = fixture("project", "1.0.0", b"project", project=True)
     ok(run("extension", "install", str(project_manifest), str(project_entry), "--project", "--json"), 1)
     assert all(row["manifest"]["id"] != "project" for row in lock()["extensions"])
@@ -339,6 +404,12 @@ try:
     secret_entry, secret_manifest, _ = fixture("secret", "1.0.0", b"secret", schema={"token": {"default": "do-not-store"}})
     rejected = ok(run("extension", "install", str(secret_manifest), str(secret_entry), "--json"), 1)
     assert b"do-not-store" not in rejected.stdout + rejected.stderr + lock_path.read_bytes()
+    root_entry, root_manifest, root_row = fixture("rootsecret", "1.0.0", b"root-secret")
+    root_row["token"] = "do-not-store"
+    root_manifest.write_text(json.dumps(root_row, separators=(",", ":")))
+    root_rejected = ok(run("extension", "install", str(root_manifest), str(root_entry), "--json"), 1)
+    assert b"do-not-store" not in root_rejected.stdout + root_rejected.stderr + lock_path.read_bytes()
+    assert all(row["manifest"]["id"] != "rootsecret" for row in lock()["extensions"])
     traversal_entry, traversal_manifest, traversal_row = fixture("traversal", "1.0.0", b"traversal")
     traversal_row["entry_point"] = "../escape"
     traversal_manifest.write_text(json.dumps(traversal_row))

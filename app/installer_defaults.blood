@@ -1,0 +1,241 @@
+namespace harness.app
+
+/// The installer writes this small, non-secret selection document. This
+/// manager-only reader validates the complete root, selection, and plugin
+/// schema before using one capability selection; manager owns writes and
+/// catalog/doctor checks. A malformed or unsafe document fails closed rather
+/// than silently selecting a different backend. Only the tiny presence probe
+/// in installer_presence.blood is linked into the core binary.
+pub struct InstallerDefault {
+    pub valid: bool
+    pub present: bool
+    pub backend: str
+}
+
+priv fn default_invalid() -> InstallerDefault {
+    InstallerDefault { valid: false, present: false, backend: "" }
+}
+
+priv fn default_missing() -> InstallerDefault {
+    InstallerDefault { valid: true, present: false, backend: "" }
+}
+
+priv fn default_config_path() -> str needs { std.sys.Env } fails { std.sys.IoError } {
+    match std.sys.Env.var("XDG_CONFIG_HOME") {
+        .Some(path) if path.starts_with("/") => return std.path.join(path, "harness/installer/config.json"),
+        _ => (),
+    }
+    match std.sys.Env.var("HOME") {
+        .Some(path) if path.starts_with("/") => return std.path.join(path, ".config/harness/installer/config.json"),
+        _ => fail std.sys.io(std.sys.IoKind.Denied, "HOME or absolute XDG_CONFIG_HOME is required"),
+    }
+}
+
+priv fn default_token(text: str) -> bool {
+    if text.is_empty() || text.len() > 64u64 || text == "." || text == ".." { return false }
+    for scalar in text.chars() {
+        let ok = (scalar >= 'a' && scalar <= 'z') || (scalar >= '0' && scalar <= '9') || scalar == '.' || scalar == '_' || scalar == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn default_required_string(cursor: std.json.Cursor, key: str) -> str fails { std.sys.IoError, std.json.Bad } {
+    let value: Option<std.json.Cursor> = cursor.get_field(key)?
+    let .Some(value) = value else { fail std.sys.io(std.sys.IoKind.Invalid, "installer selection is missing a field") }
+    value.as_str()?
+}
+
+priv fn default_allow_fields(root: std.json.Cursor, allowed: [str]) -> () fails { std.sys.IoError, std.json.Bad } {
+    let iter = root
+    let seen = Vec.new<str>()
+    loop {
+        let next = iter.next_field()?
+        let .Some(field) = next else { break }
+        let key = std.json.key_str(field.key_raw)?
+        let known = for candidate in allowed {
+            if candidate == key { break true }
+        } else {
+            false
+        }
+        if !known { fail std.sys.io(std.sys.IoKind.Invalid, "unknown installer config key ${key}") }
+        for previous in seen.view_of() {
+            if previous == key { fail std.sys.io(std.sys.IoKind.Invalid, "duplicate installer config key ${key}") }
+        }
+        seen.push(key)
+    }
+}
+
+priv fn default_hash(text: str) -> bool {
+    if text.len() != 64u64 { return false }
+    for scalar in text.chars() {
+        if !((scalar >= '0' && scalar <= '9') || (scalar >= 'a' && scalar <= 'f')) { return false }
+    }
+    true
+}
+
+priv fn default_profile(profile: str) -> bool {
+    profile == "minimal" || profile == "recommended" || profile == "blood-only" || profile == "classic" || profile == "custom"
+}
+
+pub fn parse_installer_default(bytes: [u8], capability: str) -> InstallerDefault fails { std.sys.IoError, std.json.Bad } {
+    if bytes.len() > 65_536u64 { fail std.sys.io(std.sys.IoKind.Invalid, "installer config is oversized") }
+    let root = std.json.Cursor.new(bytes)
+    if root.kind()? != .Object || root.raw()?.len() != bytes.len() {
+        fail std.sys.io(std.sys.IoKind.Invalid, "installer config must be one JSON object")
+    }
+    default_allow_fields(root, ["format_version", "profile", "selections", "plugins"])?
+    let profile = default_required_string(root, "profile")?
+    if !default_profile(profile) { fail std.sys.io(std.sys.IoKind.Invalid, "invalid installer profile") }
+    let version: Option<std.json.Cursor> = root.get_field("format_version")?
+    let .Some(version) = version else { fail std.sys.io(std.sys.IoKind.Invalid, "installer config version is missing") }
+    if version.as_u64()? != 1u64 { fail std.sys.io(std.sys.IoKind.Invalid, "unsupported installer config version") }
+    let selections: Option<std.json.Cursor> = root.get_field("selections")?
+    let .Some(selections) = selections else { fail std.sys.io(std.sys.IoKind.Invalid, "installer selections are missing") }
+    if selections.kind()? != .Array { fail std.sys.io(std.sys.IoKind.Invalid, "installer selections must be an array") }
+    let iter = selections
+    let found = ""
+    let seen = Vec.new<str>()
+    loop {
+        let next = iter.next_elem()?
+        let .Some(item) = next else { break }
+        if item.kind()? != .Object { fail std.sys.io(std.sys.IoKind.Invalid, "installer selection must be an object") }
+        default_allow_fields(item, ["capability", "backend"])?
+        let selected_capability = default_required_string(item, "capability")?
+        let selected_backend = default_required_string(item, "backend")?
+        if !default_token(selected_capability) || !default_token(selected_backend) {
+            fail std.sys.io(std.sys.IoKind.Invalid, "installer selection contains an invalid name")
+        }
+        if !default_backend_allowed(selected_capability, selected_backend) {
+            fail std.sys.io(std.sys.IoKind.Invalid, "installer selection has an unknown capability or backend")
+        }
+        if profile == "minimal" && default_backend_is_tool(selected_capability, selected_backend) {
+            fail std.sys.io(std.sys.IoKind.Invalid, "minimal installer profile selects a tool backend")
+        }
+        for previous in seen.view_of() {
+            if previous == selected_capability { fail std.sys.io(std.sys.IoKind.Invalid, "duplicate installer capability") }
+        }
+        seen.push(selected_capability.clone())
+        if selected_capability == capability { found = selected_backend }
+    }
+    let plugins: Option<std.json.Cursor> = root.get_field("plugins")?
+    let .Some(plugins) = plugins else { fail std.sys.io(std.sys.IoKind.Invalid, "installer plugins are missing") }
+    if plugins.kind()? != .Array { fail std.sys.io(std.sys.IoKind.Invalid, "installer plugins must be an array") }
+    let plugin_iter = plugins
+    let plugin_ids = Vec.new<str>()
+    loop {
+        let next = plugin_iter.next_elem()?
+        let .Some(plugin) = next else { break }
+        if plugin.kind()? != .Object { fail std.sys.io(std.sys.IoKind.Invalid, "installer plugin must be an object") }
+        default_allow_fields(plugin, ["id", "version", "sha256", "manifest_sha256"])?
+        let id = default_required_string(plugin, "id")?
+        let plugin_version = default_required_string(plugin, "version")?
+        let entry_hash = default_required_string(plugin, "sha256")?
+        let manifest_hash = default_required_string(plugin, "manifest_sha256")?
+        if !default_token(id) || !default_token(plugin_version) || !default_hash(entry_hash) || !default_hash(manifest_hash) {
+            fail std.sys.io(std.sys.IoKind.Invalid, "invalid installer plugin pin")
+        }
+        for previous in plugin_ids.view_of() {
+            if previous == id { fail std.sys.io(std.sys.IoKind.Invalid, "duplicate installer plugin") }
+        }
+        plugin_ids.push(id)
+    }
+    if profile == "minimal" && !plugin_ids.is_empty() {
+        fail std.sys.io(std.sys.IoKind.Invalid, "minimal installer profile contains optional plugins")
+    }
+    InstallerDefault { valid: true, present: !found.is_empty(), backend: found }
+}
+
+pub fn installer_default(capability: str) -> InstallerDefault needs { std.sys.Env, std.sys.Fs } {
+    let outcome: Option<InstallerDefault> = try {
+        let path = default_config_path()?
+        let stat = std.sys.Fs.lstat(path)?
+        if stat.kind is std.sys.FileKind.Symlink || !(stat.kind is std.sys.FileKind.File) || stat.mode & 511u16 != 384u16 {
+            fail std.sys.io(std.sys.IoKind.Denied, "installer config must be a regular 0600 file")
+        }
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 65_536u64)?
+        .Some(parse_installer_default(bytes.view_of(), capability)?)
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => .Some(default_missing()),
+        err => {
+            // Convert every parse/I/O failure into the explicit invalid
+            // selection below; never fall back to a different backend.
+            let _ = err
+            .None
+        },
+    }
+    match move outcome {
+        .Some(value) => value,
+        .None => default_invalid(),
+    }
+}
+
+priv fn default_value_option(arg: str) -> bool {
+    arg == "--workspace" || arg == "--pattern" || arg == "--file" || arg == "--query" || arg == "--case" || arg == "--limit" || arg == "--timeout-ms" || arg == "--old" || arg == "--new" || arg == "--filter" || arg == "--max-depth" || arg == "--type" || arg == "--backend"
+}
+
+priv fn has_explicit_backend(args: [str]) -> bool {
+    let index = 1u64
+    while index < args.len() {
+        let arg = args[index]
+        if arg == "--backend" || arg.starts_with("--backend=") { return true }
+        if default_value_option(arg) { index += 2u64 } else { index += 1u64 }
+    }
+    false
+}
+
+pub const DEFAULT_BACKENDS: [(str, str, str); 17] = [
+    ("search", "native", "native"), ("search", "ripgrep", "tool"), ("search", "off", "none"),
+    ("find", "native", "native"), ("find", "fd", "tool"), ("find", "off", "none"),
+    ("json", "native", "native"), ("json", "jq", "tool"), ("json", "off", "none"),
+    ("pick", "native", "native"), ("pick", "fzf", "tool"), ("pick", "off", "none"),
+    ("diff", "native", "native"), ("diff", "git", "tool"), ("diff", "off", "none"),
+    ("web-search", "off", "none"), ("web-search", "curl", "tool"),
+]
+
+pub fn default_backend_kind(capability: str, backend: str) -> str {
+    for candidate in DEFAULT_BACKENDS {
+        if candidate.0 == capability && candidate.1 == backend { return candidate.2.clone() }
+    }
+    ""
+}
+
+pub fn default_backend_allowed(capability: str, backend: str) -> bool {
+    !default_backend_kind(capability, backend).is_empty()
+}
+
+pub fn default_backend_is_tool(capability: str, backend: str) -> bool {
+    default_backend_kind(capability, backend) == "tool"
+}
+
+/// Add the recorded backend only when the caller did not explicitly choose
+/// one. `off` is represented as a permission error rather than being passed
+/// to a backend parser as though it were a tool name.
+pub fn installer_defaulted_args(args: Vec<str>, capability: str) -> std.Result<Vec<str>, u8> needs { std.sys.Env, std.sys.Fs } {
+    if has_explicit_backend(args.view_of()) { return .Ok(args.clone()) }
+    let updated = args.clone()
+    let selected = installer_default(capability)
+    if !selected.valid { return .Err(1u8) }
+    if !selected.present { return .Ok(args.clone()) }
+    if selected.backend == "off" { return .Err(3u8) }
+    if !default_backend_allowed(capability, selected.backend) { return .Err(1u8) }
+    updated.push("--backend")
+    updated.push(selected.backend)
+    .Ok(updated)
+}
+
+pub fn installer_default_error(code: u8) -> u8 needs { std.sys.Stdio } {
+    if code == 3u8 {
+        std.sys.Stdio.eprintln("harness: capability is disabled by the installer profile")
+    } else {
+        std.sys.Stdio.eprintln("harness: installer defaults are invalid; run harness doctor")
+    }
+    code
+}
+
+test "explicit backend forms and option values are not overwritten" {
+    assert has_explicit_backend(["search", "--backend", "native"])
+    assert has_explicit_backend(["search", "--backend=native"])
+    assert !has_explicit_backend(["search", "--pattern", "--backend"])
+    assert !has_explicit_backend(["search", "--pattern", "foo"])
+}
