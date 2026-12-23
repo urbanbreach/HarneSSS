@@ -1,0 +1,194 @@
+namespace harness.extension
+
+@derive(Eq, Copy)
+pub enum ClientErrorKind {
+    Transport
+    Timeout
+    Protocol
+    Remote
+}
+
+@derive(Eq)
+pub struct ClientError {
+    pub kind: ClientErrorKind
+    pub message: str
+}
+
+priv enum ClientState {
+    Stopped
+    Running(Sidecar)
+}
+
+pub struct ExtensionClient {
+    priv program: str
+    priv args: Vec<str>
+    priv state: ClientState
+    priv capabilities: Vec<str>
+    priv next_id: u64
+    priv failures: u64
+}
+
+pub struct CallOutcome {
+    pub client: ExtensionClient
+    pub response: Option<Response>
+    pub error: Option<ClientError>
+}
+
+pub fn ExtensionClient.new(move program: str, move args: Vec<str>) -> ExtensionClient {
+    ExtensionClient { program, args, state: .Stopped, capabilities: [], next_id: 1u64, failures: 0u64 }
+}
+
+pub fn ExtensionClient.pid(client: ExtensionClient) -> Option<u32> {
+    match client.state {
+        .Stopped => .None,
+        .Running(sidecar) => .Some(sidecar.pid()),
+    }
+}
+
+pub fn ExtensionClient.failures(client: ExtensionClient) -> u64 {
+    client.failures
+}
+
+pub fn ExtensionClient.capabilities(client: ExtensionClient) -> [str] {
+    client.capabilities.view_of()
+}
+
+pub fn ExtensionClient.abort(move client: ExtensionClient) needs { std.sys.Process } {
+    let ExtensionClient { state, .. } = move client
+    match move state {
+        .Stopped => (),
+        .Running(sidecar) => sidecar.abort(),
+    }
+}
+
+pub fn ExtensionClient.close(move client: ExtensionClient) -> Option<std.sys.Output> needs { std.sys.Process } fails { std.sys.IoError } {
+    let ExtensionClient { state, .. } = move client
+    match move state {
+        .Stopped => .None,
+        .Running(sidecar) => .Some(sidecar.close()?),
+    }
+}
+
+priv fn error(kind: ClientErrorKind, message: str) -> ClientError {
+    ClientError { kind, message: message.clone() }
+}
+
+priv fn install_state(move client: ExtensionClient, move state: ClientState) -> ExtensionClient needs { std.sys.Process } {
+    let previous = std.mem.replace(mut client.state, state)
+    match move previous {
+        .Stopped => (),
+        .Running(sidecar) => sidecar.abort(),
+    }
+    client
+}
+
+priv fn start_failed(move client: ExtensionClient, kind: ClientErrorKind, message: str) -> (ExtensionClient, Option<ClientError>) {
+    client.failures += 1u64
+    (client, .Some(error(kind, message)))
+}
+
+priv fn start(move client: ExtensionClient, timeout_ns: u64) -> (ExtensionClient, Option<ClientError>) needs { std.sys.Process } {
+    let args = Vec.new<str>()
+    for arg in client.args.view_of() {
+        args.push(arg.clone())
+    }
+    let command = harness.process.command(client.program.clone(), args.view_of())
+    let spawned: Option<Sidecar> = try Sidecar.spawn(command)
+    let .Some(sidecar) = spawned else {
+        return start_failed(move client, .Transport, "sidecar spawn failed")
+    }
+    let encoded: Option<Vec<u8>> = try encode_request(hello_request())
+    let .Some(encoded) = encoded else {
+        sidecar.abort()
+        return start_failed(move client, .Protocol, "sidecar handshake encoding failed")
+    }
+    let raw = try {
+        sidecar.call_bounded(encoded.view_of(), timeout_ns, MAX_MESSAGE_BYTES + 4096u64)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            sidecar.abort()
+            return start_failed(move client, if kind is std.sys.IoKind.TimedOut { .Timeout } else { .Transport }, "sidecar handshake transport failed")
+        },
+        harness.frame.Error.Truncated | harness.frame.Error.Trailing | harness.frame.Error.BadMagic | harness.frame.Error.BadHeader | harness.frame.Error.UnsupportedVersion | harness.frame.Error.TooLarge | harness.frame.Error.Checksum => {
+            sidecar.abort()
+            return start_failed(move client, .Protocol, "sidecar handshake frame failed")
+        },
+    }
+    let decoded: Option<Response> = try decode_response(raw.view_of(), 0u64)
+    let .Some(response) = decoded else {
+        sidecar.abort()
+        return start_failed(move client, .Protocol, "sidecar handshake response failed")
+    }
+    if !response.ok {
+        sidecar.abort()
+        return start_failed(move client, .Remote, "sidecar rejected handshake")
+    }
+    let capabilities: Option<Vec<str>> = try decode_capabilities(response.payload)
+    let .Some(capabilities) = capabilities else {
+        sidecar.abort()
+        return start_failed(move client, .Protocol, "sidecar capability negotiation failed")
+    }
+    client.capabilities = capabilities
+    client = install_state(move client, .Running(sidecar))
+    client.failures = 0u64
+    (client, .None)
+}
+
+priv fn local_failure(move client: ExtensionClient, message: str) -> CallOutcome {
+    CallOutcome { client, response: .None, error: .Some(error(.Protocol, message)) }
+}
+
+priv fn transport_failure(move client: ExtensionClient, move state: ClientState, kind: ClientErrorKind, message: str) -> CallOutcome needs { std.sys.Process } {
+    match move state {
+        .Stopped => (),
+        .Running(sidecar) => sidecar.abort(),
+    }
+    client = install_state(move client, .Stopped)
+    client.failures += 1u64
+    CallOutcome { client, response: .None, error: .Some(error(kind, message)) }
+}
+
+priv fn supports(client: ExtensionClient, capability: str) -> bool {
+    for candidate in client.capabilities.view_of() {
+        if candidate == capability { return true }
+    }
+    false
+}
+
+pub fn ExtensionClient.call(move client: ExtensionClient, move capability: str, move operation: str, move payload: str, timeout_ns: u64) -> CallOutcome needs { std.sys.Process } {
+    if timeout_ns == 0u64 { return local_failure(move client, "sidecar timeout must be positive") }
+    if client.state is .Stopped {
+        let (started, failure) = start(move client, timeout_ns)
+        client = started
+        if failure is .Some { return CallOutcome { client, response: .None, error: failure } }
+    }
+    if !supports(client, capability) { return local_failure(move client, "sidecar capability was not negotiated") }
+    let id = client.next_id
+    client.next_id += 1u64
+    let request = Request { version: API_VERSION, id, capability, operation, payload }
+    let encoded: Option<Vec<u8>> = try encode_request(request)
+    let .Some(encoded) = encoded else { return local_failure(move client, "sidecar request encoding failed") }
+    let state = std.mem.replace(mut client.state, .Stopped)
+    let sidecar = match move state {
+        .Running(sidecar) => sidecar,
+        .Stopped => return transport_failure(move client, .Stopped, .Protocol, "sidecar state is inconsistent"),
+    }
+    let raw = try {
+        sidecar.send(encoded.view_of())?
+        sidecar.receive_bounded(timeout_ns, MAX_MESSAGE_BYTES + 4096u64)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            return transport_failure(move client, .Running(sidecar), if kind is std.sys.IoKind.TimedOut { .Timeout } else { .Transport }, "sidecar call transport failed")
+        },
+        harness.frame.Error.Truncated | harness.frame.Error.Trailing | harness.frame.Error.BadMagic | harness.frame.Error.BadHeader | harness.frame.Error.UnsupportedVersion | harness.frame.Error.TooLarge | harness.frame.Error.Checksum => {
+            return transport_failure(move client, .Running(sidecar), .Protocol, "sidecar call frame failed")
+        },
+    }
+    let decoded: Option<Response> = try decode_response(raw.view_of(), id)
+    let .Some(response) = decoded else {
+        return transport_failure(move client, .Running(sidecar), .Protocol, "sidecar call response failed")
+    }
+    client = install_state(move client, .Running(sidecar))
+    client.failures = 0u64
+    CallOutcome { client, response: .Some(response), error: .None }
+}
