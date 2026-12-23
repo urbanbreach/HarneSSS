@@ -980,6 +980,248 @@ def test_prompt_fetch_empty_and_invalid_ids():
     passed("direct invalid prompt ID errors, selected empty prompt (2, b\"\") block, and read-only unknown-ID sentinel")
 
 
+def test_content_rows_empty_scope_and_confidentiality():
+    case = Case("rows empty scope confidentiality")
+    spelled = f"{case.workspace}/./"
+    for direct in (False, True):
+        result = (case.manager if direct else case.run)("content", "list", "--rows", "--workspace", spelled)
+        expect(result)
+        require(result.stdout == b"" and result.stderr == b"", (direct, result.stdout, result.stderr))
+    require(not case.content.exists() and not case.trust_path.exists(), "empty rows created content state")
+    invalid = case.manager("content", "list", "--rows", "--workspace", "relative", code=1)
+    require(invalid.stdout == b"" and not case.content.exists() and not case.trust_path.exists(), "invalid workspace created state")
+    for args in (
+        ("content", "list", "--rows"),
+        ("content", "list", "--workspace", case.workspace, "--rows"),
+        ("content", "list", "--rows", "--workspace"),
+        ("content", "list", "--rows", "--workspace", case.workspace, "extra"),
+        ("content", "list", "--rows", "--workspace", case.workspace, "--json"),
+    ):
+        result = expect(case.run(*args), 2)
+        require(result.stdout == b"", args)
+
+    workspace_b = case.root / "workspace B"
+    workspace_b.mkdir()
+    user = fixture(case, "user-row", b"USER-BODY-CANARY\n", kind="skill", version="1.2.3",
+                   name="User Name Canary", description="User Description Canary")
+    project_a = fixture(case, "project-a", b"PROJECT-A-BODY-CANARY\n", kind="prompt", version="4.5.6",
+                        name="Project A Name Canary", description="Project A Description Canary")
+    project_b = fixture(case, "project-b", b"PROJECT-B-BODY-CANARY\n", kind="skill", version="9.8.7",
+                        name="Project B Name Canary", description="Project B Description Canary")
+    case.install(user)
+    case.install(project_a, "--project", case.workspace, "--trust-project")
+    case.install(project_b, "--project", workspace_b, "--trust-project")
+    lock = case.lock()
+    for row in lock["contents"]:
+        content_id = row["manifest"]["id"]
+        if content_id == "user-row":
+            row.update(enabled=True, trusted=False, selected=True)
+        elif content_id == "project-a":
+            row.update(enabled=False, trusted=True, selected=True)
+        else:
+            row.update(enabled=True, trusted=False, selected=False)
+    case.write_lock(lock)
+
+    expected_a = (
+        b"user-row@1.2.3 skill enabled=true trusted=false selected=true origin=user origin-trusted=true\n"
+        b"project-a@4.5.6 prompt enabled=false trusted=true selected=true origin=project origin-trusted=true\n"
+    )
+    listed_a = case.manager("content", "list", "--rows", "--workspace", spelled)
+    require(listed_a.stdout == expected_a and listed_a.stderr == b"", listed_a.stdout)
+    require(case.run("content", "list", "--rows", "--workspace", case.workspace).stdout == expected_a,
+            "delegate and direct manager rows differ")
+    listed_b = case.manager("content", "list", "--rows", "--workspace", workspace_b)
+    require(listed_b.stdout == (
+        b"user-row@1.2.3 skill enabled=true trusted=false selected=true origin=user origin-trusted=true\n"
+        b"project-b@9.8.7 skill enabled=true trusted=false selected=false origin=project origin-trusted=true\n"
+    ), listed_b.stdout)
+    for confidential in (
+        b"project-b", b"9.8.7", b"Project B Name Canary", b"Project B Description Canary",
+        b"PROJECT-B-BODY-CANARY", str(workspace_b).encode(), project_b["row"]["sha256"].encode(),
+    ):
+        require(confidential not in listed_a.stdout, (confidential, listed_a.stdout))
+    for metadata in (
+        b"User Name Canary", b"User Description Canary", b"Project A Name Canary",
+        b"Project A Description Canary", b"USER-BODY-CANARY", b"PROJECT-A-BODY-CANARY",
+        b"body.txt", str(case.workspace).encode(), user["row"]["sha256"].encode(),
+    ):
+        require(metadata not in listed_a.stdout, (metadata, listed_a.stdout))
+    require(b"project-a" not in listed_b.stdout and b"4.5.6" not in listed_b.stdout
+            and str(case.workspace).encode() not in listed_b.stdout, listed_b.stdout)
+
+    tracked = []
+    for item in (user, project_a, project_b):
+        for path in (case.stored_body(item), case.stored_manifest(item)):
+            os.utime(path, ns=(1_000_000_000, 2_000_000_000))
+            tracked.append(path)
+    case.manager("content", "list", "--rows", "--workspace", case.workspace)
+    case.manager("content", "list", "--rows", "--workspace", workspace_b)
+    for path in tracked:
+        require(path.stat().st_atime_ns == 1_000_000_000, f"rows read body/manifest: {path}")
+    for path in tracked:
+        path.unlink()
+    require(case.manager("content", "list", "--rows", "--workspace", case.workspace).stdout == expected_a,
+            "rows required a body or manifest")
+
+    expect(case.run("content", "trust", "remove", case.workspace))
+    revoked = case.manager("content", "list", "--rows", "--workspace", case.workspace)
+    require(revoked.stdout == (
+        b"user-row@1.2.3 skill enabled=true trusted=false selected=true origin=user origin-trusted=true\n"
+        b"project-a@4.5.6 prompt enabled=false trusted=true selected=true origin=project origin-trusted=false\n"
+    ), revoked.stdout)
+    passed("content rows empty no-create, exact scope/flags/origin trust, confidentiality, and body/manifest independence")
+
+
+def test_content_rows_64_65_and_byte_bounds():
+    case = Case("rows count and byte bounds")
+
+    def write_rows(count, origin=None):
+        contents = []
+        for index in range(count):
+            prefix = str(index)
+            content_id = prefix + "a" * (64 - len(prefix))
+            contents.append({
+                "manifest": {
+                    "id": content_id, "version": "v" * 64, "api_version": 1, "kind": "prompt",
+                    "name": "Name must not be emitted", "description": "Description must not be emitted",
+                    "entry_point": "missing-body.txt", "sha256": "0" * 64,
+                },
+                "enabled": False, "trusted": False, "selected": False,
+                "origin": origin or str(case.workspace),
+            })
+        case.write_lock({"format_version": 1, "contents": contents})
+
+    write_rows(65)
+    result = case.manager("content", "list", "--rows", "--workspace", f"{case.workspace}/./")
+    lines = result.stdout.splitlines(keepends=True)
+    require(len(lines) == 65 and lines[-1] == b"content list truncated; harness content list shows all\n", lines[-2:])
+    require(all(line.endswith(b"\n") and len(line) <= 256 for line in lines), "partial or oversized row")
+    require(len(result.stdout) == 13_879 and len(result.stdout) <= 16_384, len(result.stdout))
+    first_id = "0" + "a" * 63
+    require(lines[0] == (f"{first_id}@{'v' * 64} prompt enabled=false trusted=false selected=false "
+                         "origin=project origin-trusted=false\n").encode(), lines[0])
+    require(len(lines[0]) == 216, len(lines[0]))
+    require(("64" + "a" * 62).encode() not in result.stdout, "65th row was emitted")
+    require(b"Name must not be emitted" not in result.stdout and b"missing-body.txt" not in result.stdout,
+            "rows emitted confidential metadata")
+
+    write_rows(64)
+    exact = case.manager("content", "list", "--rows", "--workspace", case.workspace)
+    require(len(exact.stdout) == 13_824 and len(exact.stdout.splitlines()) == 64, len(exact.stdout))
+    require(b"content list truncated" not in exact.stdout, "exact 64 rows was marked truncated")
+    write_rows(65, origin=str(case.root / "another workspace"))
+    scoped = case.manager("content", "list", "--rows", "--workspace", case.workspace)
+    require(scoped.stdout == b"" and scoped.stderr == b"", scoped.stdout)
+    passed("content rows emit 64 complete maximum-size rows, notice only at 65, and enforce scope/byte bounds")
+
+
+def test_content_rows_coherent_guard_snapshot():
+    case = Case("rows coherent guard")
+    item = fixture(case, "guarded-row", b"GUARDED ROW\n")
+    case.install(item, "--project", case.workspace, "--trust-project")
+    exclusive = guard(case, fcntl.LOCK_EX)
+    process = case.start_manager("content", "list", "--rows", "--workspace", case.workspace)
+    try:
+        try:
+            wait_for_flock(process)
+            changed = case.lock()
+            changed["contents"][0].update(enabled=False, trusted=False, selected=True)
+            case.write_lock(changed)
+            case.write_trust({"format_version": 1, "roots": []})
+        finally:
+            release_guard(exclusive)
+        result = finish(process)
+        require(result.stdout == b"guarded-row@1.0.0 skill enabled=false trusted=false selected=true origin=project origin-trusted=false\n",
+                result.stdout)
+        require(result.stderr == b"", result.stderr)
+    finally:
+        stop(process)
+    shared = guard(case, fcntl.LOCK_SH)
+    try:
+        require(case.manager("content", "list", "--rows", "--workspace", case.workspace).stdout == result.stdout,
+                "shared rows did not make progress or changed snapshot")
+    finally:
+        release_guard(shared)
+    passed("content rows read lock and trust coherently after the same shared guard as resolve")
+
+
+def test_scoped_select_and_deselect():
+    case = Case("scoped select deselect")
+    workspace_b = case.root / "workspace B"
+    workspace_b.mkdir()
+    project = fixture(case, "project", b"PROJECT\n")
+    user = fixture(case, "user", b"USER\n")
+    case.install(project, "--project", case.workspace, "--trust-project")
+    case.install(user)
+
+    selected = case.manager("content", "select", "--workspace", f"{case.workspace}/./", "project")
+    require(selected.stdout == b"select project\n" and selected.stderr == b"", selected)
+    require(case.row("project")["selected"] is True, "scoped select did not commit")
+    repeated = case.manager("content", "select", "--workspace", case.workspace, "project")
+    require(repeated.stdout == b"select project\n" and repeated.stderr == b"", repeated)
+    rejected = case.manager("content", "select", "--workspace", workspace_b, "project", code=1)
+    require(rejected.stdout == b"" and b"outside this workspace" in rejected.stderr, rejected)
+    require(case.row("project")["selected"] is True, "out-of-scope select no-op changed state")
+
+    deselected = case.manager("content", "deselect", "--workspace", case.workspace, "project")
+    require(deselected.stdout == b"deselect project\n" and deselected.stderr == b"", deselected)
+    require(case.row("project")["selected"] is False, "scoped deselect did not commit")
+    repeated = case.manager("content", "deselect", "--workspace", case.workspace, "project")
+    require(repeated.stdout == b"deselect project\n" and repeated.stderr == b"", repeated)
+    rejected = case.manager("content", "deselect", "--workspace", workspace_b, "project", code=1)
+    require(rejected.stdout == b"" and b"outside this workspace" in rejected.stderr, rejected)
+    require(case.row("project")["selected"] is False, "out-of-scope deselect no-op changed state")
+
+    for content_id in ("project", "user"):
+        workspace = workspace_b if content_id == "user" else case.workspace
+        result = case.manager("content", "select", "--workspace", workspace, content_id)
+        require(result.stdout == f"select {content_id}\n".encode() and result.stderr == b"", result)
+        result = case.manager("content", "deselect", "--workspace", workspace, content_id)
+        require(result.stdout == f"deselect {content_id}\n".encode() and result.stderr == b"", result)
+    unscoped = case.manager("content", "select", "project")
+    require(unscoped.stdout == b"select project\n" and case.row("project")["selected"] is True, unscoped)
+    unscoped = case.manager("content", "deselect", "project")
+    require(unscoped.stdout == b"deselect project\n" and case.row("project")["selected"] is False, unscoped)
+
+    invalid = case.manager("content", "select", "--workspace", "relative", "project", code=1)
+    require(invalid.stdout == b"" and case.row("project")["selected"] is False, invalid)
+    invalid = case.manager("content", "deselect", "--workspace", case.workspace, "../escape", code=1)
+    require(invalid.stdout == b"", invalid)
+    for args in (
+        ("content", "select", "--workspace", case.workspace),
+        ("content", "select", "--workspace", case.workspace, "project", "extra"),
+        ("content", "deselect", "project", "--workspace", case.workspace),
+        ("content", "enable", "--workspace", case.workspace, "project"),
+    ):
+        require(expect(case.run(*args), 2).stdout == b"", args)
+
+    expect(case.run("content", "select", "--workspace", case.workspace, "project"))
+    expect(case.run("content", "trust", "remove", case.workspace))
+    revoked = case.resolve(case.workspace, code=1)
+    require(b"origin is not trusted" in revoked.stderr, revoked.stderr)
+    expect(case.run("content", "trust", "add", case.workspace))
+    expect(case.run("content", "disable", "project"))
+    disabled = case.resolve(case.workspace, code=1)
+    require(b"disabled" in disabled.stderr, disabled.stderr)
+    expect(case.run("content", "enable", "project"))
+    expect(case.run("content", "deselect", "--workspace", case.workspace, "project"))
+
+    shared = guard(case, fcntl.LOCK_SH)
+    process = case.start_manager("content", "select", "--workspace", case.workspace, "project")
+    try:
+        try:
+            wait_for_flock(process)
+            require(case.row("project")["selected"] is False, "scoped mutation bypassed exclusive guard")
+        finally:
+            release_guard(shared)
+        result = finish(process)
+        require(result.stdout == b"select project\n" and result.stderr == b"", result)
+    finally:
+        stop(process)
+    require(case.row("project")["selected"] is True, "scoped mutation did not commit after guard release")
+    passed("direct manager A/B scoped select and deselect, no-op rejection, exact output, gates, and guard behavior")
+
+
 def main():
     require(Path(BIN).is_file() and Path(MANAGER).is_file(), (BIN, MANAGER))
     test_install_lazy_idempotent_and_immutable()
@@ -994,6 +1236,10 @@ def main():
     test_workspace_confinement_and_runtime_operations()
     test_runtime_empty_state_and_agents()
     test_prompt_fetch_empty_and_invalid_ids()
+    test_content_rows_empty_scope_and_confidentiality()
+    test_content_rows_64_65_and_byte_bounds()
+    test_content_rows_coherent_guard_snapshot()
+    test_scoped_select_and_deselect()
     print(f"ok: all content integration cases passed ({CASE_ID} isolated cases)", flush=True)
 
 

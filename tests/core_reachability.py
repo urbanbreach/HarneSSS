@@ -41,7 +41,8 @@ RUNTIME_REQUIRED = (
     b"harness.app:harness.app.ui.tui_main",
     b"harness.app:harness.app.ui.draw_view",
     b"harness.app:harness.app.decode_content_instructions",
-    b"harness.app:harness.app.resolve_startup_instructions",
+    # A2 resolve_startup_instructions delegates through this shared body.
+    b"harness.app:harness.app.resolve_blocks_at_timeout",
     b"harness:harness.agent.outgoing_messages",
     b"harness.app:harness.app.parse_slash_command",
     b"harness.app:harness.app.parse_command_args",
@@ -84,6 +85,11 @@ RUNTIME_FORBIDDEN = (
     b"harness.manager:harness.manager.acquire_content_guard",
     b"harness.manager:harness.manager.install_content",
     b"harness.manager:harness.manager.mutate_content",
+    b"harness.manager:harness.manager.mutate_content_in_scope",
+    b"harness.manager:harness.manager.mutate_content_scoped",
+    b"harness.manager:harness.manager.list_content_rows",
+    b"harness.manager:harness.manager.content_row_text",
+    b"harness.manager:harness.manager.append_content_list_row",
     b"harness.manager:harness.manager.sha256_bytes",
 )
 

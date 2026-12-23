@@ -16,6 +16,10 @@ pub const MAX_AGENTS_DIRECTORY_ENTRIES: u64 = 4096u64
 pub const MAX_AGENTS_TOTAL_ENTRIES: u64 = 65_536u64
 pub const MAX_AGENTS_DEPTH: u64 = 64u64
 pub const MAX_WORKSPACE_BYTES: u64 = 4096u64
+pub const MAX_CONTENT_LIST_ROWS: u64 = 64u64
+pub const MAX_CONTENT_LIST_ROW_BYTES: u64 = 256u64
+pub const MAX_CONTENT_LIST_BYTES: u64 = 16_384u64
+pub const CONTENT_LIST_TRUNCATED_NOTICE: str = "content list truncated; harness content list shows all\n"
 
 @derive(std.Json, Eq)
 @std.Json(deny_unknown_fields)
@@ -473,13 +477,23 @@ pub fn install_content(manifest_path: str, body_path: str, project_workspace: Op
     save_content_lock(lock)?
 }
 
-priv fn mutate_content(id: str, operation: ContentMutation) -> ContentLock needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+priv fn mutate_content_in_scope(id: str, operation: ContentMutation, workspace: Option<str>) -> ContentLock needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
     if !valid_name(id) { fail std.sys.io(std.sys.IoKind.Invalid, "invalid content id") }
     let guard = acquire_content_guard(std.os.FlockMode.Exclusive)?
     defer release_content_guard(move guard)
     let lock = load_content_lock()?
     let index = find_content_index(lock, id)
     let .Some(index) = index else { fail std.sys.io(std.sys.IoKind.NotFound, "content is not installed") }
+    match workspace {
+        .Some(current_workspace) => {
+            // Scope is authoritative even when the requested value already
+            // matches, so an out-of-scope no-op can never report success.
+            if !content_row_in_scope(lock.contents[index].origin, current_workspace) {
+                fail std.sys.io(std.sys.IoKind.Denied, "content origin is outside this workspace")
+            }
+        },
+        .None => (),
+    }
 
     if operation is .Remove {
         let directory = content_id_dir(id)?
@@ -513,6 +527,18 @@ priv fn mutate_content(id: str, operation: ContentMutation) -> ContentLock needs
     }
     if !changed { return lock }
     save_content_lock(lock)?
+}
+
+/// Existing public mutations remain global and retain their original path.
+priv fn mutate_content(id: str, operation: ContentMutation) -> ContentLock needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    mutate_content_in_scope(id, operation, .None)?
+}
+
+/// Additive TUI mutation: normalize first, then enforce exact project-origin
+/// scope under the same exclusive guard and before the no-op early return.
+priv fn mutate_content_scoped(raw_workspace: str, id: str, operation: ContentMutation) -> ContentLock needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let workspace = normalize_content_workspace(raw_workspace)?
+    mutate_content_in_scope(id, operation, .Some(workspace))?
 }
 
 pub fn mutate_content_trust(workspace: str, add: bool) -> ContentTrust needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
@@ -924,7 +950,7 @@ pub fn content_doctor_issues() -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.
 }
 
 priv fn content_usage() -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("usage: harness content list [--json] | install MANIFEST BODY [--project WORKSPACE --trust-project] [--json] | select|deselect|enable|disable|remove ID | trust add|remove WORKSPACE | resolve --workspace PATH [--select ID] --frames | runtime --workspace PATH [--prompt ID] --frames\nversion/origin changes: harness content remove ID before install")
+    std.sys.Stdio.eprintln("usage: harness content list [--json] | list --rows --workspace W | install MANIFEST BODY [--project WORKSPACE --trust-project] [--json] | select|deselect ID | select|deselect --workspace W ID | enable|disable|remove ID | trust add|remove WORKSPACE | resolve --workspace PATH [--select ID] --frames | runtime --workspace PATH [--prompt ID] --frames\nversion/origin changes: harness content remove ID before install")
     2u8
 }
 
@@ -942,6 +968,62 @@ priv fn content_list_text(lock: ContentLock) -> str {
     for row in lock.contents.view_of() {
         let manifest = row.manifest
         out.push("${manifest.id}@${manifest.version} ${manifest.kind} ${manifest.name} ${manifest.description} enabled=${row.enabled} trusted=${row.trusted} selected=${row.selected} origin=${row.origin}\n")
+    }
+    out
+}
+
+/// Append one complete LF-terminated row atomically. Space for the possible
+/// truncation notice is reserved by the caller before every data row.
+priv fn append_content_list_row(mut out: str, row: str, reserve: u64) -> bool {
+    if row.is_empty() || !row.ends_with("\n") || row.len() > MAX_CONTENT_LIST_ROW_BYTES { return false }
+    if out.len() > MAX_CONTENT_LIST_BYTES { return false }
+    let remaining = MAX_CONTENT_LIST_BYTES - out.len()
+    if row.len() > remaining || reserve > remaining - row.len() { return false }
+    out.push(row)
+    true
+}
+
+priv fn content_row_text(row: LockedContent, trust: ContentTrust) -> str fails { std.sys.IoError } {
+    let manifest = row.manifest
+    if !valid_name(manifest.id) || !valid_name(manifest.version) { fail std.sys.io(std.sys.IoKind.Invalid, "invalid content row identity") }
+    if manifest.kind != "skill" && manifest.kind != "prompt" && manifest.kind != "theme" {
+        fail std.sys.io(std.sys.IoKind.Invalid, "invalid content row kind")
+    }
+    let origin = if row.origin == "user" { "user" } else { "project" }
+    let origin_trusted = row.origin == "user" || content_trust_contains(trust, row.origin)
+    let line = "${manifest.id}@${manifest.version} ${manifest.kind} enabled=${row.enabled} trusted=${row.trusted} selected=${row.selected} origin=${origin} origin-trusted=${origin_trusted}\n"
+    if line.len() > MAX_CONTENT_LIST_ROW_BYTES { fail std.sys.io(std.sys.IoKind.Invalid, "content row exceeds its byte bound") }
+    line
+}
+
+/// Coherent, metadata-only workspace rows for the interactive client. The
+/// absence check deliberately retains resolve's documented first-install race:
+/// a concurrent first install after the check is not included, and this read-
+/// only empty path does not create a root, guard, lock, or trust file.
+pub fn list_content_rows(raw_workspace: str) -> str needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let workspace = normalize_content_workspace(raw_workspace)?
+    if !content_state_files_present()? { return "" }
+    let guard = acquire_content_guard(std.os.FlockMode.Shared)?
+    defer release_content_guard(move guard)
+    // Lock and trust are one metadata snapshot under the existing shared
+    // guard. No manifest, content body, AGENTS.md, or SHA helper is reached.
+    let lock = load_content_lock()?
+    let trust = load_content_trust()?
+    let out = ""
+    let emitted = 0u64
+    let truncated = for row in lock.contents.view_of() {
+        if !content_row_in_scope(row.origin, workspace) { continue }
+        if emitted >= MAX_CONTENT_LIST_ROWS { break true }
+        let line = content_row_text(row, trust)?
+        if !append_content_list_row(mut out, line, CONTENT_LIST_TRUNCATED_NOTICE.len()) {
+            fail std.sys.io(std.sys.IoKind.Invalid, "content rows exceed their aggregate byte bound")
+        }
+        emitted += 1u64
+    } else {
+        false
+    }
+    if truncated && !append_content_list_row(mut out, CONTENT_LIST_TRUNCATED_NOTICE, 0u64) {
+        fail std.sys.io(std.sys.IoKind.Invalid, "content row truncation notice exceeds its byte bound")
     }
     out
 }
@@ -1026,6 +1108,11 @@ priv fn content_dispatch(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std
     if args.len() < 2u64 { return content_usage() }
     let operation = args[1]
     if operation == "list" {
+        if args.len() == 5u64 && args[2] == "--rows" && args[3] == "--workspace" {
+            let out = list_content_rows(args[4].clone())?
+            std.sys.Stdio.write_out(out)?
+            return 0u8
+        }
         if args.len() > 3u64 || (args.len() == 3u64 && args[2] != "--json") { return content_usage() }
         let lock = load_content_lock()?
         let out = if args.len() == 3u64 { "${std.json.encode(lock)}\n" } else { content_list_text(lock) }
@@ -1044,7 +1131,6 @@ priv fn content_dispatch(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std
         return 0u8
     }
     if operation == "select" || operation == "deselect" || operation == "enable" || operation == "disable" || operation == "remove" {
-        if args.len() != 3u64 { return content_usage() }
         let mutation = match operation {
             "select" => ContentMutation.Select,
             "deselect" => ContentMutation.Deselect,
@@ -1052,6 +1138,12 @@ priv fn content_dispatch(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std
             "disable" => ContentMutation.Disable,
             _ => ContentMutation.Remove,
         }
+        if (operation == "select" || operation == "deselect") && args.len() == 5u64 && args[2] == "--workspace" {
+            let _ = mutate_content_scoped(args[3].clone(), args[4].clone(), mutation)?
+            std.sys.Stdio.write_out("${operation} ${args[4]}\n")?
+            return 0u8
+        }
+        if args.len() != 3u64 { return content_usage() }
         let _ = mutate_content(args[2].clone(), mutation)?
         std.sys.Stdio.write_out("${operation} ${args[2]}\n")?
         return 0u8
