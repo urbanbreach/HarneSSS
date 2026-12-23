@@ -34,10 +34,15 @@ FORBIDDEN = (
     b"harness.manager:harness.manager.doctor_main",
     b"harness.app:harness.app.ui.tui_main",
     b"harness.app:harness.app.ui.draw_view",
+    b"harness.manager:harness.manager.content_main",
+    b"harness.manager:harness.manager.resolve_content",
 )
 RUNTIME_REQUIRED = (
     b"harness.app:harness.app.ui.tui_main",
     b"harness.app:harness.app.ui.draw_view",
+    b"harness.app:harness.app.decode_content_instructions",
+    b"harness.app:harness.app.resolve_startup_instructions",
+    b"harness:harness.agent.outgoing_messages",
 )
 RUNTIME_FORBIDDEN = (
     b"harness.app:harness.app.runtime_delegate",
@@ -46,6 +51,26 @@ RUNTIME_FORBIDDEN = (
     b"harness.app:harness.app.tui_delegate",
     b"harness.app:harness.app.theme_env",
     b"harness.app:harness.app.validate_theme",
+    b"harness.app:harness.app.load_lock",
+    b"harness.app:harness.app.decode_lock",
+    b"harness.app:harness.app.validate_manifest",
+    b"harness.app:harness.app.acquire_extension_guard",
+    b"harness.app:harness.app.extension_sha256",
+    b"harness.app:harness.app.install_extension",
+    b"harness.app:harness.app.save_lock",
+    b"harness.app:harness.app.remove_extension",
+    b"harness.app:harness.app.set_extension_enabled",
+    b"harness.app:harness.app.capability_status_state",
+    b"harness.app:harness.app.discover_rows_text",
+    b"harness.manager:harness.manager.content_main",
+    b"harness.manager:harness.manager.resolve_content",
+    b"harness.manager:harness.manager.load_content_lock",
+    b"harness.manager:harness.manager.decode_content_lock",
+    b"harness.manager:harness.manager.load_content_trust",
+    b"harness.manager:harness.manager.acquire_content_guard",
+    b"harness.manager:harness.manager.install_content",
+    b"harness.manager:harness.manager.mutate_content",
+    b"harness.manager:harness.manager.sha256_bytes",
 )
 
 

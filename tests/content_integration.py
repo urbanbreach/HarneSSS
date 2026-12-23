@@ -233,6 +233,8 @@ def test_install_lazy_idempotent_and_immutable():
     require(direct.stdout == empty.stdout, "direct manager and delegate disagree")
     help_result = expect(case.run("--help"))
     require(b"harness content resolve --workspace PATH" in help_result.stdout, "content resolve missing from HELP")
+    require(resolved(case) == [], "empty resolve did not return an empty frame")
+    require(not case.content.exists() and not case.trust_path.exists(), "empty resolve created content state")
 
     # A valid extension lock is a canary: no content operation may rewrite it.
     case.extension_lock_path.parent.mkdir(parents=True)
@@ -538,6 +540,14 @@ def test_content_count_and_aggregate_caps():
     passed("16-content-block limit and 262144-byte aggregate limit")
 
 
+def test_empty_state_select_is_read_only():
+    case = Case("empty state select")
+    result = case.resolve(select="missing", code=1)
+    require(result.stdout == b"" and b"content is not installed" in result.stderr, result.stderr)
+    require(not case.content.exists() and not case.trust_path.exists(), "empty --select created content state")
+    passed("empty-state --select fails without creating lock, guard, or trust state")
+
+
 def test_malformed_modes_doctor_and_status():
     case = Case("doctor and malformed state")
     baseline, _ = doctor(case)
@@ -755,6 +765,7 @@ def main():
     test_project_trust_and_revoke()
     test_agents_precedence_trust_and_bounds()
     test_content_count_and_aggregate_caps()
+    test_empty_state_select_is_read_only()
     test_malformed_modes_doctor_and_status()
     test_guarded_resolve_and_recheck()
     print(f"ok: all content integration cases passed ({CASE_ID} isolated cases)", flush=True)

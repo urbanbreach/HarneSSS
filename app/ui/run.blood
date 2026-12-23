@@ -1,6 +1,11 @@
 namespace harness.app.ui
 
 priv const PLUGIN_MUTATION_HINT: str = "harness extension enable|disable|remove ID"
+// Bounded stdout for the manager's additive `extension discover --rows`:
+// at most 64 validated rows (each bounded by the 64-byte id/version name
+// rules plus fixed flags) plus the fixed truncation notice, with slack.
+priv const MAX_PLUGIN_ROWS_BYTES: u64 = 16_384u64
+priv const PLUGIN_MANAGER_TIMEOUT_NS: u64 = 2_000_000_000u64
 
 pub enum Command {
     Submit { text: str }
@@ -160,19 +165,36 @@ priv fn on_message(mut s: ViewState, move event: harness.agent.AgentEvent) -> tu
     tui.Action.Redraw
 }
 
-priv fn show_plugins(mut s: ViewState) needs { std.sys.Env, std.sys.Fs } {
-    let loaded: Option<harness.app.ExtensionLock> = try harness.app.load_lock()
-    match move loaded {
-        .Some(lock) => {
-            if lock.extensions.is_empty() {
+/// Bounded plugin rows from the fixed sibling manager's additive discover
+/// --rows operation. The runtime never reads or parses the extension lock;
+/// .None means the manager is unavailable, failed, or emitted malformed text.
+priv fn plugin_rows_text(workspace: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let .Some(stdout) = harness.app.run_manager_timeout(["extension", "discover", "--rows"], MAX_PLUGIN_ROWS_BYTES, PLUGIN_MANAGER_TIMEOUT_NS, workspace) else { return .None }
+    let text: Option<str> = try std.text.from_utf8(stdout)
+    let .Some(text) = text else { return .None }
+    if text.contains("\0") || text.contains("\r") { return .None }
+    if !text.is_empty() && !text.ends_with("\n") { return .None }
+    .Some(text)
+}
+
+/// Pure formatting over the bounded manager text so behavior stays testable
+/// without a process: a missing lock yields zero rows ("no plugins
+/// installed"), manager failure or a malformed lock yields .None ("plugins
+/// unavailable; run harness doctor"), and the fixed truncation notice line
+/// sets the notice instead of a row. The mutation hint always follows.
+priv fn show_plugin_rows(mut s: ViewState, move rows: Option<str>) {
+    match move rows {
+        .Some(text) => {
+            if text.is_empty() {
                 push_row(mut s, .Status, "no plugins installed")
             } else {
-                let shown = std.num.min(lock.extensions.len(), 64u64)
-                for entry in lock.extensions.view_of()[0..shown] {
-                    push_row(mut s, .Status, "${entry.manifest.id}@${entry.manifest.version} enabled=${entry.enabled} trusted=${entry.trusted}")
-                }
-                if shown < lock.extensions.len() {
-                    s.notice = "plugin list truncated; harness extension discover shows all"
+                for line in move text.lines() {
+                    if line.is_empty() { continue }
+                    if line == harness.app.PLUGIN_TRUNCATION_NOTICE {
+                        s.notice = line
+                    } else {
+                        push_row(mut s, .Status, move line)
+                    }
                 }
             }
         },
@@ -181,7 +203,11 @@ priv fn show_plugins(mut s: ViewState) needs { std.sys.Env, std.sys.Fs } {
     push_row(mut s, .Status, PLUGIN_MUTATION_HINT.clone())
 }
 
-priv fn submission(mut s: ViewState, move text: str, commands: std.sync.Channel<Command>, waker: terminal.Waker) -> tui.Action needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, terminal.TermWakeSys } {
+priv fn show_plugins(mut s: ViewState) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    show_plugin_rows(mut s, plugin_rows_text(s.workspace))
+}
+
+priv fn submission(mut s: ViewState, move text: str, commands: std.sync.Channel<Command>, waker: terminal.Waker) -> tui.Action needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, terminal.TermWakeSys } {
     s.notice = ""
     if text == "/quit" || text == "/q" {
         let _ = send_command(commands, waker, .Quit)
@@ -375,7 +401,7 @@ priv fn picker_key(mut s: ViewState, code: u32, mods: u8, kind: u8) -> tui.Actio
     }
 }
 
-priv fn on_event(mut s: ViewState, ev: terminal.Event, rx: [u8], commands: std.sync.Channel<Command>, waker: terminal.Waker) -> tui.Action needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, terminal.TermWakeSys } {
+priv fn on_event(mut s: ViewState, ev: terminal.Event, rx: [u8], commands: std.sync.Channel<Command>, waker: terminal.Waker) -> tui.Action needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, terminal.TermWakeSys } {
     let _ = s.caps.apply_event(ev)
     match ev {
         terminal.Event.Key { code, mods, kind, .. } => {
@@ -737,8 +763,22 @@ priv fn provider_label(config: harness.provider.ProviderConfig) -> str {
 
 pub fn tui_main(move config: harness.provider.ProviderConfig, move workspace: str, move store: harness.app.SessionStore, move resume_state: Option<harness.session.AgentState>) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup, std.tasks.Tasks } {
     let theme_value = std.sys.Env.var_bytes("HARNESS_THEME")
-    if theme_value is .Some(value) && !value.view_of().eq(b"dark") && !value.view_of().eq(b"light") {
-        std.sys.Stdio.eprintln("theme must be dark or light")
+    if theme_value is .Some(value) {
+        if !value.view_of().eq(b"dark") && !value.view_of().eq(b"light") {
+            std.sys.Stdio.eprintln("theme must be dark or light")
+            return 1u8
+        }
+    }
+    // Manager-validated web-search lock state; degrades fail-closed and never
+    // aborts startup by itself. Stays after the theme check to preserve its
+    // exact error precedence.
+    harness.app.apply_manager_capability_state(mut config, workspace)
+    // Re-resolve process-local content at every startup so a fresh resume
+    // always sees current lock/trust state; any failure fails closed. This
+    // stays after the theme check to preserve its exact error precedence.
+    let resolved: Option<()> = harness.app.resolve_startup_instructions(mut config, workspace)
+    if resolved.is_none() {
+        std.sys.Stdio.eprintln("harness: content resolution failed; run harness doctor")
         return 1u8
     }
     let theme = if theme_value is .Some(value) && value.view_of().eq(b"light") { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark }

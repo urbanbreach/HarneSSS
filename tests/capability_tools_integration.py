@@ -484,9 +484,13 @@ try:
     hostile_home["HOME"] = str(WORKSPACE / "project-home")
     before = len(PROVIDER_STATE["requests"])
     result = ask("cap-search", env=hostile_home)
-    check("workspace-controlled HOME disables every optional capability",
-          tool_content(result, "search") == "ERROR invalid or disabled tool call"
-          and request_tool_names(PROVIDER_STATE["requests"][before]) == BASE_TOOLS)
+    check("workspace-controlled HOME fails closed before any provider request",
+          result.returncode == 1 and len(PROVIDER_STATE["requests"]) == before
+          and not any(row.get("event") == "tool_result" for row in rows(result)),
+          (result.returncode, result.stdout, result.stderr))
+    check("workspace-controlled HOME reports the stable content-resolution error",
+          result.stderr == b"harness: content resolution failed; run harness doctor\n",
+          result.stderr)
 
     WEB_SERVER.reset(body=compact(fake_response(2)))
     before = len(PROVIDER_STATE["requests"])

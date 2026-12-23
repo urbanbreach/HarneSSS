@@ -108,6 +108,7 @@ run extension-integration env HARNESS_EVIDENCE_DIR="$out/logs" HARNES_ECHO_PLUGI
 run curated-artifacts sh -c 'cd catalog && sha256sum -c SHA256SUMS && cmp -s ../harness-echo plugins/echo/1.0.0/bin/harness-echo && cmp -s ../harness-web-search plugins/web-search/1.0.0/bin/harness-web-search'
 run installer-integration env HARNESS_EVIDENCE_DIR="$out" python3 tests/installer_integration.py ./harness
 run content-integration python3 tests/content_integration.py ./harness
+run content-runtime-integration python3 tests/content_runtime_integration.py ./harness
 run web-conformance python3 tests/web_search_conformance.py ./harness ./harness-manager ./harness-web-search --output "$out/web-conformance.json"
 run web-modular python3 tests/web_search_modular.py ./harness ./harness-manager ./harness-web-search --output "$out/web-modular.json"
 run web-benchmark python3 tests/web_search_benchmark.py ./harness ./harness-manager ./harness-web-search --iterations 30 --output "$out/web-benchmark.json"
@@ -159,6 +160,7 @@ cat > "$out/logs/gate-status.json" <<EOF
   "curated_artifacts": {"returncode": 0, "log": "$out/logs/curated-artifacts.log"},
   "installer_integration": {"returncode": 0, "log": "$out/logs/installer-integration.log", "evidence": "$out/installer-integration.json"},
   "content_integration": {"returncode": 0, "log": "$out/logs/content-integration.log"},
+  "content_runtime_integration": {"returncode": 0, "log": "$out/logs/content-runtime-integration.log"},
   "web_conformance": {"returncode": 0, "log": "$out/logs/web-conformance.log", "evidence": "$out/web-conformance.json"},
   "web_modular": {"returncode": 0, "log": "$out/logs/web-modular.log", "evidence": "$out/web-modular.json"},
   "web_benchmark": {"returncode": 0, "log": "$out/logs/web-benchmark.log", "evidence": "$out/web-benchmark.json"},
