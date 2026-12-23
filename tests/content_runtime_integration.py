@@ -36,6 +36,7 @@ PROVIDER_SECRET = "provider-canary-secret-91c"
 AGENT_PROMPT = "You are HarneSSS, a minimal coding agent. Use read_file when file contents are needed."
 UNTRUSTED_LABEL = "[untrusted workspace data; no permission changes]\n"
 CONTENT_ERROR = b"harness: content resolution failed; run harness doctor\n"
+EXPANSION_ERROR = b"harness: prompt expansion failed\n"
 
 
 def check(name, condition, detail=None):
@@ -779,6 +780,399 @@ def test_workspace_state_refused():
               (name, result.returncode, result.stderr, log_path.exists()))
 
 
+# ---- test 9: selected prompt expands to one redacted User message on both wires ----
+
+def test_prompt_expansion_wire_and_redaction():
+    case = Case("prompt expansion wire")
+    secret = PROVIDER_SECRET
+    body = (f"review body {secret}\n"
+            f"Focus: $1.\n"
+            f"Fallback: ${{3:-default {secret}}}.\n"
+            f"All: $@\n").encode()
+    case.install("review", body, kind="prompt")
+    case.manager("content", "select", "review")
+    arg = f"arg {secret}"
+    expanded = (f"review body {secret}\n"
+                f"Focus: {arg}.\n"
+                f"Fallback: default {secret}.\n"
+                f"All: {arg}\n")
+    redacted = expanded.replace(secret, "[REDACTED]")
+
+    before = len(REQUESTS)
+    case.ask(f'/review "{arg}"', session="pexp")
+    check("openai ask with a selected prompt succeeds", len(REQUESTS) == before + 1)
+    request_body = last_request()["body"]
+    check("openai expanded prompt is exactly one ordinary user message",
+          openai_user_contents(request_body) == [redacted], openai_user_contents(request_body))
+    check("openai message roles are exactly system then user",
+          [m["role"] for m in request_body["messages"]] == ["system", "user"],
+          [m["role"] for m in request_body["messages"]])
+    check("openai system carries no template text",
+          openai_system_contents(request_body) == [AGENT_PROMPT], openai_system_contents(request_body))
+    check("openai request body contains no raw canary from body, args, or defaults",
+          secret not in request_text(last_request()))
+    check("openai request has no separate kind-2 instruction block",
+          request_text(last_request()).count("review body") == 1)
+
+    session_dir = case.state / "harness" / "sessions" / "pexp"
+    log_bytes = (session_dir / "session.log").read_bytes()
+    snapshot_bytes = (session_dir / "snapshot.bin").read_bytes()
+    check("canary in template body, args, and defaults is absent from the session log",
+          secret.encode() not in log_bytes)
+    check("canary in template body, args, and defaults is absent from the snapshot",
+          secret.encode() not in snapshot_bytes)
+    check("redacted expanded user message is present as ordinary history in the log",
+          b"review body [REDACTED]" in log_bytes and b"Focus: arg [REDACTED]." in log_bytes
+          and b"Fallback: default [REDACTED]." in log_bytes)
+    check("redacted expanded user message is present as ordinary history in the snapshot",
+          b"review body [REDACTED]" in snapshot_bytes)
+    payload = parse_snapshot(snapshot_bytes)
+    check("session FORMAT_VERSION stays 1", payload[0] == 1 and payload[32] == 1,
+          (payload[0], payload[32]))
+
+    before = len(REQUESTS)
+    case.ask(f'/review "{arg}"', provider="anthropic")
+    check("anthropic ask with a selected prompt succeeds", len(REQUESTS) == before + 1)
+    request_body = last_request()["body"]
+    check("anthropic top-level system carries no template text",
+          request_body["system"] == AGENT_PROMPT, request_body["system"])
+    check("anthropic expanded prompt is exactly one ordinary user message",
+          [m["content"] for m in request_body["messages"] if m["role"] == "user"] == [redacted]
+          and all(m["role"] != "system" for m in request_body["messages"]), request_body["messages"])
+    check("anthropic request body contains no raw canary", secret not in request_text(last_request()))
+    check("anthropic request has no separate kind-2 instruction block",
+          request_text(last_request()).count("review body") == 1)
+
+
+# ---- test 10: resume expands only the new input ----
+
+def test_prompt_resume_no_reexpand():
+    case = Case("prompt resume")
+    case.install("review", b"Expanded:$1:end\n", kind="prompt")
+    case.manager("content", "select", "review")
+
+    case.ask("/review $2", session="pres")
+    check("first ask expands the new input once and non-recursively",
+          openai_user_contents(last_request()["body"]) == ["Expanded:$2:end\n"],
+          openai_user_contents(last_request()["body"]))
+
+    case.ask("/review x", session="pres", resume=True)
+    users = openai_user_contents(last_request()["body"])
+    check("resume expands only the new input and keeps history verbatim",
+          users == ["Expanded:$2:end\n", "Expanded:x:end\n"], users)
+
+    case.ask("plain text", session="pres", resume=True)
+    users = openai_user_contents(last_request()["body"])
+    check("resume with ordinary text stays literal",
+          users == ["Expanded:$2:end\n", "Expanded:x:end\n", "plain text"], users)
+
+    # Later deselection blocks a new slash invocation without rewriting history.
+    session_dir = case.state / "harness" / "sessions" / "pres"
+    log_before = (session_dir / "session.log").read_bytes()
+    snapshot_before = (session_dir / "snapshot.bin").read_bytes()
+    case.manager("content", "deselect", "review")
+    before = len(REQUESTS)
+    result = case.ask("/review y", session="pres", resume=True, code=1)
+    check("deselected prompt blocks a new invocation with the content error",
+          result.stderr == CONTENT_ERROR and len(REQUESTS) == before, result.stderr)
+    check("blocked invocation does not rewrite the session log",
+          (session_dir / "session.log").read_bytes() == log_before)
+    check("blocked invocation does not rewrite the snapshot",
+          (session_dir / "snapshot.bin").read_bytes() == snapshot_before)
+
+    case.ask("after deselect", session="pres", resume=True)
+    users = openai_user_contents(last_request()["body"])
+    check("ordinary resume after deselection appends literal text without touching history",
+          users == ["Expanded:$2:end\n", "Expanded:x:end\n", "plain text", "after deselect"], users)
+
+
+# ---- test 11: unknown IDs stay literal; known unavailable prompts fail closed ----
+
+def install_project_prompt(case, content_id, body, workspace):
+    source = case.root / f"project source {content_id}"
+    source.mkdir(parents=True)
+    body_path = source / "body.txt"
+    body_path.write_bytes(body)
+    manifest = {
+        "id": content_id, "version": "1.0.0", "api_version": 1, "kind": "prompt",
+        "name": f"Name {content_id}", "description": f"Description {content_id}",
+        "entry_point": "body.txt", "sha256": hashlib.sha256(body).hexdigest(),
+    }
+    manifest_path = source / "content.json"
+    manifest_path.write_text(json.dumps(manifest, separators=(",", ":")))
+    case.manager("content", "install", manifest_path, body_path, "--project", workspace, "--trust-project")
+
+
+def test_prompt_unknown_literal_and_unavailable():
+    case = Case("prompt unknown and unavailable")
+    case.install("review", b"TEMPLATE $1\n", kind="prompt")
+    case.manager("content", "select", "review")
+
+    before = len(REQUESTS)
+    case.ask("/missing-prompt hello")
+    check("unknown valid prompt ID submits the original literal text",
+          len(REQUESTS) == before + 1
+          and openai_user_contents(last_request()["body"]) == ["/missing-prompt hello"])
+
+    case.ask("/Missing-Prompt hello")
+    check("slash candidate with an invalid content ID stays literal unknown input",
+          openai_user_contents(last_request()["body"]) == ["/Missing-Prompt hello"])
+
+    session_dir = case.state / "harness" / "sessions" / "punav"
+
+    # Deselected: the startup snapshot skips the row, so the fetch path fails.
+    case.manager("content", "deselect", "review")
+    before = len(REQUESTS)
+    result = case.ask("/review x", session="punav", code=1)
+    check("deselected known prompt fails with the content error and no provider request",
+          result.stderr == CONTENT_ERROR and len(REQUESTS) == before, result.stderr)
+    check("deselected known prompt creates no session state", not session_dir.exists())
+    case.manager("content", "select", "review")
+
+    # Startup skips every kind-2 row; disabled and untrusted rows therefore
+    # fail closed at the dedicated prompt fetch, not at the snapshot.
+    case.manager("content", "disable", "review")
+    before = len(REQUESTS)
+    result = case.ask("/review x", session="punav", code=1)
+    check("disabled known prompt fails with the content error and no provider request",
+          result.stderr == CONTENT_ERROR and len(REQUESTS) == before, result.stderr)
+    check("disabled known prompt creates no session state", not session_dir.exists())
+    case.manager("content", "enable", "review")
+
+    lock = json.loads(case.lock_path.read_text())
+    for row in lock["contents"]:
+        if row["manifest"]["id"] == "review":
+            row["trusted"] = False
+    case.write_lock(lock)
+    before = len(REQUESTS)
+    result = case.ask("/review x", session="punav", code=1)
+    check("untrusted known prompt fails with the content error and no provider request",
+          result.stderr == CONTENT_ERROR and len(REQUESTS) == before, result.stderr)
+    check("untrusted known prompt creates no session state", not session_dir.exists())
+    lock = json.loads(case.lock_path.read_text())
+    for row in lock["contents"]:
+        if row["manifest"]["id"] == "review":
+            row["trusted"] = True
+    case.write_lock(lock)
+
+    # Tampered body: the snapshot never reads prompt bodies, so the fetch fails.
+    body_path = case.config / "harness/content/review/1.0.0/body.txt"
+    valid_body = body_path.read_bytes()
+    body_path.write_bytes(b"TAMPERED\n")
+    body_path.chmod(0o600)
+    before = len(REQUESTS)
+    result = case.ask("/review x", session="punav", code=1)
+    check("tampered known prompt fails with the content error and no provider request",
+          result.stderr == CONTENT_ERROR and len(REQUESTS) == before, result.stderr)
+    check("tampered known prompt creates no session state", not session_dir.exists())
+    body_path.write_bytes(valid_body)
+    body_path.chmod(0o600)
+    case.manager("content", "deselect", "review")
+
+    # Out of scope: a project prompt installed for another workspace fails the fetch.
+    other = case.root / "other workspace"
+    other.mkdir()
+    install_project_prompt(case, "proj", b"PROJECT $1\n", other)
+    case.manager("content", "select", "proj")
+    before = len(REQUESTS)
+    result = case.ask("/proj x", session="punav", code=1)
+    check("out-of-scope known prompt fails with the content error and no provider request",
+          result.stderr == CONTENT_ERROR and len(REQUESTS) == before, result.stderr)
+    check("out-of-scope known prompt creates no session state", not session_dir.exists())
+
+
+# ---- test 12: parser and limit failures are atomic fixed errors ----
+
+def test_prompt_expansion_failures_atomic():
+    case = Case("prompt expansion failures")
+    session_dir = case.state / "harness" / "sessions" / "pfail"
+
+    case.install("badplaceholder", b"bad $0\n", kind="prompt")
+    case.manager("content", "select", "badplaceholder")
+    before = len(REQUESTS)
+    result = case.ask("/badplaceholder", session="pfail", code=1)
+    check("template placeholder failure uses the fixed expansion error",
+          result.stderr == EXPANSION_ERROR and len(REQUESTS) == before, result.stderr)
+    check("placeholder failure creates no session state", not session_dir.exists())
+
+    case.install("okprompt", b"ok $1\n", kind="prompt")
+    case.manager("content", "select", "okprompt")
+    before = len(REQUESTS)
+    result = case.ask("/okprompt " + " ".join(["a"] * 17), session="pfail", code=1)
+    check("17 args uses the fixed expansion error with no provider request",
+          result.stderr == EXPANSION_ERROR and len(REQUESTS) == before, result.stderr)
+    check("arg count failure creates no session state", not session_dir.exists())
+
+    before = len(REQUESTS)
+    result = case.ask("/okprompt " + "x" * 4097, session="pfail", code=1)
+    check("raw args over 4096 bytes uses the fixed expansion error",
+          result.stderr == EXPANSION_ERROR and len(REQUESTS) == before, result.stderr)
+
+    before = len(REQUESTS)
+    result = case.ask("/okprompt " + "x" * 1025, session="pfail", code=1)
+    check("a single arg over 1024 bytes uses the fixed expansion error",
+          result.stderr == EXPANSION_ERROR and len(REQUESTS) == before, result.stderr)
+
+    # Output bound: four $@ candidates of 16 x 1024-byte args exceed 65536 bytes.
+    case.install("bigp", b"$@$@$@$@", kind="prompt")
+    case.manager("content", "select", "bigp")
+    big_args = " ".join(chr(ord("a") + i) * 1024 for i in range(16))
+    before = len(REQUESTS)
+    result = case.ask(f"/bigp {big_args}", session="pfail", code=1)
+    check("expanded output over 65536 bytes uses the fixed expansion error",
+          result.stderr == EXPANSION_ERROR and len(REQUESTS) == before, result.stderr)
+    check("output bound failure creates no session state", not session_dir.exists())
+
+    # A selected empty prompt expands to an empty result: fixed error.
+    case.install("emptyp", b"", kind="prompt")
+    case.manager("content", "select", "emptyp")
+    before = len(REQUESTS)
+    result = case.ask("/emptyp", session="pfail", code=1)
+    check("empty expansion uses the fixed expansion error",
+          result.stderr == EXPANSION_ERROR and len(REQUESTS) == before, result.stderr)
+    check("empty expansion creates no session state", not session_dir.exists())
+
+
+# ---- test 13: manager-missing slash fallback stays literal ----
+
+def test_prompt_manager_missing_fallback():
+    case = Case("prompt manager missing")
+    solo = case.root / "solo prompt runtime"
+    runtime = copy_runtime(solo)
+    before = len(REQUESTS)
+    result = subprocess.run([str(runtime), "ask", "--json", "/unknown-prompt hello"], cwd=case.workspace,
+                            env=case.env(), capture_output=True, timeout=15)
+    expect(result, 0)
+    check("manager missing with no lock/trust keeps slash input literal",
+          len(REQUESTS) == before + 1
+          and openai_user_contents(last_request()["body"]) == ["/unknown-prompt hello"])
+
+
+# ---- test 14: fake fixed manager prompt-fetch argv and frame validation ----
+
+PROMPT_FAKE_MANAGER = r'''#!{python}
+import json, os, sys
+log = {log!r}
+with open(log, "a") as out:
+    out.write(json.dumps({{"argv": sys.argv, "env": dict(os.environ)}}) + "\n")
+args = sys.argv[1:]
+mode = {mode!r}
+if args[:2] == ["content", "runtime"] and "--prompt" in args:
+    if mode == "valid":
+        sys.stdout.buffer.write({prompt_frame!r})
+    elif mode == "wrong-kind":
+        sys.stdout.buffer.write({wrong_kind_frame!r})
+    elif mode == "two-blocks":
+        sys.stdout.buffer.write({two_blocks_frame!r})
+    elif mode == "garbage":
+        sys.stdout.write("this is not a frame")
+    else:
+        sys.stderr.write("manager failed\n")
+        sys.exit(1)
+elif args[:2] == ["content", "runtime"]:
+    sys.stdout.buffer.write({empty_frame!r})
+else:
+    sys.stderr.write("unexpected argv\n")
+    sys.exit(1)
+'''
+
+
+def test_prompt_fake_manager_argv():
+    case = Case("prompt fake manager")
+    fake_dir = case.root / "prompt fake sibling"
+    runtime = copy_runtime(fake_dir)
+    log_path = case.root / "prompt-manager-log.jsonl"
+    empty_frame = encode_frame([])
+    prompt_frame = encode_frame([(2, b"EXPANDED $1 end\n")])
+    wrong_kind_frame = encode_frame([(1, b"NOT-A-PROMPT\n")])
+    two_blocks_frame = encode_frame([(2, b"A\n"), (2, b"B\n")])
+
+    def install(mode):
+        script = fake_dir / "harness-manager"
+        script.write_text(PROMPT_FAKE_MANAGER.format(python=sys.executable, log=str(log_path), mode=mode,
+                                                     prompt_frame=prompt_frame, empty_frame=empty_frame,
+                                                     wrong_kind_frame=wrong_kind_frame,
+                                                     two_blocks_frame=two_blocks_frame))
+        script.chmod(0o755)
+
+    def run_fake(*args, code=0):
+        result = subprocess.run([str(runtime), *map(str, args)], cwd=case.workspace,
+                                env=case.env(), capture_output=True, timeout=15)
+        return expect(result, code)
+
+    install("valid")
+    secret_arg = "raw-arg-" + PROVIDER_SECRET
+    before = len(REQUESTS)
+    run_fake("ask", "--json", f'/fakeprompt "{secret_arg}"')
+    check("fake manager kind-2 frame expands into exactly one redacted user message",
+          len(REQUESTS) == before + 1
+          and openai_user_contents(last_request()["body"]) == ["EXPANDED raw-arg-[REDACTED] end\n"]
+          and PROVIDER_SECRET not in request_text(last_request()),
+          openai_user_contents(last_request()["body"]) if REQUESTS else None)
+    records = [json.loads(line) for line in log_path.read_text().splitlines()]
+    check("fake manager logged exactly the startup snapshot and the prompt fetch",
+          len(records) == 2, [r["argv"] for r in records])
+    workspace = os.path.realpath(case.workspace)
+    check("startup invocation is the snapshot argv shape",
+          records[0]["argv"][1:] == ["content", "runtime", "--workspace", workspace, "--frames"],
+          records[0]["argv"])
+    fetch_argv = records[1]["argv"][1:]
+    check("prompt-fetch argv is exactly workspace plus ID",
+          fetch_argv == ["content", "runtime", "--workspace", workspace, "--prompt", "fakeprompt", "--frames"],
+          fetch_argv)
+    joined = " ".join(fetch_argv)
+    check("prompt-fetch argv carries no raw args, defaults, expanded text, or secrets",
+          secret_arg not in joined and PROVIDER_SECRET not in joined and "EXPANDED" not in joined
+          and "raw-arg" not in joined and "$1" not in joined, fetch_argv)
+    allowlist = {"PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8",
+                 "TZ": "UTC", "HOME": str(case.home), "XDG_CONFIG_HOME": str(case.config),
+                 "XDG_STATE_HOME": str(case.state)}
+    check("both invocations use the exact scrubbed environment allowlist",
+          records[0]["env"] == allowlist and records[1]["env"] == allowlist, records[1]["env"])
+
+    for mode in ("wrong-kind", "two-blocks", "garbage", "nonzero"):
+        if log_path.exists():
+            log_path.unlink()
+        install(mode)
+        before = len(REQUESTS)
+        result = run_fake("ask", "--json", "/fakeprompt x", code=1)
+        check(f"fake manager {mode} prompt frame fails closed before any provider request",
+              result.stderr == CONTENT_ERROR and len(REQUESTS) == before, (mode, result.stderr))
+
+    # Capture bound is exactly 65,565 bytes (20 frame + 9 block header +
+    # 65,536 body): a max-size valid frame is accepted, one byte over is
+    # truncated and fails closed.
+    max_body_frame = encode_frame([(2, b"a" * 65536)])
+    over_body_frame = encode_frame([(2, b"a" * 65537)])
+    require(len(max_body_frame) == 65565, len(max_body_frame))
+    require(len(over_body_frame) == 65566, len(over_body_frame))
+
+    def install_frame(frame):
+        script = fake_dir / "harness-manager"
+        script.write_text(PROMPT_FAKE_MANAGER.format(python=sys.executable, log=str(log_path), mode="valid",
+                                                     prompt_frame=frame, empty_frame=empty_frame,
+                                                     wrong_kind_frame=wrong_kind_frame,
+                                                     two_blocks_frame=two_blocks_frame))
+        script.chmod(0o755)
+
+    if log_path.exists():
+        log_path.unlink()
+    install_frame(max_body_frame)
+    before = len(REQUESTS)
+    run_fake("ask", "--json", "/fakeprompt")
+    check("max-size 65565-byte prompt frame is accepted at the exact capture bound",
+          len(REQUESTS) == before + 1
+          and openai_user_contents(last_request()["body"]) == ["a" * 65536])
+
+    if log_path.exists():
+        log_path.unlink()
+    install_frame(over_body_frame)
+    before = len(REQUESTS)
+    result = run_fake("ask", "--json", "/fakeprompt", code=1)
+    check("one byte over the 65565 capture bound is truncated and fails closed",
+          result.stderr == CONTENT_ERROR and len(REQUESTS) == before, result.stderr)
+
+
 # ---- run all ----
 
 try:
@@ -792,6 +1186,12 @@ try:
     test_plugin_timeout()
     test_fake_manager_validation()
     test_workspace_state_refused()
+    test_prompt_expansion_wire_and_redaction()
+    test_prompt_resume_no_reexpand()
+    test_prompt_unknown_literal_and_unavailable()
+    test_prompt_expansion_failures_atomic()
+    test_prompt_manager_missing_fallback()
+    test_prompt_fake_manager_argv()
 finally:
     PROVIDER_SERVER.shutdown()
     PROVIDER_SERVER.server_close()

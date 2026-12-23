@@ -942,6 +942,44 @@ def test_runtime_empty_state_and_agents():
     passed("runtime empty state, read-only sentinel, AGENTS discovery parity, and prompt-only AGENTS exclusion")
 
 
+def test_prompt_fetch_empty_and_invalid_ids():
+    case = Case("prompt fetch empty and invalid")
+    # Direct invalid prompt IDs are errors, never the empty sentinel, and
+    # create no state even when the store is empty.
+    for bad_id in ("", ".", "..", "Bad", "with space", "a" * 65, "../escape", "a/b"):
+        result = case.manager("content", "runtime", "--workspace", case.workspace,
+                              "--prompt", bad_id, "--frames", code=1)
+        require(result.stdout == b"" and b"invalid content id" in result.stderr, (bad_id, result.stderr))
+    require(not case.content.exists() and not case.trust_path.exists(), "invalid prompt ID created content state")
+
+    # A selected empty prompt returns exactly one (2, b"") block from the
+    # prompt fetch and from public resolve, while the runtime snapshot still
+    # never reads or frames the kind-2 body.
+    empty_prompt = fixture(case, "empty-prompt", b"", kind="prompt")
+    case.install(empty_prompt, "--json")
+    expect(case.run("content", "select", "empty-prompt"))
+    fetched = case.manager("content", "runtime", "--workspace", case.workspace,
+                           "--prompt", "empty-prompt", "--frames")
+    require(parse_frame(fetched.stdout) == [(2, b"")], fetched.stdout)
+    require(resolved(case) == [(2, b"")], "public resolve differed for the empty prompt")
+    snapshot = case.manager("content", "runtime", "--workspace", case.workspace, "--frames")
+    require(parse_frame(snapshot.stdout) == [], "runtime snapshot framed the empty prompt")
+
+    # An unknown valid ID returns the valid empty frame sentinel.
+    unknown = case.manager("content", "runtime", "--workspace", case.workspace,
+                           "--prompt", "missing-prompt", "--frames")
+    require(parse_frame(unknown.stdout) == [], "unknown valid ID was not the sentinel")
+
+    # In a fresh empty state the unknown-ID sentinel is read-only and creates
+    # no lock, guard, or trust state.
+    fresh = Case("prompt fetch unknown no state")
+    unknown_fresh = fresh.manager("content", "runtime", "--workspace", fresh.workspace,
+                                  "--prompt", "missing-prompt", "--frames")
+    require(parse_frame(unknown_fresh.stdout) == [], "empty-state unknown ID was not the sentinel")
+    require(not fresh.content.exists() and not fresh.trust_path.exists(), "unknown prompt fetch created state")
+    passed("direct invalid prompt ID errors, selected empty prompt (2, b\"\") block, and read-only unknown-ID sentinel")
+
+
 def main():
     require(Path(BIN).is_file() and Path(MANAGER).is_file(), (BIN, MANAGER))
     test_install_lazy_idempotent_and_immutable()
@@ -955,6 +993,7 @@ def main():
     test_guarded_resolve_and_recheck()
     test_workspace_confinement_and_runtime_operations()
     test_runtime_empty_state_and_agents()
+    test_prompt_fetch_empty_and_invalid_ids()
     print(f"ok: all content integration cases passed ({CASE_ID} isolated cases)", flush=True)
 
 

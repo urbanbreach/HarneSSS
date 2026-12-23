@@ -1,0 +1,399 @@
+namespace harness.app
+
+// Bounded runtime prompt parsing and expansion (increment A2). Raw argument
+// text, defaults, and expanded text never leave the runtime: the fixed
+// manager only ever receives `content runtime --workspace W --prompt ID
+// --frames`. The accepted argument grammar and substitution behavior follow
+// the R3 reference (parseCommandArgs/substituteArgs) for the supported
+// subset; R3 slicing (${@:N}, ${@:N:L}), frontmatter, and argument-hint are
+// deliberately outside this subset and are rejected or ignored as documented
+// below. Every limit failure is a fixed atomic expansion error: no partial
+// output is ever returned.
+
+pub const MAX_PROMPT_RAW_ARGS_BYTES: u64 = 4_096u64
+pub const MAX_PROMPT_ARGS: u64 = 16u64
+pub const MAX_PROMPT_ARG_BYTES: u64 = 1_024u64
+pub const MAX_PROMPT_DEFAULT_BYTES: u64 = 4_096u64
+pub const MAX_PROMPT_CANDIDATES: u64 = 64u64
+pub const MAX_PROMPT_OUTPUT_BYTES: u64 = 65_536u64
+pub const MAX_PROMPT_INDEX: u64 = 16u64
+
+/// Specified Unicode whitespace predicate: ECMAScript JS `\s` plus U+0085.
+/// ASCII 09..0D and 20, 85, A0, 1680, 2000..200A, 2028/2029, 202F, 205F,
+/// 3000, FEFF. Used with decode_char so multi-byte whitespace splits arguments;
+/// U+0085 is an intentional spec-required divergence from R3's JS `\s`.
+priv fn is_prompt_space(scalar: std.text.Char) -> bool {
+    (scalar >= 0x09u32 && scalar <= 0x0du32) || scalar == 0x20u32 || scalar == 0x85u32 || scalar == 0xa0u32
+        || scalar == 0x1680u32 || (scalar >= 0x2000u32 && scalar <= 0x200au32) || scalar == 0x2028u32
+        || scalar == 0x2029u32 || scalar == 0x202fu32 || scalar == 0x205fu32 || scalar == 0x3000u32
+        || scalar == 0xfeffu32
+}
+
+/// Content ID rules mirror the manager's valid_name so a slash candidate is
+/// only fetched when the manager would accept the ID at all: 1..64 bytes of
+/// a-z, 0-9, '.', '_', '-', and not exactly "." or "..".
+pub fn valid_prompt_id(text: str) -> bool {
+    if text.is_empty() || text.len() > 64u64 || text == "." || text == ".." { return false }
+    for scalar in text.chars() {
+        let valid = (scalar >= 'a' && scalar <= 'z') || (scalar >= '0' && scalar <= '9') || scalar == '.' || scalar == '_' || scalar == '-'
+        if !valid { return false }
+    }
+    true
+}
+
+pub enum SlashCommand {
+    /// Input does not begin a valid slash command; submit it unchanged.
+    Literal
+    /// Slash candidate whose name is not a valid content ID; may remain
+    /// literal unknown input (the manager never sees it).
+    InvalidId
+    /// Valid slash command candidate: content ID plus the raw argument text.
+    Command { id: str, args_text: str }
+}
+
+/// R3 expandPromptTemplate command shape ^/([^\s]+)(?:\s+([\s\S]*))?$ with
+/// the specified Unicode whitespace predicate: the name is the first non-whitespace
+/// run after '/', and the argument text is the remainder after the maximal
+/// whitespace run that follows the name (possibly empty).
+pub fn parse_slash_command(input: str) -> SlashCommand {
+    if !input.starts_with("/") { return .Literal }
+    let n = input.len()
+    let name_end = 1u64
+    while name_end < n {
+        let decoded = std.text.decode_char(input, name_end)
+        if is_prompt_space(decoded.c) { break }
+        name_end += decoded.len
+    }
+    if name_end == 1u64 { return .Literal }
+    let name = input[1..name_end].clone()
+    if !valid_prompt_id(name) { return .InvalidId }
+    let cursor = name_end
+    while cursor < n {
+        let decoded = std.text.decode_char(input, cursor)
+        if !is_prompt_space(decoded.c) { break }
+        cursor += decoded.len
+    }
+    let args_text = if cursor >= n { "" } else { input[cursor..].clone() }
+    .Command { id: name, args_text }
+}
+
+/// R3 parseCommandArgs for accepted inputs, ported scalar-by-scalar (every
+/// special character is BMP, so scalar iteration matches the JS code-unit
+/// semantics exactly):
+/// - Quotes open only at the beginning of an argument; apostrophes inside
+///   words remain literal, and empty quoted args are preserved.
+/// - Inside quotes a backslash escapes only the matching quote; other
+///   backslashes remain.
+/// - An unclosed quote keeps the quote character as text and reprocesses the
+///   remainder, exactly like R3 (including the escape-consumes-last-character
+///   case, which does not reprocess).
+/// Bounds: raw text at most 4096 bytes, at most 16 args, any arg at most
+/// 1024 bytes. .None is a fixed expansion error.
+pub fn parse_command_args(args_text: str) -> Option<Vec<str>> {
+    if args_text.len() > MAX_PROMPT_RAW_ARGS_BYTES { return .None }
+    let args = Vec.new<str>()
+    let current = ""
+    let has_token = false
+    let in_quote: Option<std.text.Char> = .None
+    let quote_start = 0u64
+    let i = 0u64
+    let n = args_text.len()
+    while i < n {
+        let decoded = std.text.decode_char(args_text, i)
+        let scalar = decoded.c
+        let width = decoded.len
+        // Byte index after the scalars this iteration consumes, and whether
+        // the JS unclosed-quote check (i === length - 1) would fire.
+        let consumed_end = i + width
+        let js_last = consumed_end == n
+        if in_quote is .Some(quote) {
+            if scalar == '\\' && i + width < n {
+                let next = std.text.decode_char(args_text, i + width)
+                if next.c == quote {
+                    // A backslash before the open quote's character keeps it
+                    // as text: "say \"hi\"" gives say "hi".
+                    current.push(args_text[i + width..i + width + next.len])
+                    consumed_end = i + width + next.len
+                    js_last = consumed_end == n
+                } else {
+                    current.push(args_text[i..i + width])
+                }
+            } else if scalar == quote {
+                in_quote = .None
+            } else {
+                current.push(args_text[i..i + width])
+            }
+        } else if (scalar == '"' || scalar == '\'') && !has_token {
+            in_quote = .Some(scalar)
+            quote_start = i
+            has_token = true
+        } else if is_prompt_space(scalar) {
+            if has_token {
+                if current.len() > MAX_PROMPT_ARG_BYTES { return .None }
+                if args.len() >= MAX_PROMPT_ARGS { return .None }
+                args.push(std.mem.replace(mut current, ""))
+                has_token = false
+            }
+        } else {
+            current.push(args_text[i..i + width])
+            has_token = true
+        }
+        if in_quote.is_some() && js_last {
+            // Unclosed quote: keep the quote character as text and parse the
+            // rest normally (current was empty when the quote opened).
+            in_quote = .None
+            current = args_text[quote_start..quote_start + 1u64].clone()
+            i = quote_start + 1u64
+            continue
+        }
+        i = consumed_end
+    }
+    if has_token {
+        if current.len() > MAX_PROMPT_ARG_BYTES { return .None }
+        if args.len() >= MAX_PROMPT_ARGS { return .None }
+        args.push(move current)
+    }
+    .Some(args)
+}
+
+priv enum CandidateKind {
+    /// $N for N in 1..16 (canonical decimal, no leading zeros).
+    Positional { index: u64 }
+    /// $@ or $ARGUMENTS.
+    All
+    /// ${N:-fallback} for N in 1..16.
+    DefaultPositional { index: u64, fallback: str }
+    /// ${@:-fallback} or ${ARGUMENTS:-fallback}.
+    DefaultAll { fallback: str }
+}
+
+priv struct Candidate {
+    start: u64
+    end: u64
+    kind: CandidateKind
+}
+
+priv enum Scan {
+    /// Not a recognized placeholder candidate: emit '$' and advance one byte.
+    Literal
+    /// Recognized but rejected: fixed expansion error.
+    Invalid
+    /// A recognized, supported candidate.
+    Found { candidate: Candidate }
+}
+
+/// Byte index after the maximal ASCII digit run starting at `from`.
+priv fn digit_run_end(text: str, from: u64) -> u64 {
+    let cursor = from
+    while cursor < text.len() {
+        let byte = text.byte(cursor)
+        if byte < b"0"[0] || byte > b"9"[0] { break }
+        cursor += 1u64
+    }
+    cursor
+}
+
+/// Validate a canonical positional index digit run: no leading zeros (this
+/// also rejects $0), and value at most 16. Returns the index or .None.
+priv fn prompt_index(text: str, from: u64, end: u64) -> Option<u64> {
+    if end <= from { return .None }
+    if text.byte(from) == b"0"[0] { return .None }
+    let value = 0u64
+    let cursor = from
+    while cursor < end {
+        value = value * 10u64 + (text.byte(cursor) - b"0"[0]).to_u64()
+        if value > MAX_PROMPT_INDEX { return .None }
+        cursor += 1u64
+    }
+    .Some(value)
+}
+
+/// Scan a `${...}` fallback: the maximal run up to the first '}' (a literal
+/// '}' cannot appear inside a fallback by construction). Rejects unclosed
+/// forms, defaults over 4096 bytes, and nesting ('${' inside a fallback).
+/// Returns the fallback text and the byte index after the closing '}'.
+priv fn scan_default(text: str, from: u64) -> Option<(str, u64)> {
+    let cursor = from
+    while cursor < text.len() && text.byte(cursor) != b"}"[0] {
+        cursor += 1u64
+    }
+    if cursor >= text.len() { return .None }
+    let fallback = text[from..cursor].clone()
+    if fallback.len() > MAX_PROMPT_DEFAULT_BYTES { return .None }
+    if fallback.contains("$${") { return .None }
+    .Some((fallback, cursor + 1u64))
+}
+
+/// Parse one placeholder candidate at `at` (text.byte(at) == '$'). All
+/// delimiters are ASCII, so byte-wise scanning cannot split a UTF-8
+/// sequence; candidate spans always start and end on char boundaries.
+priv fn scan_candidate(text: str, at: u64) -> Scan {
+    let n = text.len()
+    let next = at + 1u64
+    if next >= n { return .Literal }
+    let first = text.byte(next)
+    if first == b"{"[0] {
+        let body = next + 1u64
+        if body >= n { return .Literal }
+        let kind = text.byte(body)
+        if kind >= b"0"[0] && kind <= b"9"[0] {
+            let run_end = digit_run_end(text, body)
+            // Only '${N:-' commits to the supported default form; any other
+            // continuation (${1}, ${1:x}, ...) is ordinary shell text that R3
+            // keeps literal.
+            if run_end + 1u64 >= n || text.byte(run_end) != b":"[0] || text.byte(run_end + 1u64) != b"-"[0] {
+                return .Literal
+            }
+            let .Some(index) = prompt_index(text, body, run_end) else { return .Invalid }
+            let .Some((fallback, end)) = scan_default(text, run_end + 2u64) else { return .Invalid }
+            return .Found { candidate: Candidate { start: at, end, kind: .DefaultPositional { index, fallback } } }
+        }
+        if kind == b"@"[0] {
+            let colon = body + 1u64
+            if colon >= n || text.byte(colon) != b":"[0] { return .Literal }
+            if colon + 1u64 >= n { return .Literal }
+            let after = text.byte(colon + 1u64)
+            if after == b"-"[0] {
+                // '${@:-' commits to the supported default form; an unclosed
+                // form is a malformed recognized placeholder.
+                let .Some((fallback, end)) = scan_default(text, colon + 2u64) else { return .Invalid }
+                return .Found { candidate: Candidate { start: at, end, kind: .DefaultAll { fallback } } }
+            }
+            // ${@:N} and ${@:N:L} slicing is outside the subset; any digit
+            // after '${@:' is rejected fail-closed as a slicing attempt.
+            if after >= b"0"[0] && after <= b"9"[0] { return .Invalid }
+            return .Literal
+        }
+        if kind == b"A"[0] && text[body..].starts_with("ARGUMENTS") {
+            let colon = body + 9u64
+            // Only '${ARGUMENTS:-' commits; ${ARGUMENTS} and ${ARGUMENTS:x}
+            // stay literal like R3.
+            if colon + 1u64 >= n || text.byte(colon) != b":"[0] || text.byte(colon + 1u64) != b"-"[0] {
+                return .Literal
+            }
+            let .Some((fallback, end)) = scan_default(text, colon + 2u64) else { return .Invalid }
+            return .Found { candidate: Candidate { start: at, end, kind: .DefaultAll { fallback } } }
+        }
+        // ${HOME}, ${x}, ${} and similar unknown text stays literal.
+        return .Literal
+    }
+    if first >= b"0"[0] && first <= b"9"[0] {
+        let run_end = digit_run_end(text, next)
+        let .Some(index) = prompt_index(text, next, run_end) else { return .Invalid }
+        return .Found { candidate: Candidate { start: at, end: run_end, kind: .Positional { index } } }
+    }
+    if first == b"@"[0] {
+        return .Found { candidate: Candidate { start: at, end: next + 1u64, kind: .All } }
+    }
+    if first == b"A"[0] && text[next..].starts_with("ARGUMENTS") {
+        return .Found { candidate: Candidate { start: at, end: next + 9u64, kind: .All } }
+    }
+    // $name, $$, a lone $, and other unrelated shell text stay literal.
+    .Literal
+}
+
+/// Count and validate every recognized placeholder candidate before any
+/// expansion, so more than 64 candidates is a fixed error and amplification
+/// is bounded before a single replacement byte is produced.
+priv fn scan_prompt_candidates(template: str) -> Option<Vec<Candidate>> {
+    let candidates = Vec.new<Candidate>()
+    let i = 0u64
+    let n = template.len()
+    while i < n {
+        if template.byte(i) != b"$"[0] {
+            i += 1u64
+            continue
+        }
+        match scan_candidate(template, i) {
+            .Literal => i += 1u64,
+            .Invalid => return .None,
+            .Found { candidate } => {
+                let end = candidate.end
+                candidates.push(move candidate)
+                if candidates.len() > MAX_PROMPT_CANDIDATES { return .None }
+                i = end
+            },
+        }
+    }
+    .Some(candidates)
+}
+
+/// Append with the remaining-capacity check before EVERY append; never build
+/// an amplification temporary and truncate afterward.
+priv fn append_bounded(mut out: str, piece: str) -> bool {
+    if out.len() > MAX_PROMPT_OUTPUT_BYTES || piece.len() > MAX_PROMPT_OUTPUT_BYTES - out.len() { return false }
+    out.push(piece)
+    true
+}
+
+/// Substitute the supported placeholder subset into a fetched prompt body.
+/// Supported: $1..$16 (canonical decimal), $@ and $ARGUMENTS (args joined by
+/// one ASCII space), ${N:-fallback} for N=1..16, ${@:-fallback} and
+/// ${ARGUMENTS:-fallback}. Missing supported positionals expand to empty;
+/// missing OR empty values select defaults. Argument and fallback replacement
+/// text is never recursively substituted. Rejected as fixed errors: $0,
+/// indexes over 16, leading-zero indexes, ${@:N} and ${@:N:L} slicing, and
+/// malformed recognized placeholder forms (a committed '${N:-', '${@:-', or
+/// '${ARGUMENTS:-' form that never closes, a default over 4096 bytes or
+/// containing '${', more than 64 candidates, and the argument and output
+/// bounds). Braced text that never commits to a supported form — ${1},
+/// ${1:x}, ${@}, ${ARGUMENTS}, ${HOME} — stays literal like R3, as do $name,
+/// $$, and a lone $; ordinary unrelated shell text is never rejected. The result must be non-empty, non-whitespace-only, at
+/// most 65536 bytes, NUL-free, and its separately computed redacted copy must
+/// also be at most 65536 bytes; the original expanded text is returned for
+/// the existing egress redaction paths.
+pub fn expand_prompt(template: str, args: [str], secrets: [str]) -> Option<str> {
+    if args.len() > MAX_PROMPT_ARGS { return .None }
+    for arg in args {
+        if arg.len() > MAX_PROMPT_ARG_BYTES { return .None }
+    }
+    let .Some(candidates) = scan_prompt_candidates(template) else { return .None }
+    let args_vec = Vec.new<str>()
+    for arg in args {
+        args_vec.push(arg.clone())
+    }
+    let all_args = std.text.join(args_vec, " ")
+    let out = ""
+    let cursor = 0u64
+    for candidate in move candidates {
+        let Candidate { start, end, kind } = move candidate
+        if !append_bounded(mut out, template[cursor..start]) { return .None }
+        let ok = match move kind {
+            .Positional { index } => if index <= args.len() {
+                append_bounded(mut out, args[index - 1u64])
+            } else {
+                append_bounded(mut out, "")
+            },
+            .All => append_bounded(mut out, all_args),
+            .DefaultPositional { index, fallback } => {
+                if index <= args.len() && !args[index - 1u64].is_empty() {
+                    append_bounded(mut out, args[index - 1u64])
+                } else {
+                    append_bounded(mut out, fallback)
+                }
+            },
+            .DefaultAll { fallback } => if all_args.is_empty() {
+                append_bounded(mut out, fallback)
+            } else {
+                append_bounded(mut out, all_args)
+            },
+        }
+        if !ok { return .None }
+        cursor = end
+    }
+    if !append_bounded(mut out, template[cursor..]) { return .None }
+    if out.is_empty() { return .None }
+    let only_space = true
+    for scalar in out.chars() {
+        if !is_prompt_space(scalar) { only_space = false }
+    }
+    if only_space { return .None }
+    for index in 0..out.len() {
+        if out.byte(index) == 0u8 { return .None }
+    }
+    // Separate redacted copy computed only for this length check; the
+    // original expanded text is returned for the existing egress redaction.
+    let redacted = harness.session.redact_text(out.clone(), secrets)
+    if redacted.len() > MAX_PROMPT_OUTPUT_BYTES { return .None }
+    .Some(out)
+}

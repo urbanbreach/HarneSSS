@@ -43,6 +43,13 @@ RUNTIME_REQUIRED = (
     b"harness.app:harness.app.decode_content_instructions",
     b"harness.app:harness.app.resolve_startup_instructions",
     b"harness:harness.agent.outgoing_messages",
+    b"harness.app:harness.app.parse_slash_command",
+    b"harness.app:harness.app.parse_command_args",
+    b"harness.app:harness.app.expand_prompt",
+    b"harness.app:harness.app.scan_prompt_candidates",
+    b"harness.app:harness.app.valid_prompt_id",
+    b"harness.app:harness.app.fetch_prompt",
+    b"harness.app:harness.app.fetch_prompt_timeout",
 )
 RUNTIME_FORBIDDEN = (
     b"harness.app:harness.app.runtime_delegate",
