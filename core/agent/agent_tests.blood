@@ -277,7 +277,7 @@ test "terminal states are idempotent" {
     }
 }
 
-test "resume restores messages and turn without replaying provider history" {
+test "resume restores messages and applies the current turn budget without replay" {
     provide { std.sys.Host } {
         let temp = std.r#test.TempDir.with_prefix("harness-agent-resume")?
         defer temp.close()?
@@ -289,8 +289,11 @@ test "resume restores messages and turn without replaying provider history" {
             close_run(move original)
             return
         }
-        let restored = Agent.resume(harness.provider.ProviderConfig.fake([]), temp.path(), state)
+        let current = harness.provider.ProviderConfig.fake([])
+        current.max_turns = 2u64
+        let restored = Agent.resume(current, temp.path(), state)
         assert Agent.status(restored) is .Done
+        assert Agent.snapshot(restored).max_turns == 2u64
         assert Agent.turn(restored) == Agent.turn(original.agent)
         assert Agent.messages(restored) == Agent.messages(original.agent)
         assert Agent.uncertain(restored).len() == 0u64
@@ -729,5 +732,120 @@ test "shell follow_up supersedes the active call without replaying it" {
         close_run(move result)
         assert ready && !unexpected
         assert text_or_empty(marker) == "run"
+    }
+}
+
+test "provider compaction redacts references and preserves complete stored messages" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("harness-agent-compaction")?
+        defer temp.close()?
+        let header = temp.join("provider.header")?
+        std.sys.Fs.write(header, std.bytes.of_str("Authorization: Bearer test-key\n"))?
+        let config = harness.provider.ProviderConfig.openai("http://127.0.0.1:9/v1", header, "model")
+        let agent = Agent.new(config, temp.path(), "old input", 4u64)
+        agent.messages.push(harness.provider.Message.new(.Assistant, std.text.repeat("old-test-key-", 7000u64)))
+        agent.messages.push(harness.provider.Message.new(.User, "latest input"))
+        let call = harness.provider.Message.new(.AssistantTool, "")
+        call.id = "call-big"
+        call.name = "read_file"
+        call.arguments = "{}"
+        agent.messages.push(call)
+        let result = harness.provider.Message.new(.ToolResult, std.text.repeat("tool-test-key-", 2000u64))
+        result.id = "call-big"
+        agent.messages.push(result)
+        let stored_count = Agent.messages(agent).len()
+        let stored_tool = Agent.messages(agent)[stored_count - 1u64].content.clone()
+
+        let outgoing_result: Option<Vec<harness.provider.Message>> = try outgoing_messages(agent)
+        let .Some(outgoing) = outgoing_result else {
+            Agent.close(move agent)
+            assert false
+            return
+        }
+        assert outgoing.len() == 5u64
+        assert outgoing[1].role is .System && outgoing[1].content.contains("context compacted: 2 older messages")
+        assert outgoing[2].content == "latest input"
+        assert outgoing[4].content.starts_with("[tool output omitted: call=call-big ")
+        assert outgoing[4].content.contains("crc32c=") && outgoing[4].content.contains("agent history")
+        assert outgoing[4].content.len() < 512u64
+        assert context_bytes(outgoing.view_of()) <= CONTEXT_BUDGET_BYTES
+        for message in outgoing.view_of() {
+            assert !message.content.contains("test-key") && !message.id.contains("test-key")
+            assert !message.name.contains("test-key") && !message.arguments.contains("test-key")
+        }
+        assert Agent.messages(agent).len() == stored_count
+        assert Agent.messages(agent)[stored_count - 1u64].content == stored_tool
+        let snapshot = Agent.snapshot(agent)
+        assert snapshot.messages.len() == stored_count && snapshot.messages[stored_count - 1u64].content == stored_tool
+        assert stored_tool.contains("test-key")
+        Agent.close(move agent)
+    }
+}
+
+test "tool context boundary is exact and active turns are not cut" {
+    provide { std.sys.Host } {
+        let agent = Agent.new(fake_config([]), "/tmp", "input", 4u64)
+        let call = harness.provider.Message.new(.AssistantTool, "")
+        call.id = "call-boundary"
+        call.name = "read_file"
+        call.arguments = "{}"
+        agent.messages.push(call)
+        let result = harness.provider.Message.new(.ToolResult, std.text.repeat("x", TOOL_CONTEXT_BYTES))
+        result.id = "call-boundary"
+        agent.messages.push(result)
+        let exact_result: Option<Vec<harness.provider.Message>> = try outgoing_messages(agent)
+        let .Some(exact) = exact_result else {
+            Agent.close(move agent)
+            assert false
+            return
+        }
+        assert exact.len() == 4u64 && exact[3].content.len() == TOOL_CONTEXT_BYTES
+        agent.messages[3].content.push("x")
+        let bounded_result: Option<Vec<harness.provider.Message>> = try outgoing_messages(agent)
+        let .Some(bounded) = bounded_result else {
+            Agent.close(move agent)
+            assert false
+            return
+        }
+        assert bounded.len() == 4u64 && bounded[3].content.starts_with("[tool output omitted: call=call-boundary ")
+        assert Agent.messages(agent)[3].content.len() == TOOL_CONTEXT_BYTES + 1u64
+        Agent.close(move agent)
+    }
+}
+
+test "compaction boundary matrix preserves input and active tool pairs" {
+    let sizes = [0u64, 1u64, TOOL_CONTEXT_BYTES - 1u64, TOOL_CONTEXT_BYTES, TOOL_CONTEXT_BYTES + 1u64, CONTEXT_BUDGET_BYTES - 1u64, CONTEXT_BUDGET_BYTES, CONTEXT_BUDGET_BYTES + 1u64]
+    for case in 0..sizes.len() {
+        let messages = Vec.new<harness.provider.Message>()
+        messages.push(harness.provider.Message.new(.System, "system"))
+        messages.push(harness.provider.Message.new(.User, "old"))
+        messages.push(harness.provider.Message.new(.Assistant, std.text.repeat("X", sizes[case])))
+        messages.push(harness.provider.Message.new(.User, "new"))
+        let call = harness.provider.Message.new(.AssistantTool, "")
+        call.id = "call-matrix"
+        call.name = "read_file"
+        call.arguments = "{}"
+        messages.push(call)
+        let result = harness.provider.Message.new(.ToolResult, std.text.repeat("x", sizes[(case + 3u64) % sizes.len()]))
+        result.id = "call-matrix"
+        messages.push(result)
+        let original = messages.clone()
+        let outgoing = compact_context(messages.clone())
+        assert messages.len() == original.len()
+        for index in 0..messages.len() {
+            assert messages[index].content == original[index].content
+        }
+        assert outgoing[0].content == "system"
+        assert outgoing[outgoing.len() - 2u64].role is .AssistantTool
+        assert outgoing[outgoing.len() - 1u64].id == "call-matrix"
+        for message in outgoing.view_of() {
+            if message.role is .ToolResult {
+                assert message.content.len() <= TOOL_CONTEXT_BYTES || (message.content.len() < 512u64 && message.content.starts_with("[tool output omitted:"))
+            }
+        }
+        if sizes[case] > CONTEXT_BUDGET_BYTES {
+            assert outgoing.len() == 5u64 && outgoing[1].content.contains("context compacted")
+            assert !outgoing[1].content.contains("X")
+        }
     }
 }

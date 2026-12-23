@@ -1,0 +1,155 @@
+namespace harness.app
+
+priv fn config_clear_env() needs { std.sys.Env.TestControl } {
+    for name in [
+        "XDG_CONFIG_HOME",
+        "HARNESS_PROVIDER",
+        "HARNESS_OPENAI_BASE_URL",
+        "HARNESS_OPENAI_API_KEY",
+        "HARNESS_OPENAI_MODEL",
+        "HARNESS_ANTHROPIC_BASE_URL",
+        "HARNESS_ANTHROPIC_API_KEY",
+        "HARNESS_ANTHROPIC_MODEL",
+        "HARNESS_MAX_TURNS",
+        "HARNESS_TIMEOUT_MS",
+    ] {
+        std.sys.Env.Test.unset(name)
+    }
+}
+
+priv fn config_write(path: str, text: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, mode)?
+}
+
+priv fn config_rejected(workspace: str) -> bool needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let outcome: Option<harness.provider.ProviderConfig> = try load_provider(workspace)
+    outcome.is_none()
+}
+
+test "configuration precedence is user then restricted project then environment" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.os.Libc } {
+        config_clear_env()
+        let temp = std.r#test.TempDir.with_prefix("harness-config-precedence")?
+        defer temp.close()?
+        let workspace = temp.join("workspace")?
+        std.sys.Fs.make_dir_all(workspace)?
+        std.sys.Fs.make_dir_all(temp.join("harness")?)?
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", temp.path())
+        config_write(temp.join("harness/config.json")?, "{\"provider\":\"openai\",\"base_url\":\"http://127.0.0.1:9999/v1\",\"model\":\"user-model\",\"api_key\":\"user-key\",\"max_turns\":8,\"timeout_ms\":20000}", 384u32)?
+        let project = temp.join("workspace/.harness")?
+        std.sys.Fs.make_dir_all(project)?
+        config_write(temp.join("workspace/.harness/config.json")?, "{\"model\":\"project-model\",\"max_turns\":2,\"timeout_ms\":1000}", 420u32)?
+
+        let settings = validate_settings(load_settings(workspace)?)?
+        assert settings.provider == "openai"
+        assert settings.base_url == "http://127.0.0.1:9999/v1"
+        assert settings.model == "project-model"
+        assert settings.api_key == "user-key"
+        assert settings.max_turns == 2u64 && settings.timeout_ms == 1000u64
+        let config = load_provider(workspace)?
+        assert harness.provider.ProviderConfig.kind(config) is .OpenAi
+        assert config.max_turns == 2u64 && config.timeout_ns == 1_000_000_000u64
+        assert harness.provider.ProviderConfig.secrets(config)? == ["user-key"]
+        let header = temp.join("harness/providers/openai.header")?
+        assert std.sys.Fs.read_text(header)? == "Authorization: Bearer user-key\n"
+        assert std.sys.Fs.stat(header)?.mode & 511u16 == 384u16
+        assert std.sys.Fs.stat(temp.join("harness/providers")?)?.mode & 511u16 == 448u16
+
+        std.sys.Env.Test.set("HARNESS_OPENAI_BASE_URL", "http://localhost:8888/env")
+        std.sys.Env.Test.set("HARNESS_OPENAI_API_KEY", "env-key")
+        std.sys.Env.Test.set("HARNESS_OPENAI_MODEL", "env-model")
+        std.sys.Env.Test.set("HARNESS_MAX_TURNS", "6")
+        std.sys.Env.Test.set("HARNESS_TIMEOUT_MS", "5000")
+        let overridden = validate_settings(load_settings(workspace)?)?
+        assert overridden.base_url == "http://localhost:8888/env"
+        assert overridden.model == "env-model" && overridden.api_key == "env-key"
+        assert overridden.max_turns == 6u64 && overridden.timeout_ms == 5000u64
+        let env_config = load_provider(workspace)?
+        assert harness.provider.ProviderConfig.secrets(env_config)? == ["env-key"]
+        assert env_config.max_turns == 6u64 && env_config.timeout_ns == 5_000_000_000u64
+
+        std.sys.Env.Test.set("HARNESS_PROVIDER", "anthropic")
+        std.sys.Env.Test.set("HARNESS_ANTHROPIC_BASE_URL", "http://localhost:7777/v1")
+        std.sys.Env.Test.set("HARNESS_ANTHROPIC_MODEL", "anthropic-model")
+        assert config_rejected(workspace)
+        std.sys.Env.Test.set("HARNESS_ANTHROPIC_API_KEY", "anthropic-key")
+        let anthropic = load_provider(workspace)?
+        assert harness.provider.ProviderConfig.kind(anthropic) is .Anthropic
+        assert harness.provider.ProviderConfig.secrets(anthropic)? == ["anthropic-key"]
+    }
+}
+
+test "project configuration cannot escalate privileges or follow symlinks" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.os.Libc } {
+        config_clear_env()
+        let temp = std.r#test.TempDir.with_prefix("harness-config-project")?
+        defer temp.close()?
+        let workspace = temp.join("workspace")?
+        let project = temp.join("workspace/.harness")?
+        let project_file = temp.join("workspace/.harness/config.json")?
+        std.sys.Fs.make_dir_all(project)?
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", temp.path())
+        std.sys.Env.Test.set("HARNESS_OPENAI_API_KEY", "trusted-key")
+        std.sys.Env.Test.set("HARNESS_OPENAI_MODEL", "trusted-model")
+
+        for text in ["{\"provider\":\"anthropic\"}", "{\"base_url\":\"http://evil.invalid\"}", "{\"api_key\":\"evil\"}", "{\"approve\":true}", "{\"unknown\":1}"] {
+            config_write(project_file, text, 420u32)?
+            assert config_rejected(workspace)
+        }
+        config_write(project_file, "{\"max_turns\":99,\"timeout_ms\":999999}", 420u32)?
+        let clamped = validate_settings(load_settings(workspace)?)?
+        assert clamped.max_turns == 4u64 && clamped.timeout_ms == 30_000u64
+        assert clamped.model == "trusted-model" && clamped.api_key == "trusted-key"
+        config_write(project_file, "{\"max_turns\":0}", 420u32)?
+        assert config_rejected(workspace)
+
+        std.sys.Fs.remove_tree(project)?
+        let outside = temp.join("outside")?
+        std.sys.Fs.make_dir_all(outside)?
+        config_write(temp.join("outside/config.json")?, "{\"model\":\"evil-model\"}", 420u32)?
+        std.sys.Fs.symlink(outside, project)?
+        assert config_rejected(workspace)
+        std.sys.Fs.remove(project)?
+        std.sys.Fs.make_dir_all(project)?
+        std.sys.Fs.symlink(temp.join("outside/config.json")?, project_file)?
+        assert config_rejected(workspace)
+    }
+}
+
+test "user configuration rejects malformed unsafe and incorrectly permissioned files" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.os.Libc } {
+        config_clear_env()
+        let temp = std.r#test.TempDir.with_prefix("harness-config-user")?
+        defer temp.close()?
+        let workspace = temp.join("workspace")?
+        let user_dir = temp.join("harness")?
+        let user_file = temp.join("harness/config.json")?
+        std.sys.Fs.make_dir_all(workspace)?
+        std.sys.Fs.make_dir_all(user_dir)?
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", temp.path())
+
+        for text in ["{", "{\"unknown\":1}", "{\"provider\":\"other\"}", "{\"base_url\":\"file:///tmp/key\",\"model\":\"m\",\"api_key\":\"k\"}", "{}", "{\"model\":\"m\",\"api_key\":\"k\",\"max_turns\":17}", "{\"model\":\"m\",\"api_key\":\"k\",\"timeout_ms\":0}"] {
+            config_write(user_file, text, 384u32)?
+            assert config_rejected(workspace)
+        }
+        config_write(user_file, "{\"model\":\"m\",\"api_key\":\"k\"}", 420u32)?
+        assert config_rejected(workspace)
+        config_write(user_file, "{\"model\":\"m\",\"api_key\":\"k\"}", 384u32)?
+        let valid = load_provider(workspace)?
+        assert harness.provider.ProviderConfig.secrets(valid)? == ["k"]
+        let long_key = std.text.repeat("k", 4096u64)
+        config_write(user_file, "{\"model\":\"m\",\"api_key\":\"${long_key}\"}", 384u32)?
+        let long_valid = load_provider(workspace)?
+        assert harness.provider.ProviderConfig.secrets(long_valid)? == [long_key]
+        config_write(user_file, "{\"model\":\"m\",\"api_key\":\"${std.text.repeat("k", 4097u64)}\"}", 384u32)?
+        assert config_rejected(workspace)
+
+        std.sys.Fs.remove(user_file)?
+        config_write(temp.join("outside.json")?, "{\"model\":\"evil\",\"api_key\":\"evil\"}", 384u32)?
+        std.sys.Fs.symlink(temp.join("outside.json")?, user_file)?
+        assert config_rejected(workspace)
+    }
+}

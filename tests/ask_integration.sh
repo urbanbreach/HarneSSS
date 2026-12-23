@@ -33,11 +33,11 @@ PY
 set +e
 (cd "$tmp" && PWD="$tmp" "$bin" ask --json --fake) > "$tmp/usage-out" 2> "$tmp/usage-err"
 usage_rc=$?
-(cd "$tmp" && PWD="$tmp" env -u HARNESS_OPENAI_API_KEY -u HARNESS_OPENAI_MODEL "$bin" ask --json inspect) > "$tmp/config-out" 2> "$tmp/config-err"
+(cd "$tmp" && PWD="$tmp" env -u HARNESS_OPENAI_API_KEY HARNESS_OPENAI_MODEL=test-model "$bin" ask --json inspect) > "$tmp/config-out" 2> "$tmp/config-err"
 config_rc=$?
 (cd "$tmp" && PWD="$tmp" HARNESS_PROVIDER=invalid "$bin" ask --json inspect) > "$tmp/provider-out" 2> "$tmp/provider-err"
 provider_rc=$?
-(cd "$tmp" && PWD="$tmp" env -u HARNESS_ANTHROPIC_API_KEY -u HARNESS_ANTHROPIC_MODEL HARNESS_PROVIDER=anthropic "$bin" ask --json inspect) > "$tmp/anthropic-out" 2> "$tmp/anthropic-err"
+(cd "$tmp" && PWD="$tmp" env -u HARNESS_ANTHROPIC_API_KEY HARNESS_ANTHROPIC_MODEL=test-model HARNESS_PROVIDER=anthropic "$bin" ask --json inspect) > "$tmp/anthropic-out" 2> "$tmp/anthropic-err"
 anthropic_rc=$?
 set -e
 [ "$usage_rc" -eq 2 ]
@@ -49,7 +49,7 @@ set -e
 [ ! -s "$tmp/provider-out" ]
 [ ! -s "$tmp/anthropic-out" ]
 grep -q '^usage: harness ask --json' "$tmp/usage-err"
-grep -q 'HARNESS_OPENAI_API_KEY is required' "$tmp/config-err"
-grep -q 'HARNESS_PROVIDER must be openai or anthropic' "$tmp/provider-err"
-grep -q 'HARNESS_ANTHROPIC_API_KEY is required' "$tmp/anthropic-err"
+grep -q 'a valid API key is required' "$tmp/config-err"
+grep -q 'provider must be openai or anthropic' "$tmp/provider-err"
+grep -q 'a valid API key is required' "$tmp/anthropic-err"
 printf 'ok: ask --json fake round trip, usage, provider selection, and missing configuration\n'
