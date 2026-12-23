@@ -316,6 +316,14 @@ def ask(prompt, provider="openai", approve=False, session=None, resume=False):
     return subprocess.run(args, cwd=ROOT, env=environment(base, provider), capture_output=True, timeout=10)
 
 
+def resume(prompt, provider="openai", approve=False, session=None):
+    args = [BIN, "resume"] + (["--yes"] if approve else [])
+    if session is not None:
+        args += ["--session", session]
+    args += [prompt]
+    return subprocess.run(args, cwd=ROOT, env=environment(base, provider), capture_output=True, timeout=10)
+
+
 def session_dir(name):
     return ROOT / "xdg-state" / "harness" / "sessions" / name
 
@@ -518,7 +526,7 @@ try:
     assert fixture_write.returncode == 0 and note.read_text() == "written"
     fixture_log = session_dir("fixture") / "session.log"
     first_log_bytes = fixture_log.stat().st_size
-    fixture_test = ask("fixture-test", approve=True, session="fixture", resume=True)
+    fixture_test = resume("fixture-test", approve=True, session="fixture")
     assert fixture_test.returncode == 0, fixture_test.stderr
     test_rows = [json.loads(line) for line in fixture_test.stdout.splitlines()]
     assert [row["event"] for row in test_rows] == ["permission", "tool_result", "text", "done"]
@@ -537,7 +545,7 @@ try:
     save("ask-fixture-workflow.ndjson", fixture_write.stdout + fixture_test.stdout + fixture_edit.stdout)
     save("fixture-workflow.json", json.dumps({"final_note": note.read_text(), "shell": test_rows[1],
         "prompts": prompts[-3:], "log_bytes": len(log_bytes)}, indent=2).encode())
-    checks.append("fixture repository write, real shell test, two resumes, and structured follow-up edit verified independently")
+    checks.append("fixture repository write, real shell test, standalone resume alias plus ask resume, and structured follow-up edit verified independently")
     expected_requests += 6
 
     before = len(STATE["requests"])

@@ -1,15 +1,35 @@
 namespace harness.app
 
-/// The installer writes this small, non-secret selection document. This
-/// manager-only reader validates the complete root, selection, and plugin
-/// schema before using one capability selection; manager owns writes and
-/// catalog/doctor checks. A malformed or unsafe document fails closed rather
-/// than silently selecting a different backend. Only the tiny presence probe
-/// in installer_presence.blood is linked into the core binary.
+/// The installer writes this small, non-secret selection document. This shared
+/// reader validates the complete root, selection, and plugin schema before any
+/// runtime default or status report uses it; manager owns writes and catalog/doctor
+/// checks. A malformed or unsafe document fails closed rather than silently
+/// selecting a different backend. The launcher links the reader for real status,
+/// while manager-only mutation and catalog roots remain outside the launcher.
 pub struct InstallerDefault {
     pub valid: bool
     pub present: bool
     pub backend: str
+}
+
+pub struct StatusSelection {
+    pub capability: str
+    pub backend: str
+}
+
+pub struct StatusPlugin {
+    pub id: str
+    pub version: str
+    pub sha256: str
+    pub manifest_sha256: str
+}
+
+pub struct InstallerStatus {
+    pub valid: bool
+    pub present: bool
+    pub profile: str
+    pub selections: Vec<StatusSelection>
+    pub plugins: Vec<StatusPlugin>
 }
 
 priv fn default_invalid() -> InstallerDefault {
@@ -18,6 +38,14 @@ priv fn default_invalid() -> InstallerDefault {
 
 priv fn default_missing() -> InstallerDefault {
     InstallerDefault { valid: true, present: false, backend: "" }
+}
+
+priv fn status_invalid() -> InstallerStatus {
+    InstallerStatus { valid: false, present: false, profile: "", selections: [], plugins: [] }
+}
+
+priv fn status_missing() -> InstallerStatus {
+    InstallerStatus { valid: true, present: false, profile: "", selections: [], plugins: [] }
 }
 
 priv fn default_config_path() -> str needs { std.sys.Env } fails { std.sys.IoError } {
@@ -78,7 +106,7 @@ priv fn default_profile(profile: str) -> bool {
     profile == "minimal" || profile == "recommended" || profile == "blood-only" || profile == "classic" || profile == "custom"
 }
 
-pub fn parse_installer_default(bytes: [u8], capability: str) -> InstallerDefault fails { std.sys.IoError, std.json.Bad } {
+pub fn parse_installer_status(bytes: [u8]) -> InstallerStatus fails { std.sys.IoError, std.json.Bad } {
     if bytes.len() > 65_536u64 { fail std.sys.io(std.sys.IoKind.Invalid, "installer config is oversized") }
     let root = std.json.Cursor.new(bytes)
     if root.kind()? != .Object || root.raw()?.len() != bytes.len() {
@@ -94,7 +122,7 @@ pub fn parse_installer_default(bytes: [u8], capability: str) -> InstallerDefault
     let .Some(selections) = selections else { fail std.sys.io(std.sys.IoKind.Invalid, "installer selections are missing") }
     if selections.kind()? != .Array { fail std.sys.io(std.sys.IoKind.Invalid, "installer selections must be an array") }
     let iter = selections
-    let found = ""
+    let selections_out = Vec.new<StatusSelection>()
     let seen = Vec.new<str>()
     loop {
         let next = iter.next_elem()?
@@ -116,13 +144,14 @@ pub fn parse_installer_default(bytes: [u8], capability: str) -> InstallerDefault
             if previous == selected_capability { fail std.sys.io(std.sys.IoKind.Invalid, "duplicate installer capability") }
         }
         seen.push(selected_capability.clone())
-        if selected_capability == capability { found = selected_backend }
+        selections_out.push(StatusSelection { capability: selected_capability, backend: selected_backend })
     }
     let plugins: Option<std.json.Cursor> = root.get_field("plugins")?
     let .Some(plugins) = plugins else { fail std.sys.io(std.sys.IoKind.Invalid, "installer plugins are missing") }
     if plugins.kind()? != .Array { fail std.sys.io(std.sys.IoKind.Invalid, "installer plugins must be an array") }
     let plugin_iter = plugins
     let plugin_ids = Vec.new<str>()
+    let plugins_out = Vec.new<StatusPlugin>()
     loop {
         let next = plugin_iter.next_elem()?
         let .Some(plugin) = next else { break }
@@ -138,36 +167,57 @@ pub fn parse_installer_default(bytes: [u8], capability: str) -> InstallerDefault
         for previous in plugin_ids.view_of() {
             if previous == id { fail std.sys.io(std.sys.IoKind.Invalid, "duplicate installer plugin") }
         }
-        plugin_ids.push(id)
+        plugin_ids.push(id.clone())
+        plugins_out.push(StatusPlugin { id, version: plugin_version, sha256: entry_hash, manifest_sha256: manifest_hash })
     }
     if profile == "minimal" && !plugin_ids.is_empty() {
         fail std.sys.io(std.sys.IoKind.Invalid, "minimal installer profile contains optional plugins")
     }
+    InstallerStatus { valid: true, present: true, profile, selections: selections_out, plugins: plugins_out }
+}
+
+pub fn parse_installer_default(bytes: [u8], capability: str) -> InstallerDefault fails { std.sys.IoError, std.json.Bad } {
+    let status = parse_installer_status(bytes)?
+    let found = ""
+    for selection in status.selections.view_of() {
+        if selection.capability == capability { found = selection.backend.clone() }
+    }
     InstallerDefault { valid: true, present: !found.is_empty(), backend: found }
 }
 
-pub fn installer_default(capability: str) -> InstallerDefault needs { std.sys.Env, std.sys.Fs } {
-    let outcome: Option<InstallerDefault> = try {
+pub fn installer_status() -> InstallerStatus needs { std.sys.Env, std.sys.Fs } {
+    let outcome: Option<InstallerStatus> = try {
         let path = default_config_path()?
         let stat = std.sys.Fs.lstat(path)?
         if stat.kind is std.sys.FileKind.Symlink || !(stat.kind is std.sys.FileKind.File) || stat.mode & 511u16 != 384u16 {
             fail std.sys.io(std.sys.IoKind.Denied, "installer config must be a regular 0600 file")
         }
         let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 65_536u64)?
-        .Some(parse_installer_default(bytes.view_of(), capability)?)
+        .Some(parse_installer_status(bytes.view_of())?)
     } catch {
-        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => .Some(default_missing()),
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => .Some(status_missing()),
         err => {
             // Convert every parse/I/O failure into the explicit invalid
-            // selection below; never fall back to a different backend.
+            // status below; never fall back to a different backend.
             let _ = err
             .None
         },
     }
     match move outcome {
         .Some(value) => value,
-        .None => default_invalid(),
+        .None => status_invalid(),
     }
+}
+
+pub fn installer_default(capability: str) -> InstallerDefault needs { std.sys.Env, std.sys.Fs } {
+    let status = installer_status()
+    if !status.valid { return default_invalid() }
+    if !status.present { return default_missing() }
+    let found = ""
+    for selection in status.selections.view_of() {
+        if selection.capability == capability { found = selection.backend.clone() }
+    }
+    InstallerDefault { valid: true, present: !found.is_empty(), backend: found }
 }
 
 priv fn default_value_option(arg: str) -> bool {

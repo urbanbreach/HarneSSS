@@ -14,9 +14,11 @@ Python errors.
 Only equivalent non-network commands are timed comparatively: --version and
 --help against all references, with isolated HOME/XDG directories and
 interleaved randomized repetition order. HarneSSS `status --json` is timed
-solely as an absolute, non-comparative measurement: reference status workloads
-are not equivalent (R3's unauthenticated check exits 1 by design) and are
-validated in pre-flight but never timed. Fresh-HOME repetitions use the same
+solely as an absolute, non-comparative measurement over populated private
+installer/lock state: reference status workloads are not equivalent (R3's
+unauthenticated check exits 1 by design) and are validated in pre-flight but
+never timed. HarneSSS median/p95/RSS gates are enforced and written to gates.json.
+Fresh-HOME repetitions use the same
 repetition count as the main benchmark and measure fresh configuration state
 with a warm page cache (the page cache is never dropped); they are not cold
 page-cache measurements. No model inference is invoked.
@@ -166,6 +168,45 @@ def make_env(tool, fresh=False):
     return env
 
 
+def write_private_json(path, row):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as output:
+        json.dump(row, output, separators=(",", ":"))
+    os.chmod(path, 0o600)
+
+
+def prepare_harness_status():
+    """Populate real status state; fresh-HOME version runs deliberately remove it."""
+    dirs = tool_dirs("harness")
+    config_root = os.path.join(dirs["XDG_CONFIG_HOME"], "harness")
+    selections = [
+        {"capability": capability, "backend": backend}
+        for capability, backend in [
+            ("web-search", "off"), ("search", "ripgrep"), ("pick", "native"),
+            ("json", "native"), ("find", "native"), ("diff", "native"),
+        ]
+    ]
+    write_private_json(
+        os.path.join(config_root, "installer", "config.json"),
+        {"format_version": 1, "profile": "custom", "selections": selections, "plugins": []},
+    )
+    extensions = []
+    for plugin in ("web-search", "echo"):
+        manifest = os.path.join(PROJECT, "catalog", "plugins", plugin, "1.0.0", "manifest.json")
+        with open(manifest, encoding="utf-8") as source:
+            row = json.load(source)
+        extensions.append({"manifest": row, "enabled": plugin == "echo", "trusted": False})
+    write_private_json(
+        os.path.join(config_root, "extensions", "lock.json"),
+        {"format_version": 1, "extensions": extensions},
+    )
+    return {
+        "state": "populated private installer config and two-extension lock",
+        "config_sha256": file_sha256(os.path.join(config_root, "installer", "config.json")),
+        "lock_sha256": file_sha256(os.path.join(config_root, "extensions", "lock.json")),
+    }
+
+
 def run_once(tool, cmd_name, fresh=False, baseline=None):
     """Execute one measured run via the C runner and verify its output.
 
@@ -309,6 +350,30 @@ def summarize(runs):
     }
 
 
+def startup_gate(name, tools_summary, reps):
+    summary = tools_summary["harness"]
+    wall = summary["wall_ms"]
+    rss_max = summary["maxrss_kb"]["max"]
+    checks = {
+        "repetition_count": summary["n"] == reps,
+        "output_verified": summary["output_verified_runs"] == reps,
+        "successful_exit": summary["exit_codes"] == [0],
+        "median_ms": wall["median"] <= 1.5,
+        "p95_ms": wall["p95"] <= 2.0,
+        "max_rss_kib": rss_max <= 4096,
+    }
+    return {
+        "metric": name,
+        "median_ms": wall["median"],
+        "p95_ms": wall["p95"],
+        "max_rss_kib": rss_max,
+        "output_verified_runs": summary["output_verified_runs"],
+        "thresholds": {"median_ms": 1.5, "p95_ms": 2.0, "max_rss_kib": 4096, "runs": reps},
+        "checks": checks,
+        "passed": all(checks.values()),
+    }
+
+
 def bench_command(cmd_name, tools, reps, warmup, fresh=False, seed=0, preflight=None):
     rng = random.Random(seed)
 
@@ -361,6 +426,7 @@ def main():
     if missing_tools:
         raise SystemExit(
             "missing or non-executable tool binaries: " + ", ".join(missing_tools))
+    status_fixture = prepare_harness_status()
     print(f"reps={reps}", flush=True)
     metadata = {
         "created_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
@@ -399,7 +465,8 @@ def main():
         "metrics": {
             "version": "comparative across all references; warm config (reused HOME/XDG); warm page cache",
             "help": "comparative across all references; warm config (reused HOME/XDG); warm page cache",
-            "status_harness_absolute": "absolute HarneSSS-only measurement; reference status workloads are not equivalent and are not timed",
+            "status_harness_absolute": "absolute HarneSSS-only measurement over populated private config/lock state; reference status workloads are not equivalent and are not timed",
+            "status_fixture": status_fixture,
             "version_fresh_home": "fresh-config (new HOME/XDG per run) with warm page cache across all references; not a cold page-cache measurement",
         },
         "tools": {
@@ -497,6 +564,20 @@ def main():
     with open(os.path.join(RESULTS, "summary.json"), "w") as f:
         json.dump(summary, f, indent=2)
 
+    gate_records = [
+        startup_gate("version", summary["version"], reps),
+        startup_gate("help", summary["help"], reps),
+        startup_gate("status_populated", summary["status_harness_absolute"], reps),
+        startup_gate("version_fresh_home", summary["version_fresh_home"], reps),
+    ]
+    gate_report = {
+        "ok": all(record["passed"] for record in gate_records),
+        "method": "C runner wall clock and child max RSS; every run matched pre-flight exit/stdout/stderr; warm page cache",
+        "records": gate_records,
+    }
+    with open(os.path.join(RESULTS, "gates.json"), "w") as f:
+        json.dump(gate_report, f, indent=2)
+
     for cmd_name, tools_summary in summary.items():
         print(f"\n== {cmd_name} ==")
         print(f"{'tool':10} {'n':>3} {'med_ms':>9} {'p95_ms':>9} {'mean_ms':>9} {'min_ms':>9} {'max_ms':>9} {'rss_med_kb':>11} {'rss_max_kb':>11} {'cpu_med_ms':>11}")
@@ -507,6 +588,13 @@ def main():
     print("reference status workloads are not equivalent and are not timed.")
     print("version_fresh_home is fresh-config startup with a warm page cache")
     print("(the page cache is never dropped), not a cold page-cache measurement.")
+    print("\n== enforced HarneSSS gates ==")
+    for record in gate_records:
+        print(f"{record['metric']:24} {'PASS' if record['passed'] else 'FAIL'} "
+              f"median={record['median_ms']:.3f} ms p95={record['p95_ms']:.3f} ms "
+              f"maxRSS={record['max_rss_kib']:.0f} KiB")
+    if not gate_report["ok"]:
+        raise SystemExit(f"startup gates failed; see {os.path.join(RESULTS, 'gates.json')}")
     print("\nDONE", flush=True)
 
 

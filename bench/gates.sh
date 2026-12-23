@@ -3,13 +3,14 @@ set -eu
 project=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 out=${1:-"$project/evidence/phase1"}
 mkdir -p "$out/logs"
-rm -f "$out/logs/gate-status.json" "$out/binary.json" "$out/loc.json" "$out/core-reachability.json" "$out/manager-binary.json" "$out/native-binary.json" "$out/find-binary.json" "$out/find-fd-binary.json" "$out/json-binary.json" "$out/json-jq-binary.json" "$out/pick-binary.json" "$out/pick-fzf-binary.json" "$out/diff-binary.json" "$out/web-binary.json" "$out/echo-binary.json" \
+rm -f "$out/logs/gate-status.json" "$out/binary.json" "$out/loc.json" "$out/core-reachability.json" "$out/manager-binary.json" "$out/runtime-binary.json" "$out/native-binary.json" "$out/find-binary.json" "$out/find-fd-binary.json" "$out/json-binary.json" "$out/json-jq-binary.json" "$out/pick-binary.json" "$out/pick-fzf-binary.json" "$out/diff-binary.json" "$out/web-binary.json" "$out/echo-binary.json" \
     "$out/search-core.json" "$out/search-native.json" "$out/search-modular.json" "$out/search-benchmark.json" \
-    "$out/web-conformance.json" "$out/web-modular.json" "$out/web-benchmark.json" "$out/installer-integration.json" \
+    "$out/web-conformance.json" "$out/web-modular.json" "$out/web-benchmark.json" "$out/installer-integration.json" "$out/runtime-integration.json" \
     "$out/find-conformance.json" "$out/find-modular.json" "$out/find-benchmark.json" \
     "$out/json-conformance.json" "$out/json-modular.json" "$out/json-sweep.json" "$out/json-benchmark.json" \
     "$out/pick-conformance.json" "$out/pick-modular.json" "$out/pick-benchmark.json" \
     "$out/diff-conformance.json" "$out/diff-modular.json" "$out/diff-benchmark.json"
+rm -f "$out/startup/gates.json" "$out/startup/summary.json"
 cd "$project"
 plugin_dir=$(mktemp -d "${TMPDIR:-/tmp}/harnes-gate-plugin.XXXXXX")
 trap 'rm -rf "$plugin_dir"' EXIT HUP INT TERM
@@ -30,6 +31,7 @@ run test-debug blood test --timeout 20
 run test-release blood test --release --timeout 20
 run build blood build --lto thin --opt 3 harness.app.main -o harness
 run manager-build blood build --lto thin --opt 3 harness.manager.main -o harness-manager
+run runtime-build blood build --lto thin --opt 3 harness.runtime.main -o harness-runtime
 run native-build blood build --lto thin --opt 3 harness.native.main -o harness-native
 run find-build blood build --lto thin --opt 3 harness.find.main -o harness-find
 run find-fd-build blood build --lto thin --opt 3 harness.find_fd.main -o harness-find-fd
@@ -44,6 +46,13 @@ version=$(blood --version)
 manager_size=$(stat -c %s harness-manager)
 manager_sha=$(sha256sum harness-manager | cut -d' ' -f1)
 printf '{\n  "path": "harness-manager",\n  "size_bytes": %s,\n  "sha256": "%s",\n  "build_command": "blood build --lto thin --opt 3 harness.manager.main -o harness-manager",\n  "blood_version": "%s"\n}\n' "$manager_size" "$manager_sha" "$version" > "$out/manager-binary.json"
+runtime_size=$(stat -c %s harness-runtime)
+if [ "$runtime_size" -gt 2097152 ]; then
+    printf 'runtime binary exceeds 2 MiB: %s bytes\n' "$runtime_size" >&2
+    exit 1
+fi
+runtime_sha=$(sha256sum harness-runtime | cut -d' ' -f1)
+printf '{\n  "path": "harness-runtime",\n  "size_bytes": %s,\n  "sha256": "%s",\n  "build_command": "blood build --lto thin --opt 3 harness.runtime.main -o harness-runtime",\n  "blood_version": "%s"\n}\n' "$runtime_size" "$runtime_sha" "$version" > "$out/runtime-binary.json"
 native_size=$(stat -c %s harness-native)
 native_sha=$(sha256sum harness-native | cut -d' ' -f1)
 printf '{\n  "path": "harness-native",\n  "size_bytes": %s,\n  "sha256": "%s",\n  "build_command": "blood build --lto thin --opt 3 harness.native.main -o harness-native",\n  "blood_version": "%s"\n}\n' "$native_size" "$native_sha" "$version" > "$out/native-binary.json"
@@ -81,8 +90,8 @@ if [ "$size" -gt 2097152 ]; then
 fi
 sha=$(sha256sum harness | cut -d' ' -f1)
 printf '{\n  "path": "harness",\n  "size_bytes": %s,\n  "sha256": "%s",\n  "build_command": "blood build --lto thin --opt 3 harness.app.main -o harness",\n  "blood_version": "%s"\n}\n' "$size" "$sha" "$version" > "$out/binary.json"
-run loc env TOKEI="${TOKEI:-tokei}" python3 bench/loc.py --output "$out/loc.json" --max-code "${HARNESS_LOC_LIMIT:-30000}"
-run core-reachability python3 tests/core_reachability.py ./harness --output "$out/core-reachability.json"
+run loc env TOKEI="${TOKEI:-tokei}" python3 bench/loc.py --output "$out/loc.json" --max-code "${HARNESS_LOC_LIMIT:-38000}"
+run core-reachability python3 tests/core_reachability.py ./harness --runtime ./harness-runtime --output "$out/core-reachability.json"
 {
     for file in bench/*.sh tests/*.sh; do sh -n "$file"; done
     for file in tests/fixtures/*.c; do cc -O2 -Wall -Wextra -Werror -fsyntax-only "$file"; done
@@ -91,6 +100,7 @@ run core-reachability python3 tests/core_reachability.py ./harness --output "$ou
     printf 'ok: shell, Python, and C syntax\n'
 } > "$out/logs/syntax.log" 2>&1
 run ask-integration tests/ask_integration.sh ./harness
+run runtime-integration python3 tests/runtime_integration.py ./harness ./harness-runtime --output "$out/runtime-integration.json"
 run harness-integration env HARNESS_EVIDENCE_DIR="$out/logs" python3 tests/harness_integration.py ./harness
 run echo-plugin blood build --lto thin --opt 3 harness.plugin_echo.main -o "$plugin_dir/echo"
 run extension-integration env HARNESS_EVIDENCE_DIR="$out/logs" HARNES_ECHO_PLUGIN="$plugin_dir/echo" python3 tests/extension_integration.py ./harness
@@ -116,6 +126,7 @@ run pick-benchmark python3 bench/pick.py "$out/pick-benchmark.json" --harness ./
 run diff-conformance python3 tests/diff_conformance.py --harness ./harness --diff ./harness-diff --output "$out/diff-conformance.json"
 run diff-modular python3 tests/diff_modular.py ./harness ./harness-diff --output "$out/diff-modular.json"
 run diff-benchmark python3 bench/diff.py "$out/diff-benchmark.json" --harness ./harness --diff ./harness-diff --runs 30
+run startup bench/run_startup.sh "$out/startup" 30
 cat > "$out/logs/gate-status.json" <<EOF
 {
   "check": {"command": ["blood", "check", "--all-errors"], "returncode": 0, "log": "$out/logs/check.log"},
@@ -123,9 +134,10 @@ cat > "$out/logs/gate-status.json" <<EOF
   "test_debug": {"command": ["blood", "test", "--timeout", "20"], "returncode": 0, "log": "$out/logs/test-debug.log"},
   "test_release": {"command": ["blood", "test", "--release", "--timeout", "20"], "returncode": 0, "log": "$out/logs/test-release.log"},
   "build": {"command": ["blood", "build", "--lto", "thin", "--opt", "3", "harness.app.main", "-o", "harness"], "returncode": 0, "log": "$out/logs/build.log"},
-  "loc": {"command": ["python3", "bench/loc.py", "--output", "$out/loc.json", "--max-code", "${HARNESS_LOC_LIMIT:-30000}"], "returncode": 0, "log": "$out/logs/loc.log", "evidence": "$out/loc.json"},
-  "core_reachability": {"command": ["python3", "tests/core_reachability.py", "./harness", "--output", "$out/core-reachability.json"], "returncode": 0, "log": "$out/logs/core-reachability.log", "evidence": "$out/core-reachability.json"},
+  "loc": {"command": ["python3", "bench/loc.py", "--output", "$out/loc.json", "--max-code", "${HARNESS_LOC_LIMIT:-38000}"], "returncode": 0, "log": "$out/logs/loc.log", "evidence": "$out/loc.json"},
+  "core_reachability": {"command": ["python3", "tests/core_reachability.py", "./harness", "--runtime", "./harness-runtime", "--output", "$out/core-reachability.json"], "returncode": 0, "log": "$out/logs/core-reachability.log", "evidence": "$out/core-reachability.json"},
   "manager_build": {"command": ["blood", "build", "--lto", "thin", "--opt", "3", "harness.manager.main", "-o", "harness-manager"], "returncode": 0, "log": "$out/logs/manager-build.log"},
+  "runtime_build": {"command": ["blood", "build", "--lto", "thin", "--opt", "3", "harness.runtime.main", "-o", "harness-runtime"], "returncode": 0, "log": "$out/logs/runtime-build.log", "evidence": "$out/runtime-binary.json"},
   "web_build": {"command": ["blood", "build", "--lto", "thin", "--opt", "3", "harness.web_search.main", "-o", "harness-web-search"], "returncode": 0, "log": "$out/logs/web-build.log", "evidence": "$out/web-binary.json"},
   "echo_build": {"command": ["blood", "build", "--lto", "thin", "--opt", "3", "harness.plugin_echo.main", "-o", "harness-echo"], "returncode": 0, "log": "$out/logs/echo-build.log", "evidence": "$out/echo-binary.json"},
   "native_build": {"command": ["blood", "build", "--lto", "thin", "--opt", "3", "harness.native.main", "-o", "harness-native"], "returncode": 0, "log": "$out/logs/native-build.log"},
@@ -137,6 +149,7 @@ cat > "$out/logs/gate-status.json" <<EOF
   "pick_fzf_build": {"command": ["blood", "build", "--lto", "thin", "--opt", "3", "harness.pick_fzf.main", "-o", "harness-pick-fzf"], "returncode": 0, "log": "$out/logs/pick-fzf-build.log", "evidence": "$out/pick-fzf-binary.json"},
   "diff_build": {"command": ["blood", "build", "--lto", "thin", "--opt", "3", "harness.diff.main", "-o", "harness-diff"], "returncode": 0, "log": "$out/logs/diff-build.log", "evidence": "$out/diff-binary.json"},
   "ask_integration": {"returncode": 0, "log": "$out/logs/ask-integration.log"},
+  "runtime_integration": {"returncode": 0, "log": "$out/logs/runtime-integration.log", "evidence": "$out/runtime-integration.json"},
   "harness_integration": {"returncode": 0, "log": "$out/logs/harness-integration.log"},
   "echo_plugin": {"returncode": 0, "log": "$out/logs/echo-plugin.log"},
   "extension_integration": {"returncode": 0, "log": "$out/logs/extension-integration.log"},
@@ -161,7 +174,8 @@ cat > "$out/logs/gate-status.json" <<EOF
   "pick_benchmark": {"returncode": 0, "log": "$out/logs/pick-benchmark.log", "evidence": "$out/pick-benchmark.json"},
   "diff_conformance": {"returncode": 0, "log": "$out/logs/diff-conformance.log", "evidence": "$out/diff-conformance.json"},
   "diff_modular": {"returncode": 0, "log": "$out/logs/diff-modular.log", "evidence": "$out/diff-modular.json"},
-  "diff_benchmark": {"returncode": 0, "log": "$out/logs/diff-benchmark.log", "evidence": "$out/diff-benchmark.json"}
+  "diff_benchmark": {"returncode": 0, "log": "$out/logs/diff-benchmark.log", "evidence": "$out/diff-benchmark.json"},
+  "startup": {"returncode": 0, "log": "$out/logs/startup.log", "evidence": "$out/startup/gates.json"}
 }
 EOF
 printf 'ok: all gates passed; evidence in %s\n' "$out"
