@@ -7,12 +7,39 @@ priv const PLUGIN_MUTATION_HINT: str = "harness extension enable|disable|remove 
 priv const MAX_PLUGIN_ROWS_BYTES: u64 = 16_384u64
 priv const PLUGIN_MANAGER_TIMEOUT_NS: u64 = 2_000_000_000u64
 
+// Fixed visible messages for the correlated Stage 2 outcomes.
+priv const INPUT_BUSY_MESSAGE: str = "busy; try again"
+priv const CONTENT_UNAVAILABLE_MESSAGE: str = "content unavailable; run harness doctor"
+priv const CONTENT_RESOLUTION_FAILED_MESSAGE: str = "harness: content resolution failed; run harness doctor"
+priv const CONTENT_MUTATION_UNCERTAIN_MESSAGE: str = "content mutation uncertain; run harness doctor"
+priv const PROMPT_EXPANSION_FAILED_MESSAGE: str = "harness: prompt expansion failed"
+priv const CANCELLED_MESSAGE: str = "cancelled"
+priv const CONTENT_USAGE_MESSAGE: str = "usage: /content [list|select ID|deselect ID]"
+
+/// Production commands. The old optimistic `Submit` path is retired: every
+/// non-built-in input is a correlated Prompt request, and content operations
+/// are correlated Content requests, each keyed by a nonzero wrapping ID.
 pub enum Command {
-    Submit { text: str }
+    Prompt { request_id: u64, raw_text: str }
+    ContentList { request_id: u64 }
+    ContentMutation { request_id: u64, content_id: str, select: bool }
+    CancelPending { request_id: u64 }
     Model { name: str }
     Decision { approve: bool }
     Cancel
     Quit
+}
+
+/// Exact reserved built-in command names. Boundaries use A2's Unicode
+/// whitespace predicate through parse_slash_command, so near-prefix longer
+/// IDs are not built-ins. Installed prompts whose IDs collide with these
+/// reserved names are intentionally unreachable through TUI slash invocation:
+/// the reserved built-in always wins with zero manager calls.
+priv fn is_reserved_command(name: str) -> bool {
+    for reserved in ["help", "clear", "quit", "q", "pick", "plugins", "model", "search", "next", "prev", "copy", "paste", "content"] {
+        if name == reserved { return true }
+    }
+    false
 }
 
 priv fn send_command(commands: std.sync.Channel<Command>, waker: terminal.Waker, move command: Command) -> bool needs { terminal.TermWakeSys } {
@@ -23,17 +50,10 @@ priv fn send_command(commands: std.sync.Channel<Command>, waker: terminal.Waker,
 
 priv fn command_candidates() -> Vec<str> {
     let out = Vec.new<str>()
-    for command in ["/help", "/clear", "/quit", "/q", "/pick", "/plugins", "/model", "/search", "/next", "/prev", "/copy", "/paste"] {
+    for command in ["/help", "/clear", "/quit", "/q", "/pick", "/plugins", "/model", "/search", "/next", "/prev", "/copy", "/paste", "/content"] {
         out.push(command.clone())
     }
     out
-}
-
-priv fn command_argument(text: str, command: str) -> Option<str> {
-    if text == command { return .Some("") }
-    let prefix = "${command} "
-    if text.starts_with(prefix) { return .Some(text[prefix.len()..].clone()) }
-    .None
 }
 
 priv fn completion_query(text: str) -> str {
@@ -153,16 +173,8 @@ priv fn complete_input(mut s: ViewState) needs { std.sys.Fs } {
     }
 }
 
-priv fn on_message(mut s: ViewState, move event: harness.agent.AgentEvent) -> tui.Action {
-    if event is .Pending { return tui.Action.None }
-    match event {
-        .Error { message } => {
-            if message == SESSION_PERSISTENCE_NOTICE { s.persistence_disabled = true }
-        },
-        _ => (),
-    }
-    apply_event(mut s, move event)
-    tui.Action.Redraw
+priv fn on_message(mut s: ViewState, move event: UiEvent) -> tui.Action {
+    if apply_ui_event(mut s, move event) { tui.Action.Redraw } else { tui.Action.None }
 }
 
 /// Bounded plugin rows from the fixed sibling manager's additive discover
@@ -207,13 +219,102 @@ priv fn show_plugins(mut s: ViewState) needs { std.sys.Env, std.sys.Fs, std.sys.
     show_plugin_rows(mut s, plugin_rows_text(s.workspace))
 }
 
-priv fn submission(mut s: ViewState, move text: str, commands: std.sync.Channel<Command>, waker: terminal.Waker) -> tui.Action needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, terminal.TermWakeSys } {
-    s.notice = ""
-    if text == "/quit" || text == "/q" {
+/// Correlated Prompt submission: every non-built-in input, ordinary or slash,
+/// uses Command.Prompt with the raw text byte-for-byte. Unknown and invalid
+/// IDs emit the exact original literal through shared A2 behavior in the
+/// worker; nothing here reconstructs literal input from parsed ID/args.
+priv fn prompt_submission(mut s: ViewState, move text: str, commands: std.sync.Channel<Command>, waker: terminal.Waker) -> tui.Action needs { terminal.TermWakeSys } {
+    if s.busy || s.permission || s.pending.is_some() {
+        push_row(mut s, .Error, INPUT_BUSY_MESSAGE.clone())
+        return tui.Action.Redraw
+    }
+    let request_id = begin_pending(mut s, .Prompt)
+    if send_command(commands, waker, .Prompt { request_id, raw_text: text }) {
+        tui.Action.Redraw
+    } else {
+        // Command-send failure: clear/reject the just-created pending; no
+        // manager call and no User row.
+        s.pending = .None
+        push_row(mut s, .Error, "worker unavailable")
+        tui.Action.Redraw
+    }
+}
+
+/// Parse the exact `/content select ID` / `/content deselect ID` argument
+/// forms with A2's Unicode whitespace predicate. .None is a local usage error;
+/// malformed forms never reach the manager.
+priv fn content_mutation_args(args_text: str) -> Option<(bool, str)> {
+    let select = if args_text.starts_with("select") {
+        true
+    } else if args_text.starts_with("deselect") {
+        false
+    } else {
+        return .None
+    }
+    let word_len = if select { 6u64 } else { 8u64 }
+    let rest = args_text[word_len..].clone()
+    if rest.is_empty() { return .None }
+    let first = std.text.decode_char(rest, 0u64)
+    if !harness.app.is_prompt_space(first.c) { return .None }
+    let cursor = 0u64
+    while cursor < rest.len() {
+        let decoded = std.text.decode_char(rest, cursor)
+        if !harness.app.is_prompt_space(decoded.c) { break }
+        cursor += decoded.len
+    }
+    let id = rest[cursor..].clone()
+    if !harness.app.valid_prompt_id(id) { return .None }
+    .Some((select, id))
+}
+
+/// Correlated Content submission for the exact additive forms `/content`,
+/// `/content list`, `/content select ID`, and `/content deselect ID`. Other
+/// forms show the fixed usage row locally with zero manager calls.
+priv fn content_submission(mut s: ViewState, args_text: str, commands: std.sync.Channel<Command>, waker: terminal.Waker) -> tui.Action needs { terminal.TermWakeSys } {
+    if s.busy || s.permission || s.pending.is_some() {
+        push_row(mut s, .Error, INPUT_BUSY_MESSAGE.clone())
+        return tui.Action.Redraw
+    }
+    let listing = args_text.is_empty() || args_text == "list"
+    let mutation: Option<(bool, str)> = if listing { .None } else { content_mutation_args(args_text) }
+    if !listing && mutation.is_none() {
+        push_row(mut s, .Error, CONTENT_USAGE_MESSAGE.clone())
+        return tui.Action.Redraw
+    }
+    let request_id = begin_pending(mut s, .Content)
+    let sent = if listing {
+        send_command(commands, waker, .ContentList { request_id })
+    } else {
+        let .Some((select, id)) = mutation else { return tui.Action.Redraw }
+        send_command(commands, waker, .ContentMutation { request_id, content_id: id, select })
+    }
+    if sent {
+        tui.Action.Redraw
+    } else {
+        s.pending = .None
+        push_row(mut s, .Error, "worker unavailable")
+        tui.Action.Redraw
+    }
+}
+
+/// Local built-in dispatch for the exact reserved names. Built-ins and
+/// malformed argument forms stay local with zero manager calls. Argument text
+/// comes from A2 slash parsing, so command-name boundaries use the specified
+/// Unicode whitespace predicate.
+priv fn builtin_submission(mut s: ViewState, id: str, args_text: str, commands: std.sync.Channel<Command>, waker: terminal.Waker) -> tui.Action needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, terminal.TermWakeSys } {
+    if id == "quit" || id == "q" {
+        if !args_text.is_empty() {
+            push_row(mut s, .Error, "usage: /quit")
+            return tui.Action.Redraw
+        }
         let _ = send_command(commands, waker, .Quit)
         return tui.Action.Quit
     }
-    if text == "/clear" {
+    if id == "clear" {
+        if !args_text.is_empty() {
+            push_row(mut s, .Error, "usage: /clear")
+            return tui.Action.Redraw
+        }
         if s.permission {
             push_row(mut s, .Error, "decision pending; press y or n")
             return tui.Action.Redraw
@@ -221,11 +322,19 @@ priv fn submission(mut s: ViewState, move text: str, commands: std.sync.Channel<
         clear_transcript(mut s)
         return tui.Action.Redraw
     }
-    if text == "/help" {
-        push_row(mut s, .Status, "enter send | shift-enter newline | tab complete | up/down history | pgup/pgdn scroll | /search TEXT | /next | /prev | /copy [ROW] | /paste | /pick | /plugins | /model NAME | /clear | /quit")
+    if id == "help" {
+        if !args_text.is_empty() {
+            push_row(mut s, .Error, "usage: /help")
+            return tui.Action.Redraw
+        }
+        push_row(mut s, .Status, "enter send | shift-enter newline | tab complete | up/down history | pgup/pgdn scroll | /search TEXT | /next | /prev | /copy [ROW] | /paste | /pick | /plugins | /content | /model NAME | /clear | /quit")
         return tui.Action.Redraw
     }
-    if text == "/pick" {
+    if id == "pick" {
+        if !args_text.is_empty() {
+            push_row(mut s, .Error, "usage: /pick")
+            return tui.Action.Redraw
+        }
         if s.busy {
             push_row(mut s, .Error, "picker unavailable while a turn is busy")
             return tui.Action.Redraw
@@ -238,13 +347,12 @@ priv fn submission(mut s: ViewState, move text: str, commands: std.sync.Channel<
         }
         return tui.Action.Redraw
     }
-    let plugins = command_argument(text, "/plugins")
-    if plugins is .Some(args) {
+    if id == "plugins" {
         if s.busy {
             push_row(mut s, .Error, "plugins unavailable while a turn is busy")
             return tui.Action.Redraw
         }
-        if !args.is_empty() {
+        if !args_text.is_empty() {
             push_row(mut s, .Error, "usage: /plugins")
             push_row(mut s, .Status, PLUGIN_MUTATION_HINT.clone())
             return tui.Action.Redraw
@@ -252,51 +360,52 @@ priv fn submission(mut s: ViewState, move text: str, commands: std.sync.Channel<
         show_plugins(mut s)
         return tui.Action.Redraw
     }
-    let model = command_argument(text, "/model")
-    if model is .Some(name) {
+    if id == "model" {
         if !s.started {
-            s.notice = "model change available after the first submit here"
+            s.notice = "model change available after the first accepted User message"
             return tui.Action.Redraw
         }
-        if s.busy {
-            push_row(mut s, .Error, "model change unavailable while a turn is busy")
+        if s.busy || s.permission || s.pending.is_some() {
+            push_row(mut s, .Error, "model change unavailable while busy or another request is pending")
             return tui.Action.Redraw
         }
-        if !harness.provider.ProviderConfig.valid_model(name) {
+        if !harness.provider.ProviderConfig.valid_model(args_text) {
             s.notice = "usage: /model NAME (1..256 printable ASCII bytes)"
             return tui.Action.Redraw
         }
-        if send_command(commands, waker, .Model { name: name.clone() }) {
-            s.model = name.clone()
-            push_row(mut s, .Status, "model ${name} | process local")
+        if send_command(commands, waker, .Model { name: args_text.clone() }) {
+            s.model = args_text.clone()
+            push_row(mut s, .Status, "model ${args_text} | process local")
         } else {
             push_row(mut s, .Error, "worker unavailable")
         }
         return tui.Action.Redraw
     }
-    let search = command_argument(text, "/search")
-    if search is .Some(query) {
-        if query.is_empty() || query.len() > MAX_SEARCH_QUERY_BYTES || query.contains("\0") {
+    if id == "search" {
+        if args_text.is_empty() || args_text.len() > MAX_SEARCH_QUERY_BYTES || args_text.contains("\0") {
             s.notice = "usage: /search TEXT (1..256 bytes)"
             return tui.Action.Redraw
         }
-        let count = search_transcript(mut s, query)
+        let count = search_transcript(mut s, args_text)
         s.notice = if count == 0u64 { "no matches" } else { "${count} matches | /next /prev /copy" }
         return tui.Action.Redraw
     }
-    if text == "/next" || text == "/prev" {
-        if !search_step(mut s, text == "/next") {
+    if id == "next" || id == "prev" {
+        if !args_text.is_empty() {
+            push_row(mut s, .Error, "usage: /${id}")
+            return tui.Action.Redraw
+        }
+        if !search_step(mut s, id == "next") {
             s.notice = "no active search matches"
             return tui.Action.Redraw
         }
         s.notice = "match ${s.search_at + 1u64}/${s.search_matches.len()} | /copy"
         return tui.Action.Redraw
     }
-    let copy = command_argument(text, "/copy")
-    if copy is .Some(raw) {
+    if id == "copy" {
         let requested: Option<u64> = .None
-        if !raw.trim().is_empty() {
-            let parsed: Option<u64> = try std.num.parse_u64(raw.trim())
+        if !args_text.trim().is_empty() {
+            let parsed: Option<u64> = try std.num.parse_u64(args_text.trim())
             let .Some(row) = parsed else {
                 s.notice = "usage: /copy [ONE-BASED ROW]"
                 return tui.Action.Redraw
@@ -310,7 +419,11 @@ priv fn submission(mut s: ViewState, move text: str, commands: std.sync.Channel<
         copy_selection(mut s, requested)
         return tui.Action.Redraw
     }
-    if text == "/paste" {
+    if id == "paste" {
+        if !args_text.is_empty() {
+            push_row(mut s, .Error, "usage: /paste")
+            return tui.Action.Redraw
+        }
         if s.clipboard_text.is_empty() {
             s.notice = "internal clipboard is empty"
         } else {
@@ -319,17 +432,27 @@ priv fn submission(mut s: ViewState, move text: str, commands: std.sync.Channel<
         }
         return tui.Action.Redraw
     }
-    if text.starts_with("/") {
-        push_row(mut s, .Error, "unknown command; try /help")
-        return tui.Action.Redraw
+    if id == "content" {
+        return content_submission(mut s, args_text, commands, waker)
     }
-    submit(mut s, text.clone())
-    if send_command(commands, waker, .Submit { text }) {
-        tui.Action.Redraw
-    } else {
-        s.busy = false
-        push_row(mut s, .Error, "worker unavailable")
-        tui.Action.Redraw
+    tui.Action.Redraw
+}
+
+/// Route one submitted input: exact reserved built-ins stay local; every
+/// other input, ordinary or slash, becomes a correlated Prompt request.
+priv fn submission(mut s: ViewState, move text: str, commands: std.sync.Channel<Command>, waker: terminal.Waker) -> tui.Action needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, terminal.TermWakeSys } {
+    s.notice = ""
+    let parsed = harness.app.parse_slash_command(text)
+    match move parsed {
+        .Literal => prompt_submission(mut s, move text, commands, waker),
+        .InvalidId => prompt_submission(mut s, move text, commands, waker),
+        .Command { id, args_text } => {
+            if is_reserved_command(id) {
+                builtin_submission(mut s, id, args_text, commands, waker)
+            } else {
+                prompt_submission(mut s, move text, commands, waker)
+            }
+        },
     }
 }
 
@@ -413,6 +536,11 @@ priv fn on_event(mut s: ViewState, ev: terminal.Event, rx: [u8], commands: std.s
                     let _ = send_command(commands, waker, .Cancel)
                     return tui.Action.Redraw
                 }
+                if s.pending.is_some() {
+                    let .Some(pending) = s.pending else { return tui.Action.Redraw }
+                    let _ = send_command(commands, waker, .CancelPending { request_id: pending.id })
+                    return tui.Action.Redraw
+                }
                 let _ = send_command(commands, waker, .Quit)
                 return tui.Action.Quit
             }
@@ -459,7 +587,10 @@ priv fn on_event(mut s: ViewState, ev: terminal.Event, rx: [u8], commands: std.s
                     tui.Action.Redraw
                 },
                 .Cancel => {
-                    if s.busy {
+                    if s.pending.is_some() {
+                        let .Some(pending) = s.pending else { return tui.Action.Redraw }
+                        let _ = send_command(commands, waker, .CancelPending { request_id: pending.id })
+                    } else if s.busy {
                         let _ = send_command(commands, waker, .Cancel)
                     } else {
                         s.input.clear()
@@ -467,7 +598,10 @@ priv fn on_event(mut s: ViewState, ev: terminal.Event, rx: [u8], commands: std.s
                     tui.Action.Redraw
                 },
                 .Submit => {
-                    if s.busy { return tui.Action.Redraw }
+                    if s.busy || s.permission || s.pending.is_some() {
+                        push_row(mut s, .Error, INPUT_BUSY_MESSAGE.clone())
+                        return tui.Action.Redraw
+                    }
                     match take_input(mut s) {
                         .Some(text) => submission(mut s, move text, commands, waker),
                         .None => tui.Action.Redraw,
@@ -512,7 +646,10 @@ priv fn on_event(mut s: ViewState, ev: terminal.Event, rx: [u8], commands: std.s
     }
 }
 
-priv fn emit(events: std.sync.Channel<harness.agent.AgentEvent>, waker: terminal.Waker, move event: harness.agent.AgentEvent) -> bool needs { terminal.TermWakeSys } {
+priv fn emit(events: std.sync.Channel<UiEvent>, waker: terminal.Waker, move event: UiEvent) -> bool needs { terminal.TermWakeSys } {
+    // Exactly one outcome attempt per operation: a full open channel applies
+    // normal backpressure through the blocking send; a closed channel returns
+    // false and the worker terminates without retrying.
     let sent = events.send(move event).is_ok()
     if sent { let _ = waker.wake() }
     sent
@@ -530,15 +667,15 @@ priv fn redacted_event(move event: harness.agent.AgentEvent, secrets: [str]) -> 
     }
 }
 
-priv fn degrade_session(move agent: harness.agent.Agent, move session: harness.provider.ProviderSession, move store: harness.app.SessionStore, events: std.sync.Channel<harness.agent.AgentEvent>, waker: terminal.Waker) -> (harness.agent.Agent, harness.app.SessionStore) needs { std.sys.Process, std.sys.Fs, terminal.TermWakeSys } {
+priv fn degrade_session(move agent: harness.agent.Agent, move session: harness.provider.ProviderSession, move store: harness.app.SessionStore, events: std.sync.Channel<UiEvent>, waker: terminal.Waker) -> (harness.agent.Agent, harness.app.SessionStore) needs { std.sys.Process, std.sys.Fs, terminal.TermWakeSys } {
     agent = harness.agent.Agent.cancel(move agent)
     let (next_agent, next_session, _) = harness.agent.Agent.next(move agent, move session)
     next_session.abort()
-    let _ = emit(events, waker, .Error { message: SESSION_PERSISTENCE_NOTICE })
+    let _ = emit(events, waker, .Agent(.Error { message: SESSION_PERSISTENCE_NOTICE.clone() }))
     (next_agent, store)
 }
 
-priv fn run_agent(move agent: harness.agent.Agent, move session: harness.provider.ProviderSession, move store: harness.app.SessionStore, commands: std.sync.Channel<Command>, events: std.sync.Channel<harness.agent.AgentEvent>, waker: terminal.Waker) -> (bool, harness.agent.Agent, harness.app.SessionStore) needs { std.sys.Process, std.sys.Fs, terminal.TermWakeSys } {
+priv fn run_agent(move agent: harness.agent.Agent, move session: harness.provider.ProviderSession, move store: harness.app.SessionStore, commands: std.sync.Channel<Command>, events: std.sync.Channel<UiEvent>, waker: terminal.Waker, active_request: u64) -> (bool, harness.agent.Agent, harness.app.SessionStore) needs { std.sys.Process, std.sys.Fs, terminal.TermWakeSys } {
     let quit = false
     loop {
         match commands.try_recv() {
@@ -547,7 +684,36 @@ priv fn run_agent(move agent: harness.agent.Agent, move session: harness.provide
                 agent = harness.agent.Agent.cancel(move agent)
                 quit = true
             },
-            .Ok(.Submit { .. }) => (),
+            .Ok(.CancelPending { request_id }) => {
+                // Prompt cancellation after User but before provider start
+                // follows normal agent cancellation and emits no second
+                // Prompt outcome. Stale or mismatched IDs change nothing.
+                if active_request != 0u64 && request_id == active_request {
+                    agent = harness.agent.Agent.cancel(move agent)
+                }
+            },
+            .Ok(.Prompt { request_id, .. }) => {
+                // The worker boundary rejects correlated Prompt commands as
+                // busy without manager calls; UI checks alone are not the
+                // boundary. Exactly one outcome attempt.
+                if !emit(events, waker, .Prompt { request_id, outcome: .Error { message: INPUT_BUSY_MESSAGE.clone() } }) {
+                    session.abort()
+                    return (true, agent, store)
+                }
+            },
+            .Ok(.ContentList { request_id }) => {
+                if !emit(events, waker, .Content { request_id, outcome: .Error { message: INPUT_BUSY_MESSAGE.clone() } }) {
+                    session.abort()
+                    return (true, agent, store)
+                }
+            },
+            .Ok(.ContentMutation { request_id, .. }) => {
+                // Rejected before any spawn, so no mutation can have committed.
+                if !emit(events, waker, .Content { request_id, outcome: .Error { message: INPUT_BUSY_MESSAGE.clone() } }) {
+                    session.abort()
+                    return (true, agent, store)
+                }
+            },
             .Ok(.Model { .. }) => (), // The UI sends model changes only while idle.
             .Ok(.Decision { approve }) => agent = harness.agent.Agent.decide(move agent, approve),
             .Err(.Empty) => (),
@@ -567,14 +733,14 @@ priv fn run_agent(move agent: harness.agent.Agent, move session: harness.provide
         if !flushed {
             if !(event is .Permission) && !(event is .Pending) {
                 let visible = redacted_event(event.clone(), store.secrets())
-                let _ = emit(events, waker, move visible)
+                let _ = emit(events, waker, .Agent(move visible))
             }
             let (next_agent, next_store) = degrade_session(move agent, move session, move store, events, waker)
             return (quit, next_agent, next_store)
         }
         if event is .Pending { continue }
         let event = redacted_event(move event, store.secrets())
-        if !emit(events, waker, move event) {
+        if !emit(events, waker, .Agent(move event)) {
             session.abort()
             return (true, agent, store)
         }
@@ -608,7 +774,143 @@ priv fn start_initial(move config: harness.provider.ProviderConfig, workspace: s
     }
 }
 
-priv fn worker_turns(move agent: harness.agent.Agent, move store: harness.app.SessionStore, commands: std.sync.Channel<Command>, events: std.sync.Channel<harness.agent.AgentEvent>, waker: terminal.Waker) -> () needs { std.sys.Process, std.sys.Fs, terminal.TermWakeSys } {
+@derive(Eq, Copy)
+priv enum PrepPoll {
+    None
+    Cancelled
+    Quit
+}
+
+/// Drain queued commands without blocking during preparation or content
+/// operations. Cancel or a matching CancelPending produces correlated
+/// cancellation; an explicit Quit terminates the worker. Correlated
+/// Prompt/Content commands that arrive mid-operation are rejected as busy
+/// with exactly one outcome attempt and no manager call.
+///
+/// A closed command channel terminates preparation before another manager
+/// spawn, User outcome, or Agent/session mutation. If a mutation was already
+/// attempted, its actual success/uncertain outcome is still emitted once;
+/// a closed event channel then terminates without retrying the mutation.
+priv fn poll_prep(commands: std.sync.Channel<Command>, events: std.sync.Channel<UiEvent>, waker: terminal.Waker, request_id: u64) -> PrepPoll needs { terminal.TermWakeSys } {
+    loop {
+        match commands.try_recv() {
+            .Ok(.Quit) => return .Quit,
+            .Ok(.Cancel) => return .Cancelled,
+            .Ok(.CancelPending { request_id: id }) => {
+                if id == request_id { return .Cancelled }
+            },
+            .Ok(.Prompt { request_id: other, .. }) => {
+                if !emit(events, waker, .Prompt { request_id: other, outcome: .Error { message: INPUT_BUSY_MESSAGE.clone() } }) { return .Quit }
+            },
+            .Ok(.ContentList { request_id: other }) => {
+                if !emit(events, waker, .Content { request_id: other, outcome: .Error { message: INPUT_BUSY_MESSAGE.clone() } }) { return .Quit }
+            },
+            .Ok(.ContentMutation { request_id: other, .. }) => {
+                if !emit(events, waker, .Content { request_id: other, outcome: .Error { message: INPUT_BUSY_MESSAGE.clone() } }) { return .Quit }
+            },
+            .Ok(.Model { .. }) => (),
+            .Ok(.Decision { .. }) => (),
+            .Err(.Empty) => return .None,
+            .Err(.Closed) => return .Quit,
+        }
+    }
+}
+
+priv enum PromptPrep {
+    Ready { blocks: Vec<harness.provider.InstructionBlock>, agent_text: str, ui_redacted_text: str }
+    Cancelled
+    RefreshFailed
+    ContentFailed
+    ExpansionFailed
+    Quit
+}
+
+/// Shared once-per-user-turn preparation at initial/follow-up boundaries,
+/// matching current headless ask/resume freshness. Pending polls, permission
+/// waits, and ToolResult continuations never refresh; tool continuations
+/// retain that turn's verified instruction snapshot.
+///
+/// Preparation order: resolve blocks -> cancellation check -> prompt
+/// fetch/expand -> cancellation check. The caller emits the correlated
+/// redacted User and only then applies Agent.new/follow_up. Instruction
+/// resolution and prompt fetch are separate verified operations, not one
+/// atomic cross-operation generation; valid slash candidates add a separate
+/// prompt fetch while invalid IDs do not fetch.
+///
+/// Revocation wording (exact): revocation prevents new instruction injection
+/// and new prompt expansion at the next preparation boundary. It does not
+/// retract the current turn's snapshot or rewrite previously expanded durable
+/// User history.
+priv fn prepare_prompt_turn(workspace: str, raw_text: str, secrets: [str], commands: std.sync.Channel<Command>, events: std.sync.Channel<UiEvent>, waker: terminal.Waker, request_id: u64) -> PromptPrep needs { std.sys.Env, std.sys.Fs, std.sys.Process, terminal.TermWakeSys } {
+    // Cancellation before manager spawn produces correlated cancellation.
+    match poll_prep(commands, events, waker, request_id) {
+        .Quit => return .Quit,
+        .Cancelled => return .Cancelled,
+        .None => (),
+    }
+    let blocks = harness.app.resolve_blocks_timeout(workspace, harness.app.CONTENT_INTERACTIVE_TIMEOUT_NS)
+    match poll_prep(commands, events, waker, request_id) {
+        .Quit => return .Quit,
+        .Cancelled => return .Cancelled,
+        .None => (),
+    }
+    let .Some(blocks) = blocks else { return .RefreshFailed }
+    let prepared = harness.app.prepare_new_input_timeout(raw_text, workspace, secrets, harness.app.CONTENT_INTERACTIVE_TIMEOUT_NS)
+    match poll_prep(commands, events, waker, request_id) {
+        .Quit => return .Quit,
+        .Cancelled => return .Cancelled,
+        .None => (),
+    }
+    match move prepared {
+        .Ready { agent_text, ui_redacted_text } => .Ready { blocks, agent_text, ui_redacted_text },
+        .ContentFailed => .ContentFailed,
+        .ExpansionFailed => .ExpansionFailed,
+    }
+}
+
+/// One correlated content list attempt. Content operations need no immediate
+/// refresh; the next user-turn preparation re-resolves. Returns false when
+/// the worker must terminate (Quit or a closed channel).
+priv fn handle_content_list(workspace: str, secrets: [str], commands: std.sync.Channel<Command>, events: std.sync.Channel<UiEvent>, waker: terminal.Waker, request_id: u64) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, terminal.TermWakeSys } {
+    match poll_prep(commands, events, waker, request_id) {
+        .Quit => return false,
+        .Cancelled => return emit(events, waker, .Content { request_id, outcome: .Error { message: CANCELLED_MESSAGE.clone() } }),
+        .None => (),
+    }
+    let rows = harness.app.list_content_rows_timeout(workspace, harness.app.CONTENT_INTERACTIVE_TIMEOUT_NS)
+    // The list is read-only, so a racing cancellation still produces
+    // correlated cancellation rather than a stale rows outcome.
+    match poll_prep(commands, events, waker, request_id) {
+        .Quit => return false,
+        .Cancelled => return emit(events, waker, .Content { request_id, outcome: .Error { message: CANCELLED_MESSAGE.clone() } }),
+        .None => (),
+    }
+    match move rows {
+        .Some(list) => emit(events, waker, .Content { request_id, outcome: .Rows { text: harness.session.redact_text(list.text.clone(), secrets) } }),
+        .None => emit(events, waker, .Content { request_id, outcome: .Error { message: CONTENT_UNAVAILABLE_MESSAGE.clone() } }),
+    }
+}
+
+/// One correlated content mutation attempt. Returns false when the worker
+/// must terminate.
+priv fn handle_content_mutation(workspace: str, content_id: str, select: bool, secrets: [str], commands: std.sync.Channel<Command>, events: std.sync.Channel<UiEvent>, waker: terminal.Waker, request_id: u64) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, terminal.TermWakeSys } {
+    // Cancellation before the mutation spawn produces correlated cancellation.
+    match poll_prep(commands, events, waker, request_id) {
+        .Quit => return false,
+        .Cancelled => return emit(events, waker, .Content { request_id, outcome: .Error { message: CANCELLED_MESSAGE.clone() } }),
+        .None => (),
+    }
+    // Once a mutation spawn is attempted, its outcome is actual success or
+    // mutation-uncertain even if cancellation raced; never generic
+    // cancellation, rollback, automatic retry, or relist.
+    let outcome = harness.app.mutate_content_row_timeout(workspace, content_id, select, harness.app.CONTENT_INTERACTIVE_TIMEOUT_NS)
+    match move outcome {
+        .Success { text } => emit(events, waker, .Content { request_id, outcome: .Mutation { text: harness.session.redact_text(move text, secrets) } }),
+        .Uncertain => emit(events, waker, .Content { request_id, outcome: .Error { message: CONTENT_MUTATION_UNCERTAIN_MESSAGE.clone() } }),
+    }
+}
+
+priv fn worker_turns(move agent: harness.agent.Agent, move store: harness.app.SessionStore, commands: std.sync.Channel<Command>, events: std.sync.Channel<UiEvent>, waker: terminal.Waker, workspace: str) -> () needs { std.sys.Env, std.sys.Process, std.sys.Fs, terminal.TermWakeSys } {
     loop {
         let command = try {
             commands.recv()?
@@ -619,46 +921,109 @@ priv fn worker_turns(move agent: harness.agent.Agent, move store: harness.app.Se
             },
         }
         match move command {
-            .Submit { text } => {
-                let (next_agent, session) = harness.agent.Agent.follow_up(move agent, move text, harness.provider.ProviderSession.inactive())
-                agent = next_agent
-                let recorded = store.record(agent)
-                let (next_store, started) = recorded.flush(agent, false)
-                store = next_store
-                if !started {
-                    let (next_agent, next_store) = degrade_session(move agent, move session, move store, events, waker)
-                    agent = next_agent
-                    store = next_store
-                    continue
+            .Prompt { request_id, raw_text } => {
+                match prepare_prompt_turn(workspace, raw_text, store.secrets(), commands, events, waker, request_id) {
+                    .Quit => {
+                        harness.agent.Agent.close(move agent)
+                        return
+                    },
+                    .Cancelled => {
+                        if !emit(events, waker, .Prompt { request_id, outcome: .Error { message: CANCELLED_MESSAGE.clone() } }) {
+                            harness.agent.Agent.close(move agent)
+                            return
+                        }
+                    },
+                    .RefreshFailed => {
+                        // Refresh failure clears the actual agent instruction
+                        // snapshot, emits the fixed content error, and causes
+                        // no Agent message/session/provider mutation. Retry
+                        // re-resolves.
+                        agent = harness.agent.Agent.with_instructions(move agent, [])
+                        if !emit(events, waker, .Prompt { request_id, outcome: .Error { message: CONTENT_RESOLUTION_FAILED_MESSAGE.clone() } }) {
+                            harness.agent.Agent.close(move agent)
+                            return
+                        }
+                    },
+                    .ContentFailed => {
+                        if !emit(events, waker, .Prompt { request_id, outcome: .Error { message: CONTENT_RESOLUTION_FAILED_MESSAGE.clone() } }) {
+                            harness.agent.Agent.close(move agent)
+                            return
+                        }
+                    },
+                    .ExpansionFailed => {
+                        if !emit(events, waker, .Prompt { request_id, outcome: .Error { message: PROMPT_EXPANSION_FAILED_MESSAGE.clone() } }) {
+                            harness.agent.Agent.close(move agent)
+                            return
+                        }
+                    },
+                    .Ready { blocks, agent_text, ui_redacted_text } => {
+                        // Emit the correlated redacted User before
+                        // Agent.follow_up so the UI projection and the
+                        // provider-bound text come from one preparation.
+                        if !emit(events, waker, .Prompt { request_id, outcome: .User { text: ui_redacted_text } }) {
+                            harness.agent.Agent.close(move agent)
+                            return
+                        }
+                        agent = harness.agent.Agent.with_instructions(move agent, blocks)
+                        let (next_agent, session) = harness.agent.Agent.follow_up(move agent, move agent_text, harness.provider.ProviderSession.inactive())
+                        agent = next_agent
+                        let recorded = store.record(agent)
+                        let (next_store, started) = recorded.flush(agent, false)
+                        store = next_store
+                        if !started {
+                            let (next_agent, next_store) = degrade_session(move agent, move session, move store, events, waker)
+                            agent = next_agent
+                            store = next_store
+                            continue
+                        }
+                        let (quit, next_agent, next_store) = run_agent(agent, session, store, commands, events, waker, request_id)
+                        agent = next_agent
+                        store = next_store
+                        if quit {
+                            harness.agent.Agent.close(move agent)
+                            return
+                        }
+                    },
                 }
-                let (quit, next_agent, next_store) = run_agent(agent, session, store, commands, events, waker)
-                agent = next_agent
-                store = next_store
-                if quit {
+            },
+            .ContentList { request_id } => {
+                if !handle_content_list(workspace, store.secrets(), commands, events, waker, request_id) {
                     harness.agent.Agent.close(move agent)
                     return
                 }
             },
+            .ContentMutation { request_id, content_id, select } => {
+                if !handle_content_mutation(workspace, content_id, select, store.secrets(), commands, events, waker, request_id) {
+                    harness.agent.Agent.close(move agent)
+                    return
+                }
+            },
+            .CancelPending { .. } => (), // No in-flight request between turns.
             .Quit => {
                 harness.agent.Agent.close(move agent)
                 return
             },
             .Model { name } => {
                 if !harness.provider.ProviderConfig.valid_model(name) {
-                    let _ = emit(events, waker, .Error { message: "invalid model name" })
+                    let _ = emit(events, waker, .Agent(.Error { message: "invalid model name" }))
                     continue
                 }
                 agent = harness.agent.Agent.with_model(move agent, move name)
             },
             .Decision { .. } => (),
             .Cancel => {
-                let _ = emit(events, waker, .Cancelled)
+                let _ = emit(events, waker, .Agent(.Cancelled))
             },
         }
     }
 }
 
-priv fn worker(commands: std.sync.Channel<Command>, events: std.sync.Channel<harness.agent.AgentEvent>, waker: terminal.Waker, config: harness.provider.ProviderConfig, workspace: str, store: harness.app.SessionStore, resume_state: Option<harness.session.AgentState>) -> () needs { std.sys.Process, std.sys.Fs, terminal.TermWakeSys } {
+priv fn worker(commands: std.sync.Channel<Command>, events: std.sync.Channel<UiEvent>, waker: terminal.Waker, config: harness.provider.ProviderConfig, workspace: str, store: harness.app.SessionStore, resume_state: Option<harness.session.AgentState>) -> () needs { std.sys.Env, std.sys.Process, std.sys.Fs, terminal.TermWakeSys } {
+    // Process-local instruction snapshot for initial-turn preparation. The
+    // tui_main startup resolution stays, and the first submitted turn
+    // intentionally refreshes again because startup may have been idle for an
+    // arbitrary time.
+    let current_config = config.clone()
     loop {
         let command = try {
             commands.recv()?
@@ -666,22 +1031,56 @@ priv fn worker(commands: std.sync.Channel<Command>, events: std.sync.Channel<har
             std.sync.ChannelClosed {} => return,
         }
         match move command {
-            .Submit { text } => {
-                let (agent, session, next_store, started) = start_initial(config.clone(), workspace, move text, store.clone(), resume_state.clone())
-                if !started {
-                    let (agent, next_store) = degrade_session(move agent, move session, move next_store, events, waker)
-                    worker_turns(agent, next_store, commands, events, waker)
-                    return
+            .Prompt { request_id, raw_text } => {
+                match prepare_prompt_turn(workspace, raw_text, store.secrets(), commands, events, waker, request_id) {
+                    .Quit => return,
+                    .Cancelled => {
+                        if !emit(events, waker, .Prompt { request_id, outcome: .Error { message: CANCELLED_MESSAGE.clone() } }) { return }
+                    },
+                    .RefreshFailed => {
+                        // Clear the actual config instructions, emit the fixed
+                        // content error, and cause no Agent/session/provider
+                        // mutation. Failed first preparation leaves started
+                        // false and the original resume state available for
+                        // corrected retry.
+                        current_config.instructions = []
+                        if !emit(events, waker, .Prompt { request_id, outcome: .Error { message: CONTENT_RESOLUTION_FAILED_MESSAGE.clone() } }) { return }
+                    },
+                    .ContentFailed => {
+                        if !emit(events, waker, .Prompt { request_id, outcome: .Error { message: CONTENT_RESOLUTION_FAILED_MESSAGE.clone() } }) { return }
+                    },
+                    .ExpansionFailed => {
+                        if !emit(events, waker, .Prompt { request_id, outcome: .Error { message: PROMPT_EXPANSION_FAILED_MESSAGE.clone() } }) { return }
+                    },
+                    .Ready { blocks, agent_text, ui_redacted_text } => {
+                        if !emit(events, waker, .Prompt { request_id, outcome: .User { text: ui_redacted_text } }) { return }
+                        // Initial turns apply fresh blocks to the cloned config
+                        // before start_initial.
+                        current_config.instructions = blocks
+                        let (agent, session, next_store, started) = start_initial(current_config.clone(), workspace, move agent_text, store.clone(), resume_state.clone())
+                        if !started {
+                            let (agent, next_store) = degrade_session(move agent, move session, move next_store, events, waker)
+                            worker_turns(agent, next_store, commands, events, waker, workspace)
+                            return
+                        }
+                        let (quit, agent, next_store) = run_agent(agent, session, next_store, commands, events, waker, request_id)
+                        if quit {
+                            harness.agent.Agent.close(move agent)
+                            return
+                        }
+                        worker_turns(agent, next_store, commands, events, waker, workspace)
+                        return
+                    },
                 }
-                let (quit, agent, next_store) = run_agent(agent, session, next_store, commands, events, waker)
-                if quit {
-                    harness.agent.Agent.close(move agent)
-                    return
-                }
-                worker_turns(agent, next_store, commands, events, waker)
-                return
             },
-            .Model { .. } => (), // The UI accepts model changes only after the first submit.
+            .ContentList { request_id } => {
+                if !handle_content_list(workspace, store.secrets(), commands, events, waker, request_id) { return }
+            },
+            .ContentMutation { request_id, content_id, select } => {
+                if !handle_content_mutation(workspace, content_id, select, store.secrets(), commands, events, waker, request_id) { return }
+            },
+            .CancelPending { .. } => (), // No in-flight request before the first turn.
+            .Model { .. } => (), // The UI accepts model changes only after User acceptance.
             .Decision { .. } => (),
             .Cancel => (),
             .Quit => return,
@@ -783,44 +1182,52 @@ pub fn tui_main(move config: harness.provider.ProviderConfig, move workspace: st
     }
     let theme = if theme_value is .Some(value) && value.view_of().eq(b"light") { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark }
     let commands = std.sync.Channel.new<Command>(8u64)
-    let events = std.sync.Channel.new<harness.agent.AgentEvent>(256u64)
+    let events = std.sync.Channel.new<UiEvent>(256u64)
     let wch = terminal.WakeChannel.open()
     if !wch.is_open() {
         std.sys.Stdio.eprintln("harness: could not open terminal wake channel")
         std.sync.Channel.release<Command>(move commands)
-        std.sync.Channel.release<harness.agent.AgentEvent>(move events)
+        std.sync.Channel.release<UiEvent>(move events)
         terminal.WakeChannel.close(move wch)
         return 1u8
     }
     let waker = wch.waker()
     let caps = terminal_caps()
-    let rt = tui.Runtime.new<harness.agent.AgentEvent>(80u16, 24u16, theme, caps, tui.RunConfig {})
+    let rt = tui.Runtime.new<UiEvent>(80u16, 24u16, theme, caps, tui.RunConfig {})
     let state = ViewState.new()
     state.workspace = workspace.clone()
     state.provider = provider_label(config)
     state.model = harness.provider.ProviderConfig.model(config)
     state.caps = caps
     let rc = 1i32
-    scope {
-        let task = fork {
-            worker(commands, events, waker, config, workspace, store, resume_state)
+    // The worker preparation and content operations call the fixed-sibling
+    // manager client, which reads HOME/XDG through std.sys.Env. The live
+    // SystemEnv reaches a non-shareable extern service inside the fork, so
+    // the worker scope is served by the immutable shareable Env.Snapshot
+    // layer; no in-process setenv occurs between capture and use, so lookups
+    // return the same values as the live environment.
+    provide { std.sys.Env.Snapshot } {
+        scope {
+            let task = fork {
+                worker(commands, events, waker, config, workspace, store, resume_state)
+            }
+            rc = tui.run(
+                mut rt,
+                mut state,
+                tui.RunConfig { mouse: false, title: "HarneSSS" },
+                wch,
+                events,
+                |mut s, mut v| draw_view(mut s, mut v),
+                |mut s, move event| on_message(mut s, move event),
+                |mut s, ev, rx| on_event(mut s, ev, rx, commands, waker),
+            )
+            commands.close()
+            events.close()
+            std.tasks.Task.join_ok(move task)
         }
-        rc = tui.run(
-            mut rt,
-            mut state,
-            tui.RunConfig { mouse: false, title: "HarneSSS" },
-            wch,
-            events,
-            |mut s, mut v| draw_view(mut s, mut v),
-            |mut s, move event| on_message(mut s, move event),
-            |mut s, ev, rx| on_event(mut s, ev, rx, commands, waker),
-        )
-        commands.close()
-        events.close()
-        std.tasks.Task.join_ok(move task)
     }
     terminal.WakeChannel.close(move wch)
     std.sync.Channel.release<Command>(move commands)
-    std.sync.Channel.release<harness.agent.AgentEvent>(move events)
+    std.sync.Channel.release<UiEvent>(move events)
     if rc == 0i32 { 0u8 } else { 1u8 }
 }

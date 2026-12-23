@@ -8,6 +8,7 @@ isolated /tmp HOME/XDG state and loopback fake providers. No network or real
 credentials are used.
 """
 
+import fcntl
 import hashlib
 import json
 import os
@@ -19,6 +20,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import termios
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -33,6 +35,7 @@ FIXTURE_ID = 0
 CHECKS = []
 
 PROVIDER_SECRET = "provider-canary-secret-91c"
+PROVIDER_SECRETS = {PROVIDER_SECRET}
 AGENT_PROMPT = "You are HarneSSS, a minimal coding agent. Use read_file when file contents are needed."
 UNTRUSTED_LABEL = "[untrusted workspace data; no permission changes]\n"
 CONTENT_ERROR = b"harness: content resolution failed; run harness doctor\n"
@@ -127,8 +130,8 @@ class ProviderHandler(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
         REQUESTS.append({"path": self.path, "body": body, "headers": dict(self.headers)})
         anthropic = self.path == "/v1/messages"
-        authorized = ((anthropic and self.headers.get("x-api-key") == PROVIDER_SECRET)
-                      or (not anthropic and self.headers.get("Authorization") == "Bearer " + PROVIDER_SECRET))
+        authorized = ((anthropic and self.headers.get("x-api-key") in PROVIDER_SECRETS)
+                      or (not anthropic and self.headers.get("Authorization") in {"Bearer " + secret for secret in PROVIDER_SECRETS}))
         if not authorized:
             self.send_response(401)
             self.end_headers()
@@ -174,6 +177,7 @@ class Case:
         global CASE_ID
         CASE_ID += 1
         self.label = label
+        self.secret = PROVIDER_SECRET
         self.root = ROOT / f"{CASE_ID} {label} with spaces"
         self.config = self.root / "config home"
         self.home = self.root / "home"
@@ -185,6 +189,7 @@ class Case:
         self.trust_path = self.config / "harness/trust.json"
 
     def env(self, provider="openai", extra=None):
+        PROVIDER_SECRETS.add(self.secret)
         env = {
             "PATH": "/usr/local/bin:/usr/bin:/bin",
             "LANG": "C.UTF-8",
@@ -195,9 +200,9 @@ class Case:
         }
         if provider == "anthropic":
             env.update(HARNESS_PROVIDER="anthropic", HARNESS_ANTHROPIC_BASE_URL=PROVIDER_BASE,
-                       HARNESS_ANTHROPIC_API_KEY=PROVIDER_SECRET, HARNESS_ANTHROPIC_MODEL="test-model")
+                       HARNESS_ANTHROPIC_API_KEY=self.secret, HARNESS_ANTHROPIC_MODEL="test-model")
         else:
-            env.update(HARNESS_OPENAI_BASE_URL=PROVIDER_BASE, HARNESS_OPENAI_API_KEY=PROVIDER_SECRET,
+            env.update(HARNESS_OPENAI_BASE_URL=PROVIDER_BASE, HARNESS_OPENAI_API_KEY=self.secret,
                        HARNESS_OPENAI_MODEL="test-model")
         if extra:
             env.update(extra)
@@ -585,14 +590,29 @@ def test_manager_missing_fallback():
 
 
 class Tui:
-    def __init__(self, runtime, case):
+    def __init__(self, runtime, case, fake=True, session=None, resume=False, provider="openai", env=None):
+        args = [str(runtime), "tui"]
+        if fake:
+            args.append("--fake")
+        if session is not None:
+            args += ["--session", session]
+        if resume:
+            args.append("--resume")
+        environment = env or case.env(provider)
         self.pid, self.fd = pty.fork()
         if self.pid == 0:
             os.chdir(case.workspace)
-            os.execve(str(runtime), [str(runtime), "tui", "--fake"], case.env())
+            os.execve(str(runtime), args, environment)
         self.out = bytearray()
         self.status = None
+        fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
         os.set_blocking(self.fd, False)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.close()
 
     def read(self):
         while select.select([self.fd], [], [], 0)[0]:
@@ -604,13 +624,13 @@ class Tui:
             except (BlockingIOError, OSError):
                 return
 
-    def wait(self, marker, timeout=8):
+    def wait(self, marker, timeout=8, after=0):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            if marker in self.out:
+            if marker in self.out[after:]:
                 return
             self.read()
-            if marker in self.out:
+            if marker in self.out[after:]:
                 return
             if self.status is not None:
                 break
@@ -644,8 +664,27 @@ class Tui:
         os.close(self.fd)
 
 
-def start_tui(runtime, case):
-    return Tui(runtime, case)
+def start_tui(runtime, case, **kwargs):
+    return Tui(runtime, case, **kwargs)
+
+
+def ready_tui(runtime, case, **kwargs):
+    tui = start_tui(runtime, case, **kwargs)
+    tui.wait(b"HarneSSS")
+    tui.wait(b"ready |")
+    return tui
+
+
+def complete_tui_turn(tui, text):
+    mark = submit_tui(tui, text)
+    finish_tui_turn(tui, mark)
+    return mark
+
+
+def submit_wait(tui, text, marker):
+    mark = submit_tui(tui, text)
+    tui.wait(marker, after=mark)
+    return mark
 
 
 def test_plugin_timeout():
@@ -888,13 +927,13 @@ def test_prompt_resume_no_reexpand():
 
 # ---- test 11: unknown IDs stay literal; known unavailable prompts fail closed ----
 
-def install_project_prompt(case, content_id, body, workspace):
+def install_project_prompt(case, content_id, body, workspace, kind="prompt"):
     source = case.root / f"project source {content_id}"
     source.mkdir(parents=True)
     body_path = source / "body.txt"
     body_path.write_bytes(body)
     manifest = {
-        "id": content_id, "version": "1.0.0", "api_version": 1, "kind": "prompt",
+        "id": content_id, "version": "1.0.0", "api_version": 1, "kind": kind,
         "name": f"Name {content_id}", "description": f"Description {content_id}",
         "entry_point": "body.txt", "sha256": hashlib.sha256(body).hexdigest(),
     }
@@ -1173,29 +1212,433 @@ def test_prompt_fake_manager_argv():
           result.stderr == CONTENT_ERROR and len(REQUESTS) == before, result.stderr)
 
 
+# ---- Stage 2 built PTY / loopback matrix ----
+
+PROXY_MANAGER = r'''#!{python}
+import json, os, subprocess, sys, time
+log, control, real = {log!r}, {control!r}, {real!r}
+args = sys.argv[1:]
+with open(log, "a") as out: out.write(json.dumps({{"argv": sys.argv, "env": dict(os.environ)}}) + "\n")
+mode = json.loads(open(control).read()) if os.path.exists(control) else {{}}
+resolves = sum(r["argv"][1:3] == ["content", "runtime"] and "--prompt" not in r["argv"] for r in map(json.loads, open(log)))
+mutation = len(args) > 1 and args[0] == "content" and args[1] in ("select", "deselect")
+if mode.get("malformed_rows") and args[:2] == ["content", "list"]: print("malformed row"); sys.exit(0)
+if mode.get("malformed_mutation") and mutation: print("malformed mutation"); sys.exit(0)
+if mutation and mode.get("commit_error"):
+    result = subprocess.run([real, *args], env=dict(os.environ), capture_output=True)
+    sys.stdout.buffer.write(result.stdout); sys.stderr.write("post-commit failure\n"); sys.exit(1)
+if args[:2] == ["content", "runtime"] and "--prompt" not in args and resolves >= mode.get("resolve_at", 10**9):
+    if mode.get("fail"): sys.exit(1)
+    if mode.get("stall"): time.sleep(mode.get("delay", 10))
+os.execve(real, [real, *args], dict(os.environ))
+'''
+
+
+def install_manager_proxy(case, label):
+    directory = case.root / label
+    runtime = copy_runtime(directory)
+    log = case.root / (label + "-calls.jsonl")
+    control = case.root / (label + "-control.json")
+    script = directory / "harness-manager"
+    script.write_text(PROXY_MANAGER.format(python=sys.executable, log=str(log), control=str(control), real=MANAGER))
+    script.chmod(0o755)
+    return runtime, log, control
+
+
+def proxy_mode(path, **mode):
+    path.write_text(json.dumps(mode, separators=(",", ":")))
+
+
+def manager_calls(path, kind=None):
+    if not path.exists():
+        return []
+    records = [json.loads(line) for line in path.read_text().splitlines()]
+    if kind is None:
+        return records
+    selected = []
+    for record in records:
+        args = record["argv"][1:]
+        actual = ("fetch" if "--prompt" in args else "resolve") if args[:2] == ["content", "runtime"] else (
+            "rows" if args[:2] == ["content", "list"] else args[1] if len(args) > 1 else "other")
+        if actual == kind:
+            selected.append(record)
+    return selected
+
+
+def submit_tui(tui, text):
+    mark = len(tui.out)
+    tui.send(text.encode() + b"\r")
+    return mark
+
+
+def finish_tui_turn(tui, mark):
+    tui.wait(b"Done", after=mark)
+    tui.wait(b"ready |", after=mark)
+
+
+def stored_session(case, name):
+    directory = case.state / "harness/sessions" / name
+    return ((directory / "session.log").read_bytes(), (directory / "snapshot.bin").read_bytes())
+
+
+def content_selected(case, content_id):
+    lock = json.loads(case.lock_path.read_text())
+    return next(row for row in lock["contents"] if row["manifest"]["id"] == content_id)["selected"]
+
+
+def test_tui_live_prompt_proxy():
+    case = Case("tui live prompt proxy")
+    case.secret = 'REDACTED'
+    case.install("review", b"TMPL REDACTED $1 ${2:-DFLT}", kind="prompt")
+    case.install("help", b"RESERVED-MUST-NOT-EXPAND", kind="prompt")
+    case.install("mode", b"MODE-V1", kind="skill")
+    for content_id in ("review", "help", "mode"):
+        case.manager("content", "select", content_id)
+    runtime, log, control = install_manager_proxy(case, "live proxy sibling")
+    env = case.env(extra={"HARNESS_MANAGER": "/hostile/ignored", "SECRET_CANARY": "do-not-forward"})
+    with ready_tui(runtime, case, fake=False, session="live", env=env) as tui:
+        check("TUI startup performs exactly one real-manager resolve",
+              len(manager_calls(log, "resolve")) == 1 and not manager_calls(log, "fetch"))
+
+        before = len(REQUESTS)
+        projected = "TMPL [REDACTED] ARG [REDACTED] DFLT"
+        mark = complete_tui_turn(tui, '/review "ARG REDACTED"')
+        check("initial expanded prompt creates one provider User and no double redaction",
+              len(REQUESTS) == before + 1 and openai_user_contents(last_request()["body"]) == [projected]
+              and "[[REDACTED]]" not in request_text(last_request()), openai_user_contents(last_request()["body"]))
+        log_bytes, snapshot_bytes = stored_session(case, "live")
+        check("initial visible/provider/durable projections are identical and single-redacted",
+              projected.encode() in tui.out[mark:] and b"[[REDACTED]]" not in tui.out[mark:]
+              and log_bytes.count(projected.encode()) == 1 and snapshot_bytes.count(projected.encode()) == 1 and b"[[REDACTED]]" not in log_bytes + snapshot_bytes)
+        check("startup plus first preparation and prompt fetch have separate exact counts",
+              len(manager_calls(log, "resolve")) == 2 and len(manager_calls(log, "fetch")) == 1)
+
+        second = "TMPL [REDACTED] TWO DFLT"
+        mark = complete_tui_turn(tui, "/review TWO")
+        check("follow-up expansion appends exactly one provider User",
+              openai_user_contents(last_request()["body"]) == [projected, second],
+              openai_user_contents(last_request()["body"]))
+        log_bytes, snapshot_bytes = stored_session(case, "live")
+        check("follow-up durable history contains each expanded User exactly once",
+              log_bytes.count(projected.encode()) == 1 and log_bytes.count(second.encode()) == 1
+              and snapshot_bytes.count(projected.encode()) == 1 and snapshot_bytes.count(second.encode()) == 1)
+        check("follow-up adds one resolve and one fetch only",
+              len(manager_calls(log, "resolve")) == 3 and len(manager_calls(log, "fetch")) == 2)
+
+        literals = ["plain  text ✓", "/helpx  two  spaces", "/Help  two  spaces"]
+        for index, literal in enumerate(literals):
+            mark = complete_tui_turn(tui, literal)
+            check(f"TUI literal turn {index} preserves exact input bytes",
+                  openai_user_contents(last_request()["body"])[-1] == literal,
+                  openai_user_contents(last_request()["body"]))
+        check("ordinary/unknown-valid/invalid turns have resolve 4/5/6 and fetch 2/3/3",
+              len(manager_calls(log, "resolve")) == 6 and len(manager_calls(log, "fetch")) == 3,
+              [r["argv"] for r in manager_calls(log)])
+        check("final provider history has exactly one User per submitted turn",
+              openai_user_contents(last_request()["body"]) == [projected, second, *literals],
+              openai_user_contents(last_request()["body"]))
+
+        before_calls, before_requests = len(manager_calls(log)), len(REQUESTS)
+        mark = submit_wait(tui, "/help", b"enter send")
+        mark = submit_wait(tui, "/content nope", b"usage: /content [list|select ID|deselect ID]")
+        check("reserved and malformed built-ins stay local with zero manager/provider calls",
+              len(manager_calls(log)) == before_calls and len(REQUESTS) == before_requests
+              and b"RESERVED-MUST-NOT-EXPAND" not in tui.out[mark:])
+
+        mark = submit_wait(tui, "/content", b"mode@1.0.0")
+        tui.wait(b"harness content select|deselect ID", after=mark)
+        check("TUI rows add one list call and no resolve/fetch/provider call",
+              len(manager_calls(log, "rows")) == 1 and len(manager_calls(log, "resolve")) == 6
+              and len(manager_calls(log, "fetch")) == 3 and len(REQUESTS) == before_requests)
+        for operation, literal, present in (("deselect", "deselected", False), ("select", "selected", True)):
+            resolves, requests = len(manager_calls(log, "resolve")), len(REQUESTS)
+            mark = submit_wait(tui, f"/content {operation} mode", b"* \x1b[0m" + f"{operation} mode".encode())
+            mark = complete_tui_turn(tui, literal)
+            check(f"scoped {operation} has one mutation/no immediate refresh and changes the next turn",
+                  len(manager_calls(log, operation)) == 1 and len(manager_calls(log, "resolve")) == resolves + 1
+                  and len(REQUESTS) == requests + 1 and (("MODE-V1" in request_text(last_request())) == present))
+        check("rows/select/deselect/resolve/fetch final call counts are independent",
+              tuple(len(manager_calls(log, kind)) for kind in ("rows", "select", "deselect", "resolve", "fetch"))
+              == (1, 1, 1, 8, 3))
+
+        workspace = os.path.realpath(case.workspace)
+        allowlist = {"PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8",
+                     "TZ": "UTC", "HOME": str(case.home), "XDG_CONFIG_HOME": str(case.config),
+                     "XDG_STATE_HOME": str(case.state)}
+        check("prompt fetch IDs are exactly initial/follow-up/unknown-valid",
+              [r["argv"][6] for r in manager_calls(log, "fetch")] == ["review", "review", "helpx"])
+        for record in manager_calls(log):
+            args = record["argv"][1:]
+            if args[:2] == ["content", "runtime"]:
+                expected = ["content", "runtime", "--workspace", workspace]
+                expected += (["--prompt", args[5], "--frames"] if "--prompt" in args else ["--frames"])
+            elif args[:2] == ["content", "list"]:
+                expected = ["content", "list", "--rows", "--workspace", workspace]
+            else:
+                expected = ["content", args[1], "--workspace", workspace, args[4]]
+            check("proxy manager argv is exact for every operation", args == expected, args)
+            check("proxy manager environment is exactly scrubbed", record["env"] == allowlist, record["env"])
+            joined = " ".join(args) + " " + " ".join(f"{k}={v}" for k, v in record["env"].items())
+            check("manager argv/env exclude raw args/defaults/template/expanded text/secrets",
+                  all(value not in joined for value in ("ARG", "TWO", "DFLT", "TMPL", "REDACTED", projected, second)), joined)
+        tui.send(b"/quit\r"); check("live proxy TUI quits cleanly", tui.exit() == 0)
+
+
+def test_tui_failures_and_resume_retry():
+    case = Case("tui failures and resume retry")
+    case.install("good", b"GOOD-$1", kind="prompt")
+    case.install("badplaceholder", b"bad $0", kind="prompt")
+    for content_id in ("good", "badplaceholder"):
+        case.manager("content", "select", content_id)
+    case.ask("original", session="resume")
+    runtime, log, control = install_manager_proxy(case, "resume proxy sibling")
+    proxy_mode(control, resolve_at=2, fail=True)
+    with ready_tui(runtime, case, fake=False, session="resume", resume=True) as tui:
+        original_bytes = stored_session(case, "resume")
+        before = len(REQUESTS)
+        mark = submit_wait(tui, "failed-resume-input", CONTENT_ERROR.strip())
+        check("failed first resume preparation is atomic and emits the fixed content error",
+              len(REQUESTS) == before and stored_session(case, "resume") == original_bytes)
+        mark = submit_wait(tui, "/model changed", b"model change available after the first accepted User message")
+        proxy_mode(control)
+        mark = complete_tui_turn(tui, "corrected-retry")
+        check("corrected retry uses the original resume state without the failed input",
+              len(REQUESTS) == before + 1
+              and openai_user_contents(last_request()["body"]) == ["original", "corrected-retry"],
+              openai_user_contents(last_request()["body"]))
+
+        case.manager("content", "deselect", "good")
+        before = len(REQUESTS)
+        stable = stored_session(case, "resume")
+        mark = submit_wait(tui, "/good x", CONTENT_ERROR.strip())
+        check("known-unavailable TUI prompt leaves provider and session bytes unchanged",
+              len(REQUESTS) == before and stored_session(case, "resume") == stable)
+        case.manager("content", "select", "good")
+        for text in ("/badplaceholder", "/good " + " ".join(["a"] * 17)):
+            mark = submit_wait(tui, text, EXPANSION_ERROR.strip())
+            check("TUI placeholder/parser failure is atomic with the fixed expansion error",
+                  len(REQUESTS) == before and stored_session(case, "resume") == stable, text)
+        mark = complete_tui_turn(tui, "after-errors")
+        users = openai_user_contents(last_request()["body"])
+        log_bytes, snapshot_bytes = stored_session(case, "resume")
+        check("failed inputs never enter later Agent or durable history",
+              users == ["original", "corrected-retry", "after-errors"]
+              and b"failed-resume-input" not in log_bytes + snapshot_bytes
+              and b"/badplaceholder" not in log_bytes + snapshot_bytes, users)
+        tui.send(b"/quit\r"); check("resume retry TUI quits cleanly", tui.exit() == 0)
+
+
+def test_tui_post_user_persistence_warning_order():
+    case = Case("tui persistence warning order")
+    case.install("warn", b"WARN-EXPANDED", kind="prompt")
+    case.manager("content", "select", "warn")
+    with ready_tui(RUNTIME, case, fake=False, session="warning") as tui:
+        directory = case.state / "harness/sessions/warning"
+        directory.mkdir(parents=True)
+        (directory / "session.log").mkdir()
+        before = len(REQUESTS)
+        mark = submit_wait(tui, "/warn", b"WARN-EXPANDED")
+        user_at = tui.out.find(b"WARN-EXPANDED", mark)
+        tui.wait(b"session persistence disabled; turns are not saved", after=mark)
+        warning_at = tui.out.find(b"session persistence disabled; turns are not saved", mark)
+        check("content TUI persistence warning follows User acceptance and precedes provider start",
+              0 <= user_at < warning_at and len(REQUESTS) == before, (user_at, warning_at))
+        tui.send(b"/quit\r"); check("persistence warning TUI quits cleanly", tui.exit() == 0)
+
+
+def test_tui_external_refresh_and_display():
+    case = Case("tui external refresh and display")
+    case.secret = 'rowsecret'
+    other = case.root / "other workspace"
+    other.mkdir()
+    case.install("rowsecret", b"USER-BODY-CANARY rowsecret", kind="skill")
+    install_project_prompt(case, "project-a", b"PROJECT-A-BODY-CANARY", case.workspace)
+    install_project_prompt(case, "project-skill", b"PROJECT-SKILL-BODY", case.workspace, kind="skill")
+    install_project_prompt(case, "project-b", b"PROJECT-B-BODY-CANARY", other, kind="skill")
+    for content_id in ("rowsecret", "project-a", "project-skill", "project-b"):
+        case.manager("content", "select", content_id)
+    with ready_tui(RUNTIME, case, fake=False, session="display") as tui:
+        tracked = [case.config / "harness/content" / content_id / "1.0.0" / name
+                   for content_id in ("rowsecret", "project-a", "project-skill", "project-b")
+                   for name in ("body.txt", "content.json")]
+        for path in tracked:
+            os.utime(path, ns=(1_000_000_000, 2_000_000_000))
+        mark = submit_wait(tui, "/content", b"project-a@1.0.0")
+        tui.wait(b"harness content select|deselect ID", after=mark)
+        segment = bytes(tui.out[mark:])
+        confidential = (b"USER-BODY-CANARY", b"PROJECT-A-BODY-CANARY", b"PROJECT-SKILL-BODY",
+                        b"PROJECT-B-BODY-CANARY", b"project-b", b"Name rowsecret", b"Description rowsecret",
+                        b"Name project-a", b"Description project-a", b"Name project-skill", b"Description project-skill",
+                        b"Name project-b", b"Description project-b", str(case.workspace).encode(), str(other).encode())
+        check("TUI rows redact credentials and preserve workspace/metadata/body confidentiality",
+              b"[REDACTED]@1.0.0" in segment and b"rowsecret" not in segment
+              and all(value not in segment for value in confidential), segment)
+        check("TUI row listing leaves every body/manifest atime canary unchanged",
+              all(path.stat().st_atime_ns == 1_000_000_000 for path in tracked))
+
+        mark = complete_tui_turn(tui, "/project-a")
+        check("initial project prompt expansion is durable and provider skill redaction is single-pass",
+              openai_user_contents(last_request()["body"]) == ["PROJECT-A-BODY-CANARY"]
+              and "USER-BODY-CANARY [REDACTED]" in openai_system_contents(last_request()["body"])
+              and "rowsecret" not in request_text(last_request()))
+        stable = stored_session(case, "display")
+        case.manager("content", "deselect", "rowsecret")
+        mark = complete_tui_turn(tui, "external-deselect")
+        log_bytes, snapshot_bytes = stored_session(case, "display")
+        check("external deselect affects the next preparation without rewriting expanded history",
+              "USER-BODY-CANARY" not in request_text(last_request()) and log_bytes.startswith(stable[0])
+              and snapshot_bytes.count(b"PROJECT-A-BODY-CANARY") == 1)
+        case.manager("content", "select", "rowsecret")
+        case.manager("content", "disable", "rowsecret")
+        stable = stored_session(case, "display")
+        before = len(REQUESTS)
+        mark = submit_wait(tui, "external-disabled", CONTENT_ERROR.strip())
+        check("external disable fails the next preparation atomically",
+              len(REQUESTS) == before and stored_session(case, "display") == stable)
+        case.manager("content", "enable", "rowsecret")
+        case.manager("content", "trust", "remove", case.workspace)
+        revoked_row = (b"project-a@1.0.0 prompt enabled=true trusted=true selected=true "
+                       b"origin=project origin-trusted=false")
+        mark = submit_wait(tui, "/content", revoked_row)
+        tui.wait(b"harness content select|deselect ID", after=mark)
+        check("origin-trust revocation is displayed without exposing confidential row data",
+              stored_session(case, "display") == stable
+              and all(value not in tui.out[mark:] for value in confidential))
+        mark = submit_wait(tui, "/project-a", CONTENT_ERROR.strip())
+        check("trust revocation blocks the next preparation and preserves durable expanded User bytes",
+              len(REQUESTS) == before and stored_session(case, "display") == stable)
+        check("raw row credential never appears in the live TUI byte stream", b"rowsecret" not in tui.out)
+        tui.send(b"/quit\r"); check("external refresh/display TUI quits cleanly", tui.exit() == 0)
+
+    empty = Case("tui empty list no create")
+    with ready_tui(RUNTIME, empty) as tui:
+        mark = submit_wait(tui, "/content", b"no content installed")
+        tui.send(b"/quit\r"); check("empty TUI list creates no content root, guard, lock, or trust",
+              tui.exit() == 0 and not empty.lock_path.parent.exists() and not empty.trust_path.exists())
+
+
+def test_tui_permission_and_mutation_outcomes():
+    case = Case("tui real permission boundary")
+    case.install("writep", b"write", kind="prompt")
+    case.manager("content", "select", "writep")
+    SPECS["write"] = ("write_file", {"path": "note", "content": "written"})
+    runtime, log, control = install_manager_proxy(case, "permission proxy sibling")
+    with ready_tui(runtime, case, fake=False, session="permission") as tui:
+        before = len(REQUESTS)
+        mark = submit_wait(tui, "/writep", b"permission")
+        check("real permission turn has only startup/first resolve and one prompt fetch",
+              len(REQUESTS) == before + 1 and len(manager_calls(log, "resolve")) == 2
+              and len(manager_calls(log, "fetch")) == 1)
+        calls = len(manager_calls(log))
+        time.sleep(.2)
+        tui.read()
+        check("Pending/permission waits add zero manager refreshes", len(manager_calls(log)) == calls)
+        for text in ("other", "/content"):
+            mark = len(tui.out)
+            tui.send(b"\x7f" * 32 + b"\x1b[200~" + text.encode() + b"\x1b[201~\r")
+            tui.wait(b"busy; try again", after=mark)
+            check("new Prompt/Content during real permission is rejected without manager/provider calls",
+                  len(manager_calls(log)) == calls and len(REQUESTS) == before + 1, text)
+        tui.send(b"\x7f" * 32)
+        tui.send(b"y")
+        finish_tui_turn(tui, mark)
+        check("ToolResult continuation adds zero resolve/prompt refreshes",
+              len(REQUESTS) == before + 2 and len(manager_calls(log, "resolve")) == 2
+              and len(manager_calls(log, "fetch")) == 1 and (case.workspace / "note").read_text() == "written")
+        tui.send(b"/quit\r"); check("permission-boundary TUI quits cleanly", tui.exit() == 0)
+    SPECS.pop("write", None)
+
+    case = Case("tui malformed and committed mutation")
+    case.install("committed", b"COMMITTED-BODY", kind="skill")
+    runtime, log, control = install_manager_proxy(case, "mutation proxy sibling")
+    with ready_tui(runtime, case, fake=False) as tui:
+        proxy_mode(control, malformed_rows=True)
+        mark = submit_wait(tui, "/content", b"content unavailable; run harness doctor")
+        proxy_mode(control, malformed_mutation=True)
+        mark = submit_wait(tui, "/content select committed", b"content mutation uncertain; run harness doctor")
+        check("malformed mutation output is uncertain and did not commit", not content_selected(case, "committed"))
+        proxy_mode(control, commit_error=True)
+        selects, rows = len(manager_calls(log, "select")), len(manager_calls(log, "rows"))
+        resolves, requests = len(manager_calls(log, "resolve")), len(REQUESTS)
+        mark = submit_wait(tui, "/content select committed", b"content mutation uncertain; run harness doctor")
+        check("commit-then-error is uncertain with no automatic retry/relist",
+              content_selected(case, "committed") and len(manager_calls(log, "select")) == selects + 1
+              and len(manager_calls(log, "rows")) == rows and len(manager_calls(log, "resolve")) == resolves
+              and len(REQUESTS) == requests)
+        proxy_mode(control)
+        mark = complete_tui_turn(tui, "after-commit")
+        check("next preparation observes the committed selection without retry/relist",
+              "COMMITTED-BODY" in request_text(last_request())
+              and len(manager_calls(log, "select")) == selects + 1 and len(manager_calls(log, "rows")) == rows
+              and len(manager_calls(log, "resolve")) == resolves + 1)
+        tui.send(b"/quit\r"); check("mutation-outcome TUI quits cleanly", tui.exit() == 0)
+
+
+def test_tui_stalled_refresh_responsiveness():
+    case = Case("tui stalled refresh responsiveness")
+    case.install("big", b"x" * 4096, kind="prompt")
+    case.manager("content", "select", "big")
+    runtime, log, control = install_manager_proxy(case, "stall proxy sibling")
+    with ready_tui(runtime, case, fake=False, session="stall") as tui:
+        mark = complete_tui_turn(tui, "/big")
+        stable = stored_session(case, "stall")
+        requests = len(REQUESTS)
+        proxy_mode(control, resolve_at=3, stall=True)
+        mark = submit_tui(tui, "cancel-before-user")
+        deadline = time.monotonic() + 1
+        while len(manager_calls(log, "resolve")) < 3 and time.monotonic() < deadline:
+            time.sleep(.01)
+        require(len(manager_calls(log, "resolve")) == 3, "stalled resolve did not start")
+        stalled_at, edit_mark = time.monotonic(), len(tui.out)
+        tui.send(b"edit")
+        tui.wait(b"edit", after=edit_mark, timeout=1)
+        scroll_mark = len(tui.out); tui.send(b"\x1b[5~")
+        tui.wait(b"scrolled", after=scroll_mark, timeout=1)
+        check("input editing and scrolling frames continue inside the 2 s stalled call",
+              time.monotonic() - stalled_at < 1.5 and CONTENT_ERROR.strip() not in tui.out[mark:]
+              and len(REQUESTS) == requests and stored_session(case, "stall") == stable)
+        cancel_started = time.monotonic(); tui.send(b"\x03")
+        tui.send(b"\x1b[6~")  # Return to the tail so the correlated row is visible.
+        tui.wait(b"cancelled", after=mark, timeout=4)
+        cancel_elapsed = time.monotonic() - cancel_started
+        check("correlated cancellation before User is bounded and atomic",
+              cancel_elapsed < 2.5 and len(REQUESTS) == requests and stored_session(case, "stall") == stable
+              and len(manager_calls(log, "resolve")) == 3 and len(manager_calls(log, "fetch")) == 1,
+              cancel_elapsed)
+        quit_started = time.monotonic(); tui.send(b"\x03")
+        check("quit after correlated cancellation is prompt within the same bound",
+              tui.exit(timeout=2) == 0 and time.monotonic() - cancel_started < 3.0,
+              time.monotonic() - quit_started)
+
+
 # ---- run all ----
 
-try:
-    test_selected_content_wire_order()
-    test_agents_trust_and_label()
-    test_redaction_and_durable_state()
-    test_resume_reresolves()
-    test_compaction_retains_blocks()
-    test_prompt_injection_confinement()
-    test_manager_missing_fallback()
-    test_plugin_timeout()
-    test_fake_manager_validation()
-    test_workspace_state_refused()
-    test_prompt_expansion_wire_and_redaction()
-    test_prompt_resume_no_reexpand()
-    test_prompt_unknown_literal_and_unavailable()
-    test_prompt_expansion_failures_atomic()
-    test_prompt_manager_missing_fallback()
-    test_prompt_fake_manager_argv()
-finally:
+def cleanup():
+    SPECS.clear()
     PROVIDER_SERVER.shutdown()
     PROVIDER_SERVER.server_close()
     PROVIDER_THREAD.join(timeout=2)
     TMP.cleanup()
 
-print(f"ok: {len(CHECKS)} content runtime integration checks")
+
+def run_all():
+    try:
+        for test in (test_selected_content_wire_order, test_agents_trust_and_label,
+                     test_redaction_and_durable_state, test_resume_reresolves,
+                     test_compaction_retains_blocks, test_prompt_injection_confinement,
+                     test_manager_missing_fallback, test_plugin_timeout,
+                     test_fake_manager_validation, test_workspace_state_refused,
+                     test_prompt_expansion_wire_and_redaction, test_prompt_resume_no_reexpand,
+                     test_prompt_unknown_literal_and_unavailable, test_prompt_expansion_failures_atomic,
+                     test_prompt_manager_missing_fallback, test_prompt_fake_manager_argv,
+                     test_tui_live_prompt_proxy, test_tui_failures_and_resume_retry,
+                     test_tui_post_user_persistence_warning_order, test_tui_external_refresh_and_display,
+                     test_tui_permission_and_mutation_outcomes, test_tui_stalled_refresh_responsiveness):
+            test()
+    finally:
+        cleanup()
+    print(f"ok: {len(CHECKS)} content runtime integration checks")
+
+
+if __name__ == "__main__":
+    run_all()

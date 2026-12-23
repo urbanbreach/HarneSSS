@@ -51,6 +51,15 @@ RUNTIME_REQUIRED = (
     b"harness.app:harness.app.valid_prompt_id",
     b"harness.app:harness.app.fetch_prompt",
     b"harness.app:harness.app.fetch_prompt_timeout",
+    # Stage 2 wired production row/client APIs: the strict row decoder and
+    # the fixed-sibling list and scoped-mutation capture bodies. The shared
+    # preparation wrapper prepare_new_input_timeout inlines under thin LTO
+    # (like the A2 expand_new_input wrapper before it), so the expansion path
+    # stays covered transitively by the parse/expand/fetch markers above
+    # rather than by a fragile wrapper symbol.
+    b"harness.app:harness.app.decode_content_rows",
+    b"harness.app:harness.app.list_content_rows_at_timeout",
+    b"harness.app:harness.app.mutate_content_row_at_timeout",
 )
 RUNTIME_FORBIDDEN = (
     b"harness.app:harness.app.runtime_delegate",

@@ -5,6 +5,8 @@ pub const MAX_SEARCH_QUERY_BYTES: u64 = 256u64
 pub const MAX_COPY_BYTES: u64 = 1024u64 * 1024u64
 pub const SESSION_PERSISTENCE_NOTICE: str = "session persistence disabled; turns are not saved"
 pub const PREFIX_COLS: u16 = 2u16
+pub const NO_CONTENT_MESSAGE: str = "no content installed"
+pub const CONTENT_MUTATION_HINT: str = "harness content select|deselect ID"
 
 @derive(Eq, Copy)
 pub enum RowKind {
@@ -20,6 +22,41 @@ pub struct Row {
     pub text: str
 }
 
+/// Correlated Prompt outcome for one request ID: User acceptance carries the
+/// redacted UI projection; Error carries a fixed visible message.
+pub enum PromptOutcome {
+    User { text: str }
+    Error { message: str }
+}
+
+/// Correlated Content outcome for one request ID: validated list text, the
+/// exact validated mutation output, or a fixed error message.
+pub enum ContentOutcome {
+    Rows { text: str }
+    Mutation { text: str }
+    Error { message: str }
+}
+
+/// The single UI event stream: agent turn events plus correlated Prompt and
+/// Content outcomes keyed by nonzero request IDs that wrap without plateauing.
+pub enum UiEvent {
+    Agent(harness.agent.AgentEvent)
+    Prompt { request_id: u64, outcome: PromptOutcome }
+    Content { request_id: u64, outcome: ContentOutcome }
+}
+
+@derive(Eq, Copy)
+pub enum PendingKind {
+    Prompt
+    Content
+}
+
+@derive(Eq, Copy)
+pub struct PendingRequest {
+    pub id: u64
+    pub kind: PendingKind
+}
+
 pub struct ViewState {
     pub rows: Vec<Row>
     pub list: tui.VList
@@ -31,6 +68,10 @@ pub struct ViewState {
     pub busy: bool
     pub started: bool
     pub permission: bool
+    /// At most one in-flight correlated request, separate from agent busy,
+    /// permission, and started.
+    pub pending: Option<PendingRequest>
+    pub next_request_id: u64
     pub width: u16
     pub height: u16
     pub declared: u64
@@ -62,6 +103,8 @@ pub fn ViewState.new() -> ViewState {
         busy: false,
         started: false,
         permission: false,
+        pending: .None,
+        next_request_id: 0u64,
         width: 0u16,
         height: 0u16,
         declared: 0u64,
@@ -235,13 +278,112 @@ pub fn take_input(mut s: ViewState) -> Option<str> {
     .Some(text)
 }
 
-pub fn submit(mut s: ViewState, move text: str) {
-    s.notice = ""
-    s.streaming = false
-    s.busy = true
-    s.started = true
-    s.permission = false
-    push_row(mut s, .User, move text)
+/// Allocate the next monotonic nonzero request ID and record the single
+/// pending request. The old optimistic `submit` row path is retired: no User
+/// row, busy, or started change happens here, so nothing can bypass the
+/// correlated outcome invariant.
+pub fn begin_pending(mut s: ViewState, kind: PendingKind) -> u64 {
+    // Nonzero IDs wrap rather than trap or plateau. With one pending request
+    // and a bounded ordered channel, an outcome from a previous full ID cycle
+    // cannot remain queued to alias a new request.
+    if s.next_request_id == std.u64.MAX {
+        s.next_request_id = 1u64
+    } else {
+        s.next_request_id += 1u64
+    }
+    let id = s.next_request_id
+    s.pending = .Some(PendingRequest { id, kind })
+    id
+}
+
+/// Clear the matching pending request only when both the ID and the kind
+/// match; stale or mismatched outcomes change no state.
+priv fn take_matching_pending(mut s: ViewState, request_id: u64, kind: PendingKind) -> bool {
+    let .Some(pending) = s.pending else { return false }
+    if pending.id != request_id || pending.kind != kind { return false }
+    s.pending = .None
+    true
+}
+
+priv fn apply_prompt_outcome(mut s: ViewState, request_id: u64, move outcome: PromptOutcome) {
+    if !take_matching_pending(mut s, request_id, .Prompt) { return }
+    match move outcome {
+        .User { text } => {
+            // User acceptance: clear matching pending, set agent busy+started,
+            // and append exactly one redacted User row. No history entry is
+            // added here; raw input entered history once in take_input.
+            s.notice = ""
+            s.streaming = false
+            s.busy = true
+            s.started = true
+            s.permission = false
+            push_row(mut s, .User, move text)
+        },
+        .Error { message } => {
+            // Prompt Error or correlated cancellation before User: clear the
+            // matching pending only; agent busy/permission/started are preserved.
+            push_row(mut s, .Error, move message)
+        },
+    }
+}
+
+/// Format validated content list text: empty output shows the fixed empty
+/// row; otherwise every validated line becomes a Status row. The mutation
+/// hint always follows so list/deselect stay available for remediation.
+priv fn show_content_rows(mut s: ViewState, move text: str) {
+    if text.is_empty() {
+        push_row(mut s, .Status, NO_CONTENT_MESSAGE.clone())
+    } else {
+        for line in move text.lines() {
+            if line.is_empty() { continue }
+            push_row(mut s, .Status, move line)
+        }
+    }
+    push_row(mut s, .Status, CONTENT_MUTATION_HINT.clone())
+}
+
+priv fn apply_content_outcome(mut s: ViewState, request_id: u64, move outcome: ContentOutcome) {
+    if !take_matching_pending(mut s, request_id, .Content) { return }
+    // Content outcomes clear the matching Content pending only and never
+    // alter agent turn state.
+    match move outcome {
+        .Rows { text } => show_content_rows(mut s, move text),
+        .Mutation { text } => {
+            // Show the exact validated select/deselect output lines.
+            for line in move text.lines() {
+                if line.is_empty() { continue }
+                push_row(mut s, .Status, move line)
+            }
+        },
+        .Error { message } => push_row(mut s, .Error, move message),
+    }
+}
+
+/// Apply one correlated UI event. Returns false only for Agent.Pending, which
+/// keeps the existing no-redraw behavior. Agent events keep the existing turn
+/// behavior; Prompt/Content outcomes apply the mandatory pending transitions.
+pub fn apply_ui_event(mut s: ViewState, move event: UiEvent) -> bool {
+    match move event {
+        .Agent(inner) => {
+            if inner is .Pending { return false }
+            match inner {
+                .Error { message } => {
+                    if message == SESSION_PERSISTENCE_NOTICE { s.persistence_disabled = true }
+                },
+                _ => (),
+            }
+            apply_event(mut s, move inner)
+            true
+        },
+        .Prompt { request_id, outcome } => {
+            apply_prompt_outcome(mut s, request_id, move outcome)
+            true
+        },
+        .Content { request_id, outcome } => {
+            apply_content_outcome(mut s, request_id, move outcome)
+            true
+        },
+    }
 }
 
 pub fn history_previous(mut s: ViewState) -> bool {
