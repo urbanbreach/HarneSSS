@@ -1,0 +1,543 @@
+namespace harness.session
+
+priv fn encoded_len(sequence: u64, payload: [u8]) -> u64 fails { harness.frame.Error, Error } {
+    encode_record(sequence, payload)?.len()
+}
+
+priv fn recover_rejected(path: str) -> bool needs { std.sys.Fs } {
+    let outcome: Option<u64> = try recover(path)
+    outcome.is_none()
+}
+
+priv fn resume_rejected(snapshot: str, log: str) -> bool needs { std.sys.Fs } {
+    let outcome: Option<Resume> = try resume(snapshot, log)
+    outcome.is_none()
+}
+
+priv fn sequence_append_rejected(path: str, sequence: u64, payload: [u8]) -> bool needs { std.sys.Fs } fails { std.sys.IoError, harness.frame.Error, Error } {
+    try {
+        append(path, sequence, payload)?
+        false
+    } catch {
+        Error.SequenceMismatch => true,
+        _ => ?
+    }
+}
+
+priv fn invalid_append_rejected(path: str, sequence: u64, payload: [u8]) -> bool needs { std.sys.Fs } fails { std.sys.IoError, harness.frame.Error, Error } {
+    try {
+        append(path, sequence, payload)?
+        false
+    } catch {
+        Error.InvalidFrame => true,
+        _ => ?
+    }
+}
+
+priv fn raw_log(path: str, records: Vec<std.bytes.Bytes>) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    for record in records {
+        out.push_bytes(record.view_of())
+    }
+    std.sys.Fs.write(path, out.into_vec())?
+}
+
+test "append enforces sequence continuity and preserves a refused log" {
+    provide { std.sys.MemFs } {
+        append("/session.log", 1u64, "one")?
+        append("/session.log", 2u64, "two")?
+        let before = std.sys.Fs.read("/session.log")?
+        assert sequence_append_rejected("/session.log", 2u64, "duplicate")?
+        assert sequence_append_rejected("/session.log", 4u64, "out-of-order")?
+        assert std.sys.Fs.read("/session.log")? == before
+        assert inspect("/session.log")?.issue is .Clean
+    }
+}
+
+test "every truncation boundary recovers only the incomplete tail" {
+    provide { std.sys.MemFs } {
+        append("/source.log", 1u64, "one")?
+        append("/source.log", 2u64, "two")?
+        let data = std.sys.Fs.read("/source.log")?
+        let first = encoded_len(1u64, "one")?
+        for i in 0..=data.len() {
+            std.sys.Fs.write("/truncated.log", std.slice.to_vec(data[0..i]))?
+            let expected = if i == data.len() { data.len() } else if i >= first { first } else { 0u64 }
+            assert valid_prefix("/truncated.log")? == expected
+            assert recover("/truncated.log")? == expected
+            assert std.sys.Fs.read("/truncated.log")?.len() == expected
+        }
+    }
+}
+
+test "mid-log corruption and later valid frames are never deleted" {
+    provide { std.sys.MemFs } {
+        append("/session.log", 1u64, "one")?
+        append("/session.log", 2u64, "two")?
+        append("/session.log", 3u64, "three")?
+        let first = encoded_len(1u64, "one")?
+        let data = std.sys.Fs.read("/session.log")?
+        let at = first + harness.frame.HEADER_LEN
+        data.set(at, data[at] + 1u8)?
+        std.sys.Fs.write("/session.log", data)?
+        let inspection = inspect("/session.log")?
+        assert inspection.issue is .AmbiguousCorruption
+        assert inspection.valid_after_error
+        let before = std.sys.Fs.read("/session.log")?
+        assert recover_rejected("/session.log")
+        assert std.sys.Fs.read("/session.log")? == before
+    }
+}
+
+test "a corrupt final frame is recoverable but a duplicate is not" {
+    provide { std.sys.MemFs } {
+        append("/session.log", 1u64, "one")?
+        append("/session.log", 2u64, "two")?
+        let first = encoded_len(1u64, "one")?
+        let data = std.sys.Fs.read("/session.log")?
+        let last = data.len() - 1u64
+        data.set(last, data[last] + 1u8)?
+        std.sys.Fs.write("/session.log", data)?
+        assert inspect("/session.log")?.issue is .InvalidTail
+        assert invalid_append_rejected("/session.log", 3u64, "three")?
+        assert recover("/session.log")? == first
+
+        let duplicate = std.bytes.Bytes.new()
+        duplicate.push_bytes(encode_record(1u64, "one")?.view_of())
+        duplicate.push_bytes(encode_record(2u64, "two")?.view_of())
+        duplicate.push_bytes(encode_record(2u64, "duplicate")?.view_of())
+        std.sys.Fs.write("/duplicate.log", duplicate.into_vec())?
+        assert inspect("/duplicate.log")?.issue is .SequenceMismatch
+        let before = std.sys.Fs.read("/duplicate.log")?
+        assert recover_rejected("/duplicate.log")
+        assert std.sys.Fs.read("/duplicate.log")? == before
+    }
+}
+
+test "out of order and unsupported versions are refused" {
+    provide { std.sys.MemFs } {
+        let records = Vec.new<std.bytes.Bytes>()
+        records.push(encode_record(1u64, "one")?)
+        records.push(encode_record(3u64, "three")?)
+        raw_log("/out-of-order.log", records)?
+        assert inspect("/out-of-order.log")?.issue is .SequenceMismatch
+        assert recover_rejected("/out-of-order.log")
+
+        let unsupported = encode_record(1u64, "one")?
+        unsupported.set(4u64, 2u8)
+        std.sys.Fs.write("/version.log", unsupported.into_vec())?
+        assert inspect("/version.log")?.issue is .UnsupportedVersion
+        assert recover_rejected("/version.log")
+    }
+}
+
+test "snapshot resume validates the boundary and reads only boundary plus tail" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("harness-session-resume")?
+        defer temp.close()?
+        let log = temp.join("session.log")?
+        let snapshot = temp.join("snapshot.bin")?
+        append(log, 1u64, "one")?
+        append(log, 2u64, "two")?
+        let boundary = encoded_len(1u64, "one")? + encoded_len(2u64, "two")?
+        write_snapshot(snapshot, log, "state")?
+        append(log, 3u64, "three")?
+        let tail = encoded_len(3u64, "three")?
+        let resumed = resume(snapshot, log)?
+        assert resumed.snapshot == std.bytes.of_str("state")
+        assert resumed.log_offset == boundary
+        assert resumed.end_offset == boundary + tail
+        assert resumed.last_sequence == 3u64
+        assert resumed.records.len() == 1u64
+        assert resumed.records[0].sequence == 3u64
+        assert resumed.records[0].payload == std.bytes.of_str("three")
+        assert !resumed.prefix_verified
+        assert resumed.tail_bytes == tail
+        assert resumed.log_bytes_read == encoded_len(2u64, "two")? + tail
+        assert resumed.log_bytes_read < boundary + tail
+        let full = resume_full_prefix(snapshot, log)?
+        assert full.prefix_verified
+        assert full.log_bytes_read == boundary + tail
+    }
+}
+
+test "snapshot plus tail equals a full tail resume" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("harness-session-equivalence")?
+        defer temp.close()?
+        let log = temp.join("session.log")?
+        let empty = temp.join("empty.snapshot")?
+        let partial = temp.join("partial.snapshot")?
+        std.sys.Fs.write(log, [])?
+        write_snapshot(empty, log, "state")?
+        append(log, 1u64, "one")?
+        append(log, 2u64, "two")?
+        write_snapshot(partial, log, "state")?
+        append(log, 3u64, "three")?
+        let whole = resume(empty, log)?
+        let tail = resume(partial, log)?
+        assert whole.records.len() == 3u64
+        assert tail.records.len() == 1u64
+        assert whole.records[2].sequence == tail.records[0].sequence
+        assert whole.records[2].payload == tail.records[0].payload
+        assert whole.last_sequence == tail.last_sequence
+    }
+}
+
+test "boundary corruption is rejected and prefix verification is explicit" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("harness-session-prefix")?
+        defer temp.close()?
+        let log = temp.join("session.log")?
+        let snapshot = temp.join("snapshot.bin")?
+        append(log, 1u64, "one")?
+        append(log, 2u64, "two")?
+        append(log, 3u64, "three")?
+        write_snapshot(snapshot, log, "state")?
+        let original = std.sys.Fs.read(log)?
+        let corrupted = std.slice.to_vec(original)
+        corrupted.set(harness.frame.HEADER_LEN, corrupted[harness.frame.HEADER_LEN] + 1u8)?
+        std.sys.Fs.write(log, corrupted)?
+        // A bounded resume cannot prove an arbitrary prefix is intact; it says so explicitly.
+        let unverified = resume(snapshot, log)?
+        assert !unverified.prefix_verified
+        let full = try {
+            let _ = resume_full_prefix(snapshot, log)?
+            false
+        } catch {
+            Error.SnapshotBoundary => true,
+            _ => ?
+        }
+        assert full
+
+        std.sys.Fs.write(log, original)?
+        let boundary_at = original.len() - encoded_len(3u64, "three")? + harness.frame.HEADER_LEN
+        let boundary = std.slice.to_vec(original)
+        boundary.set(boundary_at, boundary[boundary_at] + 1u8)?
+        std.sys.Fs.write(log, boundary)?
+        assert resume_rejected(snapshot, log)
+    }
+}
+
+test "snapshot header versions and offsets are checked" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("harness-session-header")?
+        defer temp.close()?
+        let log = temp.join("session.log")?
+        let snapshot = temp.join("snapshot.bin")?
+        append(log, 1u64, "one")?
+        write_snapshot(snapshot, log, "state")?
+        let encoded = std.sys.Fs.read(snapshot)?
+        let payload = harness.frame.decode(encoded)?
+        payload.set(0u64, 2u8)?
+        let unsupported = harness.frame.encode(payload)?
+        std.sys.Fs.write(snapshot, unsupported.into_vec())?
+        assert resume_rejected(snapshot, log)
+
+        let bad_offset = harness.frame.decode(encoded)?
+        bad_offset.set(4u64, 255u8)?
+        let invalid_offset = harness.frame.encode(bad_offset)?
+        std.sys.Fs.write(snapshot, invalid_offset.into_vec())?
+        assert resume_rejected(snapshot, log)
+    }
+}
+
+test "default tail bound refuses an oversized tail before reading it" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("harness-session-tail-bound")?
+        defer temp.close()?
+        let log = temp.join("session.log")?
+        let snapshot = temp.join("snapshot.bin")?
+        append(log, 1u64, "one")?
+        write_snapshot(snapshot, log, "state")?
+        let large = std.bytes.Bytes.new()
+        large.resize(MAX_TAIL_BYTES, 7u8)
+        append(log, 2u64, large.view_of())?
+        assert resume_rejected(snapshot, log)
+        let options = ResumeOptions { max_tail_bytes: MAX_TAIL_BYTES + encoded_len(2u64, large.view_of())?, verify_prefix: false }
+        let resumed = resume_with_options(snapshot, log, options)?
+        assert resumed.tail_bytes > MAX_TAIL_BYTES
+    }
+}
+
+test "side blobs are verified before reference resume and corruption is an error" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("harness-session-side")?
+        defer temp.close()?
+        let log = temp.join("session.log")?
+        let snapshot = temp.join("snapshot.bin")?
+        append(log, 1u64, "one")?
+        write_snapshot(snapshot, log, "state")?
+        append_side(log, 2u64, "payload.blob", "large-payload")?
+        let resumed = resume(snapshot, log)?
+        assert resumed.records.len() == 1u64
+        assert resumed.records[0].kind is .Side
+        assert resumed.records[0].payload == std.bytes.of_str("large-payload")
+        assert resumed.side_bytes_read == SIDE_HEADER_LEN + "large-payload".len()
+
+        let blob = temp.join("payload.blob")?
+        let blob_bytes = std.sys.Fs.read(blob)?
+        std.sys.Fs.remove(blob)?
+        assert resume_rejected(snapshot, log)
+        std.sys.Fs.write(blob, blob_bytes)?
+        append_side(log, 3u64, "other.blob", "other")?
+        let other = temp.join("other.blob")?
+        let bytes = std.sys.Fs.read(other)?
+        let last = bytes.len() - 1u64
+        bytes.set(last, bytes[last] + 1u8)?
+        std.sys.Fs.write(other, bytes)?
+        assert resume_rejected(snapshot, log)
+    }
+}
+
+test "side file versions and bounded reads are checked" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("harness-session-side-version")?
+        defer temp.close()?
+        let path = temp.join("blob.bin")?
+        let reference = write_side_file(path, "abc")?
+        let bytes = std.sys.Fs.read(path)?
+        bytes.set(4u64, 2u8)?
+        std.sys.Fs.write(path, bytes)?
+        let rejected = try {
+            let _ = read_side_file(path, reference)?
+            false
+        } catch {
+            Error.UnsupportedVersion => true,
+            _ => ?
+        }
+        assert rejected
+    }
+}
+
+test "message agent state and uncertain operations round trip" {
+    let message = harness.provider.Message { role: .AssistantTool, content: "content", id: "call_id", name: "read_file", arguments: "{\"path\":\"x\"}" }
+    let decoded = decode_message(encode_message(message))?
+    assert decoded.role is .AssistantTool
+    assert decoded.content == "content"
+    assert decoded.id == "call_id"
+    assert decoded.name == "read_file"
+    assert decoded.arguments == "{\"path\":\"x\"}"
+    let operation = Operation { id: "op-1", kind: "write", detail: "uncommitted", committed: false }
+    let state = AgentState { messages: [message], turn: 7u64, provider_turn: 3u64, status: .Running, current: "partial", max_turns: 9u64, pending: [operation], uncertain: [] }
+    let encoded = encode_agent_state(state)
+    let restored = decode_agent_state(encoded.view_of())?
+    assert restored.turn == 7u64
+    assert restored.provider_turn == 3u64
+    assert restored.status is .Running
+    assert restored.messages.len() == 1u64
+    assert restored.pending.len() == 1u64
+    assert restored.pending[0].id == "op-1"
+    let json = text(encoded[1u64..])?
+    let legacy_json = json.replace("\"provider_turn\":3,", "")
+    assert legacy_json != json
+    let legacy = std.bytes.Bytes.new()
+    legacy.push_byte(FORMAT_VERSION)
+    legacy.push_str(legacy_json)
+    let compatible = decode_agent_state(legacy.view_of())?
+    assert compatible.provider_turn == 2u64
+}
+
+test "large payloads automatically use a verified side file" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("harness-session-large")?
+        defer temp.close()?
+        let log = temp.join("session.log")?
+        let snapshot = temp.join("snapshot.bin")?
+        std.sys.Fs.write(log, [])?
+        write_snapshot(snapshot, log, "state")?
+        let payload = std.bytes.Bytes.new()
+        payload.resize(SIDE_FILE_THRESHOLD + 1u64, 65u8)
+        append_payload(log, 1u64, payload.view_of())?
+        let resumed = resume(snapshot, log)?
+        assert resumed.records[0].kind is .Side
+        assert resumed.records[0].payload == payload.view_of()
+        assert resumed.side_bytes_read == SIDE_HEADER_LEN + payload.len()
+    }
+}
+
+test "uncommitted operation records are reported and never executed" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("harness-session-operation")?
+        defer temp.close()?
+        let log = temp.join("session.log")?
+        let snapshot = temp.join("snapshot.bin")?
+        std.sys.Fs.write(log, [])?
+        write_snapshot(snapshot, log, "state")?
+        append_operation(log, 1u64, Operation { id: "op-1", kind: "write", detail: "uncertain", committed: false })?
+        let resumed = resume(snapshot, log)?
+        assert resumed.uncertain.len() == 1u64
+        assert resumed.uncertain[0].id == "op-1"
+        assert !resumed.uncertain[0].committed
+    }
+}
+
+test "arbitrary session bytes never trap and preserve a replayable seed" {
+    verify.property(seed: 90210u64, trials: 250u64) { mut t =>
+        let bytes = t.draw<Vec<u8>>()
+        let inspection = inspect_bytes(bytes.view_of())
+        inspection.valid_bytes <= bytes.len() && inspection.error_offset <= bytes.len()
+    }
+}
+
+test "arbitrary truncation inputs preserve bounds with a replayable seed" {
+    verify.property(seed: 90211u64, trials: 250u64) { mut t =>
+        let bytes = t.draw<Vec<u8>>()
+        let cut = t.draw<u64>() % (bytes.len() + 1u64)
+        let inspection = inspect_bytes(bytes.view_of()[0..cut])
+        inspection.valid_bytes <= cut && inspection.total_bytes == cut
+    }
+}
+
+test "recovery refuses a foreign file instead of zeroing it" {
+    provide { std.sys.MemFs } {
+        let data = std.bytes.of_str("NOT-A-SESSION-LOG")
+        std.sys.Fs.write("/foreign.log", data)?
+        let outcome: Option<u64> = try recover("/foreign.log")
+        assert outcome.is_none()
+        assert std.sys.Fs.read("/foreign.log")? == data
+    }
+}
+
+test "append uses the locked inode after a path rename" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("harness-session-inode")?
+        defer temp.close()?
+        let log = temp.join("session.log")?
+        let moved = temp.join("moved.log")?
+        append(log, 1u64, "one")?
+        let (lock, writer) = lock_file(log, std.os.FlockMode.Exclusive)?
+        defer unlock_file(move lock, move writer)
+        std.sys.Fs.rename(log, moved)?
+        std.sys.Fs.write(log, std.bytes.of_str("replacement"))?
+        let _ = check_append(lock, 2u64)?
+        let encoded = encode_record(2u64, "two")?
+        write_appended(writer, encoded.view_of())?
+        let inspection = inspect_bytes(std.sys.Fs.read(moved)?)
+        assert inspection.issue is .Clean
+        assert inspection.last_sequence == 2u64
+        assert std.sys.Fs.read(log)? == std.bytes.of_str("replacement")
+    }
+}
+
+test "shared resume is read-only and never creates a missing log" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("harness-session-readonly")?
+        defer temp.close()?
+        let log = temp.join("session.log")?
+        let snapshot = temp.join("snapshot.bin")?
+        append(log, 1u64, "one")?
+        write_snapshot(snapshot, log, "state")?
+        let fd = std.sys.Fs.open(log, std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.set_file_mode(fd, 292u32)?
+        let resumed = resume(snapshot, log)?
+        assert resumed.last_sequence == 1u64
+        let second_snapshot = temp.join("second.snapshot")?
+        write_snapshot(second_snapshot, log, "second")?
+        assert std.sys.Fs.exists(second_snapshot)?
+        let missing = temp.join("missing.log")?
+        let outcome: Option<Resume> = try resume(snapshot, missing)
+        assert outcome.is_none()
+        assert !std.sys.Fs.exists(missing)?
+    }
+}
+
+test "a legal boundary frame larger than the tail cap remains resumable" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("harness-session-large-boundary")?
+        defer temp.close()?
+        let log = temp.join("session.log")?
+        let snapshot = temp.join("snapshot.bin")?
+        let payload = std.bytes.Bytes.new()
+        payload.resize(MAX_TAIL_BYTES + 1024u64, 65u8)
+        append(log, 1u64, payload.view_of())?
+        write_snapshot(snapshot, log, "state")?
+        let resumed = resume(snapshot, log)?
+        assert resumed.last_sequence == 1u64
+        assert resumed.log_offset > MAX_TAIL_BYTES
+        assert resumed.tail_bytes == 0u64
+    }
+}
+
+test "side files are create-new and automatic names are log-scoped" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("harness-session-side-names")?
+        defer temp.close()?
+        let blob = temp.join("once.blob")?
+        let temporary = "${blob}.tmp"
+        std.sys.Fs.write(temporary, std.bytes.of_str("partial"))?
+        let reference = write_side_file(blob, "one")?
+        assert !std.sys.Fs.exists(temporary)?
+        let retry = write_side_file(blob, "one")?
+        assert retry == reference
+        let outcome: Option<SideReference> = try write_side_file(blob, "two")
+        assert outcome.is_none()
+        assert read_side_file(blob, reference)? == std.bytes.of_str("one")
+        let payload = std.bytes.Bytes.new()
+        payload.resize(SIDE_FILE_THRESHOLD + 1u64, 65u8)
+        let log_a = temp.join("a.log")?
+        let log_b = temp.join("b.log")?
+        let snapshot_a = temp.join("a.snapshot")?
+        let snapshot_b = temp.join("b.snapshot")?
+        std.sys.Fs.write(log_a, [])?
+        std.sys.Fs.write(log_b, [])?
+        write_snapshot(snapshot_a, log_a, "a")?
+        write_snapshot(snapshot_b, log_b, "b")?
+        append_payload(log_a, 1u64, payload.view_of())?
+        append_payload(log_b, 1u64, payload.view_of())?
+        let resumed_a = resume(snapshot_a, log_a)?
+        let resumed_b = resume(snapshot_b, log_b)?
+        assert resumed_a.records[0].side.path != resumed_b.records[0].side.path
+        assert resumed_a.records[0].side.path.len() == 32u64
+        assert resumed_b.records[0].side.path.len() == 32u64
+        assert resumed_a.records[0].payload == payload.view_of()
+        assert resumed_b.records[0].payload == payload.view_of()
+    }
+}
+
+priv fn race_writer(barrier: std.sync.Barrier, path: str, id: u64, count: u64) -> u64 needs { std.sys.Fs } {
+    let _ = barrier.wait()
+    let appended: u64 = 0u64
+    for index in 0..count {
+        let attempts: u64 = 0u64
+        let done = false
+        while !done && attempts < 100u64 {
+            let inspected: Option<Inspection> = try inspect(path)
+            if inspected is .Some { value: current } {
+                if current.issue is .Clean && current.last_sequence < std.u64.MAX {
+                    let payload = "race-${id}-${index}-${attempts}"
+                    let outcome: Option<()> = try append(path, current.last_sequence + 1u64, payload)
+                    if outcome.is_some() {
+                        appended += 1u64
+                        done = true
+                    }
+                }
+            }
+            attempts += 1u64
+        }
+    }
+    appended
+}
+
+test "host writers serialize into one continuous history" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert std.tasks.Tasks.width() >= 2u64
+        let temp = std.r#test.TempDir.with_prefix("harness-session-race")?
+        defer temp.close()?
+        let log = temp.join("session.log")?
+        std.sys.Fs.write(log, [])?
+        let barrier = std.sync.Barrier.new(3u64)
+        let (first, second) = scope {
+            let a = fork { race_writer(barrier, log.clone(), 1u64, 32u64) }
+            let b = fork { race_writer(barrier, log.clone(), 2u64, 32u64) }
+            let _ = barrier.wait()
+            (std.tasks.Task.join_ok(move a), std.tasks.Task.join_ok(move b))
+        }
+        assert first == 32u64 && second == 32u64
+        let inspection = inspect(log)?
+        assert inspection.issue is .Clean
+        assert inspection.last_sequence == 64u64
+        assert inspection.valid_bytes == inspection.total_bytes
+    }
+}

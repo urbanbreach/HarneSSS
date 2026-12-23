@@ -1,0 +1,878 @@
+namespace harness.session
+
+pub const FORMAT_VERSION: u8 = 1u8
+pub const MAX_TAIL_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+pub const SIDE_FILE_THRESHOLD: u64 = 64u64 * 1024u64
+pub const MAX_SIDE_BYTES: u64 = harness.frame.MAX_PAYLOAD
+pub const MAX_SIDE_PATH: u64 = 4096u64
+pub const SNAPSHOT_HEADER_LEN: u64 = 32u64
+pub const SIDE_HEADER_LEN: u64 = 20u64
+pub const REFERENCE_HEADER_LEN: u64 = 28u64
+pub const RECORD_HEADER_LEN: u64 = 9u64
+
+@derive(Eq, Copy)
+pub enum Issue {
+    Clean
+    InvalidTail
+    InvalidFrame
+    SequenceMismatch
+    AmbiguousCorruption
+    UnsupportedVersion
+}
+
+@derive(Eq, Copy)
+pub enum Error {
+    InvalidFrame
+    SequenceMismatch
+    AmbiguousCorruption
+    UnsupportedVersion
+    InvalidSnapshot
+    SnapshotBoundary
+    TailTooLarge
+    SideFileMissing
+    SideFileCorrupt
+    InvalidSideReference
+    InvalidPayload
+    TooLarge
+}
+
+@derive(Eq, Copy)
+pub enum RecordKind {
+    Inline
+    Side
+    Operation
+}
+
+@derive(std.Json, Eq, Copy)
+pub enum StoredAgentStatus {
+    Ready
+    Running
+    Done
+    Failed
+    Cancelled
+}
+
+@derive(std.Json, Eq)
+pub struct Operation {
+    pub id: str
+    pub kind: str
+    pub detail: str
+    pub committed: bool
+}
+
+@derive(std.Json, Eq)
+pub struct AgentState {
+    pub messages: Vec<harness.provider.Message>
+    pub turn: u64
+    @std.Json(default: true) pub provider_turn: u64
+    pub status: StoredAgentStatus
+    pub current: str
+    pub max_turns: u64
+    pub pending: Vec<Operation>
+    pub uncertain: Vec<Operation>
+}
+
+@derive(Eq)
+pub struct SideReference {
+    pub path: str
+    pub len: u64
+    pub crc32c: u32
+}
+
+@derive(Eq)
+pub struct Record {
+    pub sequence: u64
+    pub payload: Vec<u8>
+    pub kind: RecordKind
+    pub side: SideReference
+}
+
+@derive(Eq, Copy)
+pub struct Inspection {
+    pub valid_bytes: u64
+    pub total_bytes: u64
+    pub valid_after_error: bool
+    pub last_sequence: u64
+    pub last_frame_len: u64
+    pub prefix_crc32c: u32
+    pub issue: Issue
+    pub error_offset: u64
+}
+
+@derive(Eq, Copy)
+pub struct ResumeOptions {
+    pub max_tail_bytes: u64
+    pub verify_prefix: bool
+}
+
+pub fn ResumeOptions.default() -> ResumeOptions {
+    ResumeOptions { max_tail_bytes: MAX_TAIL_BYTES, verify_prefix: false }
+}
+
+@derive(Eq)
+pub struct Resume {
+    pub snapshot: Vec<u8>
+    pub records: Vec<Record>
+    pub log_offset: u64
+    pub end_offset: u64
+    pub last_sequence: u64
+    pub last_frame_len: u64
+    pub prefix_crc32c: u32
+    pub prefix_verified: bool
+    pub log_bytes_read: u64
+    pub side_bytes_read: u64
+    pub tail_bytes: u64
+    pub uncertain: Vec<Operation>
+}
+
+priv fn empty_side() -> SideReference {
+    SideReference { path: "", len: 0u64, crc32c: 0u32 }
+}
+
+priv fn invalid_payload() -> Error {
+    Error.InvalidPayload
+}
+
+priv fn text(bytes: [u8]) -> str fails { Error } {
+    let value = std.text.from_utf8_slice(bytes) ?? ""
+    if value.is_empty() && !bytes.is_empty() {
+        fail Error.InvalidPayload
+    }
+    value
+}
+
+priv fn put_json(mut out: std.bytes.Bytes, value: str) {
+    out.push_byte(FORMAT_VERSION)
+    out.push_str(value)
+}
+
+pub fn encode_operation(operation: Operation) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    put_json(mut out, std.json.encode(operation))
+    out.into_vec()
+}
+
+pub fn decode_operation(bytes: [u8]) -> Operation fails { Error } {
+    if bytes.len() < 1u64 {
+        fail Error.InvalidPayload
+    }
+    if bytes[0] != FORMAT_VERSION {
+        fail Error.UnsupportedVersion
+    }
+    let source = text(bytes[1u64..])?
+    try {
+        std.json.decode<Operation>(source)?
+    } catch {
+        std.json.Bad { .. } => fail Error.InvalidPayload,
+    }
+}
+
+pub fn encode_message(message: harness.provider.Message) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    put_json(mut out, std.json.encode(message))
+    out.into_vec()
+}
+
+pub fn decode_message(bytes: [u8]) -> harness.provider.Message fails { Error } {
+    if bytes.len() < 1u64 {
+        fail Error.InvalidPayload
+    }
+    if bytes[0] != FORMAT_VERSION {
+        fail Error.UnsupportedVersion
+    }
+    let source = text(bytes[1u64..])?
+    try {
+        std.json.decode<harness.provider.Message>(source)?
+    } catch {
+        std.json.Bad { .. } => fail Error.InvalidPayload,
+    }
+}
+
+pub fn encode_agent_state(state: AgentState) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    put_json(mut out, std.json.encode(state))
+    out.into_vec()
+}
+
+priv fn legacy_provider_turn(state: AgentState) -> u64 {
+    let count: u64 = 0u64
+    for message in state.messages.view_of() {
+        if message.role is .AssistantTool || message.role is .Assistant {
+            count += 1u64
+        }
+    }
+    if state.status is .Running || state.status is .Failed || state.status is .Cancelled || !state.current.is_empty() {
+        count + 1u64
+    } else {
+        count
+    }
+}
+
+pub fn decode_agent_state(bytes: [u8]) -> AgentState fails { Error } {
+    if bytes.len() < 1u64 {
+        fail Error.InvalidPayload
+    }
+    if bytes[0] != FORMAT_VERSION {
+        fail Error.UnsupportedVersion
+    }
+    let source = text(bytes[1u64..])?
+    try {
+        let encoded = std.bytes.of_str(source)
+        let root = std.json.Cursor.new(encoded)
+        let present = root.opt_field("provider_turn")? is .Some
+        let decoded = std.json.decode<AgentState>(source)?
+        if !present {
+            decoded.provider_turn = legacy_provider_turn(decoded)
+        }
+        decoded
+    } catch {
+        std.json.Bad { .. } => fail Error.InvalidPayload,
+    }
+}
+
+priv fn valid_side_name(path: str) -> bool {
+    if path.is_empty() || path == "." || path == ".." || path.starts_with("/") || path.contains("\\") || path.contains("/") {
+        return false
+    }
+    path.len() <= MAX_SIDE_PATH
+}
+
+priv fn encode_reference(reference: SideReference) -> std.bytes.Bytes fails { Error } {
+    if !valid_side_name(reference.path) || reference.len > MAX_SIDE_BYTES {
+        fail Error.InvalidSideReference
+    }
+    let out = std.bytes.Bytes.with_capacity(REFERENCE_HEADER_LEN + reference.path.len())
+    out.push_bytes(b"HNSR")
+    out.push_byte(FORMAT_VERSION)
+    out.push_bytes([0u8, 0u8, 0u8])
+    out.push_u64_le(reference.path.len())
+    out.push_u64_le(reference.len)
+    out.push_u32_le(reference.crc32c)
+    out.push_str(reference.path)
+    out
+}
+
+priv fn decode_reference(bytes: [u8]) -> SideReference fails { Error } {
+    if bytes.len() < REFERENCE_HEADER_LEN {
+        fail Error.InvalidSideReference
+    }
+    for i in 0..4u64 {
+        if bytes[i] != b"HNSR"[i] {
+            fail Error.InvalidSideReference
+        }
+    }
+    if bytes[4] != FORMAT_VERSION {
+        fail Error.UnsupportedVersion
+    }
+    if bytes[5] != 0u8 || bytes[6] != 0u8 || bytes[7] != 0u8 {
+        fail Error.InvalidSideReference
+    }
+    let path_len = std.bytes.load_u64_le(bytes, 8u64)
+    let len = std.bytes.load_u64_le(bytes, 16u64)
+    if path_len == 0u64 || path_len > MAX_SIDE_PATH || len > MAX_SIDE_BYTES || path_len != bytes.len() - REFERENCE_HEADER_LEN {
+        fail Error.InvalidSideReference
+    }
+    let path = text(bytes[REFERENCE_HEADER_LEN..])?
+    if !valid_side_name(path) {
+        fail Error.InvalidSideReference
+    }
+    SideReference { path, len, crc32c: std.bytes.load_u32_le(bytes, 24u64) }
+}
+
+priv fn record_body(sequence: u64, kind: RecordKind, payload: [u8]) -> std.bytes.Bytes fails { Error } {
+    if sequence == 0u64 {
+        fail Error.InvalidFrame
+    }
+    let out = std.bytes.Bytes.with_capacity(RECORD_HEADER_LEN + payload.len())
+    out.push_u64_le(sequence)
+    out.push_byte(match kind {
+        .Inline => 0u8,
+        .Side => 1u8,
+        .Operation => 2u8,
+    })
+    out.push_bytes(payload)
+    out
+}
+
+pub fn encode_record(sequence: u64, payload: [u8]) -> std.bytes.Bytes fails { harness.frame.Error, Error } {
+    harness.frame.encode(record_body(sequence, .Inline, payload)?.view_of())?
+}
+
+pub fn encode_side_record(sequence: u64, reference: SideReference) -> std.bytes.Bytes fails { harness.frame.Error, Error } {
+    let encoded = encode_reference(reference)?
+    harness.frame.encode(record_body(sequence, .Side, encoded.view_of())?.view_of())?
+}
+
+pub fn encode_operation_record(sequence: u64, operation: Operation) -> std.bytes.Bytes fails { harness.frame.Error, Error } {
+    let encoded = encode_operation(operation)
+    harness.frame.encode(record_body(sequence, .Operation, encoded)?.view_of())?
+}
+
+pub fn decode_record(payload: [u8]) -> Record fails { Error } {
+    if payload.len() < RECORD_HEADER_LEN {
+        fail Error.InvalidFrame
+    }
+    let sequence = std.bytes.load_u64_le(payload, 0u64)
+    if sequence == 0u64 {
+        fail Error.InvalidFrame
+    }
+    let kind = payload[8]
+    if kind == 0u8 {
+        return Record { sequence, payload: std.slice.to_vec(payload[RECORD_HEADER_LEN..]), kind: .Inline, side: empty_side() }
+    }
+    if kind == 1u8 {
+        let side = decode_reference(payload[RECORD_HEADER_LEN..])?
+        return Record { sequence, payload: [], kind: .Side, side }
+    }
+    if kind == 2u8 {
+        return Record { sequence, payload: std.slice.to_vec(payload[RECORD_HEADER_LEN..]), kind: .Operation, side: empty_side() }
+    }
+    fail Error.InvalidFrame
+}
+
+priv fn decode_at(data: [u8], offset: u64) -> Option<(Record, u64)> {
+    let decoded = try {
+        harness.frame.decode_prefix(data[offset..])?
+    } catch {
+        harness.frame.Error.Truncated | harness.frame.Error.Trailing | harness.frame.Error.BadMagic | harness.frame.Error.BadHeader | harness.frame.Error.UnsupportedVersion | harness.frame.Error.TooLarge | harness.frame.Error.Checksum => return .None
+    }
+    let record = try {
+        decode_record(decoded.payload)?
+    } catch {
+        Error.InvalidFrame | Error.SequenceMismatch | Error.AmbiguousCorruption | Error.UnsupportedVersion | Error.InvalidSnapshot | Error.SnapshotBoundary | Error.TailTooLarge | Error.SideFileMissing | Error.SideFileCorrupt | Error.InvalidSideReference | Error.InvalidPayload | Error.TooLarge => return .None
+    }
+    .Some((record, decoded.consumed))
+}
+
+priv fn valid_after(data: [u8], start: u64) -> bool {
+    if start >= data.len() || data.len() < harness.frame.HEADER_LEN {
+        return false
+    }
+    let candidate = start
+    while candidate <= data.len() - harness.frame.HEADER_LEN {
+        if data[candidate] == harness.frame.MAGIC[0] && decode_at(data, candidate) is .Some {
+            return true
+        }
+        candidate += 1u64
+    }
+    false
+}
+
+priv fn stopped(data: [u8], offset: u64, last_sequence: u64, last_frame_len: u64, crc: u32, issue: Issue) -> Inspection {
+    let later = valid_after(data, offset + 1u64)
+    Inspection {
+        valid_bytes: offset,
+        total_bytes: data.len(),
+        valid_after_error: later,
+        last_sequence,
+        last_frame_len,
+        prefix_crc32c: crc,
+        issue: if later { Issue.AmbiguousCorruption } else { issue },
+        error_offset: offset,
+    }
+}
+
+priv fn sequence_stopped(data: [u8], offset: u64, last_sequence: u64, last_frame_len: u64, crc: u32) -> Inspection {
+    Inspection {
+        valid_bytes: offset,
+        total_bytes: data.len(),
+        valid_after_error: false,
+        last_sequence,
+        last_frame_len,
+        prefix_crc32c: crc,
+        issue: .SequenceMismatch,
+        error_offset: offset,
+    }
+}
+
+priv fn scan(data: [u8], initial_sequence: u64, initial_frame_len: u64) -> Inspection {
+    let offset: u64 = 0u64
+    let last_sequence = initial_sequence
+    let last_frame_len = initial_frame_len
+    let crc = std.hash.crc32c([])
+    while offset < data.len() {
+        if last_sequence == std.u64.MAX {
+            return sequence_stopped(data, offset, last_sequence, last_frame_len, crc)
+        }
+        let decoded = try {
+            harness.frame.decode_prefix(data[offset..])?
+        } catch {
+            harness.frame.Error.UnsupportedVersion => return stopped(data, offset, last_sequence, last_frame_len, crc, .UnsupportedVersion),
+            harness.frame.Error.TooLarge => return stopped(data, offset, last_sequence, last_frame_len, crc, .InvalidFrame),
+            harness.frame.Error.Truncated | harness.frame.Error.Trailing | harness.frame.Error.BadMagic | harness.frame.Error.BadHeader | harness.frame.Error.Checksum => return stopped(data, offset, last_sequence, last_frame_len, crc, .InvalidTail),
+        }
+        let record = try {
+            decode_record(decoded.payload)?
+        } catch {
+            Error.UnsupportedVersion => return stopped(data, offset, last_sequence, last_frame_len, crc, .UnsupportedVersion),
+            Error.InvalidFrame | Error.SequenceMismatch | Error.AmbiguousCorruption | Error.InvalidSnapshot | Error.SnapshotBoundary | Error.TailTooLarge | Error.SideFileMissing | Error.SideFileCorrupt | Error.InvalidSideReference | Error.InvalidPayload | Error.TooLarge => return stopped(data, offset, last_sequence, last_frame_len, crc, .InvalidFrame),
+        }
+        if record.sequence != last_sequence + 1u64 {
+            return sequence_stopped(data, offset, last_sequence, last_frame_len, crc)
+        }
+        let consumed = decoded.consumed
+        crc = std.hash.crc32c_from(crc, data[offset..offset + consumed])
+        offset += consumed
+        last_sequence = record.sequence
+        last_frame_len = consumed
+    }
+    Inspection {
+        valid_bytes: offset,
+        total_bytes: data.len(),
+        valid_after_error: false,
+        last_sequence,
+        last_frame_len,
+        prefix_crc32c: crc,
+        issue: .Clean,
+        error_offset: offset,
+    }
+}
+
+pub fn inspect_bytes(data: [u8]) -> Inspection {
+    scan(data, 0u64, 0u64)
+}
+
+pub fn inspect(path: str) -> Inspection needs { std.sys.Fs } fails { std.sys.IoError } {
+    inspect_bytes(std.sys.Fs.read(path)?)
+}
+
+priv fn close_pair(move first: std.os.Fd, move second: std.os.Fd) needs { std.sys.Fs } {
+    std.sys.Fs.close_quiet(move first)
+    std.sys.Fs.close_quiet(move second)
+}
+
+priv fn same_file(first: std.os.Fd, second: std.os.Fd) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let a = std.sys.Fs.stat_fd(first)?
+    let b = std.sys.Fs.stat_fd(second)?
+    let a_id = std.sys.Stat.file_id(a)
+    let b_id = std.sys.Stat.file_id(b)
+    if a_id.is_some() || b_id.is_some() {
+        return a_id == b_id
+    }
+    a.dev == b.dev && a.inode == b.inode && a.inode_hi == b.inode_hi
+}
+
+priv fn lock_file(path: str, mode: std.os.FlockMode) -> (std.os.Fd, std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let how = if mode is std.os.FlockMode.Shared { std.sys.OpenHow.ReadNonBlockNoFollow } else { std.sys.OpenHow.ReadWriteCreateNoFollow }
+    let second_how = if mode is std.os.FlockMode.Shared { std.sys.OpenHow.ReadNonBlockNoFollow } else { std.sys.OpenHow.Append }
+    let first = std.sys.Fs.open(path, how)?
+    let second = try {
+        std.sys.Fs.open(path, second_how)?
+    } catch {
+        err => {
+            std.sys.Fs.close_quiet(move first)
+            fail err
+        }
+    }
+    let valid = try {
+        same_file(first, second)?
+    } catch {
+        err => {
+            close_pair(move first, move second)
+            fail err
+        }
+    }
+    if !valid {
+        close_pair(move first, move second)
+        fail std.sys.io(std.sys.IoKind.Invalid, "session lock inode changed")
+    }
+    let acquired: Option<std.sys.IoError> = try {
+        let stat = std.sys.Fs.stat_fd(first)?
+        if !(stat.kind is std.sys.FileKind.File) {
+            fail std.sys.io(std.sys.IoKind.Invalid, path)
+        }
+        std.sys.Fs.lock(first, mode)?
+        .None
+    } catch {
+        err => .Some(err)
+    }
+    if acquired is .Some { value: err } {
+        close_pair(move first, move second)
+        fail err
+    }
+    (first, second)
+}
+
+priv fn unlock_file(move first: std.os.Fd, move second: std.os.Fd) needs { std.sys.Fs } {
+    // Close releases the flock; never report an unlock error after a committed append.
+    close_pair(move first, move second)
+}
+
+priv fn inspect_fd(fd: std.os.Fd) -> Inspection needs { std.sys.Fs } fails { std.sys.IoError } {
+    let size = std.sys.Fs.size(fd)?
+    let data = std.sys.Fs.read_exact_at(fd, 0u64, size)?
+    inspect_bytes(data)
+}
+
+priv fn issue_error(issue: Issue) -> Error {
+    match issue {
+        .Clean | .InvalidTail => Error.InvalidFrame,
+        .InvalidFrame => Error.InvalidFrame,
+        .SequenceMismatch => Error.SequenceMismatch,
+        .AmbiguousCorruption => Error.AmbiguousCorruption,
+        .UnsupportedVersion => Error.UnsupportedVersion,
+    }
+}
+
+pub fn valid_prefix(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let inspection = inspect(path)?
+    if inspection.issue is .SequenceMismatch || inspection.issue is .AmbiguousCorruption || inspection.issue is .UnsupportedVersion || inspection.issue is .InvalidFrame {
+        fail issue_error(inspection.issue)
+    }
+    inspection.valid_bytes
+}
+
+pub fn recover(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let (lock, writer) = lock_file(path, std.os.FlockMode.Exclusive)?
+    defer unlock_file(move lock, move writer)
+    let inspection = inspect_fd(lock)?
+    if inspection.issue is .Clean {
+        return inspection.valid_bytes
+    }
+    if !(inspection.issue is .InvalidTail) || inspection.valid_after_error {
+        fail issue_error(inspection.issue)
+    }
+    if inspection.valid_bytes == 0u64 && inspection.total_bytes >= 4u64 {
+        let magic = std.sys.Fs.read_exact_at(lock, 0u64, 4u64)?
+        for index in 0..4u64 {
+            if magic[index] != harness.frame.MAGIC[index] {
+                fail Error.InvalidFrame
+            }
+        }
+    }
+    std.sys.Fs.truncate(lock, inspection.valid_bytes)?
+    std.sys.Fs.sync(lock, std.os.SyncMode.Stable)?
+    inspection.valid_bytes
+}
+
+priv fn check_append(fd: std.os.Fd, sequence: u64) -> Inspection needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let inspection = inspect_fd(fd)?
+    if !(inspection.issue is .Clean) {
+        fail issue_error(inspection.issue)
+    }
+    if inspection.last_sequence == std.u64.MAX || sequence != inspection.last_sequence + 1u64 {
+        fail Error.SequenceMismatch
+    }
+    inspection
+}
+
+priv fn write_appended(fd: std.os.Fd, encoded: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_all(fd, encoded)?
+    std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+}
+
+pub fn append(path: str, sequence: u64, payload: [u8]) needs { std.sys.Fs } fails { std.sys.IoError, harness.frame.Error, Error } {
+    let encoded = encode_record(sequence, payload)?
+    let (lock, writer) = lock_file(path, std.os.FlockMode.Exclusive)?
+    defer unlock_file(move lock, move writer)
+    let _ = check_append(lock, sequence)?
+    write_appended(writer, encoded.view_of())?
+}
+
+priv fn side_encode(payload: [u8]) -> std.bytes.Bytes fails { Error } {
+    if payload.len() > MAX_SIDE_BYTES {
+        fail Error.TooLarge
+    }
+    let out = std.bytes.Bytes.with_capacity(SIDE_HEADER_LEN + payload.len())
+    out.push_bytes(b"HNSB")
+    out.push_byte(FORMAT_VERSION)
+    out.push_bytes([0u8, 0u8, 0u8])
+    out.push_u64_le(payload.len())
+    out.push_u32_le(std.hash.crc32c(payload))
+    out.push_bytes(payload)
+    out
+}
+
+priv fn side_decode(bytes: [u8]) -> Vec<u8> fails { Error } {
+    if bytes.len() < SIDE_HEADER_LEN {
+        fail Error.SideFileCorrupt
+    }
+    for i in 0..4u64 {
+        if bytes[i] != b"HNSB"[i] {
+            fail Error.SideFileCorrupt
+        }
+    }
+    if bytes[4] != FORMAT_VERSION {
+        fail Error.UnsupportedVersion
+    }
+    if bytes[5] != 0u8 || bytes[6] != 0u8 || bytes[7] != 0u8 {
+        fail Error.SideFileCorrupt
+    }
+    let len = std.bytes.load_u64_le(bytes, 8u64)
+    if len > MAX_SIDE_BYTES || len != bytes.len() - SIDE_HEADER_LEN {
+        fail Error.SideFileCorrupt
+    }
+    let payload = bytes[SIDE_HEADER_LEN..]
+    if std.hash.crc32c(payload) != std.bytes.load_u32_le(bytes, 16u64) {
+        fail Error.SideFileCorrupt
+    }
+    std.slice.to_vec(payload)
+}
+
+pub fn read_side_file(path: str, expected: SideReference) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    if expected.len > MAX_SIDE_BYTES {
+        fail Error.InvalidSideReference
+    }
+    let bytes = try {
+        std.sys.Fs.read_regular_bounded_nofollow(path, SIDE_HEADER_LEN + expected.len)?
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => fail Error.SideFileMissing,
+        err => fail err,
+    }
+    let payload = side_decode(bytes.view_of())?
+    if payload.len() != expected.len || std.hash.crc32c(payload) != expected.crc32c {
+        fail Error.SideFileCorrupt
+    }
+    payload
+}
+
+pub fn write_side_file(path: str, payload: [u8]) -> SideReference needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let encoded = side_encode(payload)?
+    let reference = SideReference { path: path.clone(), len: payload.len(), crc32c: std.hash.crc32c(payload) }
+    let temporary = "${path}.tmp"
+    if std.sys.Fs.exists(temporary)? {
+        std.sys.Fs.remove(temporary)?
+    }
+    let fd = std.sys.Fs.open(temporary, std.sys.OpenHow.ReadWriteCreateNew)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, encoded.view_of())?
+    std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+    let verified = read_side_file(temporary, reference)?
+    if verified != payload {
+        fail Error.SideFileCorrupt
+    }
+    let published = try {
+        std.sys.Fs.link_os(std.path.OsPath.from_str(temporary), std.path.OsPath.from_str(path))?
+        true
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.Exists, .. } => false,
+        err => fail err,
+    }
+    std.sys.Fs.remove(temporary)?
+    if !published {
+        let existing = read_side_file(path, reference)?
+        if existing != payload {
+            fail Error.SideFileCorrupt
+        }
+    }
+    reference
+}
+
+priv fn side_path(log_path: str, name: str) -> str {
+    let parent = std.path.parent(log_path) ?? "."
+    std.path.join(parent, name)
+}
+
+priv fn resolve_record(log_path: str, move record: Record) -> Record needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    if record.kind is .Side {
+        let reference = record.side.clone()
+        let path = side_path(log_path, reference.path)
+        record.payload = read_side_file(path, reference)?
+    }
+    record
+}
+
+pub fn append_side(log_path: str, sequence: u64, name: str, payload: [u8]) needs { std.sys.Fs } fails { std.sys.IoError, harness.frame.Error, Error } {
+    if !valid_side_name(name) {
+        fail Error.InvalidSideReference
+    }
+    let (lock, writer) = lock_file(log_path, std.os.FlockMode.Exclusive)?
+    defer unlock_file(move lock, move writer)
+    let _ = check_append(lock, sequence)?
+    let parent = std.path.parent(log_path) ?? "."
+    let path = std.path.join(parent, name)
+    let written = write_side_file(path, payload)?
+    let reference = SideReference { path: name.clone(), len: written.len, crc32c: written.crc32c }
+    let encoded = encode_side_record(sequence, reference)?
+    write_appended(writer, encoded.view_of())?
+}
+
+pub fn append_operation(log_path: str, sequence: u64, operation: Operation) needs { std.sys.Fs } fails { std.sys.IoError, harness.frame.Error, Error } {
+    let encoded = encode_operation_record(sequence, operation)?
+    let (lock, writer) = lock_file(log_path, std.os.FlockMode.Exclusive)?
+    defer unlock_file(move lock, move writer)
+    let _ = check_append(lock, sequence)?
+    write_appended(writer, encoded.view_of())?
+}
+
+pub fn append_payload(log_path: str, sequence: u64, payload: [u8]) needs { std.sys.Fs } fails { std.sys.IoError, harness.frame.Error, Error } {
+    if payload.len() > SIDE_FILE_THRESHOLD {
+        let identity = std.text.fmt_hex_u64(std.hash.crc32c(std.bytes.of_str(log_path)).to_u64(), 8u64)
+        let checksum = std.text.fmt_hex_u64(std.hash.crc32c(payload).to_u64(), 8u64)
+        let name = "payload-${identity}-${sequence}-${checksum}.blob"
+        append_side(log_path, sequence, name, payload)?
+    } else {
+        append(log_path, sequence, payload)?
+    }
+}
+
+pub fn append_message(log_path: str, sequence: u64, message: harness.provider.Message) needs { std.sys.Fs } fails { std.sys.IoError, harness.frame.Error, Error } {
+    append_payload(log_path, sequence, encode_message(message))?
+}
+
+pub fn append_agent_state(log_path: str, sequence: u64, state: AgentState) needs { std.sys.Fs } fails { std.sys.IoError, harness.frame.Error, Error } {
+    append_payload(log_path, sequence, encode_agent_state(state))?
+}
+
+priv fn snapshot_payload(inspection: Inspection, snapshot: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(SNAPSHOT_HEADER_LEN + snapshot.len())
+    out.push_byte(FORMAT_VERSION)
+    out.push_bytes([0u8, 0u8, 0u8])
+    out.push_u64_le(inspection.valid_bytes)
+    out.push_u64_le(inspection.last_sequence)
+    out.push_u64_le(inspection.last_frame_len)
+    out.push_u32_le(inspection.prefix_crc32c)
+    out.push_bytes(snapshot)
+    out
+}
+
+pub fn write_snapshot(snapshot_path: str, log_path: str, snapshot: [u8]) needs { std.sys.Fs } fails { std.sys.IoError, harness.frame.Error, Error } {
+    if snapshot_path == log_path {
+        fail Error.InvalidSnapshot
+    }
+    let (lock, reader) = lock_file(log_path, std.os.FlockMode.Shared)?
+    defer unlock_file(move lock, move reader)
+    let inspection = inspect_fd(lock)?
+    if !(inspection.issue is .Clean) || inspection.valid_bytes != inspection.total_bytes {
+        fail issue_error(inspection.issue)
+    }
+    let payload = snapshot_payload(inspection, snapshot)
+    let encoded = harness.frame.encode(payload.view_of())?
+    std.sys.Fs.write_durable(snapshot_path, encoded.view_of(), std.os.SyncMode.Stable)?
+}
+
+priv fn read_snapshot(path: str) -> (Vec<u8>, u64, u64, u64, u32) needs { std.sys.Fs } fails { std.sys.IoError, harness.frame.Error, Error } {
+    let encoded = std.sys.Fs.read_regular_bounded_nofollow(path, harness.frame.HEADER_LEN + harness.frame.MAX_PAYLOAD)?
+    let payload = harness.frame.decode(encoded.view_of())?
+    if payload.len() < SNAPSHOT_HEADER_LEN {
+        fail Error.InvalidSnapshot
+    }
+    if payload[0] != FORMAT_VERSION {
+        fail Error.UnsupportedVersion
+    }
+    if payload[1] != 0u8 || payload[2] != 0u8 || payload[3] != 0u8 {
+        fail Error.InvalidSnapshot
+    }
+    let offset = std.bytes.load_u64_le(payload, 4u64)
+    let sequence = std.bytes.load_u64_le(payload, 12u64)
+    let frame_len = std.bytes.load_u64_le(payload, 20u64)
+    let crc = std.bytes.load_u32_le(payload, 28u64)
+    (std.slice.to_vec(payload[SNAPSHOT_HEADER_LEN..]), offset, sequence, frame_len, crc)
+}
+
+priv fn check_boundary(offset: u64, sequence: u64, frame_len: u64, size: u64) -> () fails { Error } {
+    if offset > size || frame_len > harness.frame.HEADER_LEN + RECORD_HEADER_LEN + harness.frame.MAX_PAYLOAD || frame_len > offset {
+        fail Error.SnapshotBoundary
+    }
+    if offset == 0u64 {
+        if sequence != 0u64 || frame_len != 0u64 {
+            fail Error.SnapshotBoundary
+        }
+    } else if sequence == 0u64 || frame_len == 0u64 {
+        fail Error.SnapshotBoundary
+    }
+}
+
+priv fn decode_boundary(bytes: [u8], sequence: u64, frame_len: u64) -> () fails { harness.frame.Error, Error } {
+    if bytes.len() != frame_len {
+        fail Error.SnapshotBoundary
+    }
+    if frame_len == 0u64 {
+        if sequence != 0u64 {
+            fail Error.SnapshotBoundary
+        }
+        return ()
+    }
+    let decoded = harness.frame.decode(bytes)?
+    let record = decode_record(decoded)?
+    if record.sequence != sequence {
+        fail Error.SnapshotBoundary
+    }
+}
+
+priv fn decode_tail(data: [u8], initial_sequence: u64, initial_frame_len: u64) -> (Vec<Record>, u64, u64) fails { Error } {
+    let inspection = scan(data, initial_sequence, initial_frame_len)
+    if !(inspection.issue is .Clean) {
+        fail issue_error(inspection.issue)
+    }
+    let records = Vec.new<Record>()
+    let offset: u64 = 0u64
+    while offset < data.len() {
+        let decoded = try {
+            harness.frame.decode_prefix(data[offset..])?
+        } catch {
+            _ => fail Error.InvalidFrame,
+        }
+        let record = decode_record(decoded.payload)?
+        records.push(record)
+        offset += decoded.consumed
+    }
+    (records, inspection.last_sequence, inspection.last_frame_len)
+}
+
+pub fn resume(snapshot_path: str, log_path: str) -> Resume needs { std.sys.Fs } fails { std.sys.IoError, harness.frame.Error, Error } {
+    resume_with_options(snapshot_path, log_path, ResumeOptions.default())?
+}
+
+pub fn resume_with_options(snapshot_path: str, log_path: str, options: ResumeOptions) -> Resume needs { std.sys.Fs } fails { std.sys.IoError, harness.frame.Error, Error } {
+    let (lock, reader) = lock_file(log_path, std.os.FlockMode.Shared)?
+    defer unlock_file(move lock, move reader)
+    let (snapshot, offset, sequence, frame_len, expected_crc) = read_snapshot(snapshot_path)?
+    let size = std.sys.Fs.size(lock)?
+    check_boundary(offset, sequence, frame_len, size)?
+    let tail_len = size - offset
+    if tail_len > options.max_tail_bytes {
+        fail Error.TailTooLarge
+    }
+    let boundary_at = offset - frame_len
+    let log_bytes_read: u64 = 0u64
+    if options.verify_prefix {
+        let prefix = std.sys.Fs.read_exact_at(lock, 0u64, offset)?
+        decode_boundary(prefix[boundary_at..offset], sequence, frame_len)?
+        let inspection = inspect_bytes(prefix)
+        if !(inspection.issue is .Clean) || inspection.valid_bytes != offset || inspection.last_sequence != sequence || inspection.last_frame_len != frame_len || inspection.prefix_crc32c != expected_crc || std.hash.crc32c(prefix) != expected_crc {
+            fail Error.SnapshotBoundary
+        }
+        log_bytes_read = offset
+    } else {
+        let boundary = std.sys.Fs.read_exact_at(lock, boundary_at, frame_len)?
+        decode_boundary(boundary, sequence, frame_len)?
+        log_bytes_read = frame_len
+    }
+    let tail = std.sys.Fs.read_exact_at(lock, offset, tail_len)?
+    log_bytes_read += tail_len
+    let (records, final_sequence, final_frame_len) = decode_tail(tail, sequence, frame_len)?
+    let resolved = Vec.new<Record>()
+    let uncertain = Vec.new<Operation>()
+    let side_bytes_read: u64 = 0u64
+    for record in move records {
+        if record.kind is .Operation {
+            let operation = decode_operation(record.payload)?
+            if !operation.committed {
+                uncertain.push(operation)
+            }
+        }
+        if record.kind is .Side {
+            side_bytes_read += SIDE_HEADER_LEN + record.side.len
+        }
+        resolved.push(resolve_record(log_path, move record)?)
+    }
+    Resume {
+        snapshot,
+        records: resolved,
+        log_offset: offset,
+        end_offset: size,
+        last_sequence: final_sequence,
+        last_frame_len: final_frame_len,
+        prefix_crc32c: expected_crc,
+        prefix_verified: options.verify_prefix,
+        log_bytes_read,
+        side_bytes_read,
+        tail_bytes: tail_len,
+        uncertain,
+    }
+}
+
+pub fn resume_full_prefix(snapshot_path: str, log_path: str) -> Resume needs { std.sys.Fs } fails { std.sys.IoError, harness.frame.Error, Error } {
+    resume_with_options(snapshot_path, log_path, ResumeOptions { max_tail_bytes: MAX_TAIL_BYTES, verify_prefix: true })?
+}
