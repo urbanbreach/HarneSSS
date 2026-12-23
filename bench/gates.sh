@@ -3,9 +3,10 @@ set -eu
 project=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 out=${1:-"$project/evidence/phase1"}
 mkdir -p "$out/logs"
-rm -f "$out/logs/gate-status.json" "$out/binary.json" "$out/manager-binary.json" "$out/native-binary.json" "$out/find-binary.json" "$out/find-fd-binary.json" \
+rm -f "$out/logs/gate-status.json" "$out/binary.json" "$out/manager-binary.json" "$out/native-binary.json" "$out/find-binary.json" "$out/find-fd-binary.json" "$out/json-binary.json" "$out/json-jq-binary.json" \
     "$out/search-core.json" "$out/search-native.json" "$out/search-modular.json" "$out/search-benchmark.json" \
-    "$out/find-conformance.json" "$out/find-modular.json" "$out/find-benchmark.json"
+    "$out/find-conformance.json" "$out/find-modular.json" "$out/find-benchmark.json" \
+    "$out/json-conformance.json" "$out/json-modular.json" "$out/json-sweep.json" "$out/json-benchmark.json"
 cd "$project"
 plugin_dir=$(mktemp -d "${TMPDIR:-/tmp}/harnes-gate-plugin.XXXXXX")
 trap 'rm -rf "$plugin_dir"' EXIT HUP INT TERM
@@ -29,6 +30,8 @@ run manager-build blood build --lto thin --opt 3 harness.manager.main -o harness
 run native-build blood build --lto thin --opt 3 harness.native.main -o harness-native
 run find-build blood build --lto thin --opt 3 harness.find.main -o harness-find
 run find-fd-build blood build --lto thin --opt 3 harness.find_fd.main -o harness-find-fd
+run json-build blood build --lto thin --opt 3 harness.json.main -o harness-json
+run json-jq-build blood build --lto thin --opt 3 harness.json_jq.main -o harness-json-jq
 version=$(blood --version)
 manager_size=$(stat -c %s harness-manager)
 manager_sha=$(sha256sum harness-manager | cut -d' ' -f1)
@@ -42,6 +45,12 @@ printf '{\n  "path": "harness-find",\n  "size_bytes": %s,\n  "sha256": "%s",\n  
 find_fd_size=$(stat -c %s harness-find-fd)
 find_fd_sha=$(sha256sum harness-find-fd | cut -d' ' -f1)
 printf '{\n  "path": "harness-find-fd",\n  "size_bytes": %s,\n  "sha256": "%s",\n  "build_command": "blood build --lto thin --opt 3 harness.find_fd.main -o harness-find-fd",\n  "blood_version": "%s"\n}\n' "$find_fd_size" "$find_fd_sha" "$version" > "$out/find-fd-binary.json"
+json_size=$(stat -c %s harness-json)
+json_sha=$(sha256sum harness-json | cut -d' ' -f1)
+printf '{\n  "path": "harness-json",\n  "size_bytes": %s,\n  "sha256": "%s",\n  "build_command": "blood build --lto thin --opt 3 harness.json.main -o harness-json",\n  "blood_version": "%s"\n}\n' "$json_size" "$json_sha" "$version" > "$out/json-binary.json"
+json_jq_size=$(stat -c %s harness-json-jq)
+json_jq_sha=$(sha256sum harness-json-jq | cut -d' ' -f1)
+printf '{\n  "path": "harness-json-jq",\n  "size_bytes": %s,\n  "sha256": "%s",\n  "build_command": "blood build --lto thin --opt 3 harness.json_jq.main -o harness-json-jq",\n  "blood_version": "%s"\n}\n' "$json_jq_size" "$json_jq_sha" "$version" > "$out/json-jq-binary.json"
 size=$(stat -c %s harness)
 if [ "$size" -gt 2097152 ]; then
     printf 'core binary exceeds 2 MiB: %s bytes\n' "$size" >&2
@@ -66,6 +75,10 @@ run search-benchmark python3 bench/search.py "$out/search-benchmark.json" --harn
 run find-conformance python3 tests/find_conformance.py --harness ./harness --native ./harness-find --fd ./harness-find-fd --stress --output "$out/find-conformance.json"
 run find-modular python3 tests/find_modular.py ./harness ./harness-find ./harness-find-fd --native-root ./harness-native --output "$out/find-modular.json"
 run find-benchmark python3 bench/find.py "$out/find-benchmark.json" --harness ./harness --native ./harness-find --fd ./harness-find-fd --runs 30
+run json-conformance python3 tests/json_conformance.py --harness ./harness --native ./harness-json --jq ./harness-json-jq --output "$out/json-conformance.json"
+run json-modular python3 tests/json_modular.py ./harness ./harness-json ./harness-json-jq --native-root ./harness-native --output "$out/json-modular.json"
+run json-sweep python3 tests/json_sweep.py --native ./harness-json --jq ./harness-json-jq --numbers 6000 --parser-cases 600 --unicode-cases 4000 --output "$out/json-sweep.json"
+run json-benchmark python3 bench/json_bench.py "$out/json-benchmark.json" --harness ./harness --native ./harness-json --jq ./harness-json-jq --runs 30
 cat > "$out/logs/gate-status.json" <<EOF
 {
   "check": {"command": ["blood", "check", "--all-errors"], "returncode": 0, "log": "$out/logs/check.log"},
@@ -77,6 +90,8 @@ cat > "$out/logs/gate-status.json" <<EOF
   "native_build": {"command": ["blood", "build", "--lto", "thin", "--opt", "3", "harness.native.main", "-o", "harness-native"], "returncode": 0, "log": "$out/logs/native-build.log"},
   "find_build": {"command": ["blood", "build", "--lto", "thin", "--opt", "3", "harness.find.main", "-o", "harness-find"], "returncode": 0, "log": "$out/logs/find-build.log", "evidence": "$out/find-binary.json"},
   "find_fd_build": {"command": ["blood", "build", "--lto", "thin", "--opt", "3", "harness.find_fd.main", "-o", "harness-find-fd"], "returncode": 0, "log": "$out/logs/find-fd-build.log", "evidence": "$out/find-fd-binary.json"},
+  "json_build": {"command": ["blood", "build", "--lto", "thin", "--opt", "3", "harness.json.main", "-o", "harness-json"], "returncode": 0, "log": "$out/logs/json-build.log", "evidence": "$out/json-binary.json"},
+  "json_jq_build": {"command": ["blood", "build", "--lto", "thin", "--opt", "3", "harness.json_jq.main", "-o", "harness-json-jq"], "returncode": 0, "log": "$out/logs/json-jq-build.log", "evidence": "$out/json-jq-binary.json"},
   "ask_integration": {"returncode": 0, "log": "$out/logs/ask-integration.log"},
   "harness_integration": {"returncode": 0, "log": "$out/logs/harness-integration.log"},
   "echo_plugin": {"returncode": 0, "log": "$out/logs/echo-plugin.log"},
@@ -87,7 +102,11 @@ cat > "$out/logs/gate-status.json" <<EOF
   "search_benchmark": {"returncode": 0, "log": "$out/logs/search-benchmark.log", "evidence": "$out/search-benchmark.json"},
   "find_conformance": {"returncode": 0, "log": "$out/logs/find-conformance.log", "evidence": "$out/find-conformance.json"},
   "find_modular": {"returncode": 0, "log": "$out/logs/find-modular.log", "evidence": "$out/find-modular.json"},
-  "find_benchmark": {"returncode": 0, "log": "$out/logs/find-benchmark.log", "evidence": "$out/find-benchmark.json"}
+  "find_benchmark": {"returncode": 0, "log": "$out/logs/find-benchmark.log", "evidence": "$out/find-benchmark.json"},
+  "json_conformance": {"returncode": 0, "log": "$out/logs/json-conformance.log", "evidence": "$out/json-conformance.json"},
+  "json_modular": {"returncode": 0, "log": "$out/logs/json-modular.log", "evidence": "$out/json-modular.json"},
+  "json_sweep": {"returncode": 0, "log": "$out/logs/json-sweep.log", "evidence": "$out/json-sweep.json"},
+  "json_benchmark": {"returncode": 0, "log": "$out/logs/json-benchmark.log", "evidence": "$out/json-benchmark.json"}
 }
 EOF
 printf 'ok: all gates passed; evidence in %s\n' "$out"

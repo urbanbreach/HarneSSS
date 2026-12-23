@@ -1,0 +1,147 @@
+namespace harness.json
+
+priv fn native_run(options: harness.jsoncontract.JsonOptions) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let deadline = std.perf.now_ns() + options.timeout_ms * 1_000_000u64
+    let loaded: std.Result<(str, std.json.Value), std.sys.IoError> = try {
+        .Ok(harness.jsoncontract.load_json(options)?)
+    } catch {
+        err => .Err(err),
+    }
+    let selected = match move loaded {
+        .Ok((_, value)) => value,
+        .Err(err) => return harness.jsoncontract.emit_json_error(options, err),
+    }
+    if std.perf.now_ns() >= deadline {
+        return harness.jsoncontract.emit_json_error(options, harness.jsoncontract.json_error(std.sys.IoKind.TimedOut, "JSON deadline exceeded"))
+    }
+    harness.jsoncontract.write_json_value(options, selected)
+}
+
+priv fn delegate_path(backend: harness.jsoncontract.JsonBackend) -> str needs { std.sys.Env, std.sys.Process } {
+    let override = match backend {
+        harness.jsoncontract.JsonBackend.Native => std.sys.Env.var("HARNESS_JSON_NATIVE"),
+        harness.jsoncontract.JsonBackend.Jq => std.sys.Env.var("HARNESS_JSON_JQ"),
+    }
+    match override {
+        .Some(path) if !path.is_empty() => return path,
+        _ => (),
+    }
+    let sibling = match backend {
+        harness.jsoncontract.JsonBackend.Native => "harness-json",
+        harness.jsoncontract.JsonBackend.Jq => "harness-json-jq",
+    }
+    let executable: Option<str> = try std.sys.Process.self_path()
+    let .Some(executable) = executable else { return sibling }
+    std.path.join(std.path.parent(executable) ?? ".", sibling)
+}
+
+priv fn delegate(options: harness.jsoncontract.JsonOptions, args: Vec<str>, deadline: u64) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let now = std.perf.now_ns()
+    if now >= deadline {
+        return harness.jsoncontract.emit_json_error(options, harness.jsoncontract.json_error(std.sys.IoKind.TimedOut, "JSON deadline exceeded"))
+    }
+    let requested_path = delegate_path(options.backend)
+    let resolved_path: Option<str> = try std.sys.Fs.resolve(requested_path)
+    let .Some(delegate_path) = resolved_path else {
+        return harness.jsoncontract.emit_json_error(options, harness.jsoncontract.json_error(std.sys.IoKind.NotFound, "JSON delegate is unavailable"))
+    }
+    if delegate_path.contains("=") {
+        return harness.jsoncontract.emit_json_error(options, harness.jsoncontract.json_error(std.sys.IoKind.Invalid, "JSON delegate path contains unsupported equals"))
+    }
+    let metadata: Option<std.sys.Stat> = try std.sys.Fs.stat(delegate_path)
+    let .Some(stat) = metadata else {
+        return harness.jsoncontract.emit_json_error(options, harness.jsoncontract.json_error(std.sys.IoKind.NotFound, "JSON delegate is unavailable"))
+    }
+    if !(stat.kind is std.sys.FileKind.File) {
+        return harness.jsoncontract.emit_json_error(options, harness.jsoncontract.json_error(std.sys.IoKind.Invalid, "JSON delegate is not a file"))
+    }
+    if stat.mode != 0u16 && stat.mode & 73u16 == 0u16 {
+        return harness.jsoncontract.emit_json_error(options, harness.jsoncontract.json_error(std.sys.IoKind.Invalid, "JSON delegate is not executable"))
+    }
+    let delegate_args = Vec.new<str>()
+    delegate_args.push("-i")
+    delegate_args.push("PATH=/usr/local/bin:/usr/bin:/bin")
+    delegate_args.push("LANG=C.UTF-8")
+    delegate_args.push("LC_ALL=C.UTF-8")
+    delegate_args.push("HARNESS_JSON_DELEGATING=1")
+    delegate_args.push(delegate_path)
+    for arg in args.view_of()[1..] { delegate_args.push(arg.clone()) }
+    let command = std.sys.command("/usr/bin/env")
+    for arg in delegate_args.view_of() { std.sys.arg(mut command, arg) }
+    now = std.perf.now_ns()
+    if now >= deadline {
+        return harness.jsoncontract.emit_json_error(options, harness.jsoncontract.json_error(std.sys.IoKind.TimedOut, "JSON deadline exceeded"))
+    }
+    std.sys.timeout(mut command, deadline - now)
+    let outcome: std.Result<std.sys.BytesOutput, std.sys.IoError> = try {
+        .Ok(std.sys.run_bytes(command, harness.jsoncontract.MAX_JSON_RAW_BYTES)?)
+    } catch {
+        err => .Err(err),
+    }
+    let output = match move outcome {
+        .Ok(output) => output,
+        .Err(err) => {
+            if err.kind is std.sys.IoKind.TimedOut {
+                return harness.jsoncontract.emit_json_error(options, harness.jsoncontract.json_error(std.sys.IoKind.TimedOut, "JSON deadline exceeded"))
+            }
+            if err.kind is std.sys.IoKind.Denied {
+                return harness.jsoncontract.emit_json_error(options, harness.jsoncontract.json_error(std.sys.IoKind.Invalid, "JSON delegate execution failed"))
+            }
+            return harness.jsoncontract.emit_json_error(options, err)
+        },
+    }
+    if output.timed_out {
+        return harness.jsoncontract.emit_json_error(options, harness.jsoncontract.json_error(std.sys.IoKind.TimedOut, "JSON deadline exceeded"))
+    }
+    if output.truncated {
+        return harness.jsoncontract.emit_json_error(options, harness.jsoncontract.json_error(std.sys.IoKind.Invalid, "JSON delegate output exceeds its bound"))
+    }
+    let status_code = match output.status {
+        std.sys.Exit.Code { code } => code,
+        std.sys.Exit.Signal { number } => 128u8 + number,
+        _ => 1u8,
+    }
+    if status_code != 0u8 {
+        return harness.jsoncontract.emit_json_error_code(options, status_code)
+    }
+    if !harness.jsoncontract.valid_json_encoding(output.stdout.view_of()) || output.stderr.len() > 0u64 {
+        return harness.jsoncontract.emit_json_error(options, harness.jsoncontract.json_error(std.sys.IoKind.Invalid, "invalid JSON delegate output"))
+    }
+    let written: Option<()> = try std.sys.Stdio.write_out(output.stdout.view_of())
+    if written.is_none() { return 1u8 }
+    0u8
+}
+
+priv fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let .Some(options) = harness.jsoncontract.json_options(args.view_of()) else {
+        return harness.jsoncontract.json_usage(args.view_of())
+    }
+    if std.sys.Env.var("HARNESS_JSON_DELEGATING") == .Some("1") {
+        return harness.jsoncontract.emit_json_error(options, harness.jsoncontract.json_error(std.sys.IoKind.Invalid, "recursive JSON delegate refused"))
+    }
+    let validation: std.Result<str, std.sys.IoError> = try {
+        .Ok(harness.jsoncontract.check_json_request(options)?)
+    } catch {
+        err => .Err(err),
+    }
+    match move validation {
+        .Err(err) => return harness.jsoncontract.emit_json_error(options, err),
+        .Ok(_) => (),
+    }
+    let native_override = std.sys.Env.var("HARNESS_JSON_NATIVE")
+    if options.backend is harness.jsoncontract.JsonBackend.Native && (native_override.is_none() || native_override == .Some("")) {
+        return native_run(options)
+    }
+    let deadline = std.perf.now_ns() + options.timeout_ms * 1_000_000u64
+    delegate(options, args, deadline)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio, std.os.Libc } {
+        let user_args = std.os.args()
+        let args = Vec.new<str>()
+        args.push("json")
+        for arg in user_args.view_of() { args.push(arg.clone()) }
+        run(args)
+    }
+}

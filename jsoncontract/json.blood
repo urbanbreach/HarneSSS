@@ -1,0 +1,436 @@
+namespace harness.jsoncontract
+
+pub const MAX_JSON_INPUT_BYTES: u64 = 1024u64 * 1024u64
+pub const MAX_JSON_OUTPUT_BYTES: u64 = 1024u64 * 1024u64
+pub const MAX_JSON_RAW_BYTES: u64 = 8u64 * 1024u64 * 1024u64
+pub const MAX_JSON_DEPTH: u64 = 128u64
+pub const MAX_JSON_FILTER_BYTES: u64 = 4096u64
+pub const MAX_JSON_FILTER_SEGMENTS: u64 = 64u64
+pub const MAX_JSON_NUMBER_BYTES: u64 = 4096u64
+pub const MAX_JSON_NUMBER_DIGITS: u64 = 128u64
+pub const JSON_USAGE: str = "usage: harness json --workspace PATH --file PATH [--filter FILTER] [--backend native|jq] [--timeout-ms N] [--yes] [--json]"
+
+@derive(Eq, Copy)
+pub enum JsonBackend { Native, Jq }
+
+@derive(Eq)
+pub enum JsonSegment {
+    Field { name: str },
+    Index { index: u64 },
+}
+
+pub struct JsonOptions {
+    pub backend: JsonBackend
+    pub workspace: str
+    pub file: str
+    pub filter: str
+    pub timeout_ms: u64
+    pub permitted: bool
+    pub json: bool
+}
+
+pub fn JsonBackend.name(backend: JsonBackend) -> str {
+    match backend { .Native => "native", .Jq => "jq" }
+}
+
+pub fn parse_json_backend(text: str) -> Option<JsonBackend> {
+    if text == "native" || text == "blood" { return .Some(.Native) }
+    if text == "jq" { return .Some(.Jq) }
+    .None
+}
+
+pub fn json_options(args: [str]) -> Option<JsonOptions> {
+    let backend = JsonBackend.Native
+    let workspace = ""
+    let file = ""
+    let filter = "."
+    let timeout_ms = 30_000u64
+    let permitted = false
+    let json = false
+    let index = 1u64
+    while index < args.len() {
+        let arg = args[index]
+        if arg == "--yes" { permitted = true; index += 1u64; continue }
+        if arg == "--json" { json = true; index += 1u64; continue }
+        if index + 1u64 >= args.len() { return .None }
+        let value = args[index + 1u64]
+        if arg == "--backend" {
+            let .Some(parsed) = parse_json_backend(value) else { return .None }
+            backend = parsed
+        } else if arg == "--workspace" { workspace = value.clone() }
+        else if arg == "--file" { file = value.clone() }
+        else if arg == "--filter" { filter = value.clone() }
+        else if arg == "--timeout-ms" {
+            let number: Option<u64> = try std.num.parse_u64(value)
+            let .Some(parsed) = number else { return .None }
+            timeout_ms = parsed
+        } else { return .None }
+        index += 2u64
+    }
+    if workspace.is_empty() || file.is_empty() { return .None }
+    .Some(JsonOptions { backend, workspace, file, filter, timeout_ms, permitted, json })
+}
+
+pub fn json_error(kind: std.sys.IoKind, message: str) -> std.sys.IoError {
+    std.sys.io(kind, message)
+}
+
+pub fn json_error_code(kind: std.sys.IoKind) -> u8 {
+    if kind is std.sys.IoKind.Denied { return 3u8 }
+    if kind is std.sys.IoKind.TimedOut { return 4u8 }
+    if kind is std.sys.IoKind.Invalid { return 2u8 }
+    1u8
+}
+
+pub fn json_category_code(code: u8) -> u8 {
+    if code == 2u8 || code == 3u8 || code == 4u8 { code } else { 1u8 }
+}
+
+pub fn json_category_message(code: u8) -> str {
+    match json_category_code(code) {
+        2u8 => "Invalid argument",
+        3u8 => "Permission denied",
+        4u8 => "Operation timed out",
+        _ => "I/O error",
+    }
+}
+
+pub fn emit_json_error_code(options: JsonOptions, code: u8) -> u8 needs { std.sys.Stdio } {
+    let category = json_category_code(code)
+    let message = json_category_message(category)
+    if options.json {
+        let written: Option<()> = try std.sys.Stdio.write_out("{\"error\":{\"kind\":${std.json.encode(message)}}}\n")
+        if written.is_none() { return 1u8 }
+    } else {
+        std.sys.Stdio.eprintln(message)
+    }
+    category
+}
+
+pub fn json_usage(args: [str]) -> u8 needs { std.sys.Stdio } {
+    let json = false
+    for arg in args {
+        if arg == "--json" { json = true }
+    }
+    if json { return emit_json_error_code(JsonOptions { backend: .Native, workspace: "", file: "", filter: ".", timeout_ms: 30_000u64, permitted: false, json: true }, 2u8) }
+    std.sys.Stdio.eprintln(JSON_USAGE)
+    2u8
+}
+
+pub fn emit_json_error(options: JsonOptions, err: std.sys.IoError) -> u8 needs { std.sys.Stdio } {
+    emit_json_error_code(options, json_error_code(err.kind))
+}
+
+priv fn json_within(root: str, candidate: str) -> bool {
+    let relative = std.path.relative(root, candidate)
+    relative != ".." && !relative.starts_with("../") && !relative.starts_with("/")
+}
+
+pub fn resolve_json_path(workspace: str, file: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if file.is_empty() || file.contains("\0") || workspace.contains("\0") {
+        fail json_error(std.sys.IoKind.Invalid, "invalid JSON path")
+    }
+    let lexical_root = std.path.normalize(workspace)
+    if !lexical_root.starts_with("/") {
+        fail json_error(std.sys.IoKind.Invalid, "JSON workspace must be absolute")
+    }
+    let lexical_candidate = std.path.normalize(if file.starts_with("/") { file } else { std.path.join(lexical_root, file) })
+    let lexical_inside = json_within(lexical_root, lexical_candidate)
+    let root_stat = std.sys.Fs.stat(lexical_root)?
+    if !(root_stat.kind is std.sys.FileKind.Dir) {
+        fail json_error(std.sys.IoKind.NotDir, "JSON workspace is not a directory")
+    }
+    let candidate_stat = std.sys.Fs.stat(lexical_candidate)?
+    if candidate_stat.kind is std.sys.FileKind.Symlink {
+        fail json_error(std.sys.IoKind.Denied, "JSON final component symlink is refused")
+    }
+    if !(candidate_stat.kind is std.sys.FileKind.File) {
+        fail json_error(std.sys.IoKind.Invalid, "JSON input is not a regular file")
+    }
+    let root = std.sys.Fs.resolve(lexical_root)?
+    let resolved = std.sys.Fs.resolve(lexical_candidate)?
+    if !lexical_inside || !json_within(root, resolved) {
+        fail json_error(std.sys.IoKind.Denied, "JSON path escapes workspace")
+    }
+    resolved
+}
+
+priv fn json_identifier_start(byte: u8) -> bool {
+    (byte >= 65u8 && byte <= 90u8) || (byte >= 97u8 && byte <= 122u8) || byte == 95u8
+}
+
+priv fn json_identifier_part(byte: u8) -> bool {
+    json_identifier_start(byte) || (byte >= 48u8 && byte <= 57u8)
+}
+
+pub fn parse_json_filter(text: str) -> Option<Vec<JsonSegment>> {
+    if text.is_empty() || text.len() > MAX_JSON_FILTER_BYTES || !text.starts_with(".") { return .None }
+    let segments = Vec.new<JsonSegment>()
+    let index = 1u64
+    while index < text.len() {
+        if segments.len() >= MAX_JSON_FILTER_SEGMENTS { return .None }
+        let byte = text.byte(index)
+        if byte == 46u8 && index > 1u64 {
+            let start = index + 1u64
+            if start >= text.len() || !json_identifier_start(text.byte(start)) { return .None }
+            let end = start + 1u64
+            while end < text.len() && json_identifier_part(text.byte(end)) { end += 1u64 }
+            let name: view str = text[start..end]
+            segments.push(JsonSegment.Field { name: name.to_owned() })
+            index = end
+            continue
+        }
+        if index == 1u64 && json_identifier_start(byte) {
+            let start = index
+            let end = start + 1u64
+            while end < text.len() && json_identifier_part(text.byte(end)) { end += 1u64 }
+            let name: view str = text[start..end]
+            segments.push(JsonSegment.Field { name: name.to_owned() })
+            index = end
+            continue
+        }
+        if byte == 91u8 {
+            let start = index + 1u64
+            let end = start
+            while end < text.len() && text.byte(end) >= 48u8 && text.byte(end) <= 57u8 { end += 1u64 }
+            if end == start || end >= text.len() || text.byte(end) != 93u8 { return .None }
+            if end - start > 1u64 && text.byte(start) == 48u8 { return .None }
+            let digits: view str = text[start..end]
+            let parsed: Option<u64> = try std.num.parse_u64(digits)
+            let .Some(number) = parsed else { return .None }
+            segments.push(JsonSegment.Index { index: number })
+            index = end + 1u64
+            continue
+        }
+        return .None
+    }
+    .Some(segments)
+}
+
+pub fn apply_json_filter(move value: std.json.Value, segments: [JsonSegment]) -> std.json.Value fails { std.sys.IoError } {
+    let current = value
+    for segment in segments {
+        if current is .Null { continue }
+        match segment {
+            .Field { name } => {
+                if !(current is .Object) {
+                    fail json_error(std.sys.IoKind.Invalid, "JSON filter indexes a non-object with a field")
+                }
+                let next = std.json.Value.get_view(current, name)
+                current = match next {
+                    .Some(found) => found.to_owned(),
+                    .None => .Null,
+                }
+            },
+            .Index { index } => {
+                if !(current is .List) {
+                    fail json_error(std.sys.IoKind.Invalid, "JSON filter indexes a non-array with an index")
+                }
+                let next = std.json.Value.at_view(current, index)
+                current = match next {
+                    .Some(found) => found.to_owned(),
+                    .None => .Null,
+                }
+            },
+        }
+    }
+    current
+}
+
+priv fn json_number_digits(text: str) -> u64 {
+    let count = 0u64
+    let bytes = std.bytes.of_str(text)
+    for byte in bytes.view_of() {
+        if byte >= 48u8 && byte <= 57u8 { count += 1u64 }
+    }
+    count
+}
+
+pub fn valid_json_number(text: str) -> bool {
+    if text.is_empty() || text.len() > MAX_JSON_NUMBER_BYTES || json_number_digits(text) > MAX_JSON_NUMBER_DIGITS { return false }
+    let index = 0u64
+    if text.byte(index) == 45u8 { index += 1u64 }
+    if index >= text.len() { return false }
+    let integer_start = index
+    if text.byte(index) == 48u8 {
+        index += 1u64
+        if index < text.len() && text.byte(index) >= 48u8 && text.byte(index) <= 57u8 { return false }
+    } else {
+        if text.byte(index) < 49u8 || text.byte(index) > 57u8 { return false }
+        while index < text.len() && text.byte(index) >= 48u8 && text.byte(index) <= 57u8 { index += 1u64 }
+    }
+    let integer_end = index
+    if index == text.len() { return true }
+    if text.byte(index) != 46u8 { return false }
+    index += 1u64
+    let fraction_start = index
+    while index < text.len() && text.byte(index) >= 48u8 && text.byte(index) <= 57u8 { index += 1u64 }
+    if index != text.len() || index == fraction_start { return false }
+    if text.byte(integer_start) == 48u8 && integer_end == integer_start + 1u64 {
+        let nonzero = fraction_start
+        while nonzero < index && text.byte(nonzero) == 48u8 { nonzero += 1u64 }
+        if nonzero == index { return index - fraction_start <= 6u64 }
+        return nonzero - fraction_start < 6u64
+    }
+    true
+}
+
+priv fn valid_json_string(text: str) -> bool {
+    for codepoint: u32 in text.chars() {
+        if codepoint >= 0xD800u32 && codepoint <= 0xDFFFu32 { return false }
+    }
+    true
+}
+
+pub fn validate_json_value(value: std.json.Value, depth: u64) -> bool {
+    if depth > MAX_JSON_DEPTH { return false }
+    match value {
+        .Null | .Bool { .. } => true,
+        .Str { value: string_value } => valid_json_string(string_value),
+        .Number { value: number } => valid_json_number(number.text),
+        .List { items } => {
+            for index in 0..items.len() {
+                if !validate_json_value(items.get(index), depth + 1u64) { return false }
+            }
+            true
+        },
+        .Object { keys, values } => {
+            if keys.len() != values.len() { return false }
+            let ordered = Vec.new<str>()
+            for index in 0..keys.len() {
+                if !valid_json_string(keys.get(index)) { return false }
+                ordered.push(keys.get(index).clone())
+            }
+            ordered.sort()
+            for index in 1..ordered.len() {
+                if ordered[index - 1u64] == ordered[index] { return false }
+            }
+            for index in 0..values.len() {
+                if !validate_json_value(values.get(index), depth + 1u64) { return false }
+            }
+            true
+        },
+    }
+}
+
+priv fn json_hex_digit(byte: u8) -> Option<u32> {
+    if byte >= 48u8 && byte <= 57u8 { return .Some((byte - 48u8).to_u32()) }
+    if byte >= 65u8 && byte <= 70u8 { return .Some((byte - 55u8).to_u32()) }
+    if byte >= 97u8 && byte <= 102u8 { return .Some((byte - 87u8).to_u32()) }
+    .None
+}
+
+priv fn json_hex_quad(bytes: [u8], start: u64) -> Option<u32> {
+    if start + 4u64 > bytes.len() { return .None }
+    let value = 0u32
+    for offset in 0..4u64 {
+        let .Some(digit) = json_hex_digit(bytes[start + offset]) else { return .None }
+        value = (value << 4u32) | digit
+    }
+    .Some(value)
+}
+
+/// Reject lossy UTF-16 escape replacements before std.json or jq can accept them.
+/// A high surrogate must be immediately followed by one low-surrogate escape;
+/// an unpaired low surrogate is rejected as well, making both backends fail closed.
+priv fn valid_json_surrogates(bytes: [u8]) -> bool {
+    let in_string = false
+    let index = 0u64
+    while index < bytes.len() {
+        let byte = bytes[index]
+        if !in_string {
+            if byte == 34u8 { in_string = true }
+            index += 1u64
+            continue
+        }
+        if byte == 34u8 {
+            in_string = false
+            index += 1u64
+            continue
+        }
+        if byte != 92u8 {
+            index += 1u64
+            continue
+        }
+        if index + 1u64 >= bytes.len() { return false }
+        if bytes[index + 1u64] != 117u8 {
+            index += 2u64
+            continue
+        }
+        let .Some(code) = json_hex_quad(bytes, index + 2u64) else { return false }
+        if code >= 0xD800u32 && code <= 0xDBFFu32 {
+            if index + 12u64 > bytes.len() || bytes[index + 6u64] != 92u8 || bytes[index + 7u64] != 117u8 { return false }
+            let .Some(low) = json_hex_quad(bytes, index + 8u64) else { return false }
+            if low < 0xDC00u32 || low > 0xDFFFu32 { return false }
+            index += 12u64
+            continue
+        }
+        if code >= 0xDC00u32 && code <= 0xDFFFu32 { return false }
+        index += 6u64
+    }
+    true
+}
+
+pub fn parse_portable_json(bytes: [u8]) -> std.json.Value fails { std.sys.IoError } {
+    if bytes.len() > MAX_JSON_INPUT_BYTES || !std.bytes.is_valid_utf8(bytes) || !valid_json_surrogates(bytes) {
+        fail json_error(std.sys.IoKind.Invalid, "invalid portable JSON input")
+    }
+    let decoded: Option<std.json.Value> = try std.json.decode_value_bytes(bytes, MAX_JSON_DEPTH)
+    let .Some(value) = decoded else {
+        fail json_error(std.sys.IoKind.Invalid, "invalid portable JSON input")
+    }
+    if !validate_json_value(value, 0u64) {
+        fail json_error(std.sys.IoKind.Invalid, "JSON input is outside the portable contract")
+    }
+    value
+}
+
+pub struct JsonSnapshot {
+    pub bytes: std.bytes.Bytes
+    pub value: std.json.Value
+}
+
+pub fn JsonSnapshot.parts(move snapshot: JsonSnapshot) -> (std.bytes.Bytes, std.json.Value) {
+    let JsonSnapshot { bytes, value } = move snapshot
+    (bytes, value)
+}
+
+/// Read and validate one immutable byte snapshot for adapters that must not
+/// validate one file generation and then query a replacement generation.
+pub fn read_json_snapshot(path: str) -> JsonSnapshot needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_JSON_INPUT_BYTES + 1u64)?
+    if bytes.len() > MAX_JSON_INPUT_BYTES {
+        fail json_error(std.sys.IoKind.Invalid, "JSON input exceeds 1 MiB")
+    }
+    let value = parse_portable_json(bytes.view_of())?
+    JsonSnapshot { bytes, value }
+}
+
+pub fn read_json_value(path: str) -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_JSON_INPUT_BYTES + 1u64)?
+    if bytes.len() > MAX_JSON_INPUT_BYTES {
+        fail json_error(std.sys.IoKind.Invalid, "JSON input exceeds 1 MiB")
+    }
+    parse_portable_json(bytes.view_of())?
+}
+
+pub fn check_json_request(options: JsonOptions) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !options.permitted { fail json_error(std.sys.IoKind.Denied, "JSON permission denied") }
+    if options.timeout_ms == 0u64 || options.timeout_ms > 60_000u64 {
+        fail json_error(std.sys.IoKind.Invalid, "JSON timeout must be between 1 and 60000 ms")
+    }
+    let .Some(_) = parse_json_filter(options.filter) else {
+        fail json_error(std.sys.IoKind.Invalid, "invalid portable JSON filter")
+    }
+    resolve_json_path(options.workspace, options.file)?
+}
+
+pub fn load_json(options: JsonOptions) -> (str, std.json.Value) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = check_json_request(options)?
+    let value = read_json_value(path)?
+    let .Some(segments) = parse_json_filter(options.filter) else {
+        fail json_error(std.sys.IoKind.Invalid, "invalid portable JSON filter")
+    }
+    let selected = apply_json_filter(value, segments.view_of())?
+    (path, selected)
+}
