@@ -1,0 +1,102 @@
+namespace harness.process
+
+test "process streams before exit and accepts stdin" {
+    provide { std.sys.Host } {
+        let (first, rest) = streaming_duplex()?
+        assert first == "first"
+        assert rest == "second"
+    }
+}
+
+test "abort terminates a running process group" {
+    provide { std.sys.Host } {
+        assert abort_after_ready()? == "ready"
+    }
+}
+
+test "command timeout kills a child that outlives its budget" {
+    provide { std.sys.Host } {
+        let slow = command("/bin/sh", ["-c", "sleep 30"])
+        std.sys.timeout(mut slow, 300_000_000u64)
+        assert killed_by_budget(slow)
+        // Control: a fast command under a generous budget exits zero, so the budget is not
+        // firing spuriously and a normal run still reports its real status and output.
+        let fast = command("/bin/sh", ["-c", "printf ok"])
+        std.sys.timeout(mut fast, 10_000_000_000u64)
+        let out = std.sys.Process.run(fast)?
+        assert out.status == std.sys.Exit.Code { code: 0u8 }
+        assert out.stdout == "ok"
+    }
+}
+
+test "large stdout and stderr drain without an EOF deadlock" {
+    provide { std.sys.Host } {
+        // stderr is written first and far exceeds the pipe buffer, so any reader that drains
+        // only stdout, or drains the two streams strictly sequentially, deadlocks. Both the
+        // blocking run and the streaming close path must capture every byte and reap exit zero.
+        let script = "head -c 1000000 /dev/zero | tr \"\\0\" \"e\" >&2; head -c 1000000 /dev/zero | tr \"\\0\" \"o\""
+        let blocking = std.sys.Process.run(command("/bin/sh", ["-c", script.clone()]))?
+        assert blocking.status == std.sys.Exit.Code { code: 0u8 }
+        assert blocking.stdout.len() == 1_000_000u64
+        assert blocking.stderr.len() == 1_000_000u64
+        assert blocking.stdout.contains("o") && !blocking.stdout.contains("e")
+        assert blocking.stderr.contains("e") && !blocking.stderr.contains("o")
+        let streaming = streaming_capture(command("/bin/sh", ["-c", script]))?
+        assert streaming.status == std.sys.Exit.Code { code: 0u8 }
+        assert streaming.stdout.len() == 1_000_000u64
+        assert streaming.stderr.len() == 1_000_000u64
+    }
+}
+
+test "process reports a closed child stdin as BrokenPipe" {
+    provide { std.sys.Host } {
+        let cmd = command("/bin/sh", ["-c", "exec 0<&-; printf ready; sleep 30"])
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        let ready = std.bytes.Bytes.new()
+        let broken = try {
+            child.read_stdout_within(mut ready, 2_000_000_000)?
+            assert ready.to_str()? == "ready"
+            try {
+                child.write_all(b"x")?
+                false
+            } catch {
+                std.sys.IoError { kind, .. } => kind is std.sys.IoKind.BrokenPipe
+            }
+        } catch {
+            err => {
+                child.abort()
+                fail err
+            }
+        }
+        child.abort()
+        assert broken
+    }
+}
+
+test "abort terminates the process group before a delayed grandchild writes" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("harness-abort")?
+        defer temp.close()?
+        // The leader backgrounds a grandchild that writes a marker after a delay, then waits.
+        // Killing only the leader would leave the grandchild alive to write; killing the whole
+        // process group prevents the write.
+        let script = "(sleep 2; printf x > \"$1\") & printf ready; wait"
+        // Control: with no abort the grandchild survives its delay and writes the marker.
+        let ctl_marker = temp.join("ctl")?
+        let ctl = command("/bin/sh", ["-c", script.clone(), "sh", ctl_marker.clone()])
+        let ctl_child = std.sys.spawn_io(ctl, std.sys.SpawnOptions.piped())?
+        let ctl_out = ctl_child.close()?
+        assert ctl_out.status == std.sys.Exit.Code { code: 0u8 }
+        assert std.sys.Fs.exists(ctl_marker)?
+        // Abort: kill the group the moment the leader reports ready, well before the delay.
+        let abort_marker = temp.join("abort")?
+        let cmd = command("/bin/sh", ["-c", script, "sh", abort_marker.clone()])
+        let ready = read_chunk_then_abort(cmd, 5_000_000_000u64)?
+        assert ready == "ready"
+        // Give a surviving grandchild time to write; a killed one never produces the marker.
+        let check = command("/bin/sh", ["-c", "sleep 3; if [ -f \"$1\" ]; then exit 0; else exit 1; fi", "sh", abort_marker.clone()])
+        let out = std.sys.Process.run_status(check)?
+        assert out.status == std.sys.Exit.Code { code: 1u8 }
+        assert !std.sys.Fs.exists(abort_marker)?
+    }
+}

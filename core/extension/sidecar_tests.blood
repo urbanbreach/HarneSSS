@@ -1,0 +1,166 @@
+namespace harness.extension
+
+priv fn plugin(mode: str) -> std.sys.Command needs { std.sys.Env } {
+    let root = std.sys.Env.var("HARNES_PROJECT_ROOT") ?? "."
+    let script = std.path.join(root, "tests/fixtures/sidecar_plugin.py")
+    harness.process.command("python3", [script, mode.clone()])
+}
+
+priv fn spawn_plugin(mode: str) -> Sidecar needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    Sidecar.spawn(plugin(mode))?
+}
+
+priv fn rejects(mode: str) -> bool needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let sidecar = spawn_plugin(mode)?
+    let rejected = try {
+        let _ = sidecar.call("request", 100_000_000u64)?
+        false
+    } catch {
+        std.sys.IoError { .. } => true,
+        harness.frame.Error.Truncated | harness.frame.Error.Trailing | harness.frame.Error.BadMagic | harness.frame.Error.BadHeader | harness.frame.Error.UnsupportedVersion | harness.frame.Error.TooLarge | harness.frame.Error.Checksum => true
+    }
+    if rejected {
+        sidecar.abort()
+        true
+    } else {
+        let _ = sidecar.close()?
+        false
+    }
+}
+
+test "persistent sidecar calls preserve process and payload" {
+    provide { std.sys.Host } {
+        let sidecar = spawn_plugin("echo")?
+        let pid = sidecar.pid()
+        let result = try {
+            let first = sidecar.call("one", 2_000_000_000u64)?
+            let second = sidecar.call("two", 2_000_000_000u64)?
+            assert sidecar.pid() == pid
+            (first, second)
+        } catch {
+            err => {
+                sidecar.abort()
+                fail err
+            }
+        }
+        let output = sidecar.close()?
+        assert output.status == std.sys.Exit.Code { code: 0u8 }
+        assert result.0 == std.bytes.of_str("one")
+        assert result.1 == std.bytes.of_str("two")
+    }
+}
+
+test "partial reads and buffered duplicate responses are framed correctly" {
+    provide { std.sys.Host } {
+        let partial = spawn_plugin("partial")?
+        let payload = try {
+            partial.call("partial", 2_000_000_000u64)?
+        } catch {
+            err => {
+                partial.abort()
+                fail err
+            }
+        }
+        let output = partial.close()?
+        assert output.status == std.sys.Exit.Code { code: 0u8 }
+        assert payload == std.bytes.of_str("partial")
+
+        let double = spawn_plugin("double")?
+        let responses = try {
+            double.send("same")?
+            let first = double.receive(2_000_000_000u64)?
+            let second = double.receive(2_000_000_000u64)?
+            (first, second)
+        } catch {
+            err => {
+                double.abort()
+                fail err
+            }
+        }
+        let double_output = double.close()?
+        assert double_output.status == std.sys.Exit.Code { code: 0u8 }
+        assert responses.0 == std.bytes.of_str("same")
+        assert responses.1 == std.bytes.of_str("same")
+    }
+}
+
+test "large payloads survive repeated pipe reads" {
+    provide { std.sys.Host } {
+        let sidecar = spawn_plugin("echo")?
+        let payload = std.bytes.Bytes.new()
+        payload.resize(256u64 * 1024u64, 65u8)
+        let response = try {
+            sidecar.call(payload.view_of(), 2_000_000_000u64)?
+        } catch {
+            err => {
+                sidecar.abort()
+                fail err
+            }
+        }
+        let output = sidecar.close()?
+        assert output.status == std.sys.Exit.Code { code: 0u8 }
+        assert response == std.slice.to_vec(payload.view_of())
+    }
+}
+
+test "malformed oversized and truncated responses are rejected" {
+    provide { std.sys.Host } {
+        assert rejects("bad-magic")?
+        assert rejects("bad-version")?
+        assert rejects("bad-checksum")?
+        assert rejects("oversized")?
+        assert rejects("truncated")?
+    }
+}
+
+test "unexpected plugin exit preserves its status" {
+    provide { std.sys.Host } {
+        let sidecar = spawn_plugin("exit")?
+        let failed = try {
+            let _ = sidecar.call("request", 100_000_000u64)?
+            false
+        } catch {
+            std.sys.IoError { kind, .. } => kind is std.sys.IoKind.UnexpectedEof,
+            harness.frame.Error.Truncated | harness.frame.Error.Trailing | harness.frame.Error.BadMagic | harness.frame.Error.BadHeader | harness.frame.Error.UnsupportedVersion | harness.frame.Error.TooLarge | harness.frame.Error.Checksum => false
+        }
+        let output = sidecar.close()?
+        assert failed
+        assert output.status == std.sys.Exit.Code { code: 7u8 }
+    }
+}
+
+test "a stuck plugin times out and is aborted" {
+    provide { std.sys.Host } {
+        let sidecar = spawn_plugin("stuck")?
+        let started = std.perf.now_ns()
+        let failed = try {
+            let _ = sidecar.call("request", 50_000_000u64)?
+            false
+        } catch {
+            std.sys.IoError { kind, .. } => kind is std.sys.IoKind.TimedOut,
+            harness.frame.Error.Truncated | harness.frame.Error.Trailing | harness.frame.Error.BadMagic | harness.frame.Error.BadHeader | harness.frame.Error.UnsupportedVersion | harness.frame.Error.TooLarge | harness.frame.Error.Checksum => false
+        }
+        let elapsed = std.perf.now_ns() - started
+        sidecar.abort()
+        assert failed
+        assert elapsed < 2_000_000_000u64
+    }
+}
+
+test "a slow-drip plugin cannot extend the total deadline" {
+    provide { std.sys.Host } {
+        let sidecar = spawn_plugin("drip")?
+        let started = std.perf.now_ns()
+        let failed = try {
+            let _ = sidecar.call("request", 100_000_000u64)?
+            false
+        } catch {
+            std.sys.IoError { kind, .. } => kind is std.sys.IoKind.TimedOut,
+            harness.frame.Error.Truncated | harness.frame.Error.Trailing | harness.frame.Error.BadMagic | harness.frame.Error.BadHeader | harness.frame.Error.UnsupportedVersion | harness.frame.Error.TooLarge | harness.frame.Error.Checksum => false
+        }
+        let elapsed = std.perf.now_ns() - started
+        sidecar.abort()
+        assert failed
+        assert elapsed < 2_000_000_000u64
+    }
+}

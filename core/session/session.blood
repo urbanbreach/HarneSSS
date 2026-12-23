@@ -1,0 +1,193 @@
+namespace harness.session
+
+@derive(Eq)
+pub struct Record {
+    pub sequence: u64
+    pub payload: Vec<u8>
+}
+
+@derive(Eq, Copy)
+pub struct Inspection {
+    pub valid_bytes: u64
+    pub total_bytes: u64
+    pub valid_after_error: bool
+    pub last_sequence: u64
+}
+
+pub struct Resume {
+    pub snapshot: Vec<u8>
+    pub records: Vec<Record>
+    pub log_offset: u64
+    pub last_sequence: u64
+}
+
+priv fn record_payload(sequence: u64, payload: [u8]) -> std.bytes.Bytes fails { harness.frame.Error } {
+    if sequence == 0u64 {
+        fail harness.frame.Error.BadHeader
+    }
+    let body = std.bytes.Bytes.with_capacity(8u64 + payload.len())
+    body.push_u64_le(sequence)
+    body.push_bytes(payload)
+    body
+}
+
+pub fn encode_record(sequence: u64, payload: [u8]) -> std.bytes.Bytes fails { harness.frame.Error } {
+    let body = record_payload(sequence, payload)?
+    harness.frame.encode(body.view_of())?
+}
+
+priv fn decode_record(payload: [u8]) -> Record fails { harness.frame.Error } {
+    if payload.len() < 8u64 {
+        fail harness.frame.Error.Truncated
+    }
+    let sequence = std.bytes.load_u64_le(payload, 0u64)
+    if sequence == 0u64 {
+        fail harness.frame.Error.BadHeader
+    }
+    Record { sequence, payload: std.slice.to_vec(payload[8u64..]) }
+}
+
+pub fn append(path: str, sequence: u64, payload: [u8]) needs { std.sys.Fs } fails { std.sys.IoError, harness.frame.Error } {
+    let encoded = encode_record(sequence, payload)?
+    std.sys.Fs.with_lock(path, std.os.FlockMode.Exclusive, || -> () {
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, encoded.view_of())?
+    })?
+}
+
+priv fn decode_at(data: [u8], offset: u64, expected: Option<u64>) -> Option<(Record, u64)> {
+    let decoded = try {
+        harness.frame.decode_prefix(data[offset..])?
+    } catch {
+        harness.frame.Error.Truncated | harness.frame.Error.Trailing | harness.frame.Error.BadMagic | harness.frame.Error.BadHeader | harness.frame.Error.UnsupportedVersion | harness.frame.Error.TooLarge | harness.frame.Error.Checksum => return .None
+    }
+    let record = try {
+        decode_record(decoded.payload)?
+    } catch {
+        harness.frame.Error.Truncated | harness.frame.Error.Trailing | harness.frame.Error.BadMagic | harness.frame.Error.BadHeader | harness.frame.Error.UnsupportedVersion | harness.frame.Error.TooLarge | harness.frame.Error.Checksum => return .None
+    }
+    if expected is .Some(value) && record.sequence != value {
+        return .None
+    }
+    .Some((record, decoded.consumed))
+}
+
+priv fn valid_after(data: [u8], start: u64) -> bool {
+    let candidate = start
+    while candidate + harness.frame.HEADER_LEN <= data.len() {
+        if data[candidate] == harness.frame.MAGIC[0] && decode_at(data, candidate, .None) is .Some {
+            return true
+        }
+        candidate += 1u64
+    }
+    false
+}
+
+pub fn inspect_bytes(data: [u8]) -> Inspection {
+    let offset: u64 = 0u64
+    let last_sequence: u64 = 0u64
+    while offset < data.len() {
+        if last_sequence == std.u64.MAX {
+            return Inspection { valid_bytes: offset, total_bytes: data.len(), valid_after_error: valid_after(data, offset + 1u64), last_sequence }
+        }
+        let next = decode_at(data, offset, .Some(last_sequence + 1u64))
+        match move next {
+            .Some((record, consumed)) => {
+                offset += consumed
+                last_sequence = record.sequence
+            }
+            .None => {
+                return Inspection { valid_bytes: offset, total_bytes: data.len(), valid_after_error: valid_after(data, offset + 1u64), last_sequence }
+            }
+        }
+    }
+    Inspection { valid_bytes: offset, total_bytes: data.len(), valid_after_error: false, last_sequence }
+}
+
+pub fn inspect(path: str) -> Inspection needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = std.sys.Fs.read(path)?
+    inspect_bytes(data)
+}
+
+pub fn valid_prefix(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    inspect(path)?.valid_bytes
+}
+
+pub fn recover(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.with_lock(path, std.os.FlockMode.Exclusive, || -> u64 {
+        let inspection = inspect(path)?
+        if inspection.valid_after_error {
+            fail std.sys.io(std.sys.IoKind.Invalid, "session log has valid frames after corruption")
+        }
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.truncate(fd, inspection.valid_bytes)?
+        inspection.valid_bytes
+    })?
+}
+
+pub fn write_snapshot(snapshot_path: str, log_path: str, snapshot: [u8]) needs { std.sys.Fs } fails { std.sys.IoError, harness.frame.Error } {
+    if snapshot_path == log_path {
+        fail std.sys.io(std.sys.IoKind.Invalid, "snapshot and log paths differ")
+    }
+    std.sys.Fs.with_lock(log_path, std.os.FlockMode.Shared, || -> () {
+        let inspection = inspect(log_path)?
+        if inspection.valid_after_error || inspection.valid_bytes != inspection.total_bytes {
+            fail std.sys.io(std.sys.IoKind.Invalid, "cannot snapshot a corrupt log")
+        }
+        let payload = std.bytes.Bytes.with_capacity(16u64 + snapshot.len())
+        payload.push_u64_le(inspection.valid_bytes)
+        payload.push_u64_le(inspection.last_sequence)
+        payload.push_bytes(snapshot)
+        let encoded = harness.frame.encode(payload.view_of())?
+        std.sys.Fs.write_atomic(snapshot_path, encoded.view_of())?
+    })?
+}
+
+priv fn decode_tail(data: [u8], last_sequence: u64) -> (Vec<Record>, u64) fails { harness.frame.Error } {
+    let records: Vec<Record> = []
+    let offset: u64 = 0u64
+    let previous = last_sequence
+    while offset < data.len() {
+        if previous == std.u64.MAX {
+            fail harness.frame.Error.BadHeader
+        }
+        let decoded = harness.frame.decode_prefix(data[offset..])?
+        let record = decode_record(decoded.payload)?
+        if record.sequence != previous + 1u64 {
+            fail harness.frame.Error.BadHeader
+        }
+        let sequence = record.sequence
+        records.push(record)
+        previous = sequence
+        offset += decoded.consumed
+    }
+    (records, previous)
+}
+
+pub fn resume(snapshot_path: str, log_path: str) -> Resume needs { std.sys.Fs } fails { std.sys.IoError, harness.frame.Error } {
+    std.sys.Fs.with_lock(log_path, std.os.FlockMode.Shared, || -> Resume {
+        let encoded = std.sys.Fs.read(snapshot_path)?
+        let payload = harness.frame.decode(encoded)?
+        if payload.len() < 16u64 {
+            fail std.sys.io(std.sys.IoKind.Invalid, "snapshot header")
+        }
+        let offset = std.bytes.load_u64_le(payload, 0u64)
+        let last_sequence = std.bytes.load_u64_le(payload, 8u64)
+        let fd = std.sys.Fs.open(log_path, std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let size = std.sys.Fs.size(fd)?
+        if offset > size {
+            fail std.sys.io(std.sys.IoKind.Invalid, "snapshot offset exceeds log size")
+        }
+        let tail = std.sys.Fs.read_exact_at(fd, offset, size - offset)?
+        let (records, final_sequence) = decode_tail(tail, last_sequence)?
+        Resume {
+            snapshot: std.slice.to_vec(payload[16u64..]),
+            records,
+            log_offset: offset,
+            last_sequence: final_sequence,
+        }
+    })?
+}

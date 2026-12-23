@@ -1,0 +1,108 @@
+namespace harness.pty_spike
+
+priv fn read_until(mut p: pty.Pty, mut buf: std.bytes.Bytes, needle: str) -> str needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
+    let deadline = std.perf.now_ns() + 2_000_000_000u64
+    loop {
+        let text = std.text.from_utf8_lossy(buf.view_of())
+        if text.contains(needle) {
+            return text
+        }
+        let now = std.perf.now_ns()
+        if now >= deadline {
+            fail std.sys.io(std.sys.IoKind.TimedOut, needle)
+        }
+        let count = p.read_within(mut buf, std.time.nanos(deadline - now))?
+        if count == 0u64 {
+            fail std.sys.io(std.sys.IoKind.TimedOut, needle)
+        }
+    }
+}
+
+priv fn nap_10ms() needs { std.sys.SleepSys } {
+    let _ = std.sys.SleepSys.usleep(10_000i32)
+}
+
+priv fn wait_for_exit(mut p: pty.Pty) -> Option<pty.ExitStatus> needs { pty.PtySys, std.sys.SleepSys } {
+    for _ in 0..200u64 {
+        let status = p.try_wait()
+        if status is .Some {
+            return status
+        }
+        nap_10ms()
+    }
+    p.try_wait()
+}
+
+test "pty streams resizes and accepts input" {
+    provide { pty.PtySys, std.os.Libc, std.sys.SleepSys } {
+        let options = pty.SpawnOptions.new(pty.WinSize.new(31u16, 107u16))
+        let p = pty.Pty.spawn("/bin/sh", ["-c", "stty size; printf ready; IFS= read -r line; stty size; printf done"], options)?
+        let output = std.bytes.Bytes.new()
+        let texts = try {
+            let first = read_until(mut p, mut output, "ready")?
+            p.resize(pty.WinSize.new(40u16, 120u16))?
+            p.write_all("go\n")?
+            let second = read_until(mut p, mut output, "done")?
+            (first, second)
+        } catch {
+            err => {
+                let _ = p.kill_and_close()
+                fail err
+            }
+        }
+        let exited = wait_for_exit(mut p)
+        let status = p.close()
+        assert exited == .Some(pty.ExitStatus.Exited(0u32))
+        assert status.is_success()
+        assert texts.0.contains("31 107")
+        assert texts.1.contains("40 120")
+        assert texts.1.contains("done")
+    }
+}
+
+test "pty SIGTERM cancellation kills a normal child with a verified signal status" {
+    provide { pty.PtySys, std.os.Libc, std.sys.SleepSys } {
+        let p = pty.Pty.spawn("/bin/sh", ["-c", "printf ready; sleep 30"], pty.SpawnOptions.new(pty.WinSize.new(24u16, 80u16)))?
+        let buf = std.bytes.Bytes.new()
+        let exited = try {
+            let _ = read_until(mut p, mut buf, "ready")?
+            p.signal(pty.Signal.Terminate)?
+            wait_for_exit(mut p)
+        } catch {
+            err => {
+                let _ = p.kill_and_close()
+                fail err
+            }
+        }
+        let status = p.close()
+        // SIGTERM is signal 15; the child must report death by that signal, not a clean exit.
+        assert exited == .Some(pty.ExitStatus.Signaled(15u32))
+        assert status == pty.ExitStatus.Signaled(15u32)
+        assert !status.is_success()
+    }
+}
+
+test "pty cancellation of a hostile child that ignores SIGTERM requires a force kill" {
+    provide { pty.PtySys, std.os.Libc, std.sys.SleepSys } {
+        // Hostile child: traps and ignores SIGTERM and keeps running, so the graceful cancel
+        // above must not terminate it; only an untrappable SIGKILL can.
+        let p = pty.Pty.spawn("/bin/sh", ["-c", "trap '' TERM; printf ready; while true; do sleep 1; done"], pty.SpawnOptions.new(pty.WinSize.new(24u16, 80u16)))?
+        let buf = std.bytes.Bytes.new()
+        let survived_term = try {
+            let _ = read_until(mut p, mut buf, "ready")?
+            p.signal(pty.Signal.Terminate)?
+            nap_10ms()
+            p.try_wait().is_none()
+        } catch {
+            err => {
+                let _ = p.kill_and_close()
+                fail err
+            }
+        }
+        // Force cancellation: SIGKILL cannot be trapped, and the exit status proves the kill.
+        let status = p.kill_and_close()
+        assert survived_term
+        assert status == pty.ExitStatus.Signaled(9u32)
+        assert !status.is_success()
+    }
+}
