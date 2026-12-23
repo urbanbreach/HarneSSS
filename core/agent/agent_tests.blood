@@ -61,7 +61,7 @@ priv struct RunResult {
     events: Vec<AgentEvent>
 }
 
-priv fn close_run(move result: RunResult) needs { std.sys.Process } {
+priv fn close_run(move result: RunResult) needs { std.sys.Process, std.sys.Fs } {
     let RunResult { agent, events: _ } = move result
     Agent.close(move agent)
 }
@@ -847,5 +847,264 @@ test "compaction boundary matrix preserves input and active tool pairs" {
             assert outgoing.len() == 5u64 && outgoing[1].content.contains("context compacted")
             assert !outgoing[1].content.contains("X")
         }
+    }
+}
+
+priv fn agent_capability_script(temp: std.r#test.TempDir, name: str, body: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = temp.join(name)?
+    std.sys.Fs.write(path, std.bytes.of_str("#!/bin/sh\n${body}"))?
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, 493u32)?
+    path
+}
+
+priv fn agent_capability_spawn(script: str, home: str) -> harness.tools.CapabilitySpawn {
+    let environment = Vec.new<str>()
+    environment.push("PATH=/usr/local/bin:/usr/bin:/bin")
+    environment.push("HOME=${home}")
+    environment.push("LANG=C.UTF-8")
+    environment.push("LC_ALL=C.UTF-8")
+    environment.push("TZ=UTC")
+    harness.tools.CapabilitySpawn { configured: true, program: script.clone(), environment }
+}
+
+priv fn agent_capability_pid_ready(path: str) -> bool needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) ?? ""
+    !text.trim().is_empty() && text.ends_with("\n")
+}
+
+test "agent disabled capability becomes an ordered error and reaches Done" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("harness-agent-capability-disabled")?
+        defer temp.close()?
+        let config = fake_config(move [call_stream("search", "{\"pattern\":\"x\"}"), final_stream()])
+        let result = run_agent(config, temp.path(), 4u64)
+        assert Agent.status(result.agent) is .Done
+        let messages = Agent.messages(result.agent)
+        assert messages[2].role is .AssistantTool && messages[2].name == "search"
+        assert messages[3].role is .ToolResult && messages[3].content == "ERROR invalid or disabled tool call"
+        assert messages[4].role is .Assistant && messages[4].content == "Done"
+        close_run(move result)
+    }
+}
+
+test "agent executes an enabled capability asynchronously and preserves exact argv" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("harness-agent-capability-success")?
+        defer temp.close()?
+        let root = temp.path()
+        let workspace = temp.join("workspace")?
+        std.sys.Fs.make_dir_all(workspace)?
+        let body = "printf '%s\\n' \"$@\" > '${root}/argv'\nprintf '%s\\n' \"$$HOME\" > '${root}/home'\nprintf '{\"matches\":[]}\\n'\n"
+        let script = agent_capability_script(temp, "launcher", body)?
+        let config = fake_config(move [call_stream("search", "{\"pattern\":\"--yes\",\"limit\":7}"), final_stream()])
+        config.capabilities.search = .Some("native")
+        config.capability_spawn = agent_capability_spawn(script, root)
+        let argv_path = temp.join("argv")?
+        let result = run_agent(config, workspace, 4u64)
+        assert Agent.status(result.agent) is .Done
+        assert Agent.uncertain(result.agent).len() == 0u64
+        let messages = Agent.messages(result.agent)
+        assert messages[3].role is .ToolResult && messages[3].id == "call_1" && messages[3].content == "{\"matches\":[]}"
+        let expected = "search\n--workspace\n${workspace}\n--pattern\n--yes\n--limit\n7\n--timeout-ms\n30000\n--yes\n--json\n"
+        assert text_or_empty(argv_path) == expected
+        close_run(move result)
+    }
+}
+
+test "agent capability permission denial never spawns the fixture" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("harness-agent-capability-denied")?
+        defer temp.close()?
+        let root = temp.path()
+        let workspace = temp.join("workspace")?
+        std.sys.Fs.make_dir_all(workspace)?
+        let marker = temp.join("marker")?
+        let script = agent_capability_script(temp, "launcher", "echo spawned > '${root}/marker'\n")?
+        let config = fake_config(move [call_stream("web_search", "{\"query\":\"test\"}"), final_stream()])
+        config.capabilities.web_search = .Some("curl")
+        config.capability_spawn = agent_capability_spawn(script, root)
+        let agent = Agent.new(config, workspace, "web", 4u64)
+        let session = harness.provider.ProviderSession.inactive()
+        let (agent, session, _) = Agent.next(move agent, move session)
+        let (agent, session, event) = Agent.next(move agent, move session)
+        assert event is .Permission
+        agent = Agent.decide(move agent, false)
+        agent = Agent.decide(move agent, false)
+        let (agent, session, event) = Agent.next(move agent, move session)
+        assert event == .ToolResult { name: "web_search", content: "ERROR permission denied" }
+        assert !path_exists(marker)
+        let result = drive_agent(move agent, move session)
+        assert Agent.status(result.agent) is .Done
+        close_run(move result)
+        assert !path_exists(marker)
+    }
+}
+
+test "agent capability cancellation kills shell and background descendant" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("harness-agent-capability-cancel")?
+        defer temp.close()?
+        let root = temp.path()
+        let workspace = temp.join("workspace")?
+        std.sys.Fs.make_dir_all(workspace)?
+        let shell_path = temp.join("shell.pid")?
+        let child_path = temp.join("child.pid")?
+        let body = "echo $$$$ > '${root}/shell.pid'\nsleep 30 &\necho $$! > '${root}/child.pid'\nwait\n"
+        let script = agent_capability_script(temp, "launcher", body)?
+        let config = fake_config(move [call_stream("search", "{\"pattern\":\"x\"}"), final_stream()])
+        config.capabilities.search = .Some("native")
+        config.capability_spawn = agent_capability_spawn(script, root)
+        let agent = Agent.new(config, workspace, "search", 4u64)
+        let session = harness.provider.ProviderSession.inactive()
+        let (agent, session, _) = Agent.next(move agent, move session)
+        let (agent, session, event) = Agent.next(move agent, move session)
+        assert event is .Pending
+        let ready = false
+        let unexpected = false
+        let shell_pid = ""
+        let child_pid = ""
+        let deadline = std.perf.now_ns() + 2_000_000_000u64
+        loop {
+            let (next_agent, next_session, event) = Agent.next(move agent, move session)
+            agent = next_agent
+            session = next_session
+            if !(event is .Pending) { unexpected = true; break }
+            shell_pid = (std.sys.Fs.read_text(shell_path) ?? "").trim()
+            child_pid = (std.sys.Fs.read_text(child_path) ?? "").trim()
+            if agent_capability_pid_ready(shell_path) && agent_capability_pid_ready(child_path) {
+                ready = true
+                break
+            }
+            if std.perf.now_ns() >= deadline { break }
+        }
+        agent = Agent.cancel(move agent)
+        let (agent, session, event) = Agent.next(move agent, move session)
+        assert event is .Cancelled
+        session.abort()
+        assert ready
+        assert !unexpected
+        assert !shell_pid.is_empty()
+        assert !child_pid.is_empty()
+        let messages = Agent.messages(agent)
+        assert messages[messages.len() - 1u64].content == "ERROR cancelled"
+        assert Agent.uncertain(agent).len() == 1u64 && Agent.uncertain(agent)[0].id == "call_1"
+        let deadline = std.perf.now_ns() + 2_000_000_000u64
+        loop {
+            if !process_running(shell_pid) && !process_running(child_pid) { break }
+            if std.perf.now_ns() >= deadline { break }
+        }
+        assert !process_running(shell_pid) && !process_running(child_pid)
+        Agent.close(move agent)
+    }
+}
+
+test "agent capability resume records uncertainty without replaying the call" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("harness-agent-capability-resume")?
+        defer temp.close()?
+        let root = temp.path()
+        let workspace = temp.join("workspace")?
+        std.sys.Fs.make_dir_all(workspace)?
+        let shell_path = temp.join("shell.pid")?
+        let child_path = temp.join("child.pid")?
+        let marker = temp.join("marker")?
+        let body = "echo run >> '${root}/marker'\necho $$$$ > '${root}/shell.pid'\nsleep 30 &\necho $$! > '${root}/child.pid'\nwait\n"
+        let script = agent_capability_script(temp, "launcher", body)?
+        let config = fake_config(move [call_stream("search", "{\"pattern\":\"x\"}"), final_stream()])
+        config.capabilities.search = .Some("native")
+        config.capability_spawn = agent_capability_spawn(script, root)
+        let agent = Agent.new(config, workspace.clone(), "search", 4u64)
+        let session = harness.provider.ProviderSession.inactive()
+        let (agent, session, _) = Agent.next(move agent, move session)
+        let (agent, session, event) = Agent.next(move agent, move session)
+        assert event is .Pending
+        let ready = false
+        let deadline = std.perf.now_ns() + 2_000_000_000u64
+        loop {
+            let (next_agent, next_session, event) = Agent.next(move agent, move session)
+            agent = next_agent
+            session = next_session
+            assert event is .Pending
+            if agent_capability_pid_ready(shell_path) && agent_capability_pid_ready(child_path) {
+                ready = true
+                break
+            }
+            if std.perf.now_ns() >= deadline { break }
+        }
+        session.abort()
+        let state = Agent.snapshot(agent)
+        Agent.close(move agent)
+        assert ready && text_or_empty(marker) == "run\n"
+
+        let restored_config = fake_config(move ["", final_stream()])
+        restored_config.capabilities.search = .Some("native")
+        restored_config.capability_spawn = agent_capability_spawn(script, root)
+        let restored = Agent.resume(restored_config, workspace, state)
+        assert Agent.status(restored) is .Ready
+        let messages = Agent.messages(restored)
+        assert messages[messages.len() - 1u64].role is .ToolResult
+        assert messages[messages.len() - 1u64].content == "ERROR interrupted before tool completion"
+        let found = false
+        for operation in Agent.uncertain(restored) {
+            if operation.id == "call_1" && !operation.committed { found = true }
+        }
+        assert found
+        let result = drive_agent(move restored, harness.provider.ProviderSession.inactive())
+        assert Agent.status(result.agent) is .Done
+        close_run(move result)
+        assert text_or_empty(marker) == "run\n"
+    }
+}
+
+test "agent capability revalidates an approved path before spawning" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("harness-agent-capability-path-race")?
+        defer temp.close()?
+        let root = temp.path()
+        let workspace = temp.join("workspace")?
+        let first = temp.join("first")?
+        let second = temp.join("second")?
+        std.sys.Fs.make_dir_all(workspace)?
+        std.sys.Fs.make_dir_all(first)?
+        std.sys.Fs.make_dir_all(second)?
+        std.sys.Fs.write(temp.join("first/note"), std.bytes.of_str("first\n"))?
+        std.sys.Fs.write(temp.join("second/note"), std.bytes.of_str("second\n"))?
+        let link = temp.join("workspace/link")?
+        std.sys.Fs.symlink(first, link)?
+        let marker = temp.join("marker")?
+        let script = agent_capability_script(temp, "launcher", "echo spawned > '${root}/marker'\n")?
+        let config = fake_config(move [call_stream("search", "{\"path\":\"link\",\"pattern\":\"note\"}"), final_stream()])
+        config.capabilities.search = .Some("native")
+        config.capability_spawn = agent_capability_spawn(script, root)
+        let agent = Agent.new(config, workspace, "search", 4u64)
+        let session = harness.provider.ProviderSession.inactive()
+        let (agent, session, _) = Agent.next(move agent, move session)
+        let (agent, session, event) = Agent.next(move agent, move session)
+        assert event is .Permission
+        let changed: Option<bool> = try {
+            std.sys.Fs.remove(link)?
+            std.sys.Fs.symlink(second, link)?
+            .Some(true)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        if changed.is_none() {
+            session.abort()
+            Agent.close(move agent)
+            assert false
+            return
+        }
+        agent = Agent.decide(move agent, true)
+        let (agent, session, event) = Agent.next(move agent, move session)
+        assert event == .ToolResult { name: "search", content: "ERROR capability path changed after approval" }
+        assert !path_exists(marker)
+        let result = drive_agent(move agent, move session)
+        assert Agent.status(result.agent) is .Done
+        close_run(move result)
+        assert !path_exists(marker)
     }
 }

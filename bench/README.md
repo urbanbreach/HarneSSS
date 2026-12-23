@@ -38,6 +38,14 @@ python3 bench/reference_loc.py evidence/phase0/reference-loc.json
 
 `bench/gates.sh` is the sequential final gate: check, lint, debug/release tests, optimized builds and binary identity, independent 2 MiB launcher and runtime ceilings, positive/negative raw launcher/runtime marker audits (explicitly not call-graph proof), automated LOC ceiling (`HARNESS_LOC_LIMIT`, default 38000 for Phase 4), shell/Python/C syntax, built-binary integration drivers (including exec/PID/argv/environment/status checks), extension/backend conformance, installer/web matrices, output-verified benchmarks, and the enforced comparative startup/status gate. Search uses 90 balanced measured rounds plus one warmup because a preserved 30-round preliminary report crossed the direct-parity boundary; the 10% threshold itself is unchanged. `bench/reference_loc.py` verifies clean reference clones and reproduces all-tracked totals while proving every counted path is tracked. The Phase 1 `bench_tui` benchmarks exercise the real hosted UI model; the Phase 0 generic row-demo result is historical and its original no-op variant is invalid.
 
+The capability-aware agent integration can also be run directly:
+
+```sh
+python3 tests/capability_tools_integration.py ./harness /tmp/capability-tools-integration.json
+```
+
+Its 146 checks exercise every optional model capability through the real launcher → manager → CLI chains, both provider wire formats, installer/lock fail-closed cases, approval and post-approval path replacement, exact argv/environment/cwd and secret scrubbing, canonical web payloads, hostile output, timeouts, and TUI Escape cancellation of direct and nested process trees. `bench/gates.sh` runs the same driver with an evidence-directory override and records it as `capability_tools_integration`; the JSON report and log are retained with the other gate artifacts. Blood commands in the full gate remain sequential.
+
 Do not use `blood bench` `peak_rss_bytes` for process comparisons: the benchmark child can inherit the compiler's high-water mark. Use current RSS, the external runner, and the reported per-iteration allocation counters.
 
 Tokei 15 has no Blood language definition. `bench/loc.py` therefore uses tokei for C/Python/Shell and counts Blood blank, `//` comment, and code lines itself, keeping triple-quoted block-string lines as code. The output states this methodology and includes per-file Blood reports.

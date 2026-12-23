@@ -40,6 +40,7 @@ pub struct Agent {
     cancel_requested: bool
     tool: ToolState
     shell: harness.tools.ShellSession
+    capability: harness.tools.CapabilitySession
     pending: Vec<harness.session.Operation>
     uncertain: Vec<harness.session.Operation>
 }
@@ -61,6 +62,7 @@ pub fn Agent.new(move config: harness.provider.ProviderConfig, move workspace: s
         cancel_requested: false,
         tool: .None,
         shell: .Idle,
+        capability: .Idle,
         pending: [],
         uncertain: [],
     }
@@ -112,9 +114,11 @@ priv fn finish_operation(move agent: Agent, call: harness.provider.ToolCall, unc
     agent
 }
 
-priv fn abort_tool(move agent: Agent) -> Agent needs { std.sys.Process } {
+priv fn abort_tool(move agent: Agent) -> Agent needs { std.sys.Process, std.sys.Fs } {
     let shell = std.mem.replace(mut agent.shell, .Idle)
     shell.abort()
+    let capability = std.mem.replace(mut agent.capability, .Idle)
+    capability.abort()
     let tool = std.mem.replace(mut agent.tool, .None)
     match move tool {
         .None => (),
@@ -127,9 +131,10 @@ priv fn abort_tool(move agent: Agent) -> Agent needs { std.sys.Process } {
 }
 
 /// Consume an agent and synchronously clean up any live child before its owner exits.
-pub fn Agent.close(move agent: Agent) needs { std.sys.Process } {
-    let Agent { shell, tool, .. } = move agent
+pub fn Agent.close(move agent: Agent) needs { std.sys.Process, std.sys.Fs } {
+    let Agent { shell, capability, tool, .. } = move agent
     shell.abort()
+    capability.abort()
     match move tool {
         .None => (),
         .Asked { action } => { let _ = action },
@@ -179,12 +184,13 @@ pub fn Agent.resume(move config: harness.provider.ProviderConfig, move workspace
         cancel_requested: false,
         tool: .None,
         shell: .Idle,
+        capability: .Idle,
         pending: [],
         uncertain,
     }
 }
 
-pub fn Agent.follow_up(move agent: Agent, move input: str, move session: harness.provider.ProviderSession) -> (Agent, harness.provider.ProviderSession) needs { std.sys.Process } {
+pub fn Agent.follow_up(move agent: Agent, move input: str, move session: harness.provider.ProviderSession) -> (Agent, harness.provider.ProviderSession) needs { std.sys.Process, std.sys.Fs } {
     session.abort()
     agent = abort_tool(move agent)
     if agent.active || agent.status is .Running {
@@ -378,6 +384,24 @@ pub fn Agent.next(move agent: Agent, move session: harness.provider.ProviderSess
                     },
                 }
             }
+            let capability = std.mem.replace(mut agent.capability, .Idle)
+            if capability is .Idle {
+                capability.abort()
+            } else {
+                let (returned, poll) = capability.poll()
+                match move poll {
+                    .Pending => {
+                        let previous = std.mem.replace(mut agent.capability, returned)
+                        previous.abort()
+                        break (agent, session, .Pending)
+                    },
+                    .Complete { content, uncertain } => {
+                        session.abort()
+                        returned.abort()
+                        break complete_tool(move agent, move content, uncertain)
+                    },
+                }
+            }
             let tool = std.mem.replace(mut agent.tool, .None)
             match move tool {
                 .None => (),
@@ -387,11 +411,17 @@ pub fn Agent.next(move agent: Agent, move session: harness.provider.ProviderSess
                 },
                 .Ready { action } => {
                     session.abort()
-                    let started = harness.tools.start_action(agent.workspace, move action, true)
+                    let started = harness.tools.start_action_for(agent.workspace, move action, true, agent.config.capabilities.clone(), agent.config.capability_spawn.clone())
                     match move started {
                         .Complete { completion } => break complete_tool(move agent, completion.content, completion.uncertain),
                         .Running { shell } => {
                             let previous = std.mem.replace(mut agent.shell, shell)
+                            previous.abort()
+                            agent.status = .Running
+                            break (agent, harness.provider.ProviderSession.inactive(), .Pending)
+                        },
+                        .RunningCapability { session } => {
+                            let previous = std.mem.replace(mut agent.capability, session)
                             previous.abort()
                             agent.status = .Running
                             break (agent, harness.provider.ProviderSession.inactive(), .Pending)
@@ -467,7 +497,12 @@ pub fn Agent.next(move agent: Agent, move session: harness.provider.ProviderSess
                             if call.id.is_empty() || call.name.is_empty() {
                                 break fail_agent(move agent, move "tool call is missing id or name")
                             }
-                            let action = harness.tools.parse_action(agent.workspace, call.name, call.arguments)?
+                            let parsed: Option<harness.tools.Action> = try harness.tools.parse_action_for(agent.workspace, call.name, call.arguments, agent.config.capabilities.clone())
+                            let .Some(action) = parsed else {
+                                let current = std.mem.take(mut agent.current)
+                                agent.messages.push(harness.provider.Message.from_tool(move current, move call))
+                                break complete_tool(move agent, move "ERROR invalid or disabled tool call", false)
+                            }
                             let call_id = call.id.clone()
                             agent.pending.push(harness.session.Operation { id: call_id.clone(), kind: call.name.clone(), detail: action.exact.clone(), committed: false })
                             let current = std.mem.take(mut agent.current)
@@ -478,11 +513,19 @@ pub fn Agent.next(move agent: Agent, move session: harness.provider.ProviderSess
                                 agent.status = .Running
                                 break (agent, harness.provider.ProviderSession.inactive(), .Permission { id: call_id, action: exact })
                             }
-                            let started = harness.tools.start_action(agent.workspace, move action, true)
+                            // Only non-ask actions reach this branch. Keep the execution
+                            // guard fail-closed if that invariant ever regresses.
+                            let started = harness.tools.start_action_for(agent.workspace, move action, false, agent.config.capabilities.clone(), agent.config.capability_spawn.clone())
                             match move started {
                                 .Complete { completion } => break complete_tool(move agent, completion.content, completion.uncertain),
                                 .Running { shell } => {
                                     let previous = std.mem.replace(mut agent.shell, shell)
+                                    previous.abort()
+                                    agent.status = .Running
+                                    break (agent, harness.provider.ProviderSession.inactive(), .Pending)
+                                },
+                                .RunningCapability { session } => {
+                                    let previous = std.mem.replace(mut agent.capability, session)
                                     previous.abort()
                                     agent.status = .Running
                                     break (agent, harness.provider.ProviderSession.inactive(), .Pending)

@@ -5,7 +5,7 @@ out=${1:-"$project/evidence/phase1"}
 mkdir -p "$out/logs"
 rm -f "$out/logs/gate-status.json" "$out/binary.json" "$out/loc.json" "$out/core-reachability.json" "$out/manager-binary.json" "$out/runtime-binary.json" "$out/native-binary.json" "$out/find-binary.json" "$out/find-fd-binary.json" "$out/json-binary.json" "$out/json-jq-binary.json" "$out/pick-binary.json" "$out/pick-fzf-binary.json" "$out/diff-binary.json" "$out/web-binary.json" "$out/echo-binary.json" \
     "$out/search-core.json" "$out/search-native.json" "$out/search-modular.json" "$out/search-benchmark.json" \
-    "$out/web-conformance.json" "$out/web-modular.json" "$out/web-benchmark.json" "$out/installer-integration.json" "$out/runtime-integration.json" \
+    "$out/web-conformance.json" "$out/web-modular.json" "$out/web-benchmark.json" "$out/installer-integration.json" "$out/runtime-integration.json" "$out/capability-tools-integration.json" \
     "$out/find-conformance.json" "$out/find-modular.json" "$out/find-benchmark.json" \
     "$out/json-conformance.json" "$out/json-modular.json" "$out/json-sweep.json" "$out/json-benchmark.json" \
     "$out/pick-conformance.json" "$out/pick-modular.json" "$out/pick-benchmark.json" \
@@ -102,6 +102,7 @@ run core-reachability python3 tests/core_reachability.py ./harness --runtime ./h
 run ask-integration tests/ask_integration.sh ./harness
 run runtime-integration python3 tests/runtime_integration.py ./harness ./harness-runtime --output "$out/runtime-integration.json"
 run harness-integration env HARNESS_EVIDENCE_DIR="$out/logs" python3 tests/harness_integration.py ./harness
+run capability-tools-integration env HARNESS_EVIDENCE_DIR="$out/logs" python3 tests/capability_tools_integration.py ./harness "$out/capability-tools-integration.json"
 run echo-plugin blood build --lto thin --opt 3 harness.plugin_echo.main -o "$plugin_dir/echo"
 run extension-integration env HARNESS_EVIDENCE_DIR="$out/logs" HARNES_ECHO_PLUGIN="$plugin_dir/echo" python3 tests/extension_integration.py ./harness
 run curated-artifacts sh -c 'cd catalog && sha256sum -c SHA256SUMS && cmp -s ../harness-echo plugins/echo/1.0.0/bin/harness-echo && cmp -s ../harness-web-search plugins/web-search/1.0.0/bin/harness-web-search'
@@ -151,6 +152,7 @@ cat > "$out/logs/gate-status.json" <<EOF
   "ask_integration": {"returncode": 0, "log": "$out/logs/ask-integration.log"},
   "runtime_integration": {"returncode": 0, "log": "$out/logs/runtime-integration.log", "evidence": "$out/runtime-integration.json"},
   "harness_integration": {"returncode": 0, "log": "$out/logs/harness-integration.log"},
+  "capability_tools_integration": {"returncode": 0, "log": "$out/logs/capability-tools-integration.log", "evidence": "$out/capability-tools-integration.json"},
   "echo_plugin": {"returncode": 0, "log": "$out/logs/echo-plugin.log"},
   "extension_integration": {"returncode": 0, "log": "$out/logs/extension-integration.log"},
   "curated_artifacts": {"returncode": 0, "log": "$out/logs/curated-artifacts.log"},

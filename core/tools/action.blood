@@ -6,6 +6,7 @@ pub enum ActionKind {
     List { path: ResolvedPath, limit: u64 }
     Write { path: ResolvedPath, content: str, old_str: Option<str> }
     Shell { cwd: ResolvedPath, command: str, env: Vec<EnvEntry>, timeout_ms: u64, max_output_bytes: u64 }
+    Capability { request: CapabilityRequest }
 }
 
 @derive(Eq)
@@ -25,6 +26,7 @@ pub struct Completion {
 pub enum ActionStart {
     Complete { completion: Completion }
     Running { shell: ShellSession }
+    RunningCapability { session: CapabilitySession }
 }
 
 priv fn allow_fields(root: std.json.Cursor, allowed: [str]) -> () fails { std.sys.IoError, std.json.Bad } {
@@ -91,7 +93,43 @@ priv fn parse_env(root: std.json.Cursor) -> Vec<EnvEntry> fails { std.sys.IoErro
     out
 }
 
-pub fn parse_action(workspace: str, name: str, arguments: str) -> Action needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+priv fn require_capability(caps: Capabilities, name: str) -> () fails { std.sys.IoError } {
+    if !caps.enabled(name) {
+        fail std.sys.io(std.sys.IoKind.Denied, "tool ${name} is disabled by configuration")
+    }
+}
+
+priv fn capability_text_valid(text: str, maximum: u64, allow_empty: bool, reject_newline: bool) -> bool {
+    if !allow_empty && text.is_empty() { return false }
+    if text.len() > maximum || text.contains("\0") { return false }
+    !reject_newline || !text.contains("\n")
+}
+
+priv fn capability_limit(root: std.json.Cursor, default: u64, maximum: u64) -> u64 fails { std.sys.IoError, std.json.Bad } {
+    let limit = optional_u64(root, "limit", default)?
+    if limit == 0u64 || limit > maximum {
+        fail std.sys.io(std.sys.IoKind.Invalid, "capability limit is outside its allowed range")
+    }
+    limit
+}
+
+priv fn capability_timeout(root: std.json.Cursor) -> u64 fails { std.sys.IoError, std.json.Bad } {
+    let timeout_ms = optional_u64(root, "timeout_ms", 30_000u64)?
+    if timeout_ms == 0u64 || timeout_ms > 60_000u64 {
+        fail std.sys.io(std.sys.IoKind.Invalid, "capability timeout must be between 1 and 60000 ms")
+    }
+    timeout_ms
+}
+
+priv fn required_name(root: std.json.Cursor, key: str) -> str fails { std.sys.IoError, std.json.Bad } {
+    let value = root.field(key)?.as_str()?
+    if value.is_empty() || value.contains("\0") {
+        fail std.sys.io(std.sys.IoKind.Invalid, "tool ${key} is empty or contains NUL")
+    }
+    value
+}
+
+pub fn parse_action_for(workspace: str, name: str, arguments: str, caps: Capabilities) -> Action needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
     let clean = arguments.trim()
     let bytes = std.bytes.of_str(clean)
     let root = std.json.Cursor.new(bytes)
@@ -157,7 +195,87 @@ pub fn parse_action(workspace: str, name: str, arguments: str) -> Action needs {
         let exact = "shell cwd=${cwd.resolved} timeout_ms=${timeout_ms} max_output_bytes=${max_output_bytes}\n${environment}${command}"
         return Action { name: "shell", exact, ask: true, kind: .Shell { cwd, command, env, timeout_ms, max_output_bytes } }
     }
+    if name == "search" {
+        require_capability(caps, name)?
+        allow_fields(root, ["path", "pattern", "limit", "timeout_ms"])?
+        let pattern = required_name(root, "pattern")?
+        if !capability_text_valid(pattern, 4096u64, false, true) {
+            fail std.sys.io(std.sys.IoKind.Invalid, "invalid search pattern")
+        }
+        let raw_path = (optional_string(root, "path")?) ?? "."
+        let root_path = resolve_action_path(workspace, raw_path, name)?
+        let limit = capability_limit(root, 100u64, 512u64)?
+        let timeout_ms = capability_timeout(root)?
+        let exact = "search workspace=${std.json.encode<str>(root_path.resolved)} pattern=${std.json.encode<str>(pattern)} limit=${limit} timeout_ms=${timeout_ms}"
+        return Action { name: "search", exact, ask: !root_path.inside, kind: .Capability { request: .Search { workspace: root_path, pattern, limit, timeout_ms } } }
+    }
+    if name == "find" {
+        require_capability(caps, name)?
+        allow_fields(root, ["path", "pattern", "limit", "timeout_ms"])?
+        let pattern = (optional_string(root, "pattern")?) ?? ""
+        if !capability_text_valid(pattern, 4096u64, true, false) {
+            fail std.sys.io(std.sys.IoKind.Invalid, "invalid find pattern")
+        }
+        let raw_path = (optional_string(root, "path")?) ?? "."
+        let root_path = resolve_action_path(workspace, raw_path, name)?
+        let limit = capability_limit(root, 100u64, 512u64)?
+        let timeout_ms = capability_timeout(root)?
+        let exact = "find workspace=${std.json.encode<str>(root_path.resolved)} pattern=${std.json.encode<str>(pattern)} limit=${limit} timeout_ms=${timeout_ms}"
+        return Action { name: "find", exact, ask: !root_path.inside, kind: .Capability { request: .Find { workspace: root_path, pattern, limit, timeout_ms } } }
+    }
+    if name == "json" {
+        require_capability(caps, name)?
+        allow_fields(root, ["file", "filter", "timeout_ms"])?
+        let root_path = resolve_action_path(workspace, ".", name)?
+        let file = resolve_action_path(workspace, required_name(root, "file")?, name)?
+        let filter = (optional_string(root, "filter")?) ?? "."
+        if !capability_text_valid(filter, 4096u64, false, false) {
+            fail std.sys.io(std.sys.IoKind.Invalid, "invalid JSON filter")
+        }
+        let timeout_ms = capability_timeout(root)?
+        let exact = "json workspace=${std.json.encode<str>(root_path.resolved)} file=${std.json.encode<str>(file.resolved)} filter=${std.json.encode<str>(filter)} timeout_ms=${timeout_ms}"
+        return Action { name: "json", exact, ask: !file.inside, kind: .Capability { request: .Json { workspace: root_path, file, filter, timeout_ms } } }
+    }
+    if name == "pick" {
+        require_capability(caps, name)?
+        allow_fields(root, ["file", "query", "limit", "timeout_ms"])?
+        let root_path = resolve_action_path(workspace, ".", name)?
+        let file = resolve_action_path(workspace, required_name(root, "file")?, name)?
+        let query = (optional_string(root, "query")?) ?? ""
+        if !capability_text_valid(query, 4096u64, true, false) {
+            fail std.sys.io(std.sys.IoKind.Invalid, "invalid pick query")
+        }
+        let limit = capability_limit(root, 32u64, 512u64)?
+        let timeout_ms = capability_timeout(root)?
+        let exact = "pick workspace=${std.json.encode<str>(root_path.resolved)} file=${std.json.encode<str>(file.resolved)} query=${std.json.encode<str>(query)} limit=${limit} timeout_ms=${timeout_ms}"
+        return Action { name: "pick", exact, ask: !file.inside, kind: .Capability { request: .Pick { workspace: root_path, file, query, limit, timeout_ms } } }
+    }
+    if name == "diff" {
+        require_capability(caps, name)?
+        allow_fields(root, ["old", "new", "timeout_ms"])?
+        let root_path = resolve_action_path(workspace, ".", name)?
+        let old = resolve_action_path(workspace, required_name(root, "old")?, name)?
+        let new = resolve_action_path(workspace, required_name(root, "new")?, name)?
+        let timeout_ms = capability_timeout(root)?
+        let exact = "diff workspace=${std.json.encode<str>(root_path.resolved)} old=${std.json.encode<str>(old.resolved)} new=${std.json.encode<str>(new.resolved)} timeout_ms=${timeout_ms}"
+        return Action { name: "diff", exact, ask: !old.inside || !new.inside, kind: .Capability { request: .Diff { workspace: root_path, old, new, timeout_ms } } }
+    }
+    if name == "web_search" {
+        require_capability(caps, name)?
+        allow_fields(root, ["query", "limit"])?
+        let query = required_name(root, "query")?
+        if !capability_text_valid(query, 512u64, false, false) {
+            fail std.sys.io(std.sys.IoKind.Invalid, "invalid web-search query")
+        }
+        let limit = capability_limit(root, 8u64, 32u64)?
+        let exact = "web_search query=${std.json.encode<str>(query)} limit=${limit}"
+        return Action { name: "web_search", exact, ask: true, kind: .Capability { request: .WebSearch { query, limit, timeout_ms: 10_000u64 } } }
+    }
     fail std.sys.io(std.sys.IoKind.Invalid, "unsupported tool ${name}")
+}
+
+pub fn parse_action(workspace: str, name: str, arguments: str) -> Action needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    parse_action_for(workspace, name, arguments, Capabilities.disabled())?
 }
 
 priv fn read_action(workspace: str, move path: ResolvedPath) -> Completion needs { std.sys.Fs } {
@@ -211,11 +329,35 @@ priv fn shell_action(workspace: str, move cwd: ResolvedPath, move command: str, 
     .Running { shell: session }
 }
 
+priv fn capability_paths_current(workspace: str, request: CapabilityRequest) -> bool needs { std.sys.Fs } {
+    match request {
+        .Search { workspace: root, .. } => same_resolution(workspace, root, "search"),
+        .Find { workspace: root, .. } => same_resolution(workspace, root, "find"),
+        .Json { workspace: root, file, .. } => same_resolution(workspace, root, "json") && same_resolution(workspace, file, "json"),
+        .Pick { workspace: root, file, .. } => same_resolution(workspace, root, "pick") && same_resolution(workspace, file, "pick"),
+        .Diff { workspace: root, old, new, .. } => same_resolution(workspace, root, "diff") && same_resolution(workspace, old, "diff") && same_resolution(workspace, new, "diff"),
+        .WebSearch { .. } => true,
+    }
+}
+
+priv fn capability_action(workspace: str, request: CapabilityRequest, spawn: CapabilitySpawn) -> ActionStart needs { std.sys.Process, std.sys.Fs } {
+    if !capability_paths_current(workspace, request) {
+        return .Complete { completion: Completion { content: "ERROR capability path changed after approval", uncertain: false } }
+    }
+    match start_capability(workspace, request, spawn) {
+        .Complete { content, uncertain } => .Complete { completion: Completion { content, uncertain } },
+        .Running { session } => .RunningCapability { session },
+    }
+}
+
 /// Execute only after the per-action decision. `approved` is deliberately required even though
 /// the agent state machine also checks it, so a missed UI/CLI decision fails closed.
-pub fn start_action(workspace: str, move action: Action, approved: bool) -> ActionStart needs { std.sys.Process, std.sys.Fs } {
+pub fn start_action_for(workspace: str, move action: Action, approved: bool, caps: Capabilities, spawn: CapabilitySpawn) -> ActionStart needs { std.sys.Process, std.sys.Fs } {
     if action.ask && !approved {
         return .Complete { completion: Completion { content: "ERROR permission denied", uncertain: false } }
+    }
+    if action.kind is .Capability && !caps.enabled(action.name) {
+        return .Complete { completion: Completion { content: "ERROR tool is disabled by configuration", uncertain: false } }
     }
     let Action { kind, .. } = move action
     match move kind {
@@ -223,5 +365,10 @@ pub fn start_action(workspace: str, move action: Action, approved: bool) -> Acti
         .List { path, limit } => .Complete { completion: list_action(workspace, move path, limit) },
         .Write { path, content, old_str } => .Complete { completion: write_action(workspace, move path, move content, move old_str) },
         .Shell { cwd, command, env, timeout_ms, max_output_bytes } => shell_action(workspace, move cwd, move command, env, timeout_ms, max_output_bytes),
+        .Capability { request } => capability_action(workspace, request, spawn),
     }
+}
+
+pub fn start_action(workspace: str, move action: Action, approved: bool) -> ActionStart needs { std.sys.Process, std.sys.Fs } {
+    start_action_for(workspace, move action, approved, Capabilities.disabled(), CapabilitySpawn.disabled())
 }

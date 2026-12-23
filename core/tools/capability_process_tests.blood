@@ -1,0 +1,267 @@
+namespace harness.tools
+
+priv fn capability_script(temp: std.r#test.TempDir, name: str, body: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = temp.join(name)?
+    std.sys.Fs.write(path, std.bytes.of_str("#!/bin/sh\n${body}"))?
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, 493u32)?
+    path
+}
+
+priv fn capability_spawn(script: str, home: str) -> CapabilitySpawn {
+    let environment = Vec.new<str>()
+    environment.push("PATH=/usr/local/bin:/usr/bin:/bin")
+    environment.push("HOME=${home}")
+    environment.push("LANG=C.UTF-8")
+    environment.push("LC_ALL=C.UTF-8")
+    environment.push("TZ=UTC")
+    CapabilitySpawn { configured: true, program: script.clone(), environment }
+}
+
+priv fn capability_request(workspace: str, timeout_ms: u64) -> CapabilityRequest {
+    let root = ResolvedPath { original: ".", resolved: workspace.clone(), inside: true }
+    .Search { workspace: root, pattern: "--yes", limit: 10u64, timeout_ms }
+}
+
+priv fn drive_capability(move session: CapabilitySession) -> (str, bool) needs { std.sys.Process, std.sys.Fs } {
+    let deadline = std.perf.now_ns() + 5_000_000_000u64
+    loop {
+        let (next, poll) = session.poll()
+        session = next
+        match move poll {
+            .Pending => {
+                if std.perf.now_ns() >= deadline {
+                    session.abort()
+                    return ("TEST DEADLINE", true)
+                }
+                continue
+            },
+            .Complete { content, uncertain } => {
+                session.abort()
+                return (content, uncertain)
+            },
+        }
+    }
+}
+
+priv fn start_running(workspace: str, request: CapabilityRequest, spawn: CapabilitySpawn) -> CapabilitySession needs { std.sys.Process, std.sys.Fs } {
+    match start_capability(workspace, request, spawn) {
+        .Running { session } => session,
+        .Complete { .. } => .Idle,
+    }
+}
+
+priv fn capability_process_gone(pid: str) -> bool needs { std.sys.Fs } {
+    if pid.is_empty() { return false }
+    let deadline = std.perf.now_ns() + 2_000_000_000u64
+    loop {
+        if !(std.sys.Fs.exists("/proc/${pid}") ?? true) { break true }
+        if std.perf.now_ns() >= deadline { break false }
+        continue
+    }
+}
+
+priv fn capability_pid_file_ready(path: str) -> bool needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) ?? ""
+    !text.trim().is_empty() && text.ends_with("\n")
+}
+
+priv fn capability_wait_pid_files(shell_path: str, child_path: str) -> bool needs { std.sys.Fs } {
+    let deadline = std.perf.now_ns() + 2_000_000_000u64
+    loop {
+        if capability_pid_file_ready(shell_path) && capability_pid_file_ready(child_path) { break true }
+        if std.perf.now_ns() >= deadline { break false }
+        continue
+    }
+}
+
+priv fn capability_wait_large_environment(pid_path: str, token_path: str) -> Option<(str, str, std.bytes.Bytes, u64)> needs { std.sys.Fs } {
+    let deadline = std.perf.now_ns() + 2_000_000_000u64
+    loop {
+        let pid = (std.sys.Fs.read_text(pid_path) ?? "").trim()
+        let token = (std.sys.Fs.read_text(token_path) ?? "").trim()
+        if !pid.is_empty() && valid_capability_token(token) {
+            let read: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded_nofollow("/proc/${pid}/environ", 4_194_304u64)
+            match read {
+                .Some(bytes) => {
+                    let needle = "HARNESS_CAPABILITY_TOKEN=${token}"
+                    let at = std.bytes.find(bytes.view_of(), 0u64, bytes.len(), std.bytes.of_str(needle))
+                    if at > 65_536u64 && at < bytes.len() { return .Some((pid, token, bytes, at)) }
+                },
+                .None => (),
+            }
+        }
+        if std.perf.now_ns() >= deadline { return .None }
+        continue
+    }
+}
+
+test "capability process preserves argv and real home with separate raw output" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("harness-capability-success")?
+        defer temp.close()?
+        let root = temp.path()
+        let workspace = temp.join("work")?
+        std.sys.Fs.make_dir_all(workspace)?
+        let body = "printf '%s\\n' \"$@\" > '${root}/argv'\nprintf '%s\\n' \"$$HOME\" > '${root}/home'\nprintf '%s\\n' \"$$HARNESS_CAPABILITY_TOKEN\" > '${root}/token'\nprintf '{\"matches\":[]}\\n'\n"
+        let script = capability_script(temp, "launcher", body)?
+        let session = start_running(workspace, capability_request(workspace, 1000u64), capability_spawn(script, root))
+        let (content, uncertain) = drive_capability(session)
+        assert content == "{\"matches\":[]}" && !uncertain
+        let expected = "search\n--workspace\n${workspace}\n--pattern\n--yes\n--limit\n10\n--timeout-ms\n1000\n--yes\n--json\n"
+        assert std.sys.Fs.read_text(temp.join("argv")?)? == expected
+        assert std.sys.Fs.read_text(temp.join("home")?)? == "${root}\n"
+        let token = std.sys.Fs.read_text(temp.join("token")?)?.trim()
+        assert valid_capability_token(token)
+    }
+}
+
+test "capability process suppresses hostile nonzero and malformed success output" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("harness-capability-hostile")?
+        defer temp.close()?
+        let root = temp.path()
+        let workspace = temp.join("work")?
+        std.sys.Fs.make_dir_all(workspace)?
+        let nonzero = capability_script(temp, "nonzero", "printf 'secret-stderr\\n' >&2\nprintf '{\"matches\":[]}\\n'\nexit 7\n")?
+        let (content, uncertain) = drive_capability(start_running(workspace, capability_request(workspace, 1000u64), capability_spawn(nonzero, root)))
+        assert content == "ERROR capability failed" && !uncertain && !content.contains("secret")
+        let denied = capability_script(temp, "denied", "printf 'secret-stdout\\n'\nprintf 'secret-stderr\\n' >&2\nexit 3\n")?
+        let (content, uncertain) = drive_capability(start_running(workspace, capability_request(workspace, 1000u64), capability_spawn(denied, root)))
+        assert content == "ERROR permission denied" && !uncertain && !content.contains("secret")
+        let malformed = capability_script(temp, "malformed", "printf 'not-json\\n'\n")?
+        let (content, _) = drive_capability(start_running(workspace, capability_request(workspace, 1000u64), capability_spawn(malformed, root)))
+        assert content == "ERROR invalid capability output"
+    }
+}
+
+test "capability process enforces output cap and reaps timeout process group" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("harness-capability-timeout")?
+        defer temp.close()?
+        let root = temp.path()
+        let workspace = temp.join("work")?
+        std.sys.Fs.make_dir_all(workspace)?
+        let large = capability_script(temp, "large", "/usr/bin/head -c 1048577 /dev/zero\n")?
+        let (content, _) = drive_capability(start_running(workspace, capability_request(workspace, 1000u64), capability_spawn(large, root)))
+        assert content == "ERROR capability output limit exceeded"
+        let body = "echo $$$$ > '${root}/shell.pid'\nsleep 30 &\necho $$! > '${root}/child.pid'\nwait\n"
+        let slow = capability_script(temp, "slow", body)?
+        let shell_path = temp.join("shell.pid")?
+        let child_path = temp.join("child.pid")?
+        let session = start_running(workspace, capability_request(workspace, 50u64), capability_spawn(slow, root))
+        let ready = capability_wait_pid_files(shell_path, child_path)
+        let (content, uncertain) = drive_capability(session)
+        assert ready
+        assert content == "ERROR capability timeout"
+        assert !uncertain
+        let shell_pid = std.sys.Fs.read_text(shell_path)?.trim()
+        let child_pid = std.sys.Fs.read_text(child_path)?.trim()
+        assert !shell_pid.is_empty() && !child_pid.is_empty()
+        assert capability_process_gone(shell_pid)
+        assert capability_process_gone(child_pid)
+    }
+}
+
+test "capability explicit abort kills nested process groups" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("harness-capability-abort")?
+        defer temp.close()?
+        let root = temp.path()
+        let workspace = temp.join("work")?
+        std.sys.Fs.make_dir_all(workspace)?
+        let nested_body = "echo $$$$ > '${root}/nested.pid'\nsleep 30 &\necho $$! > '${root}/nested-child.pid'\nwait\n"
+        let nested = capability_script(temp, "nested", nested_body)?
+        let body = "echo $$$$ > '${root}/shell.pid'\n/usr/bin/setsid '${nested}' &\necho $$! > '${root}/child.pid'\nwait\n"
+        let slow = capability_script(temp, "slow", body)?
+        let shell_path = temp.join("shell.pid")?
+        let child_path = temp.join("child.pid")?
+        let nested_path = temp.join("nested.pid")?
+        let nested_child_path = temp.join("nested-child.pid")?
+        let session = start_running(workspace, capability_request(workspace, 60_000u64), capability_spawn(slow, root))
+        let ready = capability_wait_pid_files(shell_path, child_path)
+        let nested_ready = capability_wait_pid_files(nested_path, nested_child_path)
+        session.abort()
+        assert ready && nested_ready
+        let shell_pid = std.sys.Fs.read_text(shell_path)?.trim()
+        let child_pid = std.sys.Fs.read_text(child_path)?.trim()
+        let nested_pid = std.sys.Fs.read_text(nested_path)?.trim()
+        let nested_child_pid = std.sys.Fs.read_text(nested_child_path)?.trim()
+        assert !shell_pid.is_empty() && !child_pid.is_empty() && !nested_pid.is_empty() && !nested_child_pid.is_empty()
+        assert capability_process_gone(shell_pid)
+        assert capability_process_gone(child_pid)
+        assert capability_process_gone(nested_pid)
+        assert capability_process_gone(nested_child_pid)
+    }
+}
+
+test "capability process starttime matches Linux field 22 and rejects reuse" {
+    if !std.os.linux() { return }
+    provide { std.sys.Host } {
+        let pid = std.sys.Process.pid()
+        let started = capability_process_start(pid)
+        let .Some(started) = started else { assert false; return }
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow("/proc/${pid}/stat", 4096u64)?
+        let view = bytes.view_of()
+        let close = std.bytes.rfind_byte(view, 41u8)
+        let .Some(close) = close else { assert false; return }
+        let decoded: Option<str> = try std.text.from_utf8_slice(view[close + 1u64..])
+        let .Some(text) = decoded else { assert false; return }
+        let fields = std.text.split_whitespace(text)
+        assert fields.len() > 19u64
+        let expected: Option<u64> = try std.num.parse_u64(fields[19])
+        assert expected == .Some(started)
+        assert capability_process_start_matches(CapabilityProcess { pid, started })
+        assert !capability_process_start_matches(CapabilityProcess { pid, started: started + 1u64 })
+    }
+}
+
+test "capability abort finds a token beyond the old 64 KiB environment bound" {
+    if !std.os.linux() { return }
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("harness-capability-large-env")?
+        defer temp.close()?
+        let root = temp.path()
+        let workspace = temp.join("work")?
+        std.sys.Fs.make_dir_all(workspace)?
+        let body = "echo $$$$ > '${root}/shell.pid'\necho $${HARNESS_CAPABILITY_TOKEN} > '${root}/token'\nlarge=$$(printf '%070000d' 0)\n/usr/bin/setsid /usr/bin/env -i \"LARGE=$${large}\" \"HARNESS_CAPABILITY_TOKEN=$${HARNESS_CAPABILITY_TOKEN}\" /usr/bin/sleep 30 &\necho $$! > '${root}/child.pid'\nwait\n"
+        let slow = capability_script(temp, "slow", body)?
+        let shell_path = temp.join("shell.pid")?
+        let child_path = temp.join("child.pid")?
+        let token_path = temp.join("token")?
+        let session = start_running(workspace, capability_request(workspace, 60_000u64), capability_spawn(slow, root))
+        let ready = capability_wait_pid_files(shell_path, child_path)
+        let inspected = capability_wait_large_environment(child_path, token_path)
+        let .Some((child_pid, token, environ, at)) = inspected else {
+            session.abort()
+            assert false
+            return
+        }
+        let shell_pid = (std.sys.Fs.read_text(shell_path) ?? "").trim()
+        let fixture_ok = ready && at > 65_536u64 && at < environ.len()
+        let token_ok = capability_environment_has_token(environ.view_of(), token)
+        session.abort()
+        assert fixture_ok
+        assert token_ok
+        assert capability_process_gone(shell_pid)
+        assert capability_process_gone(child_pid)
+    }
+}
+
+test "capability web error statuses preserve uncertain network outcomes" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("harness-capability-web-uncertain")?
+        defer temp.close()?
+        let root = temp.path()
+        let workspace = temp.join("work")?
+        std.sys.Fs.make_dir_all(workspace)?
+        let request = CapabilityRequest.WebSearch { query: "q", limit: 1u64, timeout_ms: 1000u64 }
+        let invalid = capability_script(temp, "invalid", "exit 2\n")?
+        let (content, uncertain) = drive_capability(start_running(workspace, request.clone(), capability_spawn(invalid, root)))
+        assert content == "ERROR invalid capability arguments" && uncertain
+        let denied = capability_script(temp, "denied", "exit 3\n")?
+        let (content, uncertain) = drive_capability(start_running(workspace, request, capability_spawn(denied, root)))
+        assert content == "ERROR permission denied" && uncertain
+    }
+}

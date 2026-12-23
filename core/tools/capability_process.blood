@@ -1,0 +1,483 @@
+namespace harness.tools
+
+pub const CAPABILITY_POLL_NS: u64 = 1_000_000u64
+pub const CAPABILITY_HOP_MARGIN_NS: u64 = 250_000_000u64
+pub const CAPABILITY_STDERR_BYTES: u64 = 65_536u64
+
+pub enum CapabilitySession {
+    Idle
+    Running {
+        child: std.sys.IoChild,
+        request: CapabilityRequest,
+        token: str,
+        stdout: std.bytes.Bytes,
+        stderr: std.bytes.Bytes,
+        stdout_eof: bool,
+        stderr_eof: bool,
+        deadline: u64,
+    }
+}
+
+pub enum CapabilityPoll {
+    Pending
+    Complete { content: str, uncertain: bool }
+}
+
+pub enum CapabilityStart {
+    Complete { content: str, uncertain: bool }
+    Running { session: CapabilitySession }
+}
+
+priv fn capability_fail(request: CapabilityRequest, message: str) -> CapabilityStart {
+    let uncertain = request.uncertain_on_error()
+    .Complete { content: "ERROR ${message}", uncertain }
+}
+
+priv fn capability_within(root: str, candidate: str) -> bool {
+    let relative = std.path.relative(root, candidate)
+    relative != ".." && !relative.starts_with("../") && !relative.starts_with("/")
+}
+
+priv fn safe_config_home(workspace: str, value: str) -> bool {
+    if value == "/nonexistent" { return true }
+    if !value.starts_with("/") { return false }
+    let root = std.path.normalize(workspace)
+    if !root.starts_with("/") { return false }
+    let candidate = std.path.normalize(value)
+    !capability_within(root, candidate)
+}
+
+priv fn allowed_environment_key(key: str) -> bool {
+    if key == "PATH" || key == "HOME" || key == "XDG_CONFIG_HOME" || key == "XDG_STATE_HOME" || key == "LANG" || key == "LC_ALL" || key == "TZ" { return true }
+    key == "HARNESS_WEB_SEARCH_BASE_URL" || key == "HARNESS_WEB_SEARCH_AUTH_FILE" || key == "HARNESS_WEB_SEARCH_TIMEOUT_MS" || key == CAPABILITY_TOKEN_ENV
+}
+
+priv fn valid_environment_value(key: str, value: str) -> bool {
+    if value.contains("\0") { return false }
+    if key == "PATH" { return value == "/usr/local/bin:/usr/bin:/bin" || value == "/usr/bin:/bin" }
+    if key == "LANG" || key == "LC_ALL" { return value == "C.UTF-8" }
+    if key == "TZ" { return value == "UTC" }
+    if key == CAPABILITY_TOKEN_ENV { return valid_capability_token(value) }
+    if key == "HARNESS_WEB_SEARCH_BASE_URL" { return harness.webcontract.valid_url(value, true) }
+    if key == "HARNESS_WEB_SEARCH_AUTH_FILE" { return harness.webcontract.valid_auth_path(value) }
+    if key == "HARNESS_WEB_SEARCH_TIMEOUT_MS" {
+        let parsed: Option<u64> = try std.num.parse_u64(value)
+        let .Some(timeout) = parsed else { return false }
+        return timeout > 0u64 && timeout <= 10_000u64
+    }
+    for byte in std.bytes.of_str(value) {
+        if byte < 32u8 || byte == 127u8 { return false }
+    }
+    true
+}
+
+/// Validate the complete child environment at the execution boundary. In
+/// particular, project-controlled HOME/XDG state and every delegation marker
+/// are refused rather than inherited.
+pub fn valid_capability_environment(workspace: str, environment: [str]) -> bool {
+    let index = 0u64
+    while index < environment.len() {
+        let entry = environment[index]
+        let at: Option<u64> = try entry.find("=")
+        let .Some(at) = at else { return false }
+        if at == 0u64 { return false }
+        let key = entry[0..at].clone()
+        let value = entry[at + 1u64..].clone()
+        if !allowed_environment_key(key) || !valid_environment_value(key, value) { return false }
+        for byte in std.bytes.of_str(key) {
+            let alpha = (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z')
+            let digit = byte >= '0' && byte <= '9'
+            if !(alpha || digit || byte == '_') { return false }
+        }
+        if (key == "HOME" || key == "XDG_CONFIG_HOME" || key == "XDG_STATE_HOME") && !safe_config_home(workspace, value) { return false }
+        for previous in environment[0..index] {
+            let previous_at: Option<u64> = try previous.find("=")
+            let .Some(previous_at) = previous_at else { return false }
+            if previous[0..previous_at] == key { return false }
+        }
+        index += 1u64
+    }
+    true
+}
+
+priv fn launcher_path(spawn: CapabilitySpawn) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    if !spawn.configured { return .None }
+    let requested = if spawn.program.is_empty() {
+        let executable: Option<str> = try std.sys.Process.self_path()
+        let .Some(executable) = executable else { return .None }
+        std.path.join(std.path.parent(executable) ?? ".", "harness")
+    } else {
+        spawn.program.clone()
+    }
+    if !requested.starts_with("/") { return .None }
+    let resolved: Option<str> = try std.sys.Fs.resolve(requested)
+    let .Some(path) = resolved else { return .None }
+    if !path.starts_with("/") { return .None }
+    let metadata: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    let .Some(stat) = metadata else { return .None }
+    if !(stat.kind is std.sys.FileKind.File) || stat.mode & 73u16 == 0u16 { return .None }
+    .Some(path)
+}
+
+priv fn capability_new_token() -> Option<str> needs { std.sys.Fs } {
+    let opened: Option<std.os.Fd> = try std.sys.Fs.open("/dev/urandom", std.sys.OpenHow.Read)
+    let .Some(fd) = opened else { return .None }
+    defer std.sys.Fs.close_quiet(move fd)
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    while out.len() < 16u64 {
+        let remaining = 16u64 - out.len()
+        let count: Option<u64> = try std.sys.Fs.read_at(fd, out.len(), remaining, mut out)
+        let .Some(count) = count else { return .None }
+        if count == 0u64 || count > remaining || out.len() > 16u64 { return .None }
+    }
+    .Some(std.text.to_hex(std.slice.to_vec(out.view_of())))
+}
+
+pub fn start_capability(workspace: str, request: CapabilityRequest, spawn: CapabilitySpawn) -> CapabilityStart needs { std.sys.Process, std.sys.Fs } {
+    let .Some(token) = capability_new_token() else { return capability_fail(request, "capability random source is unavailable") }
+    let environment = spawn.environment.clone()
+    environment.push("${CAPABILITY_TOKEN_ENV}=${token}")
+    if !valid_capability_environment(workspace, environment.view_of()) {
+        return capability_fail(request, "capability environment is invalid")
+    }
+    let stat: Option<std.sys.Stat> = try std.sys.Fs.stat(workspace)
+    let .Some(stat) = stat else { return capability_fail(request, "capability workspace is unavailable") }
+    if !(stat.kind is std.sys.FileKind.Dir) { return capability_fail(request, "capability workspace is unavailable") }
+    let .Some(program) = launcher_path(spawn) else { return capability_fail(request, "capability launcher is unavailable") }
+    let timeout_ms = request.timeout_ms()
+    if timeout_ms == 0u64 || timeout_ms > 60_000u64 { return capability_fail(request, "invalid capability timeout") }
+    let now = std.perf.now_ns()
+    let budget = timeout_ms * 1_000_000u64 + CAPABILITY_HOP_MARGIN_NS
+    if now > std.u64.MAX - budget { return capability_fail(request, "capability timeout is invalid") }
+    let deadline = now + budget
+    let command = harness.process.command(program, capability_argv(request).view_of())
+    command.env = .Some(environment)
+    std.sys.in_dir(mut command, workspace)
+    std.sys.timeout(mut command, budget)
+    let options = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let child: Option<std.sys.IoChild> = try std.sys.spawn_io(command, options)
+    let .Some(child) = child else { return capability_fail(request, "capability launcher is unavailable") }
+    .Running { session: .Running {
+        child,
+        request: request.clone(),
+        token,
+        stdout: std.bytes.Bytes.new(),
+        stderr: std.bytes.Bytes.new(),
+        stdout_eof: false,
+        stderr_eof: false,
+        deadline,
+    } }
+}
+
+priv fn capability_environment_has_token(bytes: [u8], token: str) -> bool {
+    let needle = "${CAPABILITY_TOKEN_ENV}=${token}"
+    let encoded = std.bytes.of_str(needle)
+    let from = 0u64
+    while from < bytes.len() {
+        let at = std.bytes.find(bytes, from, bytes.len(), encoded)
+        if at >= bytes.len() { return false }
+        let end = at + needle.len()
+        let before = at == 0u64 || bytes[at - 1u64] == 0u8
+        let after = end == bytes.len() || bytes[end] == 0u8
+        if before && after { return true }
+        from = at + 1u64
+    }
+    false
+}
+
+@derive(Copy)
+priv struct CapabilityProcess {
+    pid: u32
+    started: u64
+}
+
+/// Linux starttime is field 22. Parse bytes directly because the command name
+/// in field 2 may contain spaces, closing parentheses, or non-UTF-8 bytes.
+priv fn capability_process_start(pid: u32) -> Option<u64> needs { std.sys.Fs } {
+    let bytes: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded_nofollow("/proc/${pid}/stat", 4096u64)
+    let .Some(bytes) = bytes else { return .None }
+    let view = bytes.view_of()
+    let close: Option<u64> = std.bytes.rfind_byte(view, 41u8)
+    let .Some(close) = close else { return .None }
+    let index = close + 1u64
+    let field = 3u64
+    while field <= 22u64 {
+        while index < view.len() && view[index] == 32u8 { index += 1u64 }
+        let start = index
+        while index < view.len() && view[index] != 32u8 { index += 1u64 }
+        if start == index { return .None }
+        if field == 22u64 {
+            let value = 0u64
+            for digit in view[start..index] {
+                if digit < 48u8 || digit > 57u8 { return .None }
+                let number = (digit - 48u8).to_u64()
+                if value > (std.u64.MAX - number) / 10u64 { return .None }
+                value = value * 10u64 + number
+            }
+            return .Some(value)
+        }
+        field += 1u64
+    }
+    .None
+}
+
+priv fn capability_process_start_matches(process: CapabilityProcess) -> bool needs { std.sys.Fs } {
+    match capability_process_start(process.pid) {
+        .Some(started) => started == process.started,
+        .None => false,
+    }
+}
+
+priv fn capability_read_environ(pid: u32) -> std.Result<std.bytes.Bytes, std.sys.IoError> needs { std.sys.Fs } {
+    let outcome: std.Result<std.bytes.Bytes, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.read_regular_bounded_nofollow("/proc/${pid}/environ", 4_194_304u64)?)
+    } catch {
+        err => .Err(err),
+    }
+    outcome
+}
+
+/// Revalidate both identity and token immediately before every signal. None
+/// means the process could not be inspected safely; false means it exited,
+/// was recycled, or no longer carries this execution's token.
+priv fn capability_process_matches(process: CapabilityProcess, token: str) -> Option<bool> needs { std.sys.Fs } {
+    let first = capability_process_start(process.pid)
+    let .Some(first_started) = first else { return .None }
+    if first_started != process.started { return .Some(false) }
+    let read = capability_read_environ(process.pid)
+    let bytes = match move read {
+        .Ok(bytes) => bytes,
+        .Err(err) => {
+            if err.kind is std.sys.IoKind.NotFound { return .Some(false) }
+            return .None
+        },
+    }
+    if !capability_environment_has_token(bytes.view_of(), token) { return .Some(false) }
+    let second = capability_process_start(process.pid)
+    let .Some(second_started) = second else { return .None }
+    if second_started != first_started { return .Some(false) }
+    .Some(true)
+}
+
+priv fn capability_token_processes(token: str, mut out: Vec<CapabilityProcess>) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let listed: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list("/proc")
+    let .Some(entries) = listed else { return false }
+    let complete = true
+    for entry in entries {
+        let parsed: Option<u64> = try std.num.parse_u64(entry.name)
+        let .Some(raw) = parsed else { continue }
+        if raw <= 1u64 || raw > std.sys.PID_MAX { continue }
+        let pid = raw.to_u32()
+        if pid == std.sys.Process.pid() { continue }
+        let first = capability_process_start(pid)
+        let .Some(first_started) = first else { continue }
+        let read = capability_read_environ(pid)
+        let bytes = match move read {
+            .Ok(bytes) => bytes,
+            .Err(err) => {
+                // Unreadable entries are skipped as before; an oversized
+                // environment is different because it can hide our delegate
+                // past the bound. Residual unreadable-process risk is documented.
+                if err.kind is std.sys.IoKind.Invalid { complete = false }
+                continue
+            },
+        }
+        let second = capability_process_start(pid)
+        let .Some(second_started) = second else { continue }
+        if first_started != second_started {
+            complete = false
+            continue
+        }
+        if capability_environment_has_token(bytes.view_of(), token) {
+            out.push(CapabilityProcess { pid, started: first_started })
+        }
+    }
+    complete
+}
+
+priv fn capability_stop_new(token: str, mut known: Vec<CapabilityProcess>) -> (bool, bool) needs { std.sys.Fs, std.sys.Process } {
+    let found = Vec.new<CapabilityProcess>()
+    let complete = capability_token_processes(token, mut found)
+    let added = false
+    for process in found {
+        let seen = false
+        for previous in known.view_of() {
+            if previous.pid == process.pid && previous.started == process.started { seen = true }
+        }
+        if seen { continue }
+        match capability_process_matches(process, token) {
+            .Some(true) => {
+                let signaled: Option<()> = try std.sys.Process.kill(process.pid.to_u64(), std.os.SIGSTOP)
+                if signaled.is_some() {
+                    known.push(process)
+                    added = true
+                } else {
+                    complete = false
+                }
+            },
+            .Some(false) => (),
+            .None => complete = false,
+        }
+    }
+    (complete, added)
+}
+
+/// Returns false when any part of the best-effort sweep could not be proven
+/// complete. The direct child is always aborted; callers mark uncertain work.
+priv fn capability_abort_child(move child: std.sys.IoChild, token: str) -> bool needs { std.sys.Process, std.sys.Fs } {
+    let complete = true
+    if std.os.linux() {
+        let known = Vec.new<CapabilityProcess>()
+        for round in 0..8u64 {
+            let (scan_complete, added) = capability_stop_new(token, mut known)
+            complete = complete && scan_complete
+            if !added { break }
+        }
+        let (scan_complete, _) = capability_stop_new(token, mut known)
+        complete = complete && scan_complete
+        let targets = Vec.new<CapabilityProcess>()
+        let scan_complete = capability_token_processes(token, mut targets)
+        complete = complete && scan_complete
+        for process in targets {
+            match capability_process_matches(process, token) {
+                .Some(true) => {
+                    let signaled: Option<()> = try std.sys.Process.kill(process.pid.to_u64(), std.sys.SIGKILL)
+                    if signaled.is_none() { complete = false }
+                },
+                .Some(false) => (),
+                .None => complete = false,
+            }
+        }
+    } else {
+        complete = false
+    }
+    child.abort()
+    complete
+}
+
+pub fn CapabilitySession.abort(move session: CapabilitySession) needs { std.sys.Process, std.sys.Fs } {
+    match move session {
+        .Idle => (),
+        .Running { child, token, .. } => {
+            let _ = capability_abort_child(move child, token)
+            ()
+        },
+    }
+}
+
+priv fn poll_error(move child: std.sys.IoChild, request: CapabilityRequest, token: str, message: str) -> (CapabilitySession, CapabilityPoll) needs { std.sys.Process, std.sys.Fs } {
+    let complete = capability_abort_child(move child, token)
+    let uncertain = request.uncertain_on_error() || !complete
+    (.Idle, .Complete { content: "ERROR ${message}", uncertain })
+}
+
+priv fn read_capability(mut child: std.sys.IoChild, mut into: std.bytes.Bytes, stderr: bool) -> std.Result<u64, std.sys.IoError> needs { std.sys.Process } {
+    let outcome: std.Result<u64, std.sys.IoError> = try {
+        if stderr {
+            .Ok(child.read_stderr_within(mut into, CAPABILITY_POLL_NS)?)
+        } else {
+            .Ok(child.read_stdout_within(mut into, CAPABILITY_POLL_NS)?)
+        }
+    } catch {
+        err => .Err(err),
+    }
+    outcome
+}
+
+priv fn finish_capability(move child: std.sys.IoChild, request: CapabilityRequest, move stdout: std.bytes.Bytes, stderr: std.bytes.Bytes, status: std.sys.Exit) -> (CapabilitySession, CapabilityPoll) needs { std.sys.Process } {
+    let closed: Option<std.sys.Exit> = try child.close_exit()
+    let .Some(close_status) = closed else {
+        return (.Idle, .Complete { content: "ERROR capability close failed", uncertain: request.uncertain_on_error() })
+    }
+    if close_status != status {
+        return (.Idle, .Complete { content: "ERROR capability close failed", uncertain: request.uncertain_on_error() })
+    }
+    match status {
+        std.sys.Exit.Code { code: 0u8 } => (),
+        std.sys.Exit.Code { code: 2u8 } => return (.Idle, .Complete { content: "ERROR invalid capability arguments", uncertain: request.uncertain_on_error() }),
+        std.sys.Exit.Code { code: 3u8 } => return (.Idle, .Complete { content: "ERROR permission denied", uncertain: request.uncertain_on_error() }),
+        std.sys.Exit.Code { code: 4u8 } => return (.Idle, .Complete { content: "ERROR capability timeout", uncertain: request.uncertain_on_error() }),
+        _ => return (.Idle, .Complete { content: "ERROR capability failed", uncertain: request.uncertain_on_error() }),
+    }
+    if stderr.len() > 0u64 {
+        return (.Idle, .Complete { content: "ERROR invalid capability output", uncertain: request.uncertain_on_error() })
+    }
+    if !valid_capability_output(request, stdout.view_of()) {
+        return (.Idle, .Complete { content: "ERROR invalid capability output", uncertain: request.uncertain_on_error() })
+    }
+    let body = stdout.view_of()[0..stdout.len() - 1u64]
+    let text: Option<str> = try std.text.from_utf8_slice(body)
+    let .Some(text) = text else {
+        return (.Idle, .Complete { content: "ERROR invalid capability output", uncertain: request.uncertain_on_error() })
+    }
+    (.Idle, .Complete { content: text, uncertain: false })
+}
+
+pub fn CapabilitySession.poll(move session: CapabilitySession) -> (CapabilitySession, CapabilityPoll) needs { std.sys.Process, std.sys.Fs } {
+    match move session {
+        .Idle => (.Idle, .Complete { content: "ERROR capability is not running", uncertain: false }),
+        .Running { child, request, token, stdout, stderr, stdout_eof, stderr_eof, deadline } => {
+            if std.perf.now_ns() >= deadline {
+                return poll_error(move child, request, token, "capability timeout")
+            }
+            if !stdout_eof {
+                let chunk = std.bytes.Bytes.new()
+                let read = read_capability(mut child, mut chunk, false)
+                match move read {
+                    .Ok(count) => {
+                        if count == 0u64 { stdout_eof = true } else { stdout.push_bytes(chunk.view_of()) }
+                    },
+                    .Err(err) => {
+                        if !(err.kind is std.sys.IoKind.TimedOut) {
+                            return poll_error(move child, request, token, "capability read failed")
+                        }
+                    },
+                }
+            }
+            if stdout.len() > request.max_output() {
+                return poll_error(move child, request, token, "capability output limit exceeded")
+            }
+            if !stderr_eof {
+                let chunk = std.bytes.Bytes.new()
+                let read = read_capability(mut child, mut chunk, true)
+                match move read {
+                    .Ok(count) => {
+                        if count == 0u64 { stderr_eof = true } else { stderr.push_bytes(chunk.view_of()) }
+                    },
+                    .Err(err) => {
+                        if !(err.kind is std.sys.IoKind.TimedOut) {
+                            return poll_error(move child, request, token, "capability read failed")
+                        }
+                    },
+                }
+            }
+            if stderr.len() > CAPABILITY_STDERR_BYTES {
+                return poll_error(move child, request, token, "capability output limit exceeded")
+            }
+            if std.perf.now_ns() >= deadline {
+                return poll_error(move child, request, token, "capability timeout")
+            }
+            if stdout_eof && stderr_eof {
+                let waited: std.Result<Option<std.sys.Exit>, std.sys.IoError> = try {
+                    .Ok(child.try_wait()?)
+                } catch {
+                    err => .Err(err),
+                }
+                let exited = match move waited {
+                    .Ok(value) => value,
+                    .Err(_) => return poll_error(move child, request, token, "capability wait failed"),
+                }
+                if exited is .Some(status) {
+                    return finish_capability(move child, request, move stdout, stderr, status)
+                }
+            }
+            (.Running { child, request, token, stdout, stderr, stdout_eof, stderr_eof, deadline }, .Pending)
+        },
+    }
+}
