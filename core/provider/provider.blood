@@ -7,6 +7,13 @@ pub const POLL_NS: u64 = 50_000_000u64
 pub enum ProviderKind {
     Fake
     OpenAi
+    Anthropic
+}
+
+@derive(Eq, Copy)
+pub enum WireKind {
+    OpenAi
+    Anthropic
 }
 
 @derive(std.Json, Eq, Copy)
@@ -55,19 +62,29 @@ pub struct FakeTurn {
 
 pub struct ProviderConfig {
     priv kind: ProviderKind
+    priv wire_kind: WireKind
     priv base_url: str
     priv auth_file: str
     priv model: str
     priv fake_turns: Vec<FakeTurn>
+    pub max_tokens: u64
     pub timeout_ns: u64
 }
 
 pub fn ProviderConfig.openai(move base_url: str, move auth_file: str, move model: str) -> ProviderConfig {
-    ProviderConfig { kind: .OpenAi, base_url, auth_file, model, fake_turns: [], timeout_ns: 30_000_000_000u64 }
+    ProviderConfig { kind: .OpenAi, wire_kind: .OpenAi, base_url, auth_file, model, fake_turns: [], max_tokens: 0u64, timeout_ns: 30_000_000_000u64 }
+}
+
+pub fn ProviderConfig.anthropic(move base_url: str, move auth_file: str, move model: str) -> ProviderConfig {
+    ProviderConfig { kind: .Anthropic, wire_kind: .Anthropic, base_url, auth_file, model, fake_turns: [], max_tokens: 4096u64, timeout_ns: 30_000_000_000u64 }
 }
 
 pub fn ProviderConfig.fake(move turns: Vec<FakeTurn>) -> ProviderConfig {
-    ProviderConfig { kind: .Fake, base_url: "", auth_file: "", model: "fake", fake_turns: turns, timeout_ns: 30_000_000_000u64 }
+    ProviderConfig.fake_with_kind(move turns, .OpenAi)
+}
+
+pub fn ProviderConfig.fake_with_kind(move turns: Vec<FakeTurn>, wire_kind: WireKind) -> ProviderConfig {
+    ProviderConfig { kind: .Fake, wire_kind, base_url: "", auth_file: "", model: "fake", fake_turns: turns, max_tokens: 4096u64, timeout_ns: 30_000_000_000u64 }
 }
 
 pub fn ProviderConfig.kind(config: ProviderConfig) -> ProviderKind {
@@ -156,27 +173,52 @@ pub struct ClosedSession {
     pub reason: str
 }
 
+@derive(Copy)
+priv enum ActiveBlock {
+    None
+    Text
+    Tool
+}
+
 pub struct StreamState {
     decoder: SseDecoder
     input: std.bytes.Bytes
     pending: Vec<ModelEvent>
     pending_index: u64
     accum: ToolCallAccum
+    kind: WireKind
+    active: ActiveBlock
+    active_index: u64
+    next_index: u64
+    input_delta: bool
     have_tool: bool
+    tool_index: u64
     stop: bool
+    message_stopped: bool
     completed: bool
     reason: str
 }
 
 pub fn StreamState.new() -> StreamState {
+    StreamState.with_kind(.OpenAi)
+}
+
+pub fn StreamState.with_kind(kind: WireKind) -> StreamState {
     StreamState {
         decoder: SseDecoder.new(),
         input: std.bytes.Bytes.new(),
         pending: [],
         pending_index: 0u64,
         accum: ToolCallAccum.new(),
+        kind,
+        active: .None,
+        active_index: 0u64,
+        next_index: 0u64,
+        input_delta: false,
         have_tool: false,
+        tool_index: 0u64,
         stop: false,
+        message_stopped: false,
         completed: false,
         reason: "",
     }
@@ -192,7 +234,157 @@ priv fn StreamState.take_pending(mut state: StreamState) -> ModelEvent {
     event
 }
 
-priv fn StreamState.push_payload(mut state: StreamState, payload: str) fails { std.sys.IoError, std.json.Bad } {
+priv fn object_text(text: str) -> str fails { std.Malformed, std.json.Bad, std.sys.IoError } {
+    let clean = text.trim()
+    let bytes = std.bytes.of_str(clean)
+    let cursor = std.json.Cursor.new(bytes)
+    if cursor.kind()? != .Object {
+        fail std.sys.io(std.sys.IoKind.Invalid, "tool input must be exactly one JSON object")
+    }
+    let raw = cursor.raw()?
+    if raw.len() != bytes.len() {
+        fail std.sys.io(std.sys.IoKind.Invalid, "tool input must be exactly one JSON object")
+    }
+    std.text.from_utf8_slice(raw)?
+}
+
+priv fn empty_object(text: str) -> bool {
+    let bytes = std.bytes.of_str(text.trim())
+    if bytes.len() < 2u64 || bytes[0] != '{' || bytes[bytes.len() - 1u64] != '}' {
+        return false
+    }
+    for byte in bytes[1..bytes.len() - 1u64] {
+        if byte != ' ' && byte != '\t' && byte != '\r' && byte != '\n' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn StreamState.push_anthropic(mut state: StreamState, payload: str) fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let clean = payload.trim()
+    let bytes = std.bytes.of_str(clean)
+    let root = std.json.Cursor.new(bytes)
+    if root.raw()?.len() != bytes.len() {
+        fail std.sys.io(std.sys.IoKind.Invalid, "SSE payload must contain one JSON value")
+    }
+    let kind = root.field("type")?.as_str()?
+    if kind == "message_start" || kind == "ping" {
+        return
+    }
+    if kind == "error" {
+        fail std.sys.io(std.sys.IoKind.Invalid, "Anthropic stream returned an error event")
+    }
+    if kind == "content_block_start" {
+        if !(state.active is .None) {
+            fail std.sys.io(std.sys.IoKind.Invalid, "Anthropic content block started inside another block")
+        }
+        let index = root.field("index")?.as_u64()?
+        if index != state.next_index {
+            fail std.sys.io(std.sys.IoKind.Invalid, "Anthropic content block index is not sequential")
+        }
+        let block = root.field("content_block")?
+        let block_type = block.field("type")?.as_str()?
+        if block_type == "text" {
+            state.active = .Text
+            state.active_index = index
+            state.next_index = index + 1u64
+            let text = (block.opt_str("text")?) ?? ""
+            if !text.is_empty() {
+                state.pending.push(.Text { delta: text })
+            }
+            return
+        }
+        if block_type != "tool_use" {
+            fail std.sys.io(std.sys.IoKind.Invalid, "unsupported Anthropic content block")
+        }
+        if state.have_tool {
+            fail std.sys.io(std.sys.IoKind.Invalid, "multiple tool calls in one turn are unsupported")
+        }
+        let id = block.field("id")?.as_str()?
+        let name = block.field("name")?.as_str()?
+        let raw = std.text.from_utf8_slice(block.field("input")?.raw()?)?
+        let initial = object_text(raw)?
+        state.accum.push(id, name, initial)
+        state.have_tool = true
+        state.input_delta = false
+        state.active = .Tool
+        state.active_index = index
+        state.next_index = index + 1u64
+        return
+    }
+    if kind == "content_block_delta" {
+        let index = root.field("index")?.as_u64()?
+        if !(state.active is .None) && index != state.active_index {
+            fail std.sys.io(std.sys.IoKind.Invalid, "Anthropic content delta index does not match the active block")
+        }
+        let delta = root.field("delta")?
+        let delta_type = delta.field("type")?.as_str()?
+        if delta_type == "text_delta" {
+            if !(state.active is .Text) {
+                fail std.sys.io(std.sys.IoKind.Invalid, "Anthropic text delta has no active text block")
+            }
+            let text = delta.field("text")?.as_str()?
+            if !text.is_empty() {
+                state.pending.push(.Text { delta: text })
+            }
+            return
+        }
+        if delta_type == "input_json_delta" {
+            if !(state.active is .Tool) {
+                fail std.sys.io(std.sys.IoKind.Invalid, "Anthropic input delta has no active tool block")
+            }
+            if !state.input_delta {
+                let initial = std.text.from_utf8_slice(state.accum.arguments.view_of())?
+                if empty_object(initial) { state.accum.arguments.clear() }
+                state.input_delta = true
+            }
+            state.accum.push("", "", delta.field("partial_json")?.as_str()?)
+            return
+        }
+        fail std.sys.io(std.sys.IoKind.Invalid, "unsupported Anthropic content delta")
+    }
+    if kind == "content_block_stop" {
+        if state.active is .None {
+            fail std.sys.io(std.sys.IoKind.Invalid, "Anthropic content block stop has no active block")
+        }
+        if root.field("index")?.as_u64()? != state.active_index {
+            fail std.sys.io(std.sys.IoKind.Invalid, "Anthropic content block stop index does not match the active block")
+        }
+        state.active = .None
+        return
+    }
+    if kind == "message_delta" {
+        let optional_reason = root.field("delta")?.opt_str("stop_reason")?
+        if optional_reason is .None {
+            return
+        }
+        let reason = optional_reason.unwrap_or("")
+        if reason == "end_turn" || reason == "stop_sequence" {
+            state.reason = "stop"
+        } else if reason == "tool_use" {
+            state.reason = "tool_calls"
+        } else if reason == "max_tokens" {
+            state.reason = "length"
+        } else {
+            fail std.sys.io(std.sys.IoKind.Invalid, "unsupported Anthropic stop reason")
+        }
+        state.completed = true
+        return
+    }
+    if kind == "message_stop" {
+        state.message_stopped = true
+        state.stop = true
+        return
+    }
+    fail std.sys.io(std.sys.IoKind.Invalid, "unsupported Anthropic stream event")
+}
+
+priv fn StreamState.push_payload(mut state: StreamState, payload: str) fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    if state.kind is .Anthropic {
+        state.push_anthropic(payload)?
+        return
+    }
     if payload == "[DONE]" {
         state.stop = true
         state.completed = true
@@ -225,7 +417,15 @@ priv fn StreamState.push_payload(mut state: StreamState, payload: str) fails { s
             let id = (call.opt_str("id")?) ?? ""
             let name = (function.opt_str("name")?) ?? ""
             let arguments = (function.opt_str("arguments")?) ?? ""
+            let call_index = call.opt_u64("index")?
             if !id.is_empty() || !name.is_empty() || !arguments.is_empty() {
+                if state.have_tool {
+                    if call_index is .Some(index) && index != state.tool_index {
+                        fail std.sys.io(std.sys.IoKind.Invalid, "multiple tool calls in one turn are unsupported")
+                    }
+                } else {
+                    state.tool_index = call_index.unwrap_or(0u64)
+                }
                 state.have_tool = true
                 state.accum.push(id, name, arguments)
             }
@@ -247,9 +447,17 @@ pub struct StreamFinish {
     reason: str
 }
 
-priv fn StreamState.finish(move state: StreamState) -> StreamFinish fails { std.Malformed } {
-    let tool: Option<ToolCall> = if state.have_tool { .Some(state.accum.finish()?) } else { .None }
-    StreamFinish { tool, completed: state.completed, reason: state.reason }
+priv fn StreamState.finish(move state: StreamState) -> StreamFinish fails { std.Malformed, std.json.Bad, std.sys.IoError } {
+    let kind = state.kind
+    let complete = state.completed && (kind is .OpenAi || (state.message_stopped && state.active is .None))
+    let tool: Option<ToolCall> = if state.have_tool {
+        let call = state.accum.finish()?
+        if kind is .Anthropic {
+            let _ = object_text(call.arguments)?
+        }
+        .Some(call)
+    } else { .None }
+    StreamFinish { tool, completed: complete, reason: state.reason }
 }
 
 pub enum ProviderSession {
@@ -261,15 +469,20 @@ pub fn ProviderSession.inactive() -> ProviderSession {
     .Fake { chunks: [], index: 0u64, state: StreamState.new() }
 }
 
-pub fn ProviderSession.start(mut config: ProviderConfig, turn: u64, messages: [Message]) -> ProviderSession needs { std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+pub fn ProviderSession.start(mut config: ProviderConfig, turn: u64, messages: [Message]) -> ProviderSession needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     if config.kind is .Fake {
         if turn >= config.fake_turns.len() {
             fail std.sys.io(std.sys.IoKind.Invalid, "fake provider turn is not scripted")
         }
         let chunks = std.mem.take(mut config.fake_turns[turn].chunks)
-        return .Fake { chunks, index: 0u64, state: StreamState.new() }
+        return .Fake { chunks, index: 0u64, state: StreamState.with_kind(config.wire_kind) }
     }
-    let body = encode_request(config.model, messages)?
+    let body = if config.kind is .Anthropic {
+        encode_anthropic_request(config.model, config.max_tokens, messages)?
+    } else {
+        encode_request(config.model, messages)?
+    }
+    let wire_kind = config.wire_kind
     let cmd = curl_command(config)
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
     try {
@@ -281,7 +494,7 @@ pub fn ProviderSession.start(mut config: ProviderConfig, turn: u64, messages: [M
             fail err
         }
     }
-    .Live { child, state: StreamState.new() }
+    .Live { child, state: StreamState.with_kind(wire_kind) }
 }
 
 pub fn ProviderSession.abort(move session: ProviderSession) needs { std.sys.Process } {
@@ -291,7 +504,7 @@ pub fn ProviderSession.abort(move session: ProviderSession) needs { std.sys.Proc
     }
 }
 
-pub fn ProviderSession.close(move session: ProviderSession) -> ClosedSession needs { std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+pub fn ProviderSession.close(move session: ProviderSession) -> ClosedSession needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     match move session {
         .Live { child, state } => {
             let output = child.close()?
@@ -439,26 +652,76 @@ pub fn encode_request(model: str, messages: [Message]) -> str fails { std.Malfor
     out.into_str()?
 }
 
+pub fn encode_anthropic_request(model: str, max_tokens: u64, messages: [Message]) -> str fails { std.Malformed, std.json.Bad, std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"model\":")
+    push_json(mut out, model)
+    out.push_str(",\"max_tokens\":")
+    out.push_u64(max_tokens)
+    out.push_str(",\"system\":")
+    let system = ""
+    for message in messages {
+        if message.role is .System {
+            if !system.is_empty() { system.push("\n") }
+            system.push(message.content)
+        }
+    }
+    push_json(mut out, system)
+    out.push_str(",\"stream\":true,\"messages\":[")
+    let first = true
+    for message in messages {
+        if message.role is .System { continue }
+        if !first {
+            out.push_byte(',')
+        }
+        first = false
+        if message.role is .AssistantTool {
+            out.push_str("{\"role\":\"assistant\",\"content\":[")
+            if !message.content.is_empty() {
+                out.push_str("{\"type\":\"text\",\"text\":")
+                push_json(mut out, message.content)
+                out.push_str("},")
+            }
+            out.push_str("{\"type\":\"tool_use\",\"id\":")
+            push_json(mut out, message.id)
+            out.push_str(",\"name\":")
+            push_json(mut out, message.name)
+            out.push_str(",\"input\":")
+            out.push_str(object_text(message.arguments)?)
+            out.push_str("}]}")
+        } else if message.role is .ToolResult {
+            out.push_str("{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":")
+            push_json(mut out, message.id)
+            out.push_str(",\"content\":")
+            push_json(mut out, message.content)
+            out.push_str("}]}")
+        } else {
+            out.push_str("{\"role\":")
+            push_json(mut out, if message.role is .User { "user" } else { "assistant" })
+            out.push_str(",\"content\":")
+            push_json(mut out, message.content)
+            out.push_byte('}')
+        }
+    }
+    out.push_str("],\"tools\":[{\"name\":\"read_file\",\"description\":\"Read a UTF-8 file inside the workspace\",\"input_schema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}}]}")
+    out.into_str()?
+}
+
 priv fn curl_command(config: ProviderConfig) -> std.sys.Command {
-    let url = std.path.join(config.base_url, "chat/completions")
-    let cmd = harness.process.command("/usr/bin/curl", [
-        "--silent",
-        "--show-error",
-        "--no-buffer",
-        "--noproxy",
-        "127.0.0.1,localhost",
-        "--request",
-        "POST",
-        "--header",
-        "Content-Type: application/json",
-        "--header",
-        "@${config.auth_file}",
-        "--data-binary",
-        "@-",
-        "--write-out",
-        "%{stderr}%{http_code}",
-        url,
-    ])
+    let endpoint = if config.kind is .Anthropic { "messages" } else { "chat/completions" }
+    let url = std.path.join(config.base_url, endpoint)
+    let args = Vec.new<str>()
+    for arg in ["--silent", "--show-error", "--no-buffer", "--noproxy", "127.0.0.1,localhost", "--request", "POST", "--header", "Content-Type: application/json"] {
+        args.push(arg.clone())
+    }
+    if config.kind is .Anthropic {
+        args.push("--header")
+        args.push("anthropic-version: 2023-06-01")
+    }
+    for arg in ["--header", "@${config.auth_file}", "--data-binary", "@-", "--write-out", "%{stderr}%{http_code}", url] {
+        args.push(arg.clone())
+    }
+    let cmd = harness.process.command("/usr/bin/curl", args.view_of())
     std.sys.timeout(mut cmd, config.timeout_ns)
     cmd
 }

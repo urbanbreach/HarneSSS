@@ -10,12 +10,15 @@ ROOT = Path(TMP.name)
 (ROOT / "LICENSE").write_text("MIT\n")
 
 
-def environment(base=None):
+def environment(base=None, provider="openai"):
     env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8", "TERM": "xterm-256color",
            "COLORTERM": "truecolor", "PWD": "/not-the-workspace", "HOME": str(ROOT / "home"),
            "XDG_CONFIG_HOME": str(ROOT / "xdg-config"), "XDG_DATA_HOME": str(ROOT / "xdg-data"),
            "XDG_CACHE_HOME": str(ROOT / "xdg-cache"), "XDG_STATE_HOME": str(ROOT / "xdg-state")}
-    if base:
+    if base and provider == "anthropic":
+        env.update(HARNESS_PROVIDER="anthropic", HARNESS_ANTHROPIC_BASE_URL=base,
+                   HARNESS_ANTHROPIC_API_KEY="test-key", HARNESS_ANTHROPIC_MODEL="test-model")
+    elif base:
         env.update(HARNESS_OPENAI_BASE_URL=base, HARNESS_OPENAI_API_KEY="test-key", HARNESS_OPENAI_MODEL="test-model")
     return env
 
@@ -28,7 +31,28 @@ def sse(delta, finish=None):
 TOOL = sse({"tool_calls": [{"index": 0, "id": "call_1", "type": "function", "function": {
     "name": "read_file", "arguments": "{\"path\":\"LICENSE\"}"}}]}, "tool_calls") + b"data: [DONE]\n\n"
 FINAL = sse({"content": "Done"}, "stop") + b"data: [DONE]\n\n"
-STATE = {"requests": [], "release": threading.Event()}
+
+
+def anth_event(row):
+    return b"data: " + json.dumps(row, separators=(",", ":")).encode() + b"\n\n"
+
+
+ANTH_READING = anth_event({"type": "message_start", "message": {"id": "msg_1"}})
+ANTH_READING += anth_event({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": "Reading"}})
+ANTH_TOOL = ANTH_READING + anth_event({"type": "content_block_stop", "index": 0})
+ANTH_TOOL += anth_event({"type": "content_block_start", "index": 1, "content_block": {
+    "type": "tool_use", "id": "call_1", "name": "read_file", "input": {}}})
+ANTH_TOOL += anth_event({"type": "content_block_delta", "index": 1, "delta": {
+    "type": "input_json_delta", "partial_json": "{\"path\":\"LICENSE\"}"}})
+ANTH_TOOL += anth_event({"type": "content_block_stop", "index": 1})
+ANTH_TOOL += anth_event({"type": "message_delta", "delta": {"stop_reason": "tool_use"}})
+ANTH_TOOL += anth_event({"type": "message_stop"})
+ANTH_FINAL = anth_event({"type": "message_start", "message": {"id": "msg_2"}})
+ANTH_FINAL += anth_event({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": "Done"}})
+ANTH_FINAL += anth_event({"type": "content_block_stop", "index": 0})
+ANTH_FINAL += anth_event({"type": "message_delta", "delta": {"stop_reason": "end_turn"}})
+ANTH_FINAL += anth_event({"type": "message_stop"})
+STATE = {"requests": [], "paths": [], "release": threading.Event()}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -38,21 +62,37 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
         STATE["requests"].append(body)
-        if self.path != "/v1/chat/completions" or self.headers.get("Authorization") != "Bearer test-key":
+        STATE["paths"].append(self.path)
+        anthropic = self.path == "/v1/messages"
+        authorized = ((anthropic and self.headers.get("x-api-key") == "test-key"
+                       and self.headers.get("anthropic-version") == "2023-06-01")
+                      or (not anthropic and self.path == "/v1/chat/completions"
+                          and self.headers.get("Authorization") == "Bearer test-key"))
+        if not authorized:
             self.send_response(401); self.end_headers(); return
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
-        prompt = next((m.get("content", "") for m in body["messages"] if m["role"] == "user"), "")
+        if anthropic:
+            prompt = next((m.get("content", "") for m in body["messages"]
+                           if m["role"] == "user" and isinstance(m.get("content"), str)), "")
+            has_tool = any(m["role"] == "user" and isinstance(m.get("content"), list)
+                           and any(block.get("type") == "tool_result" for block in m["content"])
+                           for m in body["messages"])
+            reading, final, opening = ANTH_READING, ANTH_FINAL, ANTH_TOOL
+        else:
+            prompt = next((m.get("content", "") for m in body["messages"] if m["role"] == "user"), "")
+            has_tool = any(m["role"] == "tool" for m in body["messages"])
+            reading, final, opening = sse({"content": "Reading"}), FINAL, sse({"content": "Reading"}) + TOOL
         try:
-            if prompt == "hold" and not any(m["role"] == "tool" for m in body["messages"]):
-                self.wfile.write(sse({"content": "Reading"})); self.wfile.flush()
+            if prompt == "hold" and not has_tool:
+                self.wfile.write(reading); self.wfile.flush()
                 STATE["release"].wait(5)
-                self.wfile.write(FINAL); self.wfile.flush()
-            elif any(m["role"] == "tool" for m in body["messages"]):
-                self.wfile.write(FINAL); self.wfile.flush()
+                self.wfile.write(final); self.wfile.flush()
+            elif has_tool:
+                self.wfile.write(final); self.wfile.flush()
             else:
-                self.wfile.write(sse({"content": "Reading"}) + TOOL); self.wfile.flush()
+                self.wfile.write(opening); self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError):
             pass
         self.close_connection = True
@@ -160,7 +200,26 @@ try:
                     {"event": "text", "delta": "Done"}, {"event": "done", "text": "Done"}], rows
     assert len(STATE["requests"]) == 2 and STATE["requests"][1]["messages"][-1]["role"] == "tool"
     save("ask-live.ndjson", asked.stdout)
-    checks.append("built-binary live ask tool round trip")
+    checks.append("built-binary OpenAI ask tool round trip")
+
+    anth_asked = subprocess.run([BIN, "ask", "--json", "inspect"], cwd=ROOT,
+                                env=environment(base, "anthropic"), capture_output=True, timeout=10)
+    assert anth_asked.returncode == 0, anth_asked.stderr
+    anth_rows = [json.loads(line) for line in anth_asked.stdout.splitlines()]
+    assert anth_rows == rows, anth_rows
+    assert len(STATE["requests"]) == 4 and STATE["paths"][-2:] == ["/v1/messages"] * 2
+    anth_first, anth_second = STATE["requests"][-2:]
+    assert anth_first["model"] == "test-model" and anth_first["max_tokens"] == 4096
+    assert anth_first["stream"] is True and anth_first["system"].startswith("You are HarneSSS")
+    assert all(message["role"] != "system" for message in anth_first["messages"])
+    tool_use = anth_second["messages"][-2]["content"][-1]
+    assert tool_use["type"] == "tool_use" and tool_use["input"] == {"path": "LICENSE"}
+    assert isinstance(tool_use["input"], dict)
+    tool_result = anth_second["messages"][-1]["content"][0]
+    assert tool_result["type"] == "tool_result" and tool_result["tool_use_id"] == "call_1"
+    assert tool_result["content"] == "MIT\n"
+    save("ask-anthropic.ndjson", anth_asked.stdout)
+    checks.append("built-binary Anthropic ask tool round trip and raw request structure")
 
     fake = Tui(["tui", "--fake"], environment())
     fake.wait(b"HarneSSS")
@@ -193,10 +252,29 @@ try:
     live.send(b"\x03")
     assert live.exit() == 0
     save("tui-live.ansi", live.out)
-    checks.append("PTY live cancellation, ready recovery, second tool round trip and Ctrl-C quit")
+    checks.append("PTY OpenAI cancellation, ready recovery, second tool round trip and Ctrl-C quit")
     live.close(); live = None
-    assert len(STATE["requests"]) >= 5
-    save("integration.json", json.dumps({"ok": True, "checks": checks, "provider_requests": len(STATE["requests"])}, indent=2).encode() + b"\n")
+
+    live = Tui(["tui"], environment(base, "anthropic"))
+    live.wait(b"HarneSSS")
+    mark = len(live.out); live.send(b"hold\r"); live.wait(b"Reading", mark)
+    header = ROOT / "xdg-config" / "harness" / "providers" / "anthropic.header"
+    assert stat.S_IMODE(header.stat().st_mode) == 0o600
+    cmdlines = live.descendant_cmdlines()
+    assert b"test-key" not in cmdlines and b"hold" not in cmdlines
+    assert b"@-" in cmdlines and str(header).encode() in cmdlines
+    live.send(b"\x1b"); live.wait(b"cancelled", mark); live.wait(b"ready |", mark)
+    mark = len(live.out); live.send(b"inspect\r")
+    for marker in (b"read_file", b"MIT", b"Done"): live.wait(marker, mark)
+    live.wait(b"ready |", mark)
+    live.send(b"\x03")
+    assert live.exit() == 0
+    save("tui-anthropic.ansi", live.out)
+    checks.append("PTY Anthropic cancellation, credential argv protection, tool round trip and Ctrl-C quit")
+    live.close(); live = None
+    assert len(STATE["requests"]) == 10, len(STATE["requests"])
+    save("integration.json", json.dumps({"ok": True, "checks": checks,
+        "provider_requests": len(STATE["requests"]), "provider_paths": STATE["paths"]}, indent=2).encode() + b"\n")
     print("ok: " + "; ".join(checks))
 finally:
     STATE["release"].set()
