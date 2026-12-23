@@ -585,6 +585,53 @@ try:
     checks.append("PTY exact-action y approval and n rejection with independent file verification")
     live.close(); live = None
 
+    note.unlink(missing_ok=True)
+    before = len(STATE["requests"])
+    live = Tui(["tui", "--session", "tui-main"], environment(base))
+    live.wait(b"HarneSSS")
+    mark = len(live.out); live.send(b"write\r")
+    live.wait(b"permission", mark); live.send(b"y")
+    live.wait(b"Done", mark); live.wait(b"ready |", mark)
+    assert note.read_text() == "written"
+    mark = len(live.out); live.send(b"session-edit\r")
+    live.wait(b"permission", mark); live.send(b"y")
+    live.wait(b"Done", mark); live.wait(b"ready |", mark)
+    assert note.read_text() == "second"
+    live.send(b"\x03")
+    assert live.exit() == 0
+    save("tui-session-continuous.ansi", live.out)
+    live.close(); live = None
+
+    live = Tui(["tui", "--session", "tui-main", "--resume"], environment(base))
+    live.wait(b"HarneSSS")
+    mark = len(live.out); live.send(b"inspect\r")
+    live.wait(b"read_file", mark); live.wait(b"MIT", mark); live.wait(b"Done", mark); live.wait(b"ready |", mark)
+    live.send(b"\x03")
+    assert live.exit() == 0
+    save("tui-session-resumed.ansi", live.out)
+    live.close(); live = None
+    assert len(STATE["requests"]) == before + 6
+    resumed_tui_history = json.dumps(STATE["requests"][-2], separators=(",", ":"))
+    assert "session-edit" in resumed_tui_history and "inspect" in resumed_tui_history
+    checks.append("PTY keeps one agent across follow-ups and resumes it in a later process")
+    expected_requests += 6
+
+    before = len(STATE["requests"])
+    live = Tui(["tui", "--session", "tui-secret"], environment(base))
+    live.wait(b"HarneSSS")
+    mark = len(live.out); live.send(b"secret\r")
+    live.wait(b"[REDACTED]", mark); live.wait(b"Done", mark); live.wait(b"ready |", mark)
+    assert b"test-key" not in live.out
+    live.send(b"\x03")
+    assert live.exit() == 0
+    save("tui-session-redaction.ansi", live.out)
+    live.close(); live = None
+    assert len(STATE["requests"]) == before + 2
+    for artifact in session_dir("tui-secret").iterdir():
+        assert b"test-key" not in artifact.read_bytes(), artifact
+    checks.append("PTY redacts model/tool text and persisted session artifacts")
+    expected_requests += 2
+
     tui_marker = ROOT / "tui-marker"
     tui_marker.unlink(missing_ok=True)
     live = Tui(["tui"], environment(base))

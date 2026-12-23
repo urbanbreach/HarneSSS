@@ -147,7 +147,19 @@ priv fn emit(events: std.sync.Channel<harness.agent.AgentEvent>, waker: terminal
     sent
 }
 
-priv fn run_agent(move agent: harness.agent.Agent, move session: harness.provider.ProviderSession, commands: std.sync.Channel<Command>, events: std.sync.Channel<harness.agent.AgentEvent>, waker: terminal.Waker) -> bool needs { std.sys.Process, std.sys.Fs, terminal.TermWakeSys } {
+priv fn redacted_event(move event: harness.agent.AgentEvent, secrets: [str]) -> harness.agent.AgentEvent {
+    match move event {
+        .Pending => .Pending,
+        .Text { delta } => .Text { delta: harness.session.redact_text(move delta, secrets) },
+        .Permission { id, action } => .Permission { id: harness.session.redact_text(move id, secrets), action: harness.session.redact_text(move action, secrets) },
+        .ToolResult { name, content } => .ToolResult { name: harness.session.redact_text(move name, secrets), content: harness.session.redact_text(move content, secrets) },
+        .Done { text } => .Done { text: harness.session.redact_text(move text, secrets) },
+        .Error { message } => .Error { message: harness.session.redact_text(move message, secrets) },
+        .Cancelled => .Cancelled,
+    }
+}
+
+priv fn run_agent(move agent: harness.agent.Agent, move session: harness.provider.ProviderSession, move store: harness.app.SessionStore, commands: std.sync.Channel<Command>, events: std.sync.Channel<harness.agent.AgentEvent>, waker: terminal.Waker) -> (bool, harness.agent.Agent, harness.app.SessionStore) needs { std.sys.Process, std.sys.Fs, terminal.TermWakeSys } {
     let quit = false
     loop {
         match commands.try_recv() {
@@ -167,46 +179,150 @@ priv fn run_agent(move agent: harness.agent.Agent, move session: harness.provide
         let (next_agent, next_session, event) = harness.agent.Agent.next(move agent, move session)
         agent = next_agent
         session = next_session
-        if event is .Pending { continue }
+        store = store.record(agent)
         let terminal = event is .Done || event is .Error || event is .Cancelled
+        let force = terminal || event is .Permission || event is .ToolResult
+        let flushed: Option<harness.app.SessionStore> = try store.flush(agent, force)
+        let .Some(next_store) = flushed else {
+            session.abort()
+            let _ = emit(events, waker, .Error { message: "session persistence failed" })
+            return (true, agent, harness.app.SessionStore.disabled())
+        }
+        store = next_store
+        if event is .Pending { continue }
+        let event = redacted_event(move event, store.secrets())
         if !emit(events, waker, move event) {
             session.abort()
-            harness.agent.Agent.close(move agent)
-            return true
+            return (true, agent, store)
         }
         if terminal { break }
     }
     session.abort()
-    harness.agent.Agent.close(move agent)
-    quit
+    (quit, agent, store)
 }
 
-priv fn worker(commands: std.sync.Channel<Command>, events: std.sync.Channel<harness.agent.AgentEvent>, waker: terminal.Waker, config: harness.provider.ProviderConfig, workspace: str) -> () needs { std.sys.Process, std.sys.Fs, terminal.TermWakeSys } {
+priv fn start_initial(move config: harness.provider.ProviderConfig, workspace: str, move text: str, move store: harness.app.SessionStore, move resume_state: Option<harness.session.AgentState>) -> Option<(harness.agent.Agent, harness.provider.ProviderSession, harness.app.SessionStore)> needs { std.sys.Process, std.sys.Fs } {
+    let resumed = resume_state.is_some()
+    let (agent, session) = match move resume_state {
+        .Some(state) => {
+            let restored = harness.agent.Agent.resume(config.clone(), workspace.clone(), state)
+            harness.agent.Agent.follow_up(move restored, move text, harness.provider.ProviderSession.inactive())
+        },
+        .None => (harness.agent.Agent.new(move config, workspace.clone(), move text, 4u64), harness.provider.ProviderSession.inactive()),
+    }
+    let initialized: Option<harness.app.SessionStore> = if resumed {
+        let recorded = store.record(agent)
+        try recorded.flush(agent, false)
+    } else {
+        try store.initialize(agent)
+    }
+    let .Some(store) = initialized else {
+        session.abort()
+        harness.agent.Agent.close(move agent)
+        return .None
+    }
+    .Some((agent, session, store))
+}
+
+priv fn worker_turns(move agent: harness.agent.Agent, move store: harness.app.SessionStore, commands: std.sync.Channel<Command>, events: std.sync.Channel<harness.agent.AgentEvent>, waker: terminal.Waker) -> () needs { std.sys.Process, std.sys.Fs, terminal.TermWakeSys } {
     loop {
         let command = try {
             commands.recv()?
         } catch {
-            std.sync.ChannelClosed {} => break,
+            std.sync.ChannelClosed {} => {
+                harness.agent.Agent.close(move agent)
+                return
+            },
         }
         match move command {
             .Submit { text } => {
-                let agent = harness.agent.Agent.new(config.clone(), workspace.clone(), move text, 4u64)
-                let session = harness.provider.ProviderSession.inactive()
-                if run_agent(move agent, move session, commands, events, waker) { break }
+                let (next_agent, session) = harness.agent.Agent.follow_up(move agent, move text, harness.provider.ProviderSession.inactive())
+                agent = next_agent
+                let recorded = store.record(agent)
+                let started: Option<harness.app.SessionStore> = try recorded.flush(agent, false)
+                let .Some(next_store) = started else {
+                    session.abort()
+                    harness.agent.Agent.close(move agent)
+                    let _ = emit(events, waker, .Error { message: "session persistence failed" })
+                    return
+                }
+                store = next_store
+                let (quit, next_agent, next_store) = run_agent(agent, session, store, commands, events, waker)
+                agent = next_agent
+                store = next_store
+                if quit {
+                    harness.agent.Agent.close(move agent)
+                    return
+                }
+            },
+            .Quit => {
+                harness.agent.Agent.close(move agent)
+                return
             },
             .Decision { .. } => (),
             .Cancel => (),
-            .Quit => break,
         }
     }
 }
 
-pub fn tui_command(args: [str]) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup, std.tasks.Tasks } {
-    if args.len() > 2u64 || (args.len() == 2u64 && args[1] != "--fake") {
-        std.sys.Stdio.eprintln("usage: harness tui [--fake]")
-        return 2u8
+priv fn worker(commands: std.sync.Channel<Command>, events: std.sync.Channel<harness.agent.AgentEvent>, waker: terminal.Waker, config: harness.provider.ProviderConfig, workspace: str, store: harness.app.SessionStore, resume_state: Option<harness.session.AgentState>) -> () needs { std.sys.Process, std.sys.Fs, terminal.TermWakeSys } {
+    loop {
+        let command = try {
+            commands.recv()?
+        } catch {
+            std.sync.ChannelClosed {} => return,
+        }
+        match move command {
+            .Submit { text } => {
+                let started = start_initial(config.clone(), workspace, move text, store.clone(), resume_state.clone())
+                let .Some((agent, session, next_store)) = started else {
+                    let _ = emit(events, waker, .Error { message: "session initialization failed" })
+                    return
+                }
+                let (quit, agent, next_store) = run_agent(agent, session, next_store, commands, events, waker)
+                if quit {
+                    harness.agent.Agent.close(move agent)
+                    return
+                }
+                worker_turns(agent, next_store, commands, events, waker)
+                return
+            },
+            .Decision { .. } => (),
+            .Cancel => (),
+            .Quit => return,
+        }
     }
-    let config = if args.len() == 2u64 {
+}
+
+priv fn tui_usage() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: harness tui [--fake] [--session NAME] [--resume]")
+    2u8
+}
+
+pub fn tui_command(args: [str]) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup, std.tasks.Tasks } {
+    let fake = false
+    let resume = false
+    let session_name: Option<str> = .None
+    let index = 1u64
+    loop {
+        if index >= args.len() { break }
+        if args[index] == "--fake" {
+            fake = true
+            index += 1u64
+        } else if args[index] == "--resume" {
+            resume = true
+            index += 1u64
+        } else if args[index] == "--session" {
+            index += 1u64
+            if index >= args.len() { return tui_usage() }
+            session_name = .Some(args[index].clone())
+            index += 1u64
+        } else {
+            return tui_usage()
+        }
+    }
+    if resume && session_name.is_none() { return tui_usage() }
+    let config = if fake {
         harness.app.fake_provider()
     } else {
         try {
@@ -218,6 +334,14 @@ pub fn tui_command(args: [str]) -> u8 needs { std.sys.Env, std.sys.Process, std.
             }
         }
     }
+    let secrets = try {
+        harness.provider.ProviderConfig.secrets(config)?
+    } catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln(path)
+            return 1u8
+        }
+    }
     let workspace = try {
         std.sys.cwd()?
     } catch {
@@ -226,10 +350,15 @@ pub fn tui_command(args: [str]) -> u8 needs { std.sys.Env, std.sys.Process, std.
             return 1u8
         }
     }
-    tui_main(move config, move workspace)
+    let opened = harness.app.open_session(session_name, resume, secrets)
+    let .Some((store, resume_state)) = opened else {
+        std.sys.Stdio.eprintln("session open failed or session state does not match --resume")
+        return 1u8
+    }
+    tui_main(move config, move workspace, store, resume_state)
 }
 
-pub fn tui_main(move config: harness.provider.ProviderConfig, move workspace: str) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup, std.tasks.Tasks } {
+pub fn tui_main(move config: harness.provider.ProviderConfig, move workspace: str, move store: harness.app.SessionStore, move resume_state: Option<harness.session.AgentState>) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup, std.tasks.Tasks } {
     let commands = std.sync.Channel.new<Command>(8u64)
     let events = std.sync.Channel.new<harness.agent.AgentEvent>(256u64)
     let wch = terminal.WakeChannel.open()
@@ -249,7 +378,7 @@ pub fn tui_main(move config: harness.provider.ProviderConfig, move workspace: st
     let rc = 1i32
     scope {
         let task = fork {
-            worker(commands, events, waker, config, workspace)
+            worker(commands, events, waker, config, workspace, store, resume_state)
         }
         rc = tui.run(
             mut rt,

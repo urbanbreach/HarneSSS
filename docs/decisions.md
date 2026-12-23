@@ -237,3 +237,11 @@ Evidence and reproduction commands are in `evidence/phase2/shell/README.md`. Con
 - **Size and performance:** **8,873 code lines**, 9,629 total lines, 56 files, leaving 1,127 code lines beneath the 10,000 Phase 2 ceiling. Binary: **1,839,384 bytes**, SHA-256 `53bc19bc8c18895b1c5112f101077ce4c0c4b6db29c21330b82fe89b481f10ed`. Full native read dispatch measured 9.054 µs p95; large-tail resume measured 14.457 µs p95 and read 2,106 bytes from 4,313,088 bytes. Version median/p95 is 1.143494/1.494825 ms versus R1 0.753078/0.984221 ms; maximum startup RSS is 2,796 KiB. Absolute gates pass; R1 remains faster.
 
 Evidence and reproduction commands are in `evidence/phase2/session-production/README.md`. TUI persistence and XDG/project configuration files remain pending.
+
+## Phase 2 TUI persistence checkpoint
+
+- **Decision:** the TUI worker owns one continuous agent after the first submission. Later inputs use `Agent.follow_up`, and quit/channel/error paths explicitly close the live agent. Scoped-fork values are borrowed into the job and cloned inside it. `--session` and `--resume` share the headless store; event flushing precedes emission and TUI-bound text is redacted.
+- **Verification:** 110/110 debug and 110/110 release tests pass. Fifty-nine built-product requests prove continuous PTY follow-ups, later-process resume, redaction, and all prior provider/tool/cancellation behavior. Uninterrupted and restored core agents also have identical events, messages, and file effects.
+- **Size and performance:** **9,046 code lines**, 9,810 total lines, 56 files, leaving 954 code lines beneath the Phase 2 ceiling. Binary: **1,848,328 bytes**, SHA-256 `ce66319f44dd8d192c4405f1b0cf3a70d9adab1d4750abd0511bd9d496f8030c`. Dispatch p95 is 16.185 µs; large-tail resume p95 is 15.532 µs with 2,106 bytes read from 4,313,088 bytes. Version median/p95 is 1.163520/1.372862 ms versus R1 0.788560/0.972082 ms; maximum startup RSS is 2,704 KiB. Absolute gates pass; R1 remains faster.
+
+Evidence and reproduction commands are in `evidence/phase2/tui-session/README.md`. XDG/project configuration files and final Phase 2 verification remain pending.
