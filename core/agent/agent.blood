@@ -1,0 +1,194 @@
+namespace harness.agent
+
+@derive(Eq, Copy)
+pub enum AgentStatus {
+    Ready
+    Running
+    Done
+    Failed
+    Cancelled
+}
+
+@derive(Eq, Show)
+pub enum AgentEvent {
+    Pending
+    Text { delta: str }
+    ToolResult { name: str, content: str }
+    Done { text: str }
+    Error { message: str }
+    Cancelled
+}
+
+pub struct Agent {
+    config: harness.provider.ProviderConfig
+    workspace: str
+    messages: Vec<harness.provider.Message>
+    active: bool
+    turn: u64
+    max_turns: u64
+    current: str
+    status: AgentStatus
+    cancel_requested: bool
+}
+
+pub fn Agent.new(move config: harness.provider.ProviderConfig, move workspace: str, move input: str, max_turns: u64) -> Agent {
+    let messages = Vec.new<harness.provider.Message>()
+    messages.push(harness.provider.Message.new(.System, move "You are HarneSSS, a minimal coding agent. Use read_file when file contents are needed."))
+    messages.push(harness.provider.Message.new(.User, move input))
+    Agent {
+        config,
+        workspace,
+        messages,
+        active: false,
+        turn: 0u64,
+        max_turns,
+        current: "",
+        status: .Ready,
+        cancel_requested: false,
+    }
+}
+
+pub fn Agent.cancel(move agent: Agent) -> Agent {
+    agent.cancel_requested = true
+    agent
+}
+
+pub fn Agent.status(agent: Agent) -> AgentStatus {
+    agent.status
+}
+
+pub fn Agent.messages(agent: Agent) -> [harness.provider.Message] {
+    agent.messages.view_of()
+}
+
+/// Provider methods consume or abort their active session on every error. By the time agent
+/// code maps an error, the old session is therefore already closed; the replacement is inactive.
+priv fn fail_agent(move agent: Agent, move message: str) -> (Agent, harness.provider.ProviderSession, AgentEvent) {
+    agent.active = false
+    agent.status = .Failed
+    (agent, harness.provider.ProviderSession.inactive(), .Error { message })
+}
+
+pub fn Agent.next(move agent: Agent, move session: harness.provider.ProviderSession) -> (Agent, harness.provider.ProviderSession, AgentEvent) needs { std.sys.Process, std.sys.Fs } {
+    let outcome = try {
+        loop {
+            if agent.status is .Done || agent.status is .Failed || agent.status is .Cancelled {
+                break (agent, session, .Pending)
+            }
+            if agent.cancel_requested {
+                session.abort()
+                agent.active = false
+                agent.status = .Cancelled
+                break (agent, harness.provider.ProviderSession.inactive(), .Cancelled)
+            }
+            if !agent.active {
+                if agent.turn >= agent.max_turns {
+                    session.abort()
+                    agent.status = .Failed
+                    break (agent, harness.provider.ProviderSession.inactive(), .Error { message: "agent turn limit reached" })
+                }
+                session.abort()
+                let started = harness.provider.ProviderSession.start(mut agent.config, agent.turn, agent.messages.view_of())?
+                agent.active = true
+                agent.status = .Running
+                break (agent, started, .Pending)
+            }
+
+            let (returned, event) = session.next()?
+            match move event {
+                .Pending => break (agent, returned, .Pending),
+                .Text { delta } => {
+                    agent.current.push(delta)
+                    break (agent, returned, .Text { delta })
+                }
+                .Eof => {
+                    let closed = returned.close()?
+                    agent.active = false
+                    let harness.provider.ClosedSession { status, stderr, timed_out, tool, completed, reason } = closed
+                    if harness.provider.http_status(stderr) is .Some(code) && code >= 400u64 {
+                        let message = "provider HTTP status ${code}"
+                        break fail_agent(move agent, move message)
+                    }
+                    if timed_out {
+                        break fail_agent(move agent, move "provider timeout")
+                    }
+                    match status {
+                        std.sys.Exit.Code { code: 0u8 } => (),
+                        std.sys.Exit.Code { code } => {
+                            let message = "provider exit status ${code}: ${stderr}"
+                            break fail_agent(move agent, move message)
+                        }
+                        std.sys.Exit.Signal { number } => {
+                            let message = "provider signal ${number}: ${stderr}"
+                            break fail_agent(move agent, move message)
+                        }
+                        std.sys.Exit.Unknown => break fail_agent(move agent, move "provider returned unknown exit status"),
+                    }
+                    if !completed {
+                        break fail_agent(move agent, move "provider ended before a complete response")
+                    }
+                    if reason == "length" {
+                        break fail_agent(move agent, move "provider response exceeded its length limit")
+                    }
+                    match move tool {
+                        .Some(call) => {
+                            if reason != "tool_calls" {
+                                break fail_agent(move agent, move "tool call completed without tool_calls finish reason")
+                            }
+                            if call.id.is_empty() || call.name.is_empty() {
+                                break fail_agent(move agent, move "tool call is missing id or name")
+                            }
+                            if call.name != "read_file" {
+                                let message = "unsupported tool ${call.name}"
+                                break fail_agent(move agent, move message)
+                            }
+                            let arguments = std.json.Cursor.new(std.bytes.of_str(call.arguments))
+                            let path = arguments.opt_str("path")? ?? ""
+                            if path.is_empty() {
+                                break fail_agent(move agent, move "read_file arguments are missing path")
+                            }
+                            let output = try {
+                                harness.tools.read_file(agent.workspace, path)?.content
+                            } catch {
+                                std.sys.IoError { kind, path } => "ERROR ${kind.message()}: ${path}",
+                                std.Malformed { .. } => "ERROR read_file content is not UTF-8",
+                            }
+                            let event_content = output.clone()
+                            let event_name = call.name.clone()
+                            let result_id = call.id.clone()
+                            let current = std.mem.take(mut agent.current)
+                            agent.messages.push(harness.provider.Message.from_tool(move current, move call))
+                            let result = harness.provider.Message.new(.ToolResult, move output)
+                            result.id = result_id
+                            agent.messages.push(result)
+                            agent.turn += 1u64
+                            agent.status = .Ready
+                            break (agent, harness.provider.ProviderSession.inactive(), .ToolResult { name: event_name, content: event_content })
+                        }
+                        .None => {
+                            if reason == "tool_calls" {
+                                break fail_agent(move agent, move "tool_calls finish reason had no tool call")
+                            }
+                            let text = std.mem.take(mut agent.current)
+                            let event_text = text.clone()
+                            agent.messages.push(harness.provider.Message.new(.Assistant, move text))
+                            agent.status = .Done
+                            break (agent, harness.provider.ProviderSession.inactive(), .Done { text: event_text })
+                        }
+                    }
+                }
+            }
+        }
+    } catch {
+        std.sys.IoError { kind, path } => {
+            let message = "provider I/O ${kind.message()}: ${path}"
+            fail_agent(move agent, move message)
+        }
+        std.Malformed { .. } => fail_agent(move agent, move "malformed provider stream"),
+        std.json.Bad { at, .. } => {
+            let message = "malformed provider JSON at byte ${at}"
+            fail_agent(move agent, move message)
+        }
+    }
+    outcome
+}

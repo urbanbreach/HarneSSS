@@ -30,9 +30,13 @@ Reference versions, official archive URLs, published checksums, and acquisition 
 
 ```sh
 blood --json bench -k roundtrip --samples 5
-blood --json bench -k bench_tui_frame --samples 5
-TOKEI=/path/to/tokei python3 bench/loc.py --output evidence/phase0/loc.json
+blood --json bench -k bench_tui --samples 5
+TOKEI=/path/to/tokei python3 bench/loc.py --output evidence/phase1/loc-current.json
+bench/gates.sh evidence/phase1
+python3 bench/reference_loc.py evidence/phase0/reference-loc.json
 ```
+
+`bench/gates.sh` is the sequential final gate: check, lint, debug/release tests, optimized build and binary identity, shell/Python/C syntax, and both built-binary integration drivers. `bench/reference_loc.py` verifies clean reference clones and reproduces all-tracked totals while proving every counted path is tracked. The Phase 1 `bench_tui` benchmarks exercise the real hosted UI model; the Phase 0 generic row-demo result is historical and its original no-op variant is invalid.
 
 Do not use `blood bench` `peak_rss_bytes` for process comparisons: the benchmark child can inherit the compiler's high-water mark. Use current RSS, the external runner, and the reported per-iteration allocation counters.
 

@@ -1,171 +1,165 @@
 namespace harness.provider
 
-/// Feed one chunk and return its completed event payloads joined with a unit-separator prefix
-/// so a whole stream's events collapse to one comparable string.
-priv fn feed_join(mut d: SseDecoder, chunk: [u8]) -> str fails { std.Malformed } {
-    let evs = d.feed(chunk)?
+priv fn chunk(text: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str(text)
+    out
+}
+
+priv fn byte_chunk(bytes: [u8]) -> std.bytes.Bytes {
+    std.bytes.Bytes.from_vec(std.slice.to_vec(bytes))
+}
+
+priv fn feed_join(mut d: SseDecoder, bytes: [u8]) -> str fails { std.Malformed, std.sys.IoError } {
+    let events = d.feed(bytes)?
     let joined = ""
-    for e in evs {
+    for event in events {
         joined.push("\u{1f}")
-        joined.push(e)
+        joined.push(event)
     }
     joined
 }
 
-/// Run the tool-call reassembly pipeline over `stream`, either whole or byte-by-byte.
-priv fn run_toolcall(stream: str, byte_by_byte: bool) -> (str, str) fails { std.Malformed, std.json.Bad } {
-    let d = SseDecoder.new()
-    let accum = ToolCallAccum.new()
-    let bytes = std.bytes.of_str(stream)
-    if byte_by_byte {
-        for byte in bytes {
-            let evs = d.feed([byte])?
-            for p in evs {
-                accum.push(p)?
-            }
-        }
-    } else {
-        let evs = d.feed(bytes)?
-        for p in evs {
-            accum.push(p)?
-        }
-    }
-    accum.finish()?
+@derive(Eq)
+priv struct FakeResult {
+    events: Vec<ModelEvent>
+    tool: Option<ToolCall>
+    completed: bool
+    reason: str
 }
 
-test "split SSE events reassemble across chunk boundaries" {
-    let d = SseDecoder.new()
-    let acc = ""
-    // A single event split in the middle of its JSON token emits nothing until it completes.
-    acc.push(feed_join(mut d, b"data: {\"text\":\"fir")?)
-    assert acc.is_empty()
-    acc.push(feed_join(mut d, b"st\"}\n\n")?)
-    assert acc == "\u{1f}{\"text\":\"first\"}"
-    // A second event split across the boundary too.
-    acc.push(feed_join(mut d, b"data: {\"text\":\"sec")?)
-    assert acc == "\u{1f}{\"text\":\"first\"}"
-    acc.push(feed_join(mut d, b"ond\"}\n\n")?)
-    assert acc == "\u{1f}{\"text\":\"first\"}\u{1f}{\"text\":\"second\"}"
+priv fn run_fake(move chunks: Vec<std.bytes.Bytes>) -> FakeResult needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let turns = Vec.new<FakeTurn>()
+    turns.push(FakeTurn { chunks })
+    let config = ProviderConfig.fake(move turns)
+    let session = ProviderSession.start(mut config, 0u64, [])?
+    let events = Vec.new<ModelEvent>()
+    loop {
+        let (returned, event) = session.next()?
+        session = returned
+        if event is .Eof {
+            break
+        }
+        events.push(event)
+    }
+    let closed = session.close()?
+    FakeResult { events, tool: closed.tool, completed: closed.completed, reason: closed.reason }
+}
+
+priv fn tool_stream() -> str {
+    let out = ""
+    out.push("data: {\"choices\":[{\"delta\":{\"content\":\"Reading\"},\"finish_reason\":null}]}\n\n")
+    out.push("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\"}}]}}]}\n\n")
+    out.push("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"LICENSE\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n")
+    out.push("data: [DONE]\n\n")
+    out
 }
 
 test "SSE decoding is identical at every byte boundary" {
-    let arr = b"data: {\"text\":\"first\"}\n\ndata: {\"text\":\"second\"}\n\n"
-    let stream: [u8] = arr[..]
+    let stream = b"data: \"a\xf0\x9f\x98\x80z\"\n\ndata: second\ndata: line\n\n: comment\n\n"
     let whole = SseDecoder.new()
     let expected = feed_join(mut whole, stream)?
-    assert expected == "\u{1f}{\"text\":\"first\"}\u{1f}{\"text\":\"second\"}"
-    // Byte by byte.
+    assert expected == "\u{1f}\"a😀z\"\u{1f}second\nline"
+    for i in 0..(stream.len() + 1u64) {
+        let decoder = SseDecoder.new()
+        let actual = ""
+        actual.push(feed_join(mut decoder, stream[0..i])?)
+        actual.push(feed_join(mut decoder, stream[i..stream.len()])?)
+        assert actual == expected
+    }
     let slow = SseDecoder.new()
-    let acc = ""
+    let actual = ""
     for byte in stream {
-        acc.push(feed_join(mut slow, [byte])?)
+        actual.push(feed_join(mut slow, [byte])?)
     }
-    assert acc == expected
-    // Every two-chunk split point, including mid-token and mid-UTF8 boundaries.
-    let n = stream.len()
-    for i in 0..n {
-        let d = SseDecoder.new()
-        let part = ""
-        part.push(feed_join(mut d, stream[0..i])?)
-        part.push(feed_join(mut d, stream[i..n])?)
-        assert part == expected
-    }
+    assert actual == expected
+    let bare = SseDecoder.new()
+    assert feed_join(mut bare, b"data: first\ndata\ndata: third\n\n")? == "\u{1f}first\n\nthird"
 }
 
-test "SSE handles a chunk split inside a multi-byte UTF8 character" {
-    let arr = b"data: \"a\xf0\x9f\x98\x80z\"\n\n"
-    let stream: [u8] = arr[..]
-    let whole = SseDecoder.new()
-    let expected = feed_join(mut whole, stream)?
-    // Split inside the four-byte emoji (after the first byte of the sequence).
-    let d = SseDecoder.new()
-    let part = ""
-    part.push(feed_join(mut d, stream[0..9])?)
-    part.push(feed_join(mut d, stream[9..stream.len()])?)
-    assert part == expected
-    assert expected.contains("😀")
-}
-
-test "multi-line data fields join and comments and event fields are ignored" {
-    let d = SseDecoder.new()
-    let acc = feed_join(mut d, b"data: a\ndata: b\ndata: c\n\n")?
-    assert acc == "\u{1f}a\nb\nc"
-    let d2 = SseDecoder.new()
-    let acc2 = feed_join(mut d2, b": comment\nevent: msg\nid: 7\ndata: spaced\n\n")?
-    assert acc2 == "\u{1f}spaced"
-    // Exactly one leading space after `data:` is stripped.
-    let d3 = SseDecoder.new()
-    let acc3 = feed_join(mut d3, b"data:  two\n\n")?
-    assert acc3 == "\u{1f} two"
-}
-
-test "tool-call fragments reassemble across split SSE events" {
-    let f1 = "{\"path\":"
-    let f2 = "\"/tmp/note.md\","
-    let f3 = "\"offset\":12}"
-    let target = ""
-    target.push(f1)
-    target.push(f2)
-    target.push(f3)
-    // Build one SSE stream whose events carry the name and argument deltas as JSON strings.
-    let stream = ""
-    stream.push("data: {\"name\":\"read_file\",\"arguments\":")
-    stream.push(std.json.encode(f1))
-    stream.push("}\n\ndata: {\"arguments\":")
-    stream.push(std.json.encode(f2))
-    stream.push("}\n\ndata: {\"arguments\":")
-    stream.push(std.json.encode(f3))
-    stream.push("}\n\n")
-    let (name_whole, args_whole) = run_toolcall(stream, false)?
-    assert name_whole == "read_file"
-    assert args_whole == target
-    // The same stream fed byte-by-byte must reassemble identically.
-    let (name_slow, args_slow) = run_toolcall(stream, true)?
-    assert name_slow == name_whole
-    assert args_slow == args_whole
-}
-
-test "curl streams SSE before the response completes" {
+test "SSE rejects an oversized event" {
     provide { std.sys.Host } {
-        let temp = std.r#test.TempDir.with_prefix("harness-sse")?
-        defer temp.close()?
-        let script = temp.join("sse_server.py")?
-        std.sys.Fs.write(script, std.bytes.of_str(SSE_SERVER_PY))?
-        let trigger = temp.join("continue")?
-        let (text, running) = streaming_probe(script, trigger)?
-        assert running
-        assert text.contains("\"first\"")
-        assert text.contains("\"second\"")
+        let decoder = SseDecoder.new()
+        let input = std.bytes.Bytes.new()
+        input.resize(MAX_SSE_BYTES + 1u64, 120u8)
+        let rejected = try {
+            let _ = decoder.feed(input.view_of())?
+            false
+        } catch {
+            std.sys.IoError { kind, .. } => kind is std.sys.IoKind.Invalid,
+            std.Malformed { .. } => false
+        }
+        assert rejected
     }
 }
 
-test "cancel before the response completes returns partial data and kills the child" {
+test "raw fake tool stream reassembles at every byte boundary" {
     provide { std.sys.Host } {
-        let temp = std.r#test.TempDir.with_prefix("harness-cancel")?
-        defer temp.close()?
-        let script = temp.join("sse_server.py")?
-        std.sys.Fs.write(script, std.bytes.of_str(SSE_SERVER_PY))?
-        let trigger = temp.join("continue")?
-        let (partial, running, pid) = cancel_probe(script, trigger)?
-        assert partial.contains("\"first\"")
-        assert !partial.contains("\"second\"")
-        assert running
-        // Prove the cancel terminated curl rather than merely returning: its pid is gone.
-        let check = harness.process.command("/bin/sh", ["-c", "kill -0 $pid 2>/dev/null"])
-        let out = std.sys.Process.run_status(check)?
-        assert out.status != std.sys.Exit.Code { code: 0u8 }
+        let stream = tool_stream()
+        let bytes = std.bytes.of_str(stream)
+        let expected = run_fake(move [byte_chunk(bytes)])?
+        assert expected.events == [.Text { delta: "Reading" }]
+        assert expected.completed
+        assert expected.reason == "tool_calls"
+        for i in 0..(bytes.len() + 1u64) {
+            let actual = run_fake(move [byte_chunk(bytes[0..i]), byte_chunk(bytes[i..bytes.len()])])?
+            assert actual == expected
+        }
+        let slow = Vec.new<std.bytes.Bytes>()
+        for byte in bytes {
+            slow.push(byte_chunk([byte]))
+        }
+        assert run_fake(move slow)? == expected
+        let call = expected.tool.unwrap_or(ToolCall { id: "", name: "", arguments: "" })
+        assert call.id == "call_1"
+        assert call.name == "read_file"
+        assert call.arguments == "{\"path\":\"LICENSE\"}"
     }
 }
 
-test "curl failures preserve the real exit code and stderr" {
+test "raw fake final text shares the same parser" {
     provide { std.sys.Host } {
-        // A malformed URL is rejected by curl itself with exit code 3, no network involved.
-        let bad = curl_capture("http://")?
-        assert bad.status == std.sys.Exit.Code { code: 3u8 }
-        assert !bad.stderr.is_empty()
-        // A refused connection surfaces curl's distinct exit code 7, not a collapsed generic one.
-        let refused = curl_capture("http://127.0.0.1:9/")?
-        assert refused.status == std.sys.Exit.Code { code: 7u8 }
-        assert !refused.stderr.is_empty()
+        let stream = "data: {\"choices\":[{\"delta\":{\"content\":\"A\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"B\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+        let result = run_fake(move [chunk(stream)])?
+        assert result.events == [.Text { delta: "A" }, .Text { delta: "B" }]
+        assert result.tool.is_none()
+        assert result.completed && result.reason == "stop"
     }
+}
+
+test "malformed JSON and incomplete streams are not committed" {
+    provide { std.sys.Host } {
+        let malformed = try {
+            let _ = run_fake(move [chunk("data: {\"choices\":\n\n")])?
+            false
+        } catch {
+            std.json.Bad { .. } => true,
+            std.sys.IoError { .. } => false,
+            std.Malformed { .. } => false
+        }
+        assert malformed
+        let partial = run_fake(move [chunk("data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n")])?
+        assert partial.events == [.Text { delta: "partial" }]
+        assert !partial.completed
+    }
+}
+
+test "request encoding and HTTP status mapping preserve structure" {
+    let call = ToolCall { id: "call_1", name: "read_file", arguments: "{\"path\":\"LICENSE\"}" }
+    let messages = [
+        Message.new(.System, move "system"),
+        Message.new(.User, move "line one\nline two"),
+        Message.from_tool(move "reading", move call),
+        Message.new(.ToolResult, move "contents"),
+    ]
+    let body = encode_request("model\"1", messages)?
+    assert body.contains("\"model\":\"model\\\"1\"")
+    assert body.contains("\"stream\":true")
+    assert body.contains("\"name\":\"read_file\"")
+    assert body.contains("\"tool_calls\"")
+    assert body.contains("\"tool_call_id\"")
+    assert body.contains("line one\\nline two")
+    assert http_status("401\n") == .Some(401u64)
+    assert http_status("curl: (7) failed\n000") == .Some(0u64)
+    assert http_status("x").is_none()
 }

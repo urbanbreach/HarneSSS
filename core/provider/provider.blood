@@ -1,66 +1,83 @@
 namespace harness.provider
 
-priv struct StartedServer {
-    child: std.sys.IoChild
-    port: u64
+pub const MAX_SSE_BYTES: u64 = 1024u64 * 1024u64
+pub const POLL_NS: u64 = 50_000_000u64
+
+@derive(Eq, Copy)
+pub enum ProviderKind {
+    Fake
+    OpenAi
 }
 
-priv fn expect_success(output: std.sys.Output) fails { std.sys.IoError } {
-    match output.status {
-        .Code { code } => {
-            if code != 0u8 {
-                fail std.sys.io(std.sys.IoKind.Other { code: 0i32 }, "child exit")
-            }
-        }
-        _ => fail std.sys.io(std.sys.IoKind.Other { code: 0i32 }, "child signal"),
-    }
+@derive(Eq, Copy)
+pub enum MessageRole {
+    System
+    User
+    Assistant
+    AssistantTool
+    ToolResult
 }
 
-/// Python source of the one-shot SSE fixture, embedded so the tests never depend on the
-/// caller's working directory. It prints its port, then serves one request that streams a
-/// "first" event, waits for a trigger file, and streams a "second" event.
-pub const SSE_SERVER_PY: str = r#"import http.server
-import pathlib
-import socketserver
-import sys
-import time
+@derive(Eq)
+pub struct Message {
+    pub role: MessageRole
+    pub content: str
+    pub id: str
+    pub name: str
+    pub arguments: str
+}
 
-trigger = pathlib.Path(sys.argv[1])
+pub fn Message.new(role: MessageRole, move content: str) -> Message {
+    Message { role, content, id: "", name: "", arguments: "" }
+}
 
-class Handler(http.server.BaseHTTPRequestHandler):
-    def do_GET(self):
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream")
-        self.send_header("Cache-Control", "no-cache")
-        self.end_headers()
-        self.wfile.write(b'data: {"text":"first"}\n\n')
-        self.wfile.flush()
-        deadline = time.monotonic() + 10
-        while not trigger.exists():
-            if time.monotonic() >= deadline:
-                self.send_error(504)
-                return
-            time.sleep(0.01)
-        self.wfile.write(b'data: {"text":"second"}\n\n')
-        self.wfile.flush()
+pub fn Message.from_tool(move content: str, move call: ToolCall) -> Message {
+    Message { role: .AssistantTool, content, id: call.id, name: call.name, arguments: call.arguments }
+}
 
-    def log_message(self, format, *args):
-        pass
+@derive(Eq)
+pub struct ToolCall {
+    pub id: str
+    pub name: str
+    pub arguments: str
+}
 
-with socketserver.TCPServer(("127.0.0.1", 0), Handler) as server:
-    print(server.server_address[1], flush=True)
-    server.handle_request()
-"#
+@derive(Eq)
+pub enum ModelEvent {
+    Pending
+    Text { delta: str }
+    Eof
+}
 
-/// Incremental server-sent-events decoder. It buffers partial lines and partial events across
-/// `feed` calls, so a chunk boundary may fall anywhere — mid-line, mid-token, or mid-UTF8
-/// sequence — and the emitted events are identical to feeding the whole stream at once. Each
-/// completed event yields its `data:` payload (multi-line `data:` fields joined with `\n`);
-/// comment lines and `event:`/`id:`/`retry:` fields are ignored.
+pub struct FakeTurn {
+    pub chunks: Vec<std.bytes.Bytes>
+}
+
+pub struct ProviderConfig {
+    priv kind: ProviderKind
+    priv base_url: str
+    priv api_key: str
+    priv model: str
+    priv fake_turns: Vec<FakeTurn>
+    pub timeout_ns: u64
+}
+
+pub fn ProviderConfig.openai(move base_url: str, move api_key: str, move model: str) -> ProviderConfig {
+    ProviderConfig { kind: .OpenAi, base_url, api_key, model, fake_turns: [], timeout_ns: 30_000_000_000u64 }
+}
+
+pub fn ProviderConfig.fake(move turns: Vec<FakeTurn>) -> ProviderConfig {
+    ProviderConfig { kind: .Fake, base_url: "", api_key: "", model: "fake", fake_turns: turns, timeout_ns: 30_000_000_000u64 }
+}
+
+pub fn ProviderConfig.kind(config: ProviderConfig) -> ProviderKind {
+    config.kind
+}
+
 pub struct SseDecoder {
-    line: std.bytes.Bytes,
-    data: std.bytes.Bytes,
-    has_data: bool,
+    line: std.bytes.Bytes
+    data: std.bytes.Bytes
+    has_data: bool
 }
 
 pub fn SseDecoder.new() -> SseDecoder {
@@ -75,10 +92,12 @@ priv fn take_line(mut d: SseDecoder) -> str fails { std.Malformed } {
     std.text.from_utf8_slice(view[0..end])?
 }
 
-/// Feed the next chunk of the byte stream; returns the payload of each event that completed.
-pub fn SseDecoder.feed(mut d: SseDecoder, chunk: [u8]) -> Vec<str> fails { std.Malformed } {
+pub fn SseDecoder.feed(mut d: SseDecoder, chunk: [u8]) -> Vec<str> fails { std.Malformed, std.sys.IoError } {
     let out = Vec.new<str>()
     for byte in chunk {
+        if d.line.len() + d.data.len() >= MAX_SSE_BYTES {
+            fail std.sys.io(std.sys.IoKind.Invalid, "SSE event exceeds 1 MiB")
+        }
         if byte == '\n' {
             let line = take_line(mut d)?
             if line.is_empty() {
@@ -88,7 +107,10 @@ pub fn SseDecoder.feed(mut d: SseDecoder, chunk: [u8]) -> Vec<str> fails { std.M
                     d.has_data = false
                 }
             } else if line.starts_with(":") {
-                // comment line: ignored
+                // Comment line.
+            } else if line == "data" {
+                if d.has_data { d.data.push_byte('\n') }
+                d.has_data = true
             } else if line.starts_with("data:") {
                 let rest = line[5..]
                 let content = if rest.starts_with(" ") { rest[1..] } else { rest }
@@ -105,158 +127,343 @@ pub fn SseDecoder.feed(mut d: SseDecoder, chunk: [u8]) -> Vec<str> fails { std.M
     out
 }
 
-/// Reassembles one streamed tool call across SSE events. Each event payload is a JSON object
-/// with optional "name" and "arguments" string deltas; concatenating the fragments in order
-/// must reproduce the exact original even when the call is split at any byte boundary.
 pub struct ToolCallAccum {
-    name: std.bytes.Bytes,
-    arguments: std.bytes.Bytes,
+    id: std.bytes.Bytes
+    name: std.bytes.Bytes
+    arguments: std.bytes.Bytes
 }
 
 pub fn ToolCallAccum.new() -> ToolCallAccum {
-    ToolCallAccum { name: std.bytes.Bytes.new(), arguments: std.bytes.Bytes.new() }
+    ToolCallAccum { id: std.bytes.Bytes.new(), name: std.bytes.Bytes.new(), arguments: std.bytes.Bytes.new() }
 }
 
-/// Fold one SSE event payload into the accumulated call.
-pub fn ToolCallAccum.push(mut t: ToolCallAccum, payload: str) fails { std.json.Bad } {
-    let bytes = std.bytes.of_str(payload)
-    let cur = std.json.Cursor.new(bytes)
-    let name = (cur.opt_str("name")?) ?? ""
-    let arguments = (cur.opt_str("arguments")?) ?? ""
+pub fn ToolCallAccum.push(mut t: ToolCallAccum, id: str, name: str, arguments: str) {
+    t.id.push_str(id)
     t.name.push_str(name)
     t.arguments.push_str(arguments)
 }
 
-/// The reassembled (name, arguments) once the stream completes.
-pub fn ToolCallAccum.finish(move t: ToolCallAccum) -> (str, str) fails { std.Malformed } {
-    let name = t.name.into_str()?
-    let arguments = t.arguments.into_str()?
-    (name, arguments)
+pub fn ToolCallAccum.finish(move t: ToolCallAccum) -> ToolCall fails { std.Malformed } {
+    ToolCall { id: t.id.into_str()?, name: t.name.into_str()?, arguments: t.arguments.into_str()? }
 }
 
-priv fn start_server(script: str, trigger: str) -> StartedServer needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, std.Overflow } {
-    let cmd = harness.process.command("python3", [script.clone(), trigger.clone()])
+pub struct ClosedSession {
+    pub status: std.sys.Exit
+    pub stderr: str
+    pub timed_out: bool
+    pub tool: Option<ToolCall>
+    pub completed: bool
+    pub reason: str
+}
+
+pub struct StreamState {
+    decoder: SseDecoder
+    input: std.bytes.Bytes
+    pending: Vec<ModelEvent>
+    pending_index: u64
+    accum: ToolCallAccum
+    have_tool: bool
+    stop: bool
+    completed: bool
+    reason: str
+}
+
+pub fn StreamState.new() -> StreamState {
+    StreamState {
+        decoder: SseDecoder.new(),
+        input: std.bytes.Bytes.new(),
+        pending: [],
+        pending_index: 0u64,
+        accum: ToolCallAccum.new(),
+        have_tool: false,
+        stop: false,
+        completed: false,
+        reason: "",
+    }
+}
+
+priv fn StreamState.take_pending(mut state: StreamState) -> ModelEvent {
+    let event = std.mem.replace(mut state.pending[state.pending_index], .Pending)
+    state.pending_index += 1u64
+    if state.pending_index >= state.pending.len() {
+        state.pending.clear()
+        state.pending_index = 0u64
+    }
+    event
+}
+
+priv fn StreamState.push_payload(mut state: StreamState, payload: str) fails { std.sys.IoError, std.json.Bad } {
+    if payload == "[DONE]" {
+        state.stop = true
+        state.completed = true
+        return
+    }
+    let clean = payload.trim()
+    let bytes = std.bytes.of_str(clean)
+    let root = std.json.Cursor.new(bytes)
+    if root.raw()?.len() != bytes.len() {
+        fail std.sys.io(std.sys.IoKind.Invalid, "SSE payload must contain one JSON value")
+    }
+    let choice = root.field("choices")?.index(0u64)?
+    let delta = choice.field("delta")?
+    if delta.opt_field("content")? is .Some(content) {
+        let text = content.as_str()?
+        if !text.is_empty() {
+            state.pending.push(.Text { delta: text })
+        }
+    }
+    if delta.opt_field("tool_calls")? is .Some(calls) {
+        let iter = calls
+        let index: u64 = 0u64
+        loop {
+            let next = iter.next_elem()?
+            let .Some(call) = next else { break }
+            if index > 0u64 {
+                fail std.sys.io(std.sys.IoKind.Invalid, "multiple tool calls in one turn are unsupported")
+            }
+            let function = call.field("function")?
+            let id = (call.opt_str("id")?) ?? ""
+            let name = (function.opt_str("name")?) ?? ""
+            let arguments = (function.opt_str("arguments")?) ?? ""
+            if !id.is_empty() || !name.is_empty() || !arguments.is_empty() {
+                state.have_tool = true
+                state.accum.push(id, name, arguments)
+            }
+            index += 1u64
+        }
+    }
+    if choice.opt_str("finish_reason")? is .Some(reason) {
+        if !reason.is_empty() {
+            state.reason = reason
+            state.completed = true
+            state.stop = true
+        }
+    }
+}
+
+pub struct StreamFinish {
+    tool: Option<ToolCall>
+    completed: bool
+    reason: str
+}
+
+priv fn StreamState.finish(move state: StreamState) -> StreamFinish fails { std.Malformed } {
+    let tool: Option<ToolCall> = if state.have_tool { .Some(state.accum.finish()?) } else { .None }
+    StreamFinish { tool, completed: state.completed, reason: state.reason }
+}
+
+pub enum ProviderSession {
+    Live { child: std.sys.IoChild, state: StreamState }
+    Fake { chunks: Vec<std.bytes.Bytes>, index: u64, state: StreamState }
+}
+
+pub fn ProviderSession.inactive() -> ProviderSession {
+    .Fake { chunks: [], index: 0u64, state: StreamState.new() }
+}
+
+pub fn ProviderSession.start(mut config: ProviderConfig, turn: u64, messages: [Message]) -> ProviderSession needs { std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    if config.kind is .Fake {
+        if turn >= config.fake_turns.len() {
+            fail std.sys.io(std.sys.IoKind.Invalid, "fake provider turn is not scripted")
+        }
+        let chunks = std.mem.take(mut config.fake_turns[turn].chunks)
+        return .Fake { chunks, index: 0u64, state: StreamState.new() }
+    }
+    let body = encode_request(config.model, messages)?
+    let cmd = curl_command(config, move body)
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
-    let bytes = std.bytes.Bytes.new()
-    let port = try {
-        child.read_stdout_within(mut bytes, 2_000_000_000)?
-        let text = bytes.to_str()?.trim()
-        if text.is_empty() {
-            fail std.sys.io(std.sys.IoKind.TimedOut, "fixture port")
+    .Live { child, state: StreamState.new() }
+}
+
+pub fn ProviderSession.abort(move session: ProviderSession) needs { std.sys.Process } {
+    match move session {
+        .Live { child, .. } => child.abort(),
+        .Fake { .. } => ()
+    }
+}
+
+pub fn ProviderSession.close(move session: ProviderSession) -> ClosedSession needs { std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    match move session {
+        .Live { child, state } => {
+            let output = child.close()?
+            let finished = state.finish()?
+            ClosedSession { status: output.status, stderr: output.stderr, timed_out: output.timed_out, tool: finished.tool, completed: finished.completed, reason: finished.reason }
         }
-        std.num.parse_u64(text)?
+        .Fake { state, .. } => {
+            let finished = state.finish()?
+            ClosedSession { status: std.sys.Exit.Code { code: 0u8 }, stderr: "", timed_out: false, tool: finished.tool, completed: finished.completed, reason: finished.reason }
+        }
+    }
+}
+
+@derive(Copy)
+priv enum ReadOutcome {
+    Read { count: u64 }
+    Pending
+}
+
+priv fn live_next(move child: std.sys.IoChild, move state: StreamState) -> (ProviderSession, ModelEvent) needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let outcome = try {
+        loop {
+            if state.pending_index < state.pending.len() {
+                let event = state.take_pending()
+                break (ProviderSession.Live { child, state }, event)
+            }
+            if state.stop {
+                break (ProviderSession.Live { child, state }, .Eof)
+            }
+            let read = try {
+                ReadOutcome.Read { count: child.read_stdout_within(mut state.input, POLL_NS)? }
+            } catch {
+                err => {
+                    if err.kind is std.sys.IoKind.TimedOut {
+                        ReadOutcome.Pending
+                    } else {
+                        fail err
+                    }
+                }
+            }
+            match read {
+                .Pending => break (ProviderSession.Live { child, state }, .Pending),
+                .Read { count } => {
+                    if count == 0u64 {
+                        state.stop = true
+                        break (ProviderSession.Live { child, state }, .Eof)
+                    }
+                }
+            }
+            let payloads = state.decoder.feed(state.input.view_of())?
+            state.input.clear()
+            for payload in payloads {
+                state.push_payload(payload)?
+            }
+            if state.pending_index < state.pending.len() {
+                let event = state.take_pending()
+                break (ProviderSession.Live { child, state }, event)
+            }
+            if state.stop {
+                break (ProviderSession.Live { child, state }, .Eof)
+            }
+        }
     } catch {
         err => {
             child.abort()
             fail err
         }
     }
-    StartedServer { child, port }
+    outcome
 }
 
-priv fn run_curl(port: u64, trigger: str) -> (str, bool) needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
-    let url = "http://127.0.0.1:$port/"
-    let cmd = harness.process.command("/usr/bin/curl", ["--silent", "--show-error", "--no-buffer", "--fail", url])
-    cmd.env = .Some(["PATH=/usr/bin:/bin", "NO_PROXY=127.0.0.1", "no_proxy=127.0.0.1"])
-    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
-    let bytes = std.bytes.Bytes.new()
-    let result = try {
-        child.read_stdout_within(mut bytes, 2_000_000_000)?
-        let first = bytes.to_str()?
-        if !first.contains("\"first\"") {
-            fail std.sys.io(std.sys.IoKind.TimedOut, "first SSE event")
+priv fn fake_next(move chunks: Vec<std.bytes.Bytes>, move index: u64, move state: StreamState) -> (ProviderSession, ModelEvent) fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    loop {
+        if state.pending_index < state.pending.len() {
+            let event = state.take_pending()
+            return (ProviderSession.Fake { chunks, index, state }, event)
         }
-        let running = child.try_wait()?.is_none()
-        std.sys.Fs.write(trigger, std.bytes.of_str("go"))?
-        child.read_stdout_within(mut bytes, 2_000_000_000)?
-        let all = bytes.to_str()?
-        if !all.contains("\"second\"") {
-            fail std.sys.io(std.sys.IoKind.TimedOut, "second SSE event")
+        if state.stop || index >= chunks.len() {
+            state.stop = true
+            return (ProviderSession.Fake { chunks, index, state }, .Eof)
         }
-        (all, running)
-    } catch {
-        err => {
-            child.abort()
-            fail err
+        let chunk = std.mem.replace(mut chunks[index], std.bytes.Bytes.new())
+        index += 1u64
+        let payloads = state.decoder.feed(chunk.view_of())?
+        for payload in payloads {
+            state.push_payload(payload)?
+        }
+        if state.pending_index < state.pending.len() {
+            let event = state.take_pending()
+            return (ProviderSession.Fake { chunks, index, state }, event)
+        }
+        if state.stop {
+            return (ProviderSession.Fake { chunks, index, state }, .Eof)
         }
     }
-    let output = child.close()?
-    expect_success(output)?
-    result
 }
 
-pub fn streaming_probe(script: str, trigger: str) -> (str, bool) needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
-    let server = start_server(script, trigger)?
-    let result = try {
-        run_curl(server.port, trigger)?
-    } catch {
-        err => {
-            server.child.abort()
-            fail err
-        }
+pub fn ProviderSession.next(move session: ProviderSession) -> (ProviderSession, ModelEvent) needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    match move session {
+        .Live { child, state } => live_next(move child, move state)?,
+        .Fake { chunks, index, state } => fake_next(move chunks, move index, move state)?,
     }
-    let output = server.child.close()?
-    expect_success(output)?
-    result
 }
 
-/// Start the fixture and curl, read the first SSE event, then cancel curl before the trigger
-/// lets the server finish the response. Returns the partial text received, whether curl was
-/// still running (the response had not completed) at cancel time, and curl's pid so the caller
-/// can prove the cancel terminated it.
-pub fn cancel_probe(script: str, trigger: str) -> (str, bool, u32) needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, std.Overflow } {
-    let server = start_server(script, trigger)?
-    let result = try {
-        cancel_curl(server.port)?
-    } catch {
-        err => {
-            server.child.abort()
-            fail err
-        }
-    }
-    server.child.abort()
-    result
+priv fn push_json(mut out: std.bytes.Bytes, value: str) {
+    out.push_str(std.json.encode<str>(value))
 }
 
-priv fn cancel_curl(port: u64) -> (str, bool, u32) needs { std.sys.Process } fails { std.sys.IoError, std.Malformed } {
-    let url = "http://127.0.0.1:$port/"
-    let cmd = harness.process.command("/usr/bin/curl", ["--silent", "--show-error", "--no-buffer", url])
-    cmd.env = .Some(["PATH=/usr/bin:/bin", "NO_PROXY=127.0.0.1", "no_proxy=127.0.0.1"])
-    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
-    let pid = child.pid()
-    let bytes = std.bytes.Bytes.new()
-    let text = try {
-        child.read_stdout_within(mut bytes, 2_000_000_000)?
-        let text = bytes.to_str()?
-        if !text.contains("\"first\"") {
-            fail std.sys.io(std.sys.IoKind.TimedOut, "first SSE event")
+pub fn encode_request(model: str, messages: [Message]) -> str fails { std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"model\":")
+    push_json(mut out, model)
+    out.push_str(",\"stream\":true,\"messages\":[")
+    let first = true
+    for message in messages {
+        if !first {
+            out.push_byte(',')
         }
-        text
-    } catch {
-        err => {
-            child.abort()
-            fail err
+        first = false
+        out.push_str("{\"role\":\"")
+        out.push_str(match message.role {
+            .System => "system",
+            .User => "user",
+            .Assistant => "assistant",
+            .AssistantTool => "assistant",
+            .ToolResult => "tool",
+        })
+        out.push_str("\",\"content\":")
+        push_json(mut out, message.content)
+        if message.role is .AssistantTool {
+            out.push_str(",\"tool_calls\":[{\"id\":")
+            push_json(mut out, message.id)
+            out.push_str(",\"type\":\"function\",\"function\":{\"name\":")
+            push_json(mut out, message.name)
+            out.push_str(",\"arguments\":")
+            push_json(mut out, message.arguments)
+            out.push_str("}}]")
+        } else if message.role is .ToolResult {
+            out.push_str(",\"tool_call_id\":")
+            push_json(mut out, message.id)
         }
+        out.push_byte('}')
     }
-    let running = try {
-        child.try_wait()?.is_none()
-    } catch {
-        err => {
-            child.abort()
-            fail err
-        }
-    }
-    child.abort()
-    (text, running, pid)
+    out.push_str("],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"description\":\"Read a UTF-8 file inside the workspace\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}}}]}")
+    out.into_str()?
 }
 
-pub fn curl_capture(url: str) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
-    let cmd = harness.process.command("/usr/bin/curl", ["--silent", "--show-error", "--fail", url.clone()])
-    cmd.env = .Some(["PATH=/usr/bin:/bin", "NO_PROXY=127.0.0.1", "no_proxy=127.0.0.1"])
+priv fn curl_command(config: ProviderConfig, move body: str) -> std.sys.Command {
+    let url = std.path.join(config.base_url, "chat/completions")
+    let cmd = harness.process.command("/usr/bin/curl", [
+        "--silent",
+        "--show-error",
+        "--no-buffer",
+        "--noproxy",
+        "127.0.0.1,localhost",
+        "--request",
+        "POST",
+        "--header",
+        "Content-Type: application/json",
+        "--header",
+        "Authorization: Bearer ${config.api_key}",
+        "--data-binary",
+        body,
+        "--write-out",
+        "%{stderr}%{http_code}",
+        url,
+    ])
+    std.sys.timeout(mut cmd, config.timeout_ns)
+    cmd
+}
+
+pub fn http_status(stderr: str) -> Option<u64> {
+    let text = stderr.trim()
+    if text.len() < 3u64 {
+        return .None
+    }
+    let digits = text[text.len() - 3u64..]
     try {
-        std.sys.Process.run(cmd)?
+        .Some(std.num.parse_u64(digits)?)
     } catch {
-        std.sys.Nonzero { output } => output,
-        _ => ?
+        std.Malformed { .. } => .None,
+        std.Overflow { } => .None
     }
 }

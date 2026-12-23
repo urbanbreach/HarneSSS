@@ -1,0 +1,180 @@
+#!/usr/bin/env python3
+import fcntl, json, os, pty, select, signal, struct, subprocess, sys, tempfile, termios, threading, time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+BIN = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else "harness")
+EVIDENCE = os.environ.get("HARNESS_EVIDENCE_DIR")
+TMP = tempfile.TemporaryDirectory(prefix="harnes-integration-", dir="/tmp")
+ROOT = Path(TMP.name)
+(ROOT / "LICENSE").write_text("MIT\n")
+
+
+def environment(base=None):
+    env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8", "TERM": "xterm-256color",
+           "COLORTERM": "truecolor", "PWD": str(ROOT), "HOME": str(ROOT / "home"),
+           "XDG_CONFIG_HOME": str(ROOT / "xdg-config"), "XDG_DATA_HOME": str(ROOT / "xdg-data"),
+           "XDG_CACHE_HOME": str(ROOT / "xdg-cache"), "XDG_STATE_HOME": str(ROOT / "xdg-state")}
+    if base:
+        env.update(HARNESS_OPENAI_BASE_URL=base, HARNESS_OPENAI_API_KEY="test-key", HARNESS_OPENAI_MODEL="test-model")
+    return env
+
+
+def sse(delta, finish=None):
+    row = {"choices": [{"delta": delta, "finish_reason": finish}]}
+    return b"data: " + json.dumps(row, separators=(",", ":")).encode() + b"\n\n"
+
+
+TOOL = sse({"tool_calls": [{"index": 0, "id": "call_1", "type": "function", "function": {
+    "name": "read_file", "arguments": "{\"path\":\"LICENSE\"}"}}]}, "tool_calls") + b"data: [DONE]\n\n"
+FINAL = sse({"content": "Done"}, "stop") + b"data: [DONE]\n\n"
+STATE = {"requests": [], "release": threading.Event()}
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+        STATE["requests"].append(body)
+        if self.path != "/v1/chat/completions" or self.headers.get("Authorization") != "Bearer test-key":
+            self.send_response(401); self.end_headers(); return
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        prompt = next((m.get("content", "") for m in body["messages"] if m["role"] == "user"), "")
+        try:
+            if prompt == "hold" and not any(m["role"] == "tool" for m in body["messages"]):
+                self.wfile.write(sse({"content": "Reading"})); self.wfile.flush()
+                STATE["release"].wait(5)
+                self.wfile.write(FINAL); self.wfile.flush()
+            elif any(m["role"] == "tool" for m in body["messages"]):
+                self.wfile.write(FINAL); self.wfile.flush()
+            else:
+                self.wfile.write(sse({"content": "Reading"}) + TOOL); self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        self.close_connection = True
+
+
+class Tui:
+    def __init__(self, args, env):
+        self.pid, self.fd = pty.fork()
+        if self.pid == 0:
+            os.chdir(ROOT)
+            os.execve(BIN, [BIN] + args, env)
+        self.out = bytearray()
+        self.status = None
+        self.resize(80, 24)
+        os.set_blocking(self.fd, False)
+
+    def read(self):
+        while select.select([self.fd], [], [], 0)[0]:
+            try:
+                chunk = os.read(self.fd, 65536)
+                if not chunk: return
+                self.out.extend(chunk)
+            except BlockingIOError:
+                return
+            except OSError:
+                return
+
+    def wait(self, marker, after=0, timeout=6):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if marker in self.out[after:]: return
+            self.read()
+            if marker in self.out[after:]: return
+            if self.status is not None: break
+            time.sleep(.01)
+        raise AssertionError(f"missing {marker!r}; tail={bytes(self.out[-800:])!r}")
+
+    def send(self, data):
+        os.write(self.fd, data)
+
+    def resize(self, cols, rows):
+        fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+
+    def exit(self, timeout=6):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            self.read()
+            done, status = os.waitpid(self.pid, os.WNOHANG)
+            if done:
+                self.status = status
+                return os.waitstatus_to_exitcode(status)
+            time.sleep(.01)
+        raise AssertionError("TUI did not exit")
+
+    def close(self):
+        if self.status is None:
+            try: os.kill(self.pid, signal.SIGKILL)
+            except ProcessLookupError: pass
+            try: self.status = os.waitpid(self.pid, 0)[1]
+            except ChildProcessError: pass
+        os.close(self.fd)
+
+
+def save(name, data):
+    if EVIDENCE:
+        path = Path(EVIDENCE); path.mkdir(parents=True, exist_ok=True)
+        (path / name).write_bytes(data)
+
+
+server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+server.daemon_threads = True
+thread = threading.Thread(target=server.serve_forever, daemon=True)
+thread.start()
+base = f"http://127.0.0.1:{server.server_port}/v1"
+checks = []
+fake = live = None
+try:
+    asked = subprocess.run([BIN, "ask", "--json", "inspect"], cwd=ROOT, env=environment(base),
+                           capture_output=True, timeout=10)
+    assert asked.returncode == 0, asked.stderr
+    rows = [json.loads(line) for line in asked.stdout.splitlines()]
+    assert rows == [{"event": "text", "delta": "Reading"},
+                    {"event": "tool_result", "name": "read_file", "content": "MIT\n"},
+                    {"event": "text", "delta": "Done"}, {"event": "done", "text": "Done"}], rows
+    assert len(STATE["requests"]) == 2 and STATE["requests"][1]["messages"][-1]["role"] == "tool"
+    save("ask-live.ndjson", asked.stdout)
+    checks.append("built-binary live ask tool round trip")
+
+    fake = Tui(["tui", "--fake"], environment())
+    fake.wait(b"HarneSSS")
+    mark = len(fake.out); fake.send(b"inspect\r")
+    for marker in (b"Reading", b"read_file", b"MIT", b"Done"): fake.wait(marker, mark)
+    mark = len(fake.out); fake.send(b"\x1b[200~line one\nline two\x1b[201~")
+    fake.wait(b"line one", mark); fake.wait(b"line two", mark); fake.send(b"\x1b"); time.sleep(.1)
+    mark = len(fake.out); fake.send(b"/help\r"); fake.wait(b"up/down history", mark)
+    mark = len(fake.out); fake.send(b"\x1b[A"); fake.wait(b"/help", mark); fake.send(b"\x1b"); time.sleep(.1)
+    mark = len(fake.out); fake.resize(100, 30); time.sleep(.2); fake.read(); assert len(fake.out) > mark
+    fake.send(b"/quit\r")
+    assert fake.exit() == 0
+    assert b"\x1b[?1049l" in fake.out and b"\x1b[?2004l" in fake.out
+    save("tui-fake.ansi", fake.out)
+    checks.append("PTY fake stream, multiline paste, help, history, resize, slash quit and cleanup")
+    fake.close(); fake = None
+
+    live = Tui(["tui"], environment(base))
+    live.wait(b"HarneSSS")
+    mark = len(live.out); live.send(b"hold\r"); live.wait(b"Reading", mark)
+    live.send(b"\x1b"); live.wait(b"cancelled", mark); live.wait(b"ready |", mark)
+    mark = len(live.out); live.send(b"inspect\r")
+    for marker in (b"read_file", b"MIT", b"Done"): live.wait(marker, mark)
+    live.wait(b"ready |", mark)
+    live.send(b"\x03")
+    assert live.exit() == 0
+    save("tui-live.ansi", live.out)
+    checks.append("PTY live cancellation, ready recovery, second tool round trip and Ctrl-C quit")
+    live.close(); live = None
+    assert len(STATE["requests"]) >= 5
+    save("integration.json", json.dumps({"ok": True, "checks": checks, "provider_requests": len(STATE["requests"])}, indent=2).encode() + b"\n")
+    print("ok: " + "; ".join(checks))
+finally:
+    STATE["release"].set()
+    if fake: fake.close()
+    if live: live.close()
+    server.shutdown(); server.server_close(); thread.join(timeout=2)
+    TMP.cleanup()

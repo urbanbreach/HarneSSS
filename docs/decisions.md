@@ -7,7 +7,7 @@
 - **Providers:** an OpenAI-compatible streaming provider first and Anthropic second, both using API keys. Recorded fixtures and a deterministic fake provider are the CI boundary; live credentials are not required.
 - **HTTPS:** system `/usr/bin/curl` with the host libcurl/OpenSSL stack. Blood TLS and cryptography are not used for production transport. The external stack still receives the Phase 5 security review before release.
 - **Compatibility:** pre-1.0 APIs may change with explicit release notes. Persisted frames and extension messages carry format version 1; readers reject unsupported versions rather than guessing.
-- **Security boundary:** Phase 0 packages declare explicit capabilities; the echo plugin depends only on framing and stdio. The production permission layer, project trust, secret redaction, and path/network/process approval defaults are Phase 2 gates, not claims about the current spike.
+- **Security boundary:** Phase 0 packages declare explicit capabilities; the echo plugin depends only on framing and stdio. Independent Phase 1 review removed unused core `.Stdio` production access and `.Clock/.Net/.Tty/.Random/.Scheduler` test access; core now declares only `.Process/.Fs` plus test-only `.Env`. The production permission layer, project trust, secret redaction, and path/network/process approval defaults are Phase 2 gates, not claims about the current spike.
 
 ## Architecture decisions
 
@@ -19,7 +19,7 @@
 | Wire format | Magic `HNS1`, version, reserved header bytes, u64 little-endian length, CRC32C, then payload; CBOR where structured data is needed; 64 MiB maximum; encode and decode both reject oversize | `frame/frame.blood`, `frame/` tests |
 | Session format | Sequenced checked frames in an append-only log; recovery truncates an invalid tail but refuses corruption followed by later valid frames; atomic snapshots plus tail-only resume | `core/session/session.blood`, `core/session/session_tests.blood` |
 | Checksums | CRC32C for accident detection only, never authenticity or security | `frame/frame.blood`; artifact signatures remain a Phase 3/5 requirement |
-| TUI | Blood `pkg/tui`/`pkg/terminal`, retained frames and differential output. The spike proves bounded viewport rendering and sanitization; transcript virtualization is **not yet implemented** and remains a Phase 1 requirement | `app/ui/`, `app/bench/micro.blood` |
+| TUI | Blood `pkg/tui`/`pkg/terminal`, retained frames and differential output. Phase 0 proved bounded viewport rendering and sanitization but not virtualization; Phase 1 implemented the hosted virtualized slice recorded below | `app/ui/`, `app/bench/micro.blood` |
 | PTY | Test-only external `pkg/pty`; production shell tools use controlled pipes unless a PTY is explicitly requested. FFI allowlist: `blood_pty_*`, `read`, `write`, `close`, `poll`, `fcntl`, `usleep`, `kill` | `pty/package.blood`, `pty/pty_tests.blood` |
 | Source size | No `util`/`common`/`misc` modules, no generated-source layer, no abstraction without a second implementation or fake; spike-only code must be pruned or replaced as production code arrives | `bench/loc.py`, phase LOC gates below |
 
@@ -51,8 +51,8 @@ These are measured gates on the recorded host, not estimates. A missed gate bloc
 | CLI maximum RSS | ≤ 4096 KiB | 1764 KiB | Pass |
 | Optimized binary size | ≤ 2 MiB | 104,680 bytes | Pass |
 | Unchanged TUI frame | 0 emitted bytes | 0 bytes (`TestApp.draw` returns ANSI byte count) | Pass |
-| 24-row, 80x24 TUI frame p95 | ≤ 16 ms | 16.325 µs | Pass; this replaces the invalid old “100-row in 80x24” label |
-| 24-row TUI allocations / copies | 0 / 0 per timed iteration | 0 / 0 | Pass |
+| 24-row, 80x24 TUI frame p95 | Do not use the Phase 0 value | 16.325 µs recorded | **Invalid:** identical redraws emitted zero bytes; superseded by the Phase 1 alternating-frame benchmark |
+| 24-row TUI allocations / copies | Do not use the Phase 0 value | 0 / 0 recorded | **Invalid for frame work:** the timed iterations were no-ops |
 | Frame round-trip | Record baseline and prevent regression | 81.466 ns median, 82.135 ns p95; 2 allocations, 96 heap bytes, 0 copies per timed iteration | Baseline recorded |
 | Sidecar transport spike | p95 ≤ 5 ms, excluding tool work | 11.194 µs p95; 9.755 µs median; 30/30 checksums | Spike passes; production dispatch gate remains forward |
 | In-process framing comparison | Record baseline | 0.134 µs p95; 0.117 µs median | Sidecar/in-process median ratio: 83.43x; keep hot paths in process |
@@ -71,15 +71,15 @@ In the authoritative 30-run post-restructure comparison, no acquired reference w
 
 ### Source-size position
 
-HarneSSS currently has **2761 code lines including tests and development tools**. The reference counts below use tokei 15 at the recorded shallow-clone commits; “production” removes only documented test/bench/vendor/generated files. HarneSSS is smaller than every total and every conservative production subtotal, but this is not a perfectly normalized runtime-only comparison: reference inline tests cannot all be separated, unrecognized tracked files contribute zero, and HarneSSS uses its documented Blood counter because tokei has no Blood definition.
+Phase 0 HarneSSS had **2761 code lines including tests and development tools**. The reference counts below use tokei 15 at the recorded shallow-clone commits and include every tracked source file recognized by tokei, including tests and vendor files. HarneSSS is smaller than every all-tracked total. This is not a runtime-only comparison: unrecognized tracked files contribute zero, reference inline tests remain included, and HarneSSS uses its documented Blood counter because tokei has no Blood definition.
 
-| Repository | Commit | All tracked source code lines | Production subtotal code lines |
-|---|---|---:|---:|
-| R3 | `1d0af9bd082f` | 1,757,566 | 723,265 |
-| R1 | `1613b10da563` | 2,069,035 | 1,361,162 |
-| R2 | `dd5a0d961cb2` | 7,009,747 | 917,815 |
+| Repository | Commit | All tracked source code lines |
+|---|---|---:|
+| R3 | `1d0af9bd082f` | 1,757,566 |
+| R1 | `1613b10da563` | 2,069,035 |
+| R2 | `dd5a0d961cb2` | 7,009,747 |
 
-The complete methodology, exclusions, per-language counts, and limitations are in `evidence/phase0/reference-loc.json`; independent exclusion-set and totals reconciliation passed for all three repositories in `evidence/phase0/logs/reference-loc-validation.log`. In particular, R1 retains a rough ~639k lines of inline Zig tests in its production subtotal, so no precise runtime-only ratio is claimed.
+`bench/reference_loc.py` reproduces `evidence/phase0/reference-loc.json`: it verifies each commit and clean clone, runs tokei with `--hidden --no-ignore`, and proves every counted path is tracked. The earlier unsupported production-subtotal report was removed rather than retained without its generator; no precise runtime-only ratio is claimed.
 
 ## Measurement integrity
 
@@ -105,3 +105,41 @@ The complete methodology, exclusions, per-language counts, and limitations are i
 - Microbenchmarks, binary hash/size, source size, and test logs: `evidence/phase0/` as indexed in its `README.md`.
 
 Phase 1 may start from this recorded baseline. Its first size task is to replace or remove spike-only scaffolding while adding the deterministic core, one real provider plus fake, native read-file round trip, hosted TUI, and `ask --json`.
+
+# Phase 1 decision record
+
+## Delivered architecture
+
+- `core/agent/` is the single deterministic event machine. `core/provider/` owns live curl and raw-fake sessions but shares SSE/JSON/tool assembly; `core/tools/read_file.blood` is the first native tool. `app/ask.blood` and `app/ui/` are thin adapters over the same `AgentEvent` schema.
+- The hosted TUI uses `tui.run`, not a second event loop. A scoped worker owns each `Agent`/`ProviderSession`; channels carry commands and the original agent events, and `WakeChannel` coalesces redraw wakeups. Input and event channels are closed before worker join. Caret-only keys redraw, Esc/Ctrl-C cancel while busy, and Ctrl-C quits while idle.
+- `VList.visible_range` declares only the visible window plus overscan. Wrapped heights use Blood's Unicode wrapping policy and are recomputed on resize. The transcript retains at most 2,048 logical rows; rendered copies are not retained. Model/tool/file text uses `text_untrusted`. The input has a three-row interior, synchronized caret scrolling, multiline paste, history, and static warm-frame status text.
+- Direct `terminal`/`ui.tokens` dependencies replace the redundant transitive grant. The composition root explicitly provides `HostSys`, `TermWakeCtlSys`, `TermWakeSys`, and `PoolTasks`; `ffi: Ffi {}` declares no project C symbols and no broad libc allowlist was added.
+- Phase 0 session, sidecar, process-helper, frame-test, and demo-UI scaffolding is pruned from the active tree but remains in commit `5796abe`. Phase 2 restores production sessions/tools; Phase 3 restores the sidecar transport and catalog. The unsupported aggregate `validation.json` and production-subtotal LOC report were removed; `bench/gates.sh` and `bench/reference_loc.py` are the committed producers for the retained gate/reference reports.
+
+## Phase 1 gates
+
+| Metric | Result | Status |
+|---|---:|---|
+| Debug / release tests | 35/35 and 35/35; all release tests executed | Pass |
+| Source code including tests/tools | **3,424 / 3,500 lines** | Pass; 76 lines headroom |
+| Optimized binary | 1,330,576 bytes | Pass; ≤ 2 MiB |
+| `--version` median / p95 | 1.168210 / 1.323606 ms | Pass; R1 0.804658 / 0.967730 ms, so slower |
+| `--help` median / p95 | 1.219157 / 1.413918 ms | Pass; R1 0.844594 / 0.979838 ms, so slower |
+| Fresh-HOME `--version` median / p95 | 1.169220 / 1.481677 ms | Pass; warm page cache, not cold cache |
+| Maximum startup-section RSS | 2,512 KiB | Pass; ≤ 4,096 KiB |
+| First frame median / p95 | 51.710 / 54.796 µs; 84 allocations, 279,368 heap bytes | Baseline recorded; optimize in Phase 5 |
+| Warm virtual frame median / p95 | 26.567 / 26.808 µs; 0 allocations/copies | Baseline recorded; real alternating visible content |
+| Input update plus frame median / p95 | 4.604 / 4.762 µs; 0 allocations/copies | Baseline recorded; excludes terminal/provider waits |
+| Built-binary integration | Live ask round trip; fake and live PTY flows; five additional repeats | Pass |
+
+The complete distributions, raw runs, binary hash, commands, and limitations are indexed in `evidence/phase1/README.md`. HarneSSS beat the other acquired references on version/help but remained slower than R1; no fastest claim is made.
+
+## Explicit limits carried forward
+
+- The provider API key currently appears in curl argv and can be visible in `ps`. Phase 2 must move credentials out of argv and add secret redaction before release.
+- `status --json` is still a stub. Durable sessions, workspace trust, permissions, the second provider, and side files are Phase 2 requirements, not existing features.
+- `read_file` rejects lexical escapes and a final-component symlink, but Blood's `ReadNonBlockNoFollow` still traverses symlinked parent directories. Absolute `PWD` is accepted as a workspace hint, not verified as the process cwd. This is not yet a workspace sandbox; Phase 2 must establish the actual trusted cwd, enforce resolution beneath it, and add parent-symlink escape tests.
+- Blood TLS/cryptography remains unaudited and unused. The external curl stack still requires Phase 5 review.
+- Only Linux x86-64-v3 was built and tested. No macOS/Windows claim is made.
+- A logical row is capped at 65,535 cells to match the view's `u16` height domain; taller content is clipped rather than desynchronizing scroll geometry. Phase 4 must chunk such rows if full visibility is required.
+- Session restore must revalidate snapshot prefixes and sequence continuity; sidecar restore must validate magic before length reads and reset buffers after mid-frame errors. These pruned-spike findings remain Phase 2/3 acceptance items.

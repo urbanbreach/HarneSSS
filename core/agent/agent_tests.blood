@@ -1,0 +1,179 @@
+namespace harness.agent
+
+priv fn chunk(text: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str(text)
+    out
+}
+
+priv fn tool_stream() -> str {
+    let out = ""
+    out.push("data: {\"choices\":[{\"delta\":{\"content\":\"Reading\"},\"finish_reason\":null}]}\n\n")
+    out.push("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\"}}]}}]}\n\n")
+    out.push("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"LICENSE\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n")
+    out.push("data: [DONE]\n\n")
+    out
+}
+
+priv fn final_stream() -> str {
+    "data: {\"choices\":[{\"delta\":{\"content\":\"Done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+}
+
+priv fn fake_config(move streams: Vec<str>) -> harness.provider.ProviderConfig {
+    let turns = Vec.new<harness.provider.FakeTurn>()
+    for stream in move streams {
+        let chunks = Vec.new<std.bytes.Bytes>()
+        chunks.push(chunk(stream))
+        turns.push(harness.provider.FakeTurn { chunks })
+    }
+    harness.provider.ProviderConfig.fake(move turns)
+}
+
+priv fn two_turn_config() -> harness.provider.ProviderConfig {
+    let streams = Vec.new<str>()
+    streams.push(tool_stream())
+    streams.push(final_stream())
+    fake_config(move streams)
+}
+
+priv struct RunResult {
+    agent: Agent
+    events: Vec<AgentEvent>
+}
+
+priv fn run_agent(move config: harness.provider.ProviderConfig, workspace: str, max_turns: u64) -> RunResult needs { std.sys.Process, std.sys.Fs } {
+    let owned = workspace.clone()
+    let agent = Agent.new(move config, move owned, move "inspect", max_turns)
+    let session = harness.provider.ProviderSession.inactive()
+    let events = Vec.new<AgentEvent>()
+    loop {
+        let (next_agent, next_session, event) = Agent.next(move agent, move session)
+        agent = next_agent
+        session = next_session
+        let terminal = event is .Done || event is .Error || event is .Cancelled
+        events.push(event)
+        if terminal {
+            break
+        }
+    }
+    session.abort()
+    RunResult { agent, events }
+}
+
+test "agent completes a real read-file round trip with ordered messages" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("harness-agent")?
+        defer temp.close()?
+        let root = temp.path()
+        std.sys.Fs.write(temp.join("LICENSE")?, std.bytes.of_str("MIT\n"))?
+        let result = run_agent(two_turn_config(), root, 4u64)
+        assert result.events == [
+            .Pending,
+            .Text { delta: "Reading" },
+            .ToolResult { name: "read_file", content: "MIT\n" },
+            .Pending,
+            .Text { delta: "Done" },
+            .Done { text: "Done" },
+        ]
+        assert Agent.status(result.agent) is .Done
+        let messages = Agent.messages(result.agent)
+        assert messages.len() == 5u64
+        assert messages[0].role is .System
+        assert messages[1].role is .User
+        assert messages[2].role is .AssistantTool
+        assert messages[2].id == "call_1"
+        assert messages[3].role is .ToolResult
+        assert messages[3].id == "call_1"
+        assert messages[3].content == "MIT\n"
+        assert messages[4].role is .Assistant
+        assert messages[4].content == "Done"
+    }
+}
+
+test "tool errors are ordered results and do not become provider failures" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("harness-agent-error")?
+        defer temp.close()?
+        let result = run_agent(two_turn_config(), temp.path(), 4u64)
+        assert Agent.status(result.agent) is .Done
+        assert std.text.show(result.events[2]).contains("ERROR")
+        assert result.events[5] == .Done { text: "Done" }
+        let messages = Agent.messages(result.agent)
+        assert messages[3].role is .ToolResult
+        assert messages[3].content.starts_with("ERROR")
+    }
+}
+
+test "malformed and incomplete streams fail without committing assistant messages" {
+    provide { std.sys.Host } {
+        let malformed = run_agent(fake_config(move ["data: {\"choices\":\n\n"]), "/tmp", 4u64)
+        assert Agent.status(malformed.agent) is .Failed
+        assert std.text.show(malformed.events[malformed.events.len() - 1u64]).contains("malformed provider JSON")
+        assert Agent.messages(malformed.agent).len() == 2u64
+
+        let incomplete = run_agent(fake_config(move ["data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n"]), "/tmp", 4u64)
+        assert Agent.status(incomplete.agent) is .Failed
+        assert std.text.show(incomplete.events[incomplete.events.len() - 1u64]).contains("before a complete response")
+        assert Agent.messages(incomplete.agent).len() == 2u64
+    }
+}
+
+test "turn limit stops before another provider turn" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("harness-agent-limit")?
+        defer temp.close()?
+        std.sys.Fs.write(temp.join("LICENSE")?, std.bytes.of_str("MIT\n"))?
+        let streams = Vec.new<str>()
+        streams.push(tool_stream())
+        streams.push(tool_stream())
+        let result = run_agent(fake_config(move streams), temp.path(), 1u64)
+        assert Agent.status(result.agent) is .Failed
+        assert result.events.len() == 4u64
+        assert std.text.show(result.events[3]).contains("turn limit")
+    }
+}
+
+test "cancellation works before start and during every active state" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("harness-agent-cancel")?
+        defer temp.close()?
+        std.sys.Fs.write(temp.join("LICENSE")?, std.bytes.of_str("MIT\n"))?
+        for target in 0..5u64 {
+            let agent = Agent.new(two_turn_config(), temp.path().clone(), move "inspect", 4u64)
+            let session = harness.provider.ProviderSession.inactive()
+            let index: u64 = 0u64
+            loop {
+                if index == target {
+                    agent = Agent.cancel(move agent)
+                    let (next_agent, next_session, event) = Agent.next(move agent, move session)
+                    agent = next_agent
+                    session = next_session
+                    assert event is .Cancelled
+                    assert Agent.status(agent) is .Cancelled
+                    break
+                }
+                let (next_agent, next_session, event) = Agent.next(move agent, move session)
+                agent = next_agent
+                session = next_session
+                assert !(event is .Error)
+                index += 1u64
+            }
+            session.abort()
+        }
+    }
+}
+
+test "terminal states are idempotent" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("harness-agent-terminal")?
+        defer temp.close()?
+        std.sys.Fs.write(temp.join("LICENSE")?, std.bytes.of_str("MIT\n"))?
+        let result = run_agent(two_turn_config(), temp.path(), 4u64)
+        let agent = Agent.cancel(move result.agent)
+        let session = harness.provider.ProviderSession.inactive()
+        let (agent, session, event) = Agent.next(move agent, move session)
+        assert event is .Pending
+        assert Agent.status(agent) is .Done
+        session.abort()
+    }
+}

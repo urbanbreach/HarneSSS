@@ -1,0 +1,203 @@
+namespace harness.provider
+
+pub const LIVE_SERVER_PY: str = r#"import http.server
+import json
+import pathlib
+import socketserver
+import sys
+import time
+
+mode = sys.argv[1]
+out = pathlib.Path(sys.argv[2])
+count = 0
+
+def event(value):
+    return b"data: " + json.dumps(value, separators=(",", ":")).encode() + b"\n\n"
+
+first = event({"choices": [{"delta": {"content": "Reading"}, "finish_reason": None}]})
+call1 = {"index": 0, "id": "call_1", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\":"}}
+call2 = {"index": 0, "function": {"arguments": "\"LICENSE\"}"}}
+tool = first + event({"choices": [{"delta": {"tool_calls": [call1]}}]}) + event({"choices": [{"delta": {"tool_calls": [call2]}, "finish_reason": "tool_calls"}]}) + b"data: [DONE]\n\n"
+final = event({"choices": [{"delta": {"content": "Done"}, "finish_reason": "stop"}]}) + b"data: [DONE]\n\n"
+partial = event({"choices": [{"delta": {"content": "partial"}}]})
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        global count
+        count += 1
+        body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        (out / f"request{count}.json").write_bytes(body)
+        (out / f"auth{count}.txt").write_text(self.headers.get("Authorization", ""))
+        if mode == "auth":
+            self.send_response(401)
+            self.end_headers()
+            self.wfile.write(b"{\"error\":\"unauthorized\"}")
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        if mode == "truncated":
+            self.wfile.write(partial)
+            self.wfile.flush()
+            self.close_connection = True
+            return
+        if mode == "cancel":
+            self.wfile.write(first)
+            self.wfile.flush()
+            time.sleep(30)
+            return
+        payload = final if mode == "agent" and count == 2 else tool
+        first_end = payload.index(b"\n\n") + 2
+        self.wfile.write(payload[:first_end])
+        self.wfile.flush()
+        time.sleep(0.1)
+        for byte in payload[first_end:]:
+            self.wfile.write(bytes([byte]))
+            self.wfile.flush()
+            time.sleep(0.0005)
+
+    def log_message(self, *args):
+        pass
+
+with socketserver.TCPServer(("127.0.0.1", 0), Handler) as server:
+    print(server.server_address[1], flush=True)
+    for _ in range(2 if mode == "agent" else 1):
+        server.handle_request()
+"#
+
+priv struct StartedServer {
+    child: std.sys.IoChild
+    port: u64
+}
+
+priv fn start_server(root: str, mode: str) -> StartedServer needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let script = std.path.join(root, "server.py")
+    std.sys.Fs.write(script, std.bytes.of_str(LIVE_SERVER_PY))?
+    let cmd = harness.process.command("python3", [script, mode.clone(), root.clone()])
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    let bytes = std.bytes.Bytes.new()
+    let port = try {
+        child.read_stdout_within(mut bytes, 2_000_000_000u64)?
+        let text = bytes.to_str()?.trim()
+        if text.is_empty() {
+            fail std.sys.io(std.sys.IoKind.TimedOut, "fixture port")
+        }
+        std.num.parse_u64(text)?
+    } catch {
+        err => {
+            child.abort()
+            fail err
+        }
+    }
+    StartedServer { child, port }
+}
+
+priv fn live_config(port: u64) -> ProviderConfig {
+    let base = "http://127.0.0.1:${port}/v1"
+    let config = ProviderConfig.openai(move base, move "test-key", move "test-model")
+    config.timeout_ns = 5_000_000_000u64
+    config
+}
+
+priv struct LiveResult {
+    agent: harness.agent.Agent
+    events: Vec<harness.agent.AgentEvent>
+}
+
+priv fn run_live(move config: ProviderConfig, workspace: str) -> LiveResult needs { std.sys.Process, std.sys.Fs } {
+    let agent = harness.agent.Agent.new(move config, workspace.clone(), move "inspect", 4u64)
+    let session = ProviderSession.inactive()
+    let events = Vec.new<harness.agent.AgentEvent>()
+    loop {
+        let (next_agent, next_session, event) = harness.agent.Agent.next(move agent, move session)
+        agent = next_agent
+        session = next_session
+        let terminal = event is .Done || event is .Error || event is .Cancelled
+        if !(event is .Pending) {
+            events.push(event)
+        }
+        if terminal {
+            break
+        }
+    }
+    session.abort()
+    LiveResult { agent, events }
+}
+
+test "real curl completes a streamed two-request tool round trip" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("harness-live-agent")?
+        defer temp.close()?
+        let root = temp.path()
+        std.sys.Fs.write(temp.join("LICENSE")?, std.bytes.of_str("MIT\n"))?
+        let server = start_server(root, "agent")?
+        let port = server.port
+        defer server.child.abort()
+        let result = run_live(live_config(port), root)
+        assert result.events == [
+            .Text { delta: "Reading" },
+            .ToolResult { name: "read_file", content: "MIT\n" },
+            .Text { delta: "Done" },
+            .Done { text: "Done" },
+        ]
+        let first = std.sys.Fs.read_text(std.path.join(root, "request1.json"))?
+        let second = std.sys.Fs.read_text(std.path.join(root, "request2.json"))?
+        let auth = std.sys.Fs.read_text(std.path.join(root, "auth1.txt"))?
+        assert first.contains("\"model\":\"test-model\"")
+        assert first.contains("\"name\":\"read_file\"")
+        assert second.contains("\"role\":\"tool\"")
+        assert second.contains("\"tool_call_id\":\"call_1\"")
+        assert second.contains("MIT\\n")
+        assert auth == "Bearer test-key"
+    }
+}
+
+test "real curl preserves HTTP authentication failures" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("harness-live-auth")?
+        defer temp.close()?
+        let server = start_server(temp.path(), "auth")?
+        let port = server.port
+        defer server.child.abort()
+        let result = run_live(live_config(port), temp.path())
+        assert harness.agent.Agent.status(result.agent) is .Failed
+        assert std.text.show(result.events[result.events.len() - 1u64]).contains("401")
+    }
+}
+
+test "real curl rejects connection loss before completion" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("harness-live-truncated")?
+        defer temp.close()?
+        let server = start_server(temp.path(), "truncated")?
+        let port = server.port
+        defer server.child.abort()
+        let result = run_live(live_config(port), temp.path())
+        assert harness.agent.Agent.status(result.agent) is .Failed
+        assert std.text.show(result.events[result.events.len() - 1u64]).contains("before a complete response")
+        assert harness.agent.Agent.messages(result.agent).len() == 2u64
+    }
+}
+
+test "real curl streams before completion and cancellation aborts it" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("harness-live-cancel")?
+        defer temp.close()?
+        let server = start_server(temp.path(), "cancel")?
+        let port = server.port
+        defer server.child.abort()
+        let agent = harness.agent.Agent.new(live_config(port), temp.path().clone(), move "inspect", 4u64)
+        let session = ProviderSession.inactive()
+        let (agent, session, event) = harness.agent.Agent.next(move agent, move session)
+        assert event is .Pending
+        let started = std.perf.now_ns()
+        let (agent, session, event) = harness.agent.Agent.next(move agent, move session)
+        assert event == .Text { delta: "Reading" }
+        assert std.perf.now_ns() - started < 2_000_000_000u64
+        let agent = harness.agent.Agent.cancel(move agent)
+        let (agent, session, event) = harness.agent.Agent.next(move agent, move session)
+        assert event is .Cancelled
+        assert harness.agent.Agent.status(agent) is .Cancelled
+        session.abort()
+    }
+}

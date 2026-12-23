@@ -1,0 +1,250 @@
+namespace harness.app.ui
+
+pub enum Command {
+    Submit { text: str }
+    Cancel
+    Quit
+}
+
+priv fn send_command(commands: std.sync.Channel<Command>, waker: terminal.Waker, move command: Command) -> bool needs { terminal.TermWakeSys } {
+    let sent = commands.try_send(move command).is_ok()
+    if sent { let _ = waker.wake() }
+    sent
+}
+
+priv fn on_message(mut s: ViewState, move event: harness.agent.AgentEvent) -> tui.Action {
+    if event is .Pending { return tui.Action.None }
+    apply_event(mut s, move event)
+    tui.Action.Redraw
+}
+
+priv fn submission(mut s: ViewState, move text: str, commands: std.sync.Channel<Command>, waker: terminal.Waker) -> tui.Action needs { terminal.TermWakeSys } {
+    if text == "/quit" || text == "/q" {
+        let _ = send_command(commands, waker, .Quit)
+        return tui.Action.Quit
+    }
+    if text == "/clear" {
+        clear_transcript(mut s)
+        return tui.Action.Redraw
+    }
+    if text == "/help" {
+        push_row(mut s, .Status, "enter send | shift-enter newline | up/down history | pgup/pgdn scroll | esc cancel | /clear | /quit")
+        return tui.Action.Redraw
+    }
+    if text.starts_with("/") {
+        push_row(mut s, .Error, "unknown command; try /help")
+        return tui.Action.Redraw
+    }
+    submit(mut s, text.clone())
+    if send_command(commands, waker, .Submit { text }) {
+        tui.Action.Redraw
+    } else {
+        s.busy = false
+        push_row(mut s, .Error, "worker unavailable")
+        tui.Action.Redraw
+    }
+}
+
+priv fn on_event(mut s: ViewState, ev: terminal.Event, rx: [u8], commands: std.sync.Channel<Command>, waker: terminal.Waker) -> tui.Action needs { terminal.TermWakeSys } {
+    match ev {
+        terminal.Event.Key { code, mods, kind, .. } => {
+            if kind == terminal.KEY_RELEASE { return tui.Action.None }
+            let ctrl = (mods & terminal.MOD_CTRL) != 0u8
+            if (ctrl && code == 'c') || code == 3u32 {
+                if s.busy {
+                    let _ = send_command(commands, waker, .Cancel)
+                    return tui.Action.Redraw
+                }
+                let _ = send_command(commands, waker, .Quit)
+                return tui.Action.Quit
+            }
+            if code == terminal.KEY_PAGE_UP {
+                scroll_by(mut s, -body_height(s.height).to_i64())
+                return tui.Action.Redraw
+            }
+            if code == terminal.KEY_PAGE_DOWN {
+                scroll_by(mut s, body_height(s.height).to_i64())
+                return tui.Action.Redraw
+            }
+            if ctrl && code == terminal.KEY_END {
+                scroll_to_end(mut s)
+                return tui.Action.Redraw
+            }
+            if mods == 0u8 && code == terminal.KEY_UP && s.input.is_empty() {
+                let _ = history_previous(mut s)
+                return tui.Action.Redraw
+            }
+            if mods == 0u8 && code == terminal.KEY_DOWN && s.input.is_empty() {
+                let _ = history_next(mut s)
+                return tui.Action.Redraw
+            }
+            let action = s.input.handle_key(tui.KeyEvent { code, mods, kind })
+            match action {
+                .None => tui.Action.Redraw,
+                .Changed => tui.Action.Redraw,
+                .Cancel => {
+                    if s.busy {
+                        let _ = send_command(commands, waker, .Cancel)
+                    } else {
+                        s.input.clear()
+                    }
+                    tui.Action.Redraw
+                },
+                .Submit => {
+                    if s.busy { return tui.Action.Redraw }
+                    match take_input(mut s) {
+                        .Some(text) => submission(mut s, move text, commands, waker),
+                        .None => tui.Action.Redraw,
+                    }
+                },
+            }
+        },
+        terminal.Event.Paste { span } => {
+            let off = span.off.to_u64()
+            let len = span.len.to_u64()
+            if off <= rx.len() && len <= rx.len() - off {
+                let text = std.text.from_utf8_lossy(rx[off..off + len])
+                let _ = s.input.paste(text)
+            }
+            tui.Action.Redraw
+        },
+        terminal.Event.Resize { .. } => tui.Action.Redraw,
+        terminal.Event.Mouse { kind, .. } => {
+            if kind == terminal.MOUSE_SCROLL_UP {
+                scroll_by(mut s, -3i64)
+                tui.Action.Redraw
+            } else if kind == terminal.MOUSE_SCROLL_DOWN {
+                scroll_by(mut s, 3i64)
+                tui.Action.Redraw
+            } else {
+                tui.Action.None
+            }
+        },
+        _ => tui.Action.None,
+    }
+}
+
+priv fn emit(events: std.sync.Channel<harness.agent.AgentEvent>, waker: terminal.Waker, move event: harness.agent.AgentEvent) -> bool needs { terminal.TermWakeSys } {
+    let sent = events.send(move event).is_ok()
+    if sent { let _ = waker.wake() }
+    sent
+}
+
+priv fn run_agent(move agent: harness.agent.Agent, move session: harness.provider.ProviderSession, commands: std.sync.Channel<Command>, events: std.sync.Channel<harness.agent.AgentEvent>, waker: terminal.Waker) -> bool needs { std.sys.Process, std.sys.Fs, terminal.TermWakeSys } {
+    let quit = false
+    loop {
+        match commands.try_recv() {
+            .Ok(.Cancel) => agent = harness.agent.Agent.cancel(move agent),
+            .Ok(.Quit) => {
+                agent = harness.agent.Agent.cancel(move agent)
+                quit = true
+            },
+            .Ok(.Submit { .. }) => (),
+            .Err(.Empty) => (),
+            .Err(.Closed) => {
+                agent = harness.agent.Agent.cancel(move agent)
+                quit = true
+            },
+        }
+        let (next_agent, next_session, event) = harness.agent.Agent.next(move agent, move session)
+        agent = next_agent
+        session = next_session
+        if event is .Pending { continue }
+        let terminal = event is .Done || event is .Error || event is .Cancelled
+        if !emit(events, waker, move event) {
+            session.abort()
+            return true
+        }
+        if terminal { break }
+    }
+    session.abort()
+    quit
+}
+
+priv fn worker(commands: std.sync.Channel<Command>, events: std.sync.Channel<harness.agent.AgentEvent>, waker: terminal.Waker, config: harness.provider.ProviderConfig, workspace: str) -> () needs { std.sys.Process, std.sys.Fs, terminal.TermWakeSys } {
+    loop {
+        let command = try {
+            commands.recv()?
+        } catch {
+            std.sync.ChannelClosed {} => break,
+        }
+        match move command {
+            .Submit { text } => {
+                let agent = harness.agent.Agent.new(config.clone(), workspace.clone(), move text, 4u64)
+                let session = harness.provider.ProviderSession.inactive()
+                if run_agent(move agent, move session, commands, events, waker) { break }
+            },
+            .Cancel => (),
+            .Quit => break,
+        }
+    }
+}
+
+pub fn tui_command(args: [str]) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup, std.tasks.Tasks } {
+    if args.len() > 2u64 || (args.len() == 2u64 && args[1] != "--fake") {
+        std.sys.Stdio.eprintln("usage: harness tui [--fake]")
+        return 2u8
+    }
+    let config = if args.len() == 2u64 {
+        harness.app.fake_provider()
+    } else {
+        try {
+            harness.app.openai_from_env()?
+        } catch {
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln(path)
+                return 1u8
+            }
+        }
+    }
+    let workspace = match harness.app.workspace_from_env() {
+        .Some(path) => path,
+        .None => {
+            std.sys.Stdio.eprintln("PWD must be an absolute workspace path")
+            return 1u8
+        }
+    }
+    tui_main(move config, move workspace)
+}
+
+pub fn tui_main(move config: harness.provider.ProviderConfig, move workspace: str) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup, std.tasks.Tasks } {
+    let commands = std.sync.Channel.new<Command>(8u64)
+    let events = std.sync.Channel.new<harness.agent.AgentEvent>(256u64)
+    let wch = terminal.WakeChannel.open()
+    if !wch.is_open() {
+        std.sys.Stdio.eprintln("harness: could not open terminal wake channel")
+        std.sync.Channel.release<Command>(move commands)
+        std.sync.Channel.release<harness.agent.AgentEvent>(move events)
+        terminal.WakeChannel.close(move wch)
+        return 1u8
+    }
+    let waker = wch.waker()
+    let term = std.sys.Env.var("TERM") ?? ""
+    let color = std.sys.Env.var("COLORTERM") ?? ""
+    let caps = terminal.caps_for_env(term, color, std.sys.Env.var("HARNESS_GLYPHS"), std.sys.Env.var("TERM_PROGRAM"), std.sys.Env.var("NO_COLOR").is_some())
+    let rt = tui.Runtime.new<harness.agent.AgentEvent>(80u16, 24u16, ui.tokens.Theme.Dark, caps, tui.RunConfig {})
+    let state = ViewState.new()
+    let rc = 1i32
+    scope {
+        let task = fork {
+            worker(commands, events, waker, config, workspace)
+        }
+        rc = tui.run(
+            mut rt,
+            mut state,
+            tui.RunConfig { mouse: false, title: "HarneSSS" },
+            wch,
+            events,
+            |mut s, mut v| draw_view(mut s, mut v),
+            |mut s, move event| on_message(mut s, move event),
+            |mut s, ev, rx| on_event(mut s, ev, rx, commands, waker),
+        )
+        commands.close()
+        events.close()
+        std.tasks.Task.join_ok(move task)
+    }
+    terminal.WakeChannel.close(move wch)
+    std.sync.Channel.release<Command>(move commands)
+    std.sync.Channel.release<harness.agent.AgentEvent>(move events)
+    if rc == 0i32 { 0u8 } else { 1u8 }
+}
