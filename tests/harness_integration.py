@@ -4,6 +4,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 BIN = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else "harness")
+SOURCE = Path(__file__).resolve().parent.parent
 EVIDENCE = os.environ.get("HARNESS_EVIDENCE_DIR")
 TMP = tempfile.TemporaryDirectory(prefix="harnes-integration-", dir="/tmp")
 ROOT = Path(TMP.name)
@@ -674,6 +675,68 @@ try:
     save("tui-fake.ansi", fake.out)
     checks.append("PTY fake stream, multiline paste, help, history, native picker, transcript search/navigation, OSC52 copy/internal paste, Tab completion, resize, slash quit and cleanup")
     fake.close(); fake = None
+
+    plugin_requests = len(STATE["requests"])
+    plugin_env = environment()
+    plugin_env["XDG_CONFIG_HOME"] = str(ROOT / "plugin-missing-config")
+    fake = Tui(["tui", "--fake"], plugin_env)
+    fake.wait(b"HarneSSS")
+    mark = len(fake.out); fake.send(b"/plugins\r")
+    fake.wait(b"no plugins installed", mark)
+    fake.wait(b"harness extension enable|disable|remove ID", mark)
+    fake.send(b"/quit\r")
+    assert fake.exit() == 0
+    save("tui-plugins-missing.ansi", fake.out)
+    fake.close(); fake = None
+
+    plugin_env = environment()
+    plugin_config = ROOT / "plugin-config"
+    extension_dir = plugin_config / "harness" / "extensions"
+    extension_dir.mkdir(parents=True)
+    entries = []
+    for plugin, enabled, trusted in (("echo", True, False), ("web-search", False, True)):
+        manifest = json.loads((SOURCE / "catalog" / "plugins" / plugin / "1.0.0" / "manifest.json").read_text())
+        entries.append({"manifest": manifest, "enabled": enabled, "trusted": trusted})
+    lock_path = extension_dir / "lock.json"
+    lock_path.write_text(json.dumps({"format_version": 1, "extensions": entries}, separators=(",", ":")))
+    lock_path.chmod(0o600)
+    lock_before = lock_path.read_bytes()
+    plugin_env["XDG_CONFIG_HOME"] = str(plugin_config)
+    fake = Tui(["tui", "--fake"], plugin_env)
+    fake.wait(b"HarneSSS")
+    mark = len(fake.out); fake.send(b"/plugins\r")
+    fake.wait(b"echo@1.0.0 enabled=true trusted=false", mark)
+    fake.wait(b"web-search@1.0.0 enabled=false trusted=true", mark)
+    fake.wait(b"harness extension enable|disable|remove ID", mark)
+    mark = len(fake.out); fake.send(b"/plugins disable echo\r")
+    fake.wait(b"usage: /plugins", mark)
+    assert lock_path.read_bytes() == lock_before
+    assert not (extension_dir / "guard.lock").exists()
+    fake.send(b"/quit\r")
+    assert fake.exit() == 0
+    assert lock_path.read_bytes() == lock_before
+    save("tui-plugins.ansi", fake.out)
+    checks.append("PTY plugins lists locked state, gives exact CLI mutation hints, and preserves lock bytes without a guard")
+    fake.close(); fake = None
+
+    plugin_env = environment()
+    malformed_config = ROOT / "plugin-malformed-config"
+    malformed_dir = malformed_config / "harness" / "extensions"
+    malformed_dir.mkdir(parents=True)
+    (malformed_dir / "lock.json").write_text("{")
+    plugin_env["XDG_CONFIG_HOME"] = str(malformed_config)
+    fake = Tui(["tui", "--fake"], plugin_env)
+    fake.wait(b"HarneSSS")
+    mark = len(fake.out); fake.send(b"/plugins\r")
+    fake.wait(b"plugins unavailable; run harness doctor", mark)
+    fake.wait(b"harness extension enable|disable|remove ID", mark)
+    fake.send(b"/quit\r")
+    assert fake.exit() == 0
+    assert not (malformed_dir / "guard.lock").exists()
+    save("tui-plugins-malformed.ansi", fake.out)
+    checks.append("PTY missing and malformed plugin locks stay recoverable and read only")
+    fake.close(); fake = None
+    assert len(STATE["requests"]) == plugin_requests
 
     mux_env = environment()
     mux_env["TERM_PROGRAM"] = "ghostty"
