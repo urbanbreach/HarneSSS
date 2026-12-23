@@ -647,6 +647,17 @@ priv struct EffectiveContent {
     override_selection: bool
 }
 
+/// Workspace confinement for every resolve path: `user` rows are allowed in
+/// every workspace; a project row is in scope only when its normalized origin
+/// equals the normalized current workspace and that exact origin remains in
+/// trust.roots (checked separately). Lock origins are validated as already
+/// normalized at decode time and every resolve path normalizes the workspace
+/// first, so this equality is exact. Scope is checked when targets are chosen
+/// and again immediately before every body read.
+priv fn content_row_in_scope(origin: str, workspace: str) -> bool {
+    origin == "user" || origin == workspace
+}
+
 /// Empty-state resolve is genuinely read-only: do not create a root or guard
 /// merely to prove that no content is selected. Errors fail closed toward the
 /// guarded path, which then reports the state problem.
@@ -656,10 +667,63 @@ priv fn content_state_files_present() -> bool needs { std.sys.Env, std.sys.Fs } 
     (lock_present ?? true) || (trust_present ?? true)
 }
 
-/// Resolve into one complete frame while holding the shared guard. No bytes
-/// are emitted until every selected body and AGENTS.md file has been verified.
-pub fn resolve_content(workspace: str, select: Option<str>) -> std.bytes.Bytes needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
-    let workspace = normalize_content_workspace(workspace)?
+/// Default-resolution targets: persisted-selected rows that are in scope for
+/// this workspace. Out-of-scope project rows are skipped before any body
+/// read. When skip_prompts is set (the runtime snapshot), kind-2 prompt rows
+/// are skipped as well: their bodies are neither read nor framed there and
+/// are fetched separately through resolve_runtime_prompt.
+priv fn collect_selected_targets(lock: ContentLock, workspace: str, skip_prompts: bool, mut targets: Vec<EffectiveContent>) -> () {
+    for row in lock.contents.view_of() {
+        if !row.selected { continue }
+        if !content_row_in_scope(row.origin, workspace) { continue }
+        if skip_prompts && row.manifest.kind == "prompt" { continue }
+        targets.push(EffectiveContent { row: row.clone(), override_selection: false })
+    }
+}
+
+/// Re-read the lock and trust under the shared guard and recheck every gate
+/// immediately before one body read: row identity, enabled, trusted,
+/// persisted selection (unless explicitly overridden), workspace scope, and
+/// project origin trust. Cooperating mutations are excluded by the shared
+/// guard; these reads also fail closed on non-cooperating replacement or
+/// revocation. Returns the frame kind byte and the verified body; the
+/// SHA-256 check covers the exact bytes later framed.
+priv fn read_verified_content_body(workspace: str, target: EffectiveContent) -> (u8, std.bytes.Bytes) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
+    let current_lock = load_content_lock()?
+    let current_trust = load_content_trust()?
+    let current = locked_content(current_lock, target.row.manifest.id)
+    let .Some(current) = current else { fail std.sys.io(std.sys.IoKind.NotFound, "selected content is missing") }
+    if current.manifest != target.row.manifest || current.origin != target.row.origin {
+        fail std.sys.io(std.sys.IoKind.Invalid, "selected content changed during resolve")
+    }
+    if !current.enabled || !current.trusted || (!target.override_selection && !current.selected) {
+        fail std.sys.io(std.sys.IoKind.Denied, "selected content is disabled, untrusted, or deselected")
+    }
+    if !content_row_in_scope(current.origin, workspace) {
+        fail std.sys.io(std.sys.IoKind.Denied, "selected content origin is outside this workspace")
+    }
+    if current.origin != "user" && !content_trust_contains(current_trust, current.origin) {
+        fail std.sys.io(std.sys.IoKind.Denied, "project content origin is not trusted")
+    }
+    let path = content_body_path(current.manifest)?
+    let body = read_required_content_snapshot(path, MAX_CONTENT_BODY_BYTES, true, "selected content body is missing or unreadable")?
+    validate_content_body(current.manifest.kind, body.view_of())?
+    // Verification stays inside the shared guard and uses the exact bytes
+    // later framed. The external helper avoids unaudited Blood crypto; its
+    // process window is bounded by the existing 30-second deadline.
+    if sha256_bytes(body.view_of())? != current.manifest.sha256 {
+        fail std.sys.io(std.sys.IoKind.Invalid, "selected content SHA-256 mismatch")
+    }
+    (content_kind_byte(current.manifest.kind)?, body)
+}
+
+/// Shared guarded resolve behind the public operation and the runtime
+/// snapshot. Resolve into one complete frame while holding the shared guard.
+/// No bytes are emitted until every targeted body and AGENTS.md file has been
+/// verified. With skip_prompts, selected kind-2 prompt rows are excluded from
+/// the targets entirely, so their bodies are never read or framed.
+priv fn resolve_frames(raw_workspace: str, select: Option<str>, skip_prompts: bool) -> std.bytes.Bytes needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
+    let workspace = normalize_content_workspace(raw_workspace)?
     if !content_state_files_present()? {
         // No lock or trust exists, so there can be no selected store body.
         // Discover project instructions without creating state; any AGENTS.md
@@ -689,47 +753,23 @@ pub fn resolve_content(workspace: str, select: Option<str>) -> std.bytes.Bytes n
             if !valid_name(id) { fail std.sys.io(std.sys.IoKind.Invalid, "invalid content id") }
             let row = locked_content(lock, id)
             let .Some(row) = row else { fail std.sys.io(std.sys.IoKind.NotFound, "content is not installed") }
+            // Explicit selection of an out-of-scope row fails closed.
+            if !content_row_in_scope(row.origin, workspace) {
+                fail std.sys.io(std.sys.IoKind.Denied, "content origin is outside this workspace")
+            }
             targets.push(EffectiveContent { row, override_selection: true })
         },
-        .None => {
-            for row in lock.contents.view_of() {
-                if row.selected { targets.push(EffectiveContent { row: row.clone(), override_selection: false }) }
-            }
-        },
+        .None => collect_selected_targets(lock, workspace, skip_prompts, mut targets),
     }
     if targets.len() > MAX_CONTENT_BLOCKS { fail std.sys.io(std.sys.IoKind.Invalid, "too many selected content blocks") }
 
     let blocks = Vec.new<ContentBlock>()
     let total = 0u64
     for target in targets.view_of() {
-        // Re-read and recheck immediately before every body read. Cooperating
-        // mutations are excluded by the shared guard; these reads also fail
-        // closed on non-cooperating replacement or revocation.
-        let current_lock = load_content_lock()?
-        let current_trust = load_content_trust()?
-        let current = locked_content(current_lock, target.row.manifest.id)
-        let .Some(current) = current else { fail std.sys.io(std.sys.IoKind.NotFound, "selected content is missing") }
-        if current.manifest != target.row.manifest || current.origin != target.row.origin {
-            fail std.sys.io(std.sys.IoKind.Invalid, "selected content changed during resolve")
-        }
-        if !current.enabled || !current.trusted || (!target.override_selection && !current.selected) {
-            fail std.sys.io(std.sys.IoKind.Denied, "selected content is disabled, untrusted, or deselected")
-        }
-        if current.origin != "user" && !content_trust_contains(current_trust, current.origin) {
-            fail std.sys.io(std.sys.IoKind.Denied, "project content origin is not trusted")
-        }
-        let path = content_body_path(current.manifest)?
-        let body = read_required_content_snapshot(path, MAX_CONTENT_BODY_BYTES, true, "selected content body is missing or unreadable")?
-        validate_content_body(current.manifest.kind, body.view_of())?
-        // Verification stays inside the shared guard and uses the exact bytes
-        // later framed. The external helper avoids unaudited Blood crypto;
-        // its process window is bounded by the existing 30-second deadline.
-        if sha256_bytes(body.view_of())? != current.manifest.sha256 {
-            fail std.sys.io(std.sys.IoKind.Invalid, "selected content SHA-256 mismatch")
-        }
+        let (kind, body) = read_verified_content_body(workspace, target)?
         if body.len() > MAX_FRAME_BODY_BYTES - total { fail std.sys.io(std.sys.IoKind.Invalid, "content frame body bytes exceed the aggregate limit") }
         total += body.len()
-        blocks.push(ContentBlock { kind: content_kind_byte(current.manifest.kind)?, body })
+        blocks.push(ContentBlock { kind, body })
     }
 
     for agent in agents.view_of() {
@@ -744,6 +784,56 @@ pub fn resolve_content(workspace: str, select: Option<str>) -> std.bytes.Bytes n
         blocks.push(ContentBlock { kind: 3u8, body })
     }
     encode_content_frame(blocks.view_of())?
+}
+
+/// Public resolve: every selected in-scope kind plus AGENTS.md blocks, with
+/// an optional explicit single-ID selection.
+pub fn resolve_content(workspace: str, select: Option<str>) -> std.bytes.Bytes needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
+    resolve_frames(workspace, select, false)?
+}
+
+/// Additive fixed-manager runtime snapshot: the same guarded verification as
+/// public resolve, but selected kind-2 prompt bodies are never read or
+/// framed. Returns selected in-scope kind-1 skill and kind-4 theme blocks
+/// plus kind-3 AGENTS blocks in the existing manager order and count/byte
+/// bounds. The empty state stays read-only and discovers AGENTS like the
+/// public resolve.
+pub fn resolve_runtime_snapshot(workspace: str) -> std.bytes.Bytes needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
+    resolve_frames(workspace, .None, true)?
+}
+
+/// Additive fixed-manager single-prompt fetch: exactly one verified kind-2
+/// body for an installed, persisted-selected, enabled, trusted, in-scope
+/// prompt; no AGENTS or other blocks, and AGENTS.md is never discovered here.
+/// An unknown ID returns a valid empty frame sentinel without creating state;
+/// every known wrong-kind, deselected, disabled, untrusted, out-of-scope,
+/// missing-body, or hash-invalid row fails closed and never returns the
+/// sentinel.
+pub fn resolve_runtime_prompt(raw_workspace: str, id: str) -> std.bytes.Bytes needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
+    let workspace = normalize_content_workspace(raw_workspace)?
+    if !valid_name(id) { fail std.sys.io(std.sys.IoKind.Invalid, "invalid content id") }
+    if !content_state_files_present()? {
+        // No lock or trust exists, so the ID cannot be installed: return the
+        // empty sentinel read-only, creating no root, guard, or trust file.
+        return encode_content_frame([])?
+    }
+    let guard = acquire_content_guard(std.os.FlockMode.Shared)?
+    defer release_content_guard(move guard)
+    let lock = load_content_lock()?
+    let row = locked_content(lock, id)
+    let .Some(row) = row else {
+        // Unknown ID sentinel: a valid empty frame, never an error.
+        return encode_content_frame([])?
+    }
+    if row.manifest.kind != "prompt" {
+        fail std.sys.io(std.sys.IoKind.Invalid, "content id is not a prompt")
+    }
+    // Persisted selection is required: there is no selection override here.
+    // Every gate is rechecked immediately before the one body read.
+    let target = EffectiveContent { row, override_selection: false }
+    let (kind, body) = read_verified_content_body(workspace, target)?
+    let blocks = [ContentBlock { kind, body }]
+    encode_content_frame(blocks)?
 }
 
 /// Read-only doctor inspection. Expected state problems are returned as
@@ -834,7 +924,7 @@ pub fn content_doctor_issues() -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.
 }
 
 priv fn content_usage() -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("usage: harness content list [--json] | install MANIFEST BODY [--project WORKSPACE --trust-project] [--json] | select|deselect|enable|disable|remove ID | trust add|remove WORKSPACE | resolve --workspace PATH [--select ID] --frames\nversion/origin changes: harness content remove ID before install")
+    std.sys.Stdio.eprintln("usage: harness content list [--json] | install MANIFEST BODY [--project WORKSPACE --trust-project] [--json] | select|deselect|enable|disable|remove ID | trust add|remove WORKSPACE | resolve --workspace PATH [--select ID] --frames | runtime --workspace PATH [--prompt ID] --frames\nversion/origin changes: harness content remove ID before install")
     2u8
 }
 
@@ -912,6 +1002,26 @@ priv fn content_resolve_options(args: [str]) -> Option<(str, Option<str>)> {
     .Some((workspace, select))
 }
 
+priv enum RuntimeRequest {
+    Snapshot { workspace: str }
+    Prompt { workspace: str, id: str }
+}
+
+/// Exact argv shapes only: 5 entries for the snapshot
+/// (`content runtime --workspace W --frames`) and 7 for the single-prompt
+/// fetch (`content runtime --workspace W --prompt ID --frames`). Every other
+/// shape, flag order, or extra argument is rejected.
+priv fn content_runtime_options(args: [str]) -> Option<RuntimeRequest> {
+    if args.len() < 2u64 || args[0] != "content" || args[1] != "runtime" { return .None }
+    if args.len() == 5u64 && args[2] == "--workspace" && args[4] == "--frames" {
+        return .Some(RuntimeRequest.Snapshot { workspace: args[3].clone() })
+    }
+    if args.len() == 7u64 && args[2] == "--workspace" && args[4] == "--prompt" && args[6] == "--frames" {
+        return .Some(RuntimeRequest.Prompt { workspace: args[3].clone(), id: args[5].clone() })
+    }
+    .None
+}
+
 priv fn content_dispatch(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc, std.sys.Stdio } fails { std.sys.IoError } {
     if args.len() < 2u64 { return content_usage() }
     let operation = args[1]
@@ -959,6 +1069,22 @@ priv fn content_dispatch(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std
         let frame = resolve_content(workspace, select)?
         std.sys.Stdio.write_out(frame.view_of())?
         return 0u8
+    }
+    if operation == "runtime" {
+        let parsed = content_runtime_options(args)
+        let .Some(request) = parsed else { return content_usage() }
+        match move request {
+            .Snapshot { workspace } => {
+                let frame = resolve_runtime_snapshot(workspace)?
+                std.sys.Stdio.write_out(frame.view_of())?
+                return 0u8
+            },
+            .Prompt { workspace, id } => {
+                let frame = resolve_runtime_prompt(workspace, id)?
+                std.sys.Stdio.write_out(frame.view_of())?
+                return 0u8
+            },
+        }
     }
     content_usage()
 }

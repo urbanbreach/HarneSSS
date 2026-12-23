@@ -92,6 +92,11 @@ class Case:
             stderr=subprocess.PIPE,
         )
 
+    def manager(self, *args, code=0):
+        result = subprocess.run([MANAGER, *map(str, args)], cwd=self.root, env=self.env,
+                                capture_output=True, timeout=15)
+        return expect(result, code)
+
     def lock(self):
         return json.loads(self.lock_path.read_text())
 
@@ -757,6 +762,186 @@ def test_guarded_resolve_and_recheck():
     passed("shared resolve, exclusive mutation, and post-guard lock/trust re-reads")
 
 
+def test_workspace_confinement_and_runtime_operations():
+    case = Case("workspace confinement")
+    workspace_a = case.workspace
+    workspace_b = case.root / "workspace B"
+    workspace_b.mkdir()
+
+    def snapshot_blocks(workspace, code=0):
+        result = case.manager("content", "runtime", "--workspace", workspace, "--frames", code=code)
+        return parse_frame(result.stdout) if code == 0 else result
+
+    def prompt_fetch(content_id, workspace, code=0):
+        return case.manager("content", "runtime", "--workspace", workspace,
+                            "--prompt", content_id, "--frames", code=code)
+
+    # Project rows are installed for workspace A; the user row is global.
+    project_skill = fixture(case, "proj-skill", b"PROJECT-A\n", kind="skill")
+    case.install(project_skill, "--project", workspace_a, "--trust-project", "--json")
+    project_prompt = fixture(case, "proj-prompt", b"PROMPT-A\n", kind="prompt")
+    case.install(project_prompt, "--project", workspace_a, "--trust-project", "--json")
+    project_theme = fixture(case, "proj-theme", b"dark\n", kind="theme")
+    case.install(project_theme, "--project", workspace_a, "--trust-project", "--json")
+    user_skill = fixture(case, "user-skill", b"USER\n", kind="skill")
+    case.install(user_skill, "--json")
+    for content_id in ("proj-skill", "proj-prompt", "proj-theme", "user-skill"):
+        expect(case.run("content", "select", content_id))
+
+    # Workspace A: public resolve returns every selected in-scope kind, while
+    # the runtime snapshot never reads or frames the kind-2 prompt body.
+    require(resolved(case, workspace_a) == [(1, b"PROJECT-A\n"), (2, b"PROMPT-A\n"), (4, b"dark\n"), (1, b"USER\n")],
+            "A public resolve differed")
+    require(snapshot_blocks(workspace_a) == [(1, b"PROJECT-A\n"), (4, b"dark\n"), (1, b"USER\n")],
+            "A runtime snapshot differed")
+
+    # Workspace B: default public and runtime resolution skip out-of-scope
+    # project rows before any body read; user content remains usable in both.
+    require(resolved(case, workspace_b) == [(1, b"USER\n")], "B public resolve leaked project content")
+    require(snapshot_blocks(workspace_b) == [(1, b"USER\n")], "B runtime snapshot leaked project content")
+
+    # Explicit selection/fetch of an out-of-scope row fails closed in B.
+    explicit = case.resolve(workspace_b, select="proj-skill", code=1)
+    require(explicit.stdout == b"" and b"outside this workspace" in explicit.stderr, explicit.stderr)
+    fetched = prompt_fetch("proj-prompt", workspace_b, code=1)
+    require(fetched.stdout == b"" and b"outside this workspace" in fetched.stderr, fetched.stderr)
+
+    # The public delegate route forwards the additive operation intact.
+    delegated = case.run("content", "runtime", "--workspace", workspace_a, "--frames")
+    require(parse_frame(expect(delegated).stdout) == [(1, b"PROJECT-A\n"), (4, b"dark\n"), (1, b"USER\n")],
+            "delegated runtime snapshot differed")
+
+    # Prompt fetch in A returns exactly one verified kind-2 block; an unknown
+    # ID returns a valid empty frame sentinel; a known wrong-kind row is an
+    # error, never the sentinel.
+    require(parse_frame(prompt_fetch("proj-prompt", workspace_a).stdout) == [(2, b"PROMPT-A\n")], "A prompt fetch differed")
+    require(parse_frame(prompt_fetch("missing", workspace_a).stdout) == [], "unknown prompt ID was not the empty sentinel")
+    wrong_kind = prompt_fetch("proj-skill", workspace_a, code=1)
+    require(wrong_kind.stdout == b"" and b"not a prompt" in wrong_kind.stderr, wrong_kind.stderr)
+    wrong_kind_user = prompt_fetch("user-skill", workspace_a, code=1)
+    require(wrong_kind_user.stdout == b"" and b"not a prompt" in wrong_kind_user.stderr, wrong_kind_user.stderr)
+
+    # Deselected, disabled, and untrusted prompt rows are errors, never the
+    # sentinel; none of them breaks the snapshot, which never reads the body.
+    expect(case.run("content", "deselect", "proj-prompt"))
+    deselected = prompt_fetch("proj-prompt", workspace_a, code=1)
+    require(deselected.stdout == b"" and b"deselected" in deselected.stderr, deselected.stderr)
+    require(snapshot_blocks(workspace_a) == [(1, b"PROJECT-A\n"), (4, b"dark\n"), (1, b"USER\n")],
+            "snapshot changed while the prompt was deselected")
+    expect(case.run("content", "select", "proj-prompt"))
+
+    expect(case.run("content", "disable", "proj-prompt"))
+    disabled = prompt_fetch("proj-prompt", workspace_a, code=1)
+    require(disabled.stdout == b"" and b"disabled" in disabled.stderr, disabled.stderr)
+    require(snapshot_blocks(workspace_a) == [(1, b"PROJECT-A\n"), (4, b"dark\n"), (1, b"USER\n")],
+            "snapshot broke on a disabled prompt")
+    expect(case.run("content", "enable", "proj-prompt"))
+
+    lock = case.lock()
+    for row in lock["contents"]:
+        if row["manifest"]["id"] == "proj-prompt":
+            row["trusted"] = False
+    case.write_lock(lock)
+    untrusted = prompt_fetch("proj-prompt", workspace_a, code=1)
+    require(untrusted.stdout == b"" and b"untrusted" in untrusted.stderr, untrusted.stderr)
+    lock = case.lock()
+    for row in lock["contents"]:
+        if row["manifest"]["id"] == "proj-prompt":
+            row["trusted"] = True
+    case.write_lock(lock)
+    require(parse_frame(prompt_fetch("proj-prompt", workspace_a).stdout) == [(2, b"PROMPT-A\n")],
+            "re-trusted prompt did not fetch")
+
+    # A tampered selected prompt body does not break the runtime snapshot (the
+    # body is never read), but public resolve and the prompt fetch fail closed.
+    prompt_body_path = case.stored_body(project_prompt)
+    valid_prompt_body = prompt_body_path.read_bytes()
+    prompt_body_path.write_bytes(b"TAMPERED\n")
+    prompt_body_path.chmod(0o600)
+    require(snapshot_blocks(workspace_a) == [(1, b"PROJECT-A\n"), (4, b"dark\n"), (1, b"USER\n")],
+            "snapshot read the tampered prompt body")
+    tampered_public = case.resolve(workspace_a, code=1)
+    require(tampered_public.stdout == b"" and b"SHA-256 mismatch" in tampered_public.stderr, tampered_public.stderr)
+    tampered_fetch = prompt_fetch("proj-prompt", workspace_a, code=1)
+    require(tampered_fetch.stdout == b"" and b"SHA-256 mismatch" in tampered_fetch.stderr, tampered_fetch.stderr)
+
+    # A missing selected prompt body likewise never breaks the snapshot.
+    prompt_body_path.unlink()
+    require(snapshot_blocks(workspace_a) == [(1, b"PROJECT-A\n"), (4, b"dark\n"), (1, b"USER\n")],
+            "snapshot read the missing prompt body")
+    missing_fetch = prompt_fetch("proj-prompt", workspace_a, code=1)
+    require(missing_fetch.stdout == b"" and b"missing or unreadable" in missing_fetch.stderr, missing_fetch.stderr)
+    prompt_body_path.write_bytes(valid_prompt_body)
+    prompt_body_path.chmod(0o600)
+    require(parse_frame(prompt_fetch("proj-prompt", workspace_a).stdout) == [(2, b"PROMPT-A\n")],
+            "restored prompt body did not fetch")
+
+    # Revocation in A fails A's project rows closed but never permits
+    # cross-workspace use in B; user content remains usable in both.
+    expect(case.run("content", "trust", "remove", workspace_a))
+    revoked_a = case.resolve(workspace_a, code=1)
+    require(revoked_a.stdout == b"" and b"origin is not trusted" in revoked_a.stderr, revoked_a.stderr)
+    revoked_snapshot_a = case.manager("content", "runtime", "--workspace", workspace_a, "--frames", code=1)
+    require(revoked_snapshot_a.stdout == b"" and b"origin is not trusted" in revoked_snapshot_a.stderr, revoked_snapshot_a.stderr)
+    revoked_prompt_a = prompt_fetch("proj-prompt", workspace_a, code=1)
+    require(revoked_prompt_a.stdout == b"" and b"origin is not trusted" in revoked_prompt_a.stderr, revoked_prompt_a.stderr)
+    require(resolved(case, workspace_b) == [(1, b"USER\n")], "B resolve changed after A revocation")
+    require(snapshot_blocks(workspace_b) == [(1, b"USER\n")], "B snapshot changed after A revocation")
+    still_denied = case.resolve(workspace_b, select="proj-skill", code=1)
+    require(still_denied.stdout == b"" and b"outside this workspace" in still_denied.stderr, still_denied.stderr)
+    revoked_fetch_b = prompt_fetch("proj-prompt", workspace_b, code=1)
+    require(revoked_fetch_b.stdout == b"" and b"outside this workspace" in revoked_fetch_b.stderr, revoked_fetch_b.stderr)
+    expect(case.run("content", "trust", "add", workspace_a))
+    require(resolved(case, workspace_a) == [(1, b"PROJECT-A\n"), (2, b"PROMPT-A\n"), (4, b"dark\n"), (1, b"USER\n")],
+            "A re-grant did not restore resolve")
+
+    # Exact argv shapes only; every other shape is rejected with usage.
+    for args in (
+        ("content", "runtime", "--workspace", workspace_a),
+        ("content", "runtime", "--workspace", workspace_a, "--frames", "extra"),
+        ("content", "runtime", "--frames", "--workspace", workspace_a),
+        ("content", "runtime", "--prompt", "proj-prompt", "--workspace", workspace_a, "--frames"),
+        ("content", "runtime", "--workspace", workspace_a, "--prompt", "proj-prompt"),
+        ("content", "runtime", "--workspace", workspace_a, "--select", "proj-skill", "--frames"),
+        ("content", "runtime", "--workspace", workspace_a, "--prompt", "proj-prompt", "--frames", "extra"),
+    ):
+        result = expect(case.run(*args), 2)
+        require(result.stdout == b"", args)
+    passed("workspace A/B confinement, runtime snapshot prompt exclusion, prompt fetch gates, revocation, and exact argv")
+
+
+def test_runtime_empty_state_and_agents():
+    case = Case("runtime empty state")
+    # Empty-state snapshot is read-only and returns a valid empty frame.
+    require(parse_frame(case.manager("content", "runtime", "--workspace", case.workspace, "--frames").stdout) == [],
+            "empty runtime snapshot was not an empty frame")
+    require(not case.content.exists() and not case.trust_path.exists(), "empty runtime snapshot created content state")
+    # Unknown prompt ID in the empty state returns the sentinel read-only.
+    require(parse_frame(case.manager("content", "runtime", "--workspace", case.workspace,
+                                     "--prompt", "missing", "--frames").stdout) == [],
+            "empty-state unknown prompt was not the sentinel")
+    require(not case.content.exists() and not case.trust_path.exists(), "empty-state prompt fetch created content state")
+
+    # AGENTS.md is discovered like public resolve and fails closed without a
+    # grant; the prompt-only operation never discovers AGENTS at all.
+    write_agents(case.workspace, "AGENTS.md", b"ROOT\n")
+    refused = case.manager("content", "runtime", "--workspace", case.workspace, "--frames", code=1)
+    require(refused.stdout == b"" and b"exact trust grant" in refused.stderr, refused.stderr)
+    require(not case.content.exists() and not case.trust_path.exists(), "refused snapshot created content state")
+    require(parse_frame(case.manager("content", "runtime", "--workspace", case.workspace,
+                                     "--prompt", "missing", "--frames").stdout) == [],
+            "prompt-only fetch discovered AGENTS")
+    expect(case.run("content", "trust", "add", case.workspace))
+    require(parse_frame(case.manager("content", "runtime", "--workspace", case.workspace, "--frames").stdout) == [(3, b"ROOT\n")],
+            "trusted AGENTS missing from the runtime snapshot")
+    # With state present, an unknown prompt ID is still the sentinel and still
+    # returns no AGENTS blocks.
+    require(parse_frame(case.manager("content", "runtime", "--workspace", case.workspace,
+                                     "--prompt", "missing", "--frames").stdout) == [],
+            "unknown prompt with state was not the sentinel")
+    passed("runtime empty state, read-only sentinel, AGENTS discovery parity, and prompt-only AGENTS exclusion")
+
+
 def main():
     require(Path(BIN).is_file() and Path(MANAGER).is_file(), (BIN, MANAGER))
     test_install_lazy_idempotent_and_immutable()
@@ -768,6 +953,8 @@ def main():
     test_empty_state_select_is_read_only()
     test_malformed_modes_doctor_and_status()
     test_guarded_resolve_and_recheck()
+    test_workspace_confinement_and_runtime_operations()
+    test_runtime_empty_state_and_agents()
     print(f"ok: all content integration cases passed ({CASE_ID} isolated cases)", flush=True)
 
 
