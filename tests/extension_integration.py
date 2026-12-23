@@ -23,8 +23,8 @@ ENV = {
 CHECKS = []
 
 
-def run(*args):
-    return subprocess.run([BIN, *args], cwd=ROOT, env=ENV, capture_output=True, timeout=10)
+def run(*args, env=None):
+    return subprocess.run([BIN, *args], cwd=ROOT, env=env or ENV, capture_output=True, timeout=10)
 
 
 def save(name, data):
@@ -65,9 +65,13 @@ def ok(result, code=0):
 
 
 try:
+    missing = ok(run("extension", "discover", "--json", env=dict(ENV, HARNESS_MANAGER=str(ROOT / "missing-manager"))), 1)
+    assert b"harness-manager is unavailable" in missing.stderr
     empty = ok(run("extension", "discover", "--json"))
     assert json.loads(empty.stdout) == {"format_version": 1, "extensions": []}
-    CHECKS.append("empty discover")
+    direct = subprocess.run([BIN + "-manager", "discover", "--json"], cwd=ROOT, env=ENV, capture_output=True, timeout=10)
+    assert direct.returncode == 0 and json.loads(direct.stdout) == json.loads(empty.stdout)
+    CHECKS.append("delegate failure and direct manager agree with empty discover")
 
     entry_v1, manifest_v1, row_v1 = fixture("echo", "1.0.0", b"version-one")
     installed = ok(run("extension", "install", str(manifest_v1), str(entry_v1), "--json"))

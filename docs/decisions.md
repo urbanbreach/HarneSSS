@@ -278,3 +278,11 @@ Evidence and reproduction commands are in `evidence/phase3/transport/README.md`.
 - **Next size decision:** optional management will move out of the core binary rather than raising the binary budget or removing safety evidence.
 
 Evidence and reproduction commands are in `evidence/phase3/manager/README.md`.
+
+## Phase 3 optional-manager modularization
+
+- **Decision:** keep one manager implementation but give core and manager separate reachability roots. Core forwards `harness extension` to the sibling `harness-manager`; direct manager invocation shares the same command, output, and exit statuses. This removes optional manager code from core without raising the 2 MiB budget or duplicating logic.
+- **Verification:** 138/138 debug and 138/138 release tests plus 11 extension CLI checks pass, including direct/delegate equivalence, missing-manager failure, and actual Blood-plugin execution. Core is **1,886,728 bytes** (196,504 bytes smaller, 210,424 bytes of headroom), SHA-256 `34260257295a7a31c0ab3f2d37e563876865d5329f40e835444a6306b5569bb0`; optional manager is **739,856 bytes**, SHA-256 `274cf9da708164cb2f5e0bfa05e6d5a79758bd120af15a1ba03df4d72306d413`. LOC is **11,776 code lines**.
+- **Startup:** version median/p95 is 1.218256/1.309960 ms versus R1 0.839840/1.004623 ms; maximum startup-section RSS is 2,744 KiB. All absolute gates pass; R1 remains faster.
+
+Evidence and reproduction commands are in `evidence/phase3/modular/README.md`.

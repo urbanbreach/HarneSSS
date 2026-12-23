@@ -3,7 +3,7 @@ set -eu
 project=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 out=${1:-"$project/evidence/phase1"}
 mkdir -p "$out/logs"
-rm -f "$out/logs/gate-status.json" "$out/binary.json"
+rm -f "$out/logs/gate-status.json" "$out/binary.json" "$out/manager-binary.json"
 cd "$project"
 plugin_dir=$(mktemp -d "${TMPDIR:-/tmp}/harnes-gate-plugin.XXXXXX")
 trap 'rm -rf "$plugin_dir"' EXIT HUP INT TERM
@@ -23,9 +23,13 @@ run lint blood lint
 run test-debug blood test --timeout 20
 run test-release blood test --release --timeout 20
 run build blood build --lto thin --opt 3 harness.app.main -o harness
+run manager-build blood build --lto thin --opt 3 harness.manager.main -o harness-manager
+version=$(blood --version)
+manager_size=$(stat -c %s harness-manager)
+manager_sha=$(sha256sum harness-manager | cut -d' ' -f1)
+printf '{\n  "path": "harness-manager",\n  "size_bytes": %s,\n  "sha256": "%s",\n  "build_command": "blood build --lto thin --opt 3 harness.manager.main -o harness-manager",\n  "blood_version": "%s"\n}\n' "$manager_size" "$manager_sha" "$version" > "$out/manager-binary.json"
 size=$(stat -c %s harness)
 sha=$(sha256sum harness | cut -d' ' -f1)
-version=$(blood --version)
 printf '{\n  "path": "harness",\n  "size_bytes": %s,\n  "sha256": "%s",\n  "build_command": "blood build --lto thin --opt 3 harness.app.main -o harness",\n  "blood_version": "%s"\n}\n' "$size" "$sha" "$version" > "$out/binary.json"
 {
     for file in bench/*.sh tests/*.sh; do sh -n "$file"; done
@@ -44,6 +48,7 @@ cat > "$out/logs/gate-status.json" <<EOF
   "test_debug": {"command": ["blood", "test", "--timeout", "20"], "returncode": 0, "log": "$out/logs/test-debug.log"},
   "test_release": {"command": ["blood", "test", "--release", "--timeout", "20"], "returncode": 0, "log": "$out/logs/test-release.log"},
   "build": {"command": ["blood", "build", "--lto", "thin", "--opt", "3", "harness.app.main", "-o", "harness"], "returncode": 0, "log": "$out/logs/build.log"},
+  "manager_build": {"command": ["blood", "build", "--lto", "thin", "--opt", "3", "harness.manager.main", "-o", "harness-manager"], "returncode": 0, "log": "$out/logs/manager-build.log"},
   "ask_integration": {"returncode": 0, "log": "$out/logs/ask-integration.log"},
   "harness_integration": {"returncode": 0, "log": "$out/logs/harness-integration.log"},
   "echo_plugin": {"returncode": 0, "log": "$out/logs/echo-plugin.log"},
