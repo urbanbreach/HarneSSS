@@ -3,10 +3,11 @@ set -eu
 project=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 out=${1:-"$project/evidence/phase1"}
 mkdir -p "$out/logs"
-rm -f "$out/logs/gate-status.json" "$out/binary.json" "$out/manager-binary.json" "$out/native-binary.json" "$out/find-binary.json" "$out/find-fd-binary.json" "$out/json-binary.json" "$out/json-jq-binary.json" \
+rm -f "$out/logs/gate-status.json" "$out/binary.json" "$out/manager-binary.json" "$out/native-binary.json" "$out/find-binary.json" "$out/find-fd-binary.json" "$out/json-binary.json" "$out/json-jq-binary.json" "$out/pick-binary.json" "$out/pick-fzf-binary.json" \
     "$out/search-core.json" "$out/search-native.json" "$out/search-modular.json" "$out/search-benchmark.json" \
     "$out/find-conformance.json" "$out/find-modular.json" "$out/find-benchmark.json" \
-    "$out/json-conformance.json" "$out/json-modular.json" "$out/json-sweep.json" "$out/json-benchmark.json"
+    "$out/json-conformance.json" "$out/json-modular.json" "$out/json-sweep.json" "$out/json-benchmark.json" \
+    "$out/pick-conformance.json" "$out/pick-modular.json" "$out/pick-benchmark.json"
 cd "$project"
 plugin_dir=$(mktemp -d "${TMPDIR:-/tmp}/harnes-gate-plugin.XXXXXX")
 trap 'rm -rf "$plugin_dir"' EXIT HUP INT TERM
@@ -32,6 +33,8 @@ run find-build blood build --lto thin --opt 3 harness.find.main -o harness-find
 run find-fd-build blood build --lto thin --opt 3 harness.find_fd.main -o harness-find-fd
 run json-build blood build --lto thin --opt 3 harness.json.main -o harness-json
 run json-jq-build blood build --lto thin --opt 3 harness.json_jq.main -o harness-json-jq
+run pick-build blood build --lto thin --opt 3 harness.pick.main -o harness-pick
+run pick-fzf-build blood build --lto thin --opt 3 harness.pick_fzf.main -o harness-pick-fzf
 version=$(blood --version)
 manager_size=$(stat -c %s harness-manager)
 manager_sha=$(sha256sum harness-manager | cut -d' ' -f1)
@@ -51,6 +54,12 @@ printf '{\n  "path": "harness-json",\n  "size_bytes": %s,\n  "sha256": "%s",\n  
 json_jq_size=$(stat -c %s harness-json-jq)
 json_jq_sha=$(sha256sum harness-json-jq | cut -d' ' -f1)
 printf '{\n  "path": "harness-json-jq",\n  "size_bytes": %s,\n  "sha256": "%s",\n  "build_command": "blood build --lto thin --opt 3 harness.json_jq.main -o harness-json-jq",\n  "blood_version": "%s"\n}\n' "$json_jq_size" "$json_jq_sha" "$version" > "$out/json-jq-binary.json"
+pick_size=$(stat -c %s harness-pick)
+pick_sha=$(sha256sum harness-pick | cut -d' ' -f1)
+printf '{\n  "path": "harness-pick",\n  "size_bytes": %s,\n  "sha256": "%s",\n  "build_command": "blood build --lto thin --opt 3 harness.pick.main -o harness-pick",\n  "blood_version": "%s"\n}\n' "$pick_size" "$pick_sha" "$version" > "$out/pick-binary.json"
+pick_fzf_size=$(stat -c %s harness-pick-fzf)
+pick_fzf_sha=$(sha256sum harness-pick-fzf | cut -d' ' -f1)
+printf '{\n  "path": "harness-pick-fzf",\n  "size_bytes": %s,\n  "sha256": "%s",\n  "build_command": "blood build --lto thin --opt 3 harness.pick_fzf.main -o harness-pick-fzf",\n  "blood_version": "%s"\n}\n' "$pick_fzf_size" "$pick_fzf_sha" "$version" > "$out/pick-fzf-binary.json"
 size=$(stat -c %s harness)
 if [ "$size" -gt 2097152 ]; then
     printf 'core binary exceeds 2 MiB: %s bytes\n' "$size" >&2
@@ -79,6 +88,9 @@ run json-conformance python3 tests/json_conformance.py --harness ./harness --nat
 run json-modular python3 tests/json_modular.py ./harness ./harness-json ./harness-json-jq --native-root ./harness-native --output "$out/json-modular.json"
 run json-sweep python3 tests/json_sweep.py --native ./harness-json --jq ./harness-json-jq --numbers 6000 --parser-cases 600 --unicode-cases 4000 --output "$out/json-sweep.json"
 run json-benchmark python3 bench/json_bench.py "$out/json-benchmark.json" --harness ./harness --native ./harness-json --jq ./harness-json-jq --runs 30
+run pick-conformance python3 tests/pick_conformance.py --harness ./harness --native ./harness-pick --fzf ./harness-pick-fzf --output "$out/pick-conformance.json"
+run pick-modular python3 tests/pick_modular.py ./harness ./harness-pick ./harness-pick-fzf --native-root ./harness-native --output "$out/pick-modular.json"
+run pick-benchmark python3 bench/pick.py "$out/pick-benchmark.json" --harness ./harness --native ./harness-pick --fzf ./harness-pick-fzf --runs 30
 cat > "$out/logs/gate-status.json" <<EOF
 {
   "check": {"command": ["blood", "check", "--all-errors"], "returncode": 0, "log": "$out/logs/check.log"},
@@ -92,6 +104,8 @@ cat > "$out/logs/gate-status.json" <<EOF
   "find_fd_build": {"command": ["blood", "build", "--lto", "thin", "--opt", "3", "harness.find_fd.main", "-o", "harness-find-fd"], "returncode": 0, "log": "$out/logs/find-fd-build.log", "evidence": "$out/find-fd-binary.json"},
   "json_build": {"command": ["blood", "build", "--lto", "thin", "--opt", "3", "harness.json.main", "-o", "harness-json"], "returncode": 0, "log": "$out/logs/json-build.log", "evidence": "$out/json-binary.json"},
   "json_jq_build": {"command": ["blood", "build", "--lto", "thin", "--opt", "3", "harness.json_jq.main", "-o", "harness-json-jq"], "returncode": 0, "log": "$out/logs/json-jq-build.log", "evidence": "$out/json-jq-binary.json"},
+  "pick_build": {"command": ["blood", "build", "--lto", "thin", "--opt", "3", "harness.pick.main", "-o", "harness-pick"], "returncode": 0, "log": "$out/logs/pick-build.log", "evidence": "$out/pick-binary.json"},
+  "pick_fzf_build": {"command": ["blood", "build", "--lto", "thin", "--opt", "3", "harness.pick_fzf.main", "-o", "harness-pick-fzf"], "returncode": 0, "log": "$out/logs/pick-fzf-build.log", "evidence": "$out/pick-fzf-binary.json"},
   "ask_integration": {"returncode": 0, "log": "$out/logs/ask-integration.log"},
   "harness_integration": {"returncode": 0, "log": "$out/logs/harness-integration.log"},
   "echo_plugin": {"returncode": 0, "log": "$out/logs/echo-plugin.log"},
@@ -106,7 +120,10 @@ cat > "$out/logs/gate-status.json" <<EOF
   "json_conformance": {"returncode": 0, "log": "$out/logs/json-conformance.log", "evidence": "$out/json-conformance.json"},
   "json_modular": {"returncode": 0, "log": "$out/logs/json-modular.log", "evidence": "$out/json-modular.json"},
   "json_sweep": {"returncode": 0, "log": "$out/logs/json-sweep.log", "evidence": "$out/json-sweep.json"},
-  "json_benchmark": {"returncode": 0, "log": "$out/logs/json-benchmark.log", "evidence": "$out/json-benchmark.json"}
+  "json_benchmark": {"returncode": 0, "log": "$out/logs/json-benchmark.log", "evidence": "$out/json-benchmark.json"},
+  "pick_conformance": {"returncode": 0, "log": "$out/logs/pick-conformance.log", "evidence": "$out/pick-conformance.json"},
+  "pick_modular": {"returncode": 0, "log": "$out/logs/pick-modular.log", "evidence": "$out/pick-modular.json"},
+  "pick_benchmark": {"returncode": 0, "log": "$out/logs/pick-benchmark.log", "evidence": "$out/pick-benchmark.json"}
 }
 EOF
 printf 'ok: all gates passed; evidence in %s\n' "$out"

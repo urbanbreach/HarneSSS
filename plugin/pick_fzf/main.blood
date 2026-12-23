@@ -1,0 +1,168 @@
+namespace harness.pick_fzf
+
+priv fn command_with_deadline(args: Vec<str>, deadline: u64) -> std.sys.Command fails { std.sys.IoError } {
+    let command = std.sys.command("/usr/bin/env")
+    for arg in args.view_of() { std.sys.arg(mut command, arg) }
+    let now = std.perf.now_ns()
+    if now >= deadline { fail harness.pickcontract.pick_error(std.sys.IoKind.TimedOut, "pick deadline exceeded") }
+    std.sys.timeout(mut command, deadline - now)
+    command
+}
+
+priv fn fzf_command(options: harness.pickcontract.PickOptions, query: str, deadline: u64, superset: bool) -> std.sys.Command fails { std.sys.IoError } {
+    let args = Vec.new<str>()
+    args.push("-i")
+    args.push("PATH=/usr/local/bin:/usr/bin:/bin")
+    args.push("HOME=/nonexistent")
+    args.push("LANG=C.UTF-8")
+    args.push("LC_ALL=C.UTF-8")
+    args.push("/usr/bin/fzf")
+    args.push("--no-extended")
+    args.push("--no-sort")
+    args.push("--read0")
+    args.push("--print0")
+    args.push(if superset { "--ignore-case" } else { "--no-ignore-case" })
+    if options.exact { args.push("--exact") }
+    args.push("--filter=${query}")
+    command_with_deadline(args, deadline)?
+}
+
+priv fn check_fzf_version(deadline: u64) -> () needs { std.sys.Process } fails { std.sys.IoError } {
+    let args = Vec.new<str>()
+    args.push("-i")
+    args.push("PATH=/usr/local/bin:/usr/bin:/bin")
+    args.push("HOME=/nonexistent")
+    args.push("LANG=C.UTF-8")
+    args.push("LC_ALL=C.UTF-8")
+    args.push("/usr/bin/fzf")
+    args.push("--version")
+    let command = command_with_deadline(args, deadline)?
+    let output = std.sys.run_bytes(command, 4096u64)?
+    let expected = std.bytes.of_str("0.75.0 (c7bf2b8e)\n")
+    if output.timed_out { fail harness.pickcontract.pick_error(std.sys.IoKind.TimedOut, "pick deadline exceeded") }
+    if output.truncated || output.status != (std.sys.Exit.Code { code: 0u8 }) || output.stderr.len() > 0u64 || !std.bytes.eq(output.stdout.view_of(), expected.view_of()) {
+        fail harness.pickcontract.pick_error(std.sys.IoKind.Invalid, "unsupported fzf runtime; requires 0.75.0 (c7bf2b8e)")
+    }
+}
+
+priv fn load_fzf_snapshot(path: str) -> harness.pickcontract.PickSnapshot needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if std.sys.Env.var("HARNESS_PICK_SNAPSHOT_STDIN") == .Some("1") && std.sys.Env.var("HARNESS_PICK_DELEGATING") == .Some("1") {
+        let bytes = std.sys.Stdio.read_all_bytes(harness.pickcontract.MAX_PICK_INPUT_BYTES)?
+        return harness.pickcontract.parse_pick_snapshot(move bytes)?
+    }
+    harness.pickcontract.read_pick_snapshot(path)?
+}
+
+priv fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let .Some(options) = harness.pickcontract.pick_options(args.view_of()) else {
+        return harness.pickcontract.pick_usage(args.view_of())
+    }
+    if options.backend is harness.pickcontract.PickBackend.Native {
+        return harness.pickcontract.emit_pick_error(options, harness.pickcontract.pick_error(std.sys.IoKind.Invalid, "harness-pick-fzf requires --backend fzf"))
+    }
+    let checked: std.Result<str, std.sys.IoError> = try {
+        .Ok(harness.pickcontract.check_pick_request(options)?)
+    } catch {
+        err => .Err(err),
+    }
+    let path = match move checked {
+        .Ok(path) => path,
+        .Err(err) => return harness.pickcontract.emit_pick_error(options, err),
+    }
+    let deadline = harness.pickcontract.pick_deadline_ns(options)
+    let snapshotted: std.Result<harness.pickcontract.PickSnapshot, std.sys.IoError> = try {
+        .Ok(load_fzf_snapshot(path)?)
+    } catch {
+        err => .Err(err),
+    }
+    let snapshot = match move snapshotted {
+        .Ok(snapshot) => snapshot,
+        .Err(err) => return harness.pickcontract.emit_pick_error(options, err),
+    }
+    let prepared_result: std.Result<harness.pickcontract.PickFZFPrepared, std.sys.IoError> = try {
+        .Ok(harness.pickcontract.prepare_pick_fzf(options, snapshot, deadline)?)
+    } catch {
+        err => .Err(err),
+    }
+    let prepared = match move prepared_result {
+        .Ok(prepared) => prepared,
+        .Err(err) => return harness.pickcontract.emit_pick_error(options, err),
+    }
+    let matched: std.Result<Vec<u64>, std.sys.IoError> = try {
+        .Ok(harness.pickcontract.pick_prepared_match_indices(options, prepared.prepared, deadline)?)
+    } catch {
+        err => .Err(err),
+    }
+    let indices = match move matched {
+        .Ok(indices) => indices,
+        .Err(err) => return harness.pickcontract.emit_pick_error(options, err),
+    }
+    let raw_expected: std.Result<std.bytes.Bytes, std.sys.IoError> = try {
+        .Ok(harness.pickcontract.encode_pick_raw(prepared.prepared.candidates.view_of(), indices.view_of())?)
+    } catch {
+        err => .Err(err),
+    }
+    let expected = match move raw_expected {
+        .Ok(expected) => expected,
+        .Err(err) => return harness.pickcontract.emit_pick_error(options, err),
+    }
+    // fzf 0.75.0 sensitive mode misses even identical U+0130 query text.
+    // Ask for an ignore-case superset only in that case; ordered record inclusion
+    // below still proves every portable-reference match reached the classic leaf.
+    let superset = prepared.prepared.query.contains("İ")
+    let version: std.Result<(), std.sys.IoError> = try {
+        .Ok(check_fzf_version(deadline)?)
+    } catch {
+        err => .Err(err),
+    }
+    match move version {
+        .Ok(_) => (),
+        .Err(err) => return harness.pickcontract.emit_pick_error(options, err),
+    }
+    let command: std.Result<std.sys.Command, std.sys.IoError> = try {
+        .Ok(fzf_command(options, prepared.prepared.query, deadline, superset)?)
+    } catch {
+        err => .Err(err),
+    }
+    let command = match move command {
+        .Ok(command) => command,
+        .Err(err) => return harness.pickcontract.emit_pick_error(options, err),
+    }
+    let outcome: std.Result<harness.pickcontract.PickProcessOutput, std.sys.IoError> = try {
+        .Ok(harness.pickcontract.run_pick_process(command, prepared.bytes.view_of(), deadline)?)
+    } catch {
+        err => .Err(err),
+    }
+    let output = match move outcome {
+        .Ok(output) => output,
+        .Err(err) => return harness.pickcontract.emit_pick_error(options, err),
+    }
+    if std.perf.now_ns() >= deadline {
+        return harness.pickcontract.emit_pick_error(options, harness.pickcontract.pick_error(std.sys.IoKind.TimedOut, "pick deadline exceeded"))
+    }
+    let status_code = match output.status {
+        std.sys.Exit.Code { code } => code,
+        _ => 2u8,
+    }
+    let no_match = status_code == 1u8 && expected.len() == 0u64 && output.stdout.len() == 0u64 && output.stderr.len() == 0u64
+    if (status_code != 0u8 && !no_match) || output.stderr.len() > 0u64 {
+        return harness.pickcontract.emit_pick_error(options, harness.pickcontract.pick_error(std.sys.IoKind.Invalid, "fzf backend failed"))
+    }
+    let raw_valid = if superset {
+        harness.pickcontract.pick_raw_includes(output.stdout.view_of(), expected.view_of())
+    } else {
+        std.bytes.eq(output.stdout.view_of(), expected.view_of())
+    }
+    if !raw_valid {
+        return harness.pickcontract.emit_pick_error(options, harness.pickcontract.pick_error(std.sys.IoKind.Invalid, "fzf output differs from the portable reference"))
+    }
+    harness.pickcontract.write_pick_result(options, snapshot.candidates.view_of(), indices.view_of())
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let user_args = std.os.args()
+    let args = Vec.new<str>()
+    args.push("pick")
+    for arg in user_args.view_of() { args.push(arg.clone()) }
+    run(args)
+}

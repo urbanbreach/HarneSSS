@@ -1,0 +1,131 @@
+namespace harness.pickcontract
+
+pub struct PickProcessOutput {
+    pub status: std.sys.Exit
+    pub stdout: std.bytes.Bytes
+    pub stderr: std.bytes.Bytes
+}
+
+priv struct PickCapture {
+    child: std.sys.IoChild
+    stdout: std.bytes.Bytes
+    stderr: std.bytes.Bytes
+    stdout_eof: bool
+    stderr_eof: bool
+    deadline: u64
+}
+
+priv fn PickCapture.abort(move capture: PickCapture) needs { std.sys.Process } {
+    capture.child.abort()
+}
+
+priv fn PickCapture.drain(mut capture: PickCapture) -> () fails { std.sys.IoError } {
+    if !capture.stdout_eof {
+        let read: Option<u64> = try {
+            .Some(capture.child.read_stdout_within(mut capture.stdout, 0u64)?)
+        } catch {
+            err => if err.kind is std.sys.IoKind.TimedOut { .None } else { fail err },
+        }
+        match read {
+            .Some(count) => if count == 0u64 { capture.stdout_eof = true },
+            .None => (),
+        }
+    }
+    if !capture.stderr_eof {
+        let read: Option<u64> = try {
+            .Some(capture.child.read_stderr_within(mut capture.stderr, 0u64)?)
+        } catch {
+            err => if err.kind is std.sys.IoKind.TimedOut { .None } else { fail err },
+        }
+        match read {
+            .Some(count) => if count == 0u64 { capture.stderr_eof = true },
+            .None => (),
+        }
+    }
+    if capture.stdout.len() > MAX_PICK_RAW_BYTES || capture.stderr.len() > MAX_PICK_RAW_BYTES {
+        fail pick_error(std.sys.IoKind.Invalid, "pick backend output exceeds its bound")
+    }
+}
+
+priv fn PickCapture.write_input(mut capture: PickCapture, bytes: [u8]) -> () needs { std.sys.Process, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
+    let offset = 0u64
+    while offset < bytes.len() {
+        pick_check_deadline(capture.deadline)?
+        let end = std.num.min<u64>(offset + 4096u64, bytes.len())
+        let written: Option<u64> = try {
+            .Some(capture.child.write_some(bytes[offset..end])?)
+        } catch {
+            err => if err.kind is std.sys.IoKind.WouldBlock { .None } else { fail err },
+        }
+        match written {
+            .Some(count) => {
+                if count == 0u64 { fail pick_error(std.sys.IoKind.BrokenPipe, "pick delegate stdin closed") }
+                offset += count
+            },
+            .None => (),
+        }
+        capture.drain()?
+        if written.is_none() { std.time.sleep(std.time.millis(1)) }
+    }
+    capture.child.close_stdin()
+}
+
+priv fn PickCapture.wait_ready(mut capture: PickCapture) -> std.sys.Exit needs { std.sys.Clock } fails { std.sys.IoError } {
+    loop {
+        capture.drain()?
+        let exited = capture.child.try_wait()?
+        if capture.stdout_eof && capture.stderr_eof {
+            if exited is .Some(status) { return status }
+        }
+        pick_check_deadline(capture.deadline)?
+        std.time.sleep(std.time.millis(1))
+    }
+}
+
+/// Run one delegate with an immutable stdin snapshot and independently bounded raw streams.
+/// Nonblocking writes drain both outputs, so a child that writes before reading cannot deadlock
+/// its parent. Every error path kills and reaps the child's process group before returning.
+pub fn run_pick_process(command: std.sys.Command, bytes: [u8], deadline: u64) -> PickProcessOutput needs { std.sys.Process, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions.piped())?
+    let capture = PickCapture {
+        child,
+        stdout: std.bytes.Bytes.new(),
+        stderr: std.bytes.Bytes.new(),
+        stdout_eof: false,
+        stderr_eof: false,
+        deadline,
+    }
+    let ready: std.Result<std.sys.Exit, std.sys.IoError> = try {
+        let input: std.Result<(), std.sys.IoError> = try {
+            .Ok(capture.write_input(bytes)?)
+        } catch {
+            err => .Err(err),
+        }
+        match move input {
+            .Ok(_) => (),
+            .Err(err) => {
+                if err.kind is std.sys.IoKind.BrokenPipe {
+                    capture.child.close_stdin()
+                } else {
+                    fail err
+                }
+            },
+        }
+        .Ok(capture.wait_ready()?)
+    } catch {
+        err => .Err(err),
+    }
+    let status = match move ready {
+        .Ok(status) => status,
+        .Err(err) => {
+            capture.abort()
+            fail err
+        },
+    }
+    let PickCapture { child, stdout, stderr, .. } = move capture
+    let close_status = child.close_exit()?
+    if close_status != status {
+        fail pick_error(std.sys.IoKind.Invalid, "inconsistent pick child status")
+    }
+    PickProcessOutput { status, stdout, stderr }
+}

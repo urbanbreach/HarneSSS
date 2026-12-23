@@ -632,6 +632,8 @@ try:
     assert b"test-key" not in invalid_session.stdout + invalid_session.stderr
     checks.append("session names reject traversal before any provider request")
 
+    for name in ("pick-alpha", "pick-alphabet", "pick-beta"):
+        (ROOT / name).write_text(name)
     fake = Tui(["tui", "--fake"], environment())
     fake.wait(b"HarneSSS")
     mark = len(fake.out); fake.send(b"inspect\r")
@@ -640,13 +642,22 @@ try:
     fake.wait(b"line one", mark); fake.wait(b"line two", mark); fake.send(b"\x1b"); time.sleep(.1)
     mark = len(fake.out); fake.send(b"/help\r"); fake.wait(b"up/down history", mark)
     mark = len(fake.out); fake.send(b"\x1b[A"); fake.wait(b"/help", mark); fake.send(b"\x1b"); time.sleep(.1)
+    mark = len(fake.out); fake.send(b"/pick\r"); fake.wait(b"matches | enter insert | esc cancel", mark)
+    mark = len(fake.out); fake.send(b"pick-al"); fake.wait(b"2 matches", mark)
+    fake.send(b"\x1b[B")
+    mark = len(fake.out); fake.send(b"\r"); fake.wait(b"ready |", mark)
+    fake.send(b"\x1b"); time.sleep(.1)
+    mark = len(fake.out); fake.send(b"/pick\r"); fake.wait(b"matches | enter insert | esc cancel", mark)
+    fake.send(b"\x1b"); fake.wait(b"ready |", mark)
     mark = len(fake.out); fake.resize(100, 30); time.sleep(.2); fake.read(); assert len(fake.out) > mark
     fake.send(b"/quit\r")
     assert fake.exit() == 0
     assert b"\x1b[?1049l" in fake.out and b"\x1b[?2004l" in fake.out
     save("tui-fake.ansi", fake.out)
-    checks.append("PTY fake stream, multiline paste, help, history, resize, slash quit and cleanup")
+    checks.append("PTY fake stream, multiline paste, help, history, native picker insert/cancel, resize, slash quit and cleanup")
     fake.close(); fake = None
+    for name in ("pick-alpha", "pick-alphabet", "pick-beta"):
+        (ROOT / name).unlink(missing_ok=True)
 
     live = Tui(["tui"], environment(base))
     live.wait(b"HarneSSS")

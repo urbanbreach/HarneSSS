@@ -1,0 +1,141 @@
+namespace harness.app
+
+priv fn pick_core_code(kind: std.sys.IoKind) -> u8 {
+    if kind is std.sys.IoKind.Denied { return 3u8 }
+    if kind is std.sys.IoKind.TimedOut { return 4u8 }
+    if kind is std.sys.IoKind.Invalid { return 2u8 }
+    1u8
+}
+
+priv fn pick_core_message(code: u8) -> str {
+    if code == 2u8 { "Invalid argument" } else if code == 3u8 { "Permission denied" } else if code == 4u8 { "Operation timed out" } else { "I/O error" }
+}
+
+priv fn pick_core_json_requested(args: [str]) -> bool {
+    let index = 1u64
+    while index < args.len() {
+        let arg = args[index]
+        if arg == "--json" { return true }
+        if arg == "--workspace" || arg == "--file" || arg == "--query" || arg == "--backend" || arg == "--case" || arg == "--limit" || arg == "--timeout-ms" {
+            index += 2u64
+        } else {
+            index += 1u64
+        }
+    }
+    false
+}
+
+priv fn pick_core_error_code(args: [str], code: u8) -> u8 needs { std.sys.Stdio } {
+    let category = if code == 2u8 || code == 3u8 || code == 4u8 { code } else { 1u8 }
+    let json = pick_core_json_requested(args)
+    if json {
+        let written: Option<()> = try std.sys.Stdio.write_out("{\"error\":{\"kind\":${std.json.encode(pick_core_message(category))}}}\n")
+        if written.is_none() { return 1u8 }
+    } else {
+        std.sys.Stdio.eprintln(pick_core_message(category))
+    }
+    category
+}
+
+priv fn pick_core_error(args: [str], kind: std.sys.IoKind) -> u8 needs { std.sys.Stdio } {
+    pick_core_error_code(args, pick_core_code(kind))
+}
+
+priv fn pick_core_deadline(args: [str]) -> u64 needs { std.sys.Env } {
+    let timeout = 30_000u64
+    let index = 1u64
+    while index + 1u64 < args.len() {
+        if args[index] == "--timeout-ms" {
+            let parsed: Option<u64> = try std.num.parse_u64(args[index + 1u64])
+            if parsed is .Some(value) {
+                if value > 0u64 && value <= 60_000u64 { timeout = value }
+            }
+        }
+        index += 1u64
+    }
+    let now = std.perf.now_ns()
+    let allowed = now + timeout * 1_000_000u64
+    let propagated = std.sys.Env.var("HARNESS_PICK_DEADLINE_NS")
+    if propagated is .Some(text) {
+        let parsed: Option<u64> = try std.num.parse_u64(text)
+        if parsed is .Some(value) && value < allowed { return value }
+    }
+    allowed
+}
+
+/// Keep the core root small: the fixed optional dispatcher owns matching,
+/// portable validation, and hostile backend-output checks.
+pub fn pick_main(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if std.sys.Env.var("HARNESS_PICK_CORE") == .Some("1") {
+        return pick_core_error(args.view_of(), std.sys.IoKind.Invalid)
+    }
+    let executable: Option<str> = try std.sys.Process.self_path()
+    let .Some(executable) = executable else {
+        return pick_core_error(args.view_of(), std.sys.IoKind.NotFound)
+    }
+    let requested = std.path.join(std.path.parent(executable) ?? ".", "harness-pick")
+    let resolved: Option<str> = try std.sys.Fs.resolve(requested)
+    let .Some(dispatcher) = resolved else {
+        return pick_core_error(args.view_of(), std.sys.IoKind.NotFound)
+    }
+    if dispatcher.contains("=") {
+        return pick_core_error(args.view_of(), std.sys.IoKind.Invalid)
+    }
+    let metadata: Option<std.sys.Stat> = try std.sys.Fs.stat(dispatcher)
+    let .Some(stat) = metadata else {
+        return pick_core_error(args.view_of(), std.sys.IoKind.NotFound)
+    }
+    if !(stat.kind is std.sys.FileKind.File) || (stat.mode != 0u16 && stat.mode & 73u16 == 0u16) {
+        return pick_core_error(args.view_of(), std.sys.IoKind.Invalid)
+    }
+    let deadline = pick_core_deadline(args.view_of())
+    // Two inner hops each receive 50 ms to reap before this outer hop kills.
+    let wait_deadline = if deadline > std.u64.MAX - 100_000_000u64 { deadline } else { deadline + 100_000_000u64 }
+    let delegate_args = Vec.new<str>()
+    delegate_args.push("-i")
+    delegate_args.push("PATH=/usr/local/bin:/usr/bin:/bin")
+    delegate_args.push("LANG=C.UTF-8")
+    delegate_args.push("LC_ALL=C.UTF-8")
+    delegate_args.push("HARNESS_PICK_DEADLINE_NS=${deadline}")
+    let native_override = std.sys.Env.var("HARNESS_PICK_NATIVE")
+    if native_override is .Some(value) && !value.contains("\0") {
+        delegate_args.push("HARNESS_PICK_NATIVE=${value}")
+    }
+    let fzf_override = std.sys.Env.var("HARNESS_PICK_FZF")
+    if fzf_override is .Some(value) && !value.contains("\0") {
+        delegate_args.push("HARNESS_PICK_FZF=${value}")
+    }
+    let delegating = std.sys.Env.var("HARNESS_PICK_DELEGATING")
+    if delegating is .Some(value) && !value.contains("\0") {
+        delegate_args.push("HARNESS_PICK_DELEGATING=${value}")
+    }
+    delegate_args.push("HARNESS_PICK_CORE=1")
+    delegate_args.push(dispatcher)
+    for arg in args.view_of()[1..] { delegate_args.push(arg.clone()) }
+    let command = harness.process.command("/usr/bin/env", delegate_args.view_of())
+    let now = std.perf.now_ns()
+    if now >= deadline { return pick_core_error(args.view_of(), std.sys.IoKind.TimedOut) }
+    std.sys.timeout(mut command, wait_deadline - now)
+    let outcome: std.Result<std.sys.BytesOutput, std.sys.IoError> = try {
+        .Ok(std.sys.run_bytes(command, 1024u64 * 1024u64)?)
+    } catch {
+        err => .Err(err),
+    }
+    let output = match move outcome {
+        .Ok(output) => output,
+        .Err(err) => return pick_core_error(args.view_of(), err.kind),
+    }
+    if output.timed_out || std.perf.now_ns() >= deadline { return pick_core_error(args.view_of(), std.sys.IoKind.TimedOut) }
+    if output.truncated { return pick_core_error(args.view_of(), std.sys.IoKind.Invalid) }
+    let status = match output.status {
+        std.sys.Exit.Code { code } => code,
+        std.sys.Exit.Signal { number } => 128u8 + number,
+        _ => 1u8,
+    }
+    let written: Option<()> = try {
+        std.sys.Stdio.write_out(output.stdout.view_of())?
+        std.sys.Stdio.write_err_bytes(output.stderr.view_of())?
+    }
+    if written.is_none() { return 1u8 }
+    status
+}

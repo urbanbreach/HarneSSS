@@ -1,0 +1,167 @@
+namespace harness.pick
+
+priv fn native_run(options: harness.pickcontract.PickOptions, deadline: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let loaded: std.Result<harness.pickcontract.PickSnapshot, std.sys.IoError> = try {
+        let path = harness.pickcontract.check_pick_request(options)?
+        .Ok(harness.pickcontract.read_pick_snapshot(path)?)
+    } catch {
+        err => .Err(err),
+    }
+    let snapshot = match move loaded {
+        .Ok(snapshot) => snapshot,
+        .Err(err) => return harness.pickcontract.emit_pick_error(options, err),
+    }
+    let matched: std.Result<Vec<u64>, std.sys.IoError> = try {
+        .Ok(harness.pickcontract.pick_match_indices(options, snapshot.candidates.view_of(), deadline)?)
+    } catch {
+        err => .Err(err),
+    }
+    let indices = match move matched {
+        .Ok(indices) => indices,
+        .Err(err) => return harness.pickcontract.emit_pick_error(options, err),
+    }
+    if std.perf.now_ns() >= deadline {
+        return harness.pickcontract.emit_pick_error(options, harness.pickcontract.pick_error(std.sys.IoKind.TimedOut, "pick deadline exceeded"))
+    }
+    harness.pickcontract.write_pick_result(options, snapshot.candidates.view_of(), indices.view_of())
+}
+
+priv fn delegate_path(backend: harness.pickcontract.PickBackend) -> str needs { std.sys.Env, std.sys.Process } {
+    let override = match backend {
+        harness.pickcontract.PickBackend.Native => std.sys.Env.var("HARNESS_PICK_NATIVE"),
+        harness.pickcontract.PickBackend.Fzf => std.sys.Env.var("HARNESS_PICK_FZF"),
+    }
+    match override {
+        .Some(path) if !path.is_empty() => return path,
+        _ => (),
+    }
+    let sibling = match backend {
+        harness.pickcontract.PickBackend.Native => "harness-pick",
+        harness.pickcontract.PickBackend.Fzf => "harness-pick-fzf",
+    }
+    let executable: Option<str> = try std.sys.Process.self_path()
+    let .Some(executable) = executable else { return "" }
+    std.path.join(std.path.parent(executable) ?? ".", sibling)
+}
+
+priv fn delegate(options: harness.pickcontract.PickOptions, args: Vec<str>, deadline: u64, path: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let snapshotted: std.Result<harness.pickcontract.PickSnapshot, std.sys.IoError> = try {
+        .Ok(harness.pickcontract.read_pick_snapshot(path)?)
+    } catch {
+        err => .Err(err),
+    }
+    let snapshot = match move snapshotted {
+        .Ok(snapshot) => snapshot,
+        .Err(err) => return harness.pickcontract.emit_pick_error(options, err),
+    }
+    let now = std.perf.now_ns()
+    if now >= deadline {
+        return harness.pickcontract.emit_pick_error(options, harness.pickcontract.pick_error(std.sys.IoKind.TimedOut, "pick deadline exceeded"))
+    }
+    let requested_path = delegate_path(options.backend)
+    if requested_path.is_empty() {
+        return harness.pickcontract.emit_pick_error(options, harness.pickcontract.pick_error(std.sys.IoKind.NotFound, "pick delegate is unavailable"))
+    }
+    let resolved_path: Option<str> = try std.sys.Fs.resolve(requested_path)
+    let .Some(delegate_path) = resolved_path else {
+        return harness.pickcontract.emit_pick_error(options, harness.pickcontract.pick_error(std.sys.IoKind.NotFound, "pick delegate is unavailable"))
+    }
+    if delegate_path.contains("=") {
+        return harness.pickcontract.emit_pick_error(options, harness.pickcontract.pick_error(std.sys.IoKind.Invalid, "pick delegate path contains unsupported equals"))
+    }
+    let metadata: Option<std.sys.Stat> = try std.sys.Fs.stat(delegate_path)
+    let .Some(stat) = metadata else {
+        return harness.pickcontract.emit_pick_error(options, harness.pickcontract.pick_error(std.sys.IoKind.NotFound, "pick delegate is unavailable"))
+    }
+    if !(stat.kind is std.sys.FileKind.File) {
+        return harness.pickcontract.emit_pick_error(options, harness.pickcontract.pick_error(std.sys.IoKind.Invalid, "pick delegate is not a file"))
+    }
+    if stat.mode != 0u16 && stat.mode & 73u16 == 0u16 {
+        return harness.pickcontract.emit_pick_error(options, harness.pickcontract.pick_error(std.sys.IoKind.Invalid, "pick delegate is not executable"))
+    }
+    let delegate_args = Vec.new<str>()
+    delegate_args.push("-i")
+    delegate_args.push("PATH=/usr/local/bin:/usr/bin:/bin")
+    delegate_args.push("LANG=C.UTF-8")
+    delegate_args.push("LC_ALL=C.UTF-8")
+    delegate_args.push("HARNESS_PICK_DELEGATING=1")
+    delegate_args.push("HARNESS_PICK_SNAPSHOT_STDIN=1")
+    delegate_args.push("HARNESS_PICK_DEADLINE_NS=${deadline}")
+    delegate_args.push(delegate_path)
+    for arg in args.view_of()[1..] { delegate_args.push(arg.clone()) }
+    let command = std.sys.command("/usr/bin/env")
+    for arg in delegate_args.view_of() { std.sys.arg(mut command, arg) }
+    now = std.perf.now_ns()
+    if now >= deadline {
+        return harness.pickcontract.emit_pick_error(options, harness.pickcontract.pick_error(std.sys.IoKind.TimedOut, "pick deadline exceeded"))
+    }
+    // The leaf receives the public deadline and gets 50 ms to reap its own child.
+    let wait_deadline = if deadline > std.u64.MAX - 50_000_000u64 { deadline } else { deadline + 50_000_000u64 }
+    std.sys.timeout(mut command, wait_deadline - now)
+    let outcome: std.Result<harness.pickcontract.PickProcessOutput, std.sys.IoError> = try {
+        .Ok(harness.pickcontract.run_pick_process(command, snapshot.bytes.view_of(), wait_deadline)?)
+    } catch {
+        err => .Err(err),
+    }
+    let output = match move outcome {
+        .Ok(output) => output,
+        .Err(err) => {
+            if err.kind is std.sys.IoKind.TimedOut {
+                return harness.pickcontract.emit_pick_error(options, harness.pickcontract.pick_error(std.sys.IoKind.TimedOut, "pick deadline exceeded"))
+            }
+            if err.kind is std.sys.IoKind.Denied {
+                return harness.pickcontract.emit_pick_error(options, harness.pickcontract.pick_error(std.sys.IoKind.Invalid, "pick delegate execution failed"))
+            }
+            return harness.pickcontract.emit_pick_error(options, err)
+        },
+    }
+    if std.perf.now_ns() >= deadline {
+        return harness.pickcontract.emit_pick_error(options, harness.pickcontract.pick_error(std.sys.IoKind.TimedOut, "pick deadline exceeded"))
+    }
+    let status_code = match output.status {
+        std.sys.Exit.Code { code } => code,
+        std.sys.Exit.Signal { number } => 128u8 + number,
+        _ => 1u8,
+    }
+    if status_code != 0u8 {
+        return harness.pickcontract.emit_pick_error_code(options, status_code)
+    }
+    if !harness.pickcontract.valid_pick_encoding(output.stdout.view_of(), snapshot.candidates.view_of(), options.limit) || output.stderr.len() > 0u64 {
+        return harness.pickcontract.emit_pick_error(options, harness.pickcontract.pick_error(std.sys.IoKind.Invalid, "invalid pick delegate output"))
+    }
+    let written: Option<()> = try std.sys.Stdio.write_out(output.stdout.view_of())
+    if written.is_none() { return 1u8 }
+    0u8
+}
+
+priv fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let .Some(options) = harness.pickcontract.pick_options(args.view_of()) else {
+        return harness.pickcontract.pick_usage(args.view_of())
+    }
+    if std.sys.Env.var("HARNESS_PICK_DELEGATING") == .Some("1") {
+        return harness.pickcontract.emit_pick_error(options, harness.pickcontract.pick_error(std.sys.IoKind.Invalid, "recursive pick delegate refused"))
+    }
+    let validation: std.Result<str, std.sys.IoError> = try {
+        .Ok(harness.pickcontract.check_pick_request(options)?)
+    } catch {
+        err => .Err(err),
+    }
+    let path = match move validation {
+        .Err(err) => return harness.pickcontract.emit_pick_error(options, err),
+        .Ok(path) => path,
+    }
+    let deadline = harness.pickcontract.pick_deadline_ns(options)
+    let native_override = std.sys.Env.var("HARNESS_PICK_NATIVE")
+    if options.backend is harness.pickcontract.PickBackend.Native && (native_override.is_none() || native_override == .Some("")) {
+        return native_run(options, deadline)
+    }
+    delegate(options, args, deadline, path)
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let user_args = std.os.args()
+    let args = Vec.new<str>()
+    args.push("pick")
+    for arg in user_args.view_of() { args.push(arg.clone()) }
+    run(args)
+}

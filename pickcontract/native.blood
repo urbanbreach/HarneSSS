@@ -1,0 +1,195 @@
+namespace harness.pickcontract
+
+pub struct PickPrepared {
+    pub query: str
+    pub candidates: Vec<str>
+}
+
+pub struct PickFZFPrepared {
+    pub prepared: PickPrepared
+    pub bytes: std.bytes.Bytes
+}
+
+priv fn pick_case_mode(options: PickOptions) -> fuzzy.CaseMode {
+    match options.case_kind {
+        .Smart => fuzzy.CaseMode.Smart,
+        .Sensitive => fuzzy.CaseMode.Sensitive,
+        .Insensitive => fuzzy.CaseMode.Insensitive,
+    }
+}
+
+priv fn pick_deadline_check(index: u64, deadline: u64) -> () fails { std.sys.IoError } {
+    if index % 64u64 == 0u64 && std.perf.now_ns() >= deadline {
+        fail pick_error(std.sys.IoKind.TimedOut, "pick deadline exceeded")
+    }
+}
+
+pub fn pick_check_deadline(deadline: u64) -> () fails { std.sys.IoError } {
+    if std.perf.now_ns() >= deadline {
+        fail pick_error(std.sys.IoKind.TimedOut, "pick deadline exceeded")
+    }
+}
+
+priv fn pick_all_indices(candidates: [str], deadline: u64) -> Vec<u64> fails { std.sys.IoError } {
+    let matches = Vec.new<u64>()
+    for index in 0..candidates.len() {
+        pick_deadline_check(index, deadline)?
+        matches.push(index)
+    }
+    pick_check_deadline(deadline)?
+    matches
+}
+
+priv fn fold_pick_text(text: str, fold: fuzzy.CaseFold, deadline: u64) -> str fails { std.sys.IoError } {
+    if fold is .Sensitive {
+        pick_check_deadline(deadline)?
+        let out = text.clone()
+        pick_check_deadline(deadline)?
+        return out
+    }
+    let out = ""
+    let scalar_index = 0u64
+    for scalar: u32 in text.chars() {
+        pick_deadline_check(scalar_index, deadline)?
+        std.text.push_scalar(mut out, std.text.fold_char(std.text.Char(scalar)))
+        scalar_index += 1u64
+    }
+    pick_check_deadline(deadline)?
+    out
+}
+
+/// Resolve smart case once, then give both backends identical sensitive bytes.
+/// Original candidate text remains outside this prepared representation for output.
+pub fn prepare_pick_text(options: PickOptions, candidates: [str], deadline: u64) -> PickPrepared fails { std.sys.IoError } {
+    let fold = fuzzy.fold_of(pick_case_mode(options), options.query)
+    let query = fold_pick_text(options.query, fold, deadline)?
+    let prepared = Vec.new<str>()
+    for candidate in candidates {
+        prepared.push(fold_pick_text(candidate, fold, deadline)?)
+    }
+    pick_check_deadline(deadline)?
+    PickPrepared { query, candidates: prepared }
+}
+
+pub fn prepare_pick_fzf(options: PickOptions, snapshot: PickSnapshot, deadline: u64) -> PickFZFPrepared fails { std.sys.IoError } {
+    let prepared = prepare_pick_text(options, snapshot.candidates.view_of(), deadline)?
+    let bytes = std.bytes.Bytes.new()
+    for index in 0..prepared.candidates.len() {
+        pick_deadline_check(index, deadline)?
+        bytes.push_str(prepared.candidates[index])
+        bytes.push_byte(0u8)
+    }
+    pick_check_deadline(deadline)?
+    // Simple one-scalar folds can expand UTF-8 (for example U+023A to U+2C65),
+    // so prepared bytes have their own 8 MiB bound rather than the snapshot's 1 MiB.
+    if bytes.len() > MAX_PICK_RAW_BYTES {
+        fail pick_error(std.sys.IoKind.Invalid, "prepared pick input exceeds its bound")
+    }
+    PickFZFPrepared { prepared, bytes }
+}
+
+pub fn pick_prepared_fuzzy_indices(prepared: PickPrepared, deadline: u64) -> Vec<u64> fails { std.sys.IoError } {
+    if prepared.query.is_empty() { return pick_all_indices(prepared.candidates.view_of(), deadline)? }
+    let matches = Vec.new<u64>()
+    for index in 0..prepared.candidates.len() {
+        pick_deadline_check(index, deadline)?
+        if fuzzy.is_subseq(prepared.query, prepared.candidates[index], .Sensitive) {
+            matches.push(index)
+        }
+    }
+    pick_check_deadline(deadline)?
+    matches
+}
+
+pub fn pick_prepared_exact_indices(prepared: PickPrepared, deadline: u64) -> Vec<u64> fails { std.sys.IoError } {
+    if prepared.query.is_empty() { return pick_all_indices(prepared.candidates.view_of(), deadline)? }
+    let matches = Vec.new<u64>()
+    let matcher = fuzzy.Matcher.new(fuzzy.CaseMode.Sensitive)
+    let slot = fuzzy.AnchorSlot.new(prepared.query, .Sensitive)
+    for index in 0..prepared.candidates.len() {
+        pick_deadline_check(index, deadline)?
+        if matcher.anchored_span(slot, prepared.candidates[index], fuzzy.Anchor.Exact) is .Some(_) {
+            matches.push(index)
+        }
+    }
+    pick_check_deadline(deadline)?
+    matches
+}
+
+pub fn pick_prepared_match_indices(options: PickOptions, prepared: PickPrepared, deadline: u64) -> Vec<u64> fails { std.sys.IoError } {
+    if options.exact {
+        pick_prepared_exact_indices(prepared, deadline)?
+    } else {
+        pick_prepared_fuzzy_indices(prepared, deadline)?
+    }
+}
+
+pub fn pick_fuzzy_indices(options: PickOptions, candidates: [str], deadline: u64) -> Vec<u64> fails { std.sys.IoError } {
+    let prepared = prepare_pick_text(options, candidates, deadline)?
+    pick_prepared_fuzzy_indices(prepared, deadline)?
+}
+
+pub fn pick_exact_indices(options: PickOptions, candidates: [str], deadline: u64) -> Vec<u64> fails { std.sys.IoError } {
+    let prepared = prepare_pick_text(options, candidates, deadline)?
+    pick_prepared_exact_indices(prepared, deadline)?
+}
+
+/// Match only; scores never cross the portable boundary. Results remain in input order so
+/// native and fzf --no-sort expose the same set rather than claiming identical ranking weights.
+pub fn pick_match_indices(options: PickOptions, candidates: [str], deadline: u64) -> Vec<u64> fails { std.sys.IoError } {
+    let prepared = prepare_pick_text(options, candidates, deadline)?
+    pick_prepared_match_indices(options, prepared, deadline)?
+}
+
+priv fn pick_raw_well_formed(bytes: [u8]) -> bool {
+    if bytes.len() == 0u64 { return true }
+    let start = 0u64
+    for index in 0..bytes.len() {
+        if bytes[index] == 0u8 {
+            if index == start { return false }
+            start = index + 1u64
+        }
+    }
+    start == bytes.len()
+}
+
+/// Whether every expected NUL record occurs in order in the actual stream.
+/// This is used only for the pinned fzf U+0130 sensitive-mode defect, where an
+/// ignore-case query supplies a superset and the portable reference remains authoritative.
+pub fn pick_raw_includes(actual: [u8], expected: [u8]) -> bool {
+    if !pick_raw_well_formed(actual) || !pick_raw_well_formed(expected) { return false }
+    let actual_start = 0u64
+    let expected_start = 0u64
+    while expected_start < expected.len() {
+        let expected_end = std.bytes.find_byte(expected, expected_start, expected.len(), 0u8)
+        let actual_end = actual_start
+        let found = false
+        while actual_end < actual.len() {
+            let end = std.bytes.find_byte(actual, actual_end, actual.len(), 0u8)
+            if std.bytes.eq(actual[actual_end..end], expected[expected_start..expected_end]) {
+                found = true
+                actual_start = end + 1u64
+                break
+            }
+            actual_end = end + 1u64
+        }
+        if !found { return false }
+        expected_start = expected_end + 1u64
+    }
+    true
+}
+
+/// The exact raw stream expected from fzf --read0 --print0 --no-sort before the public limit.
+pub fn encode_pick_raw(candidates: [str], indices: [u64]) -> std.bytes.Bytes fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    for position in 0..indices.len() {
+        let index = indices[position]
+        if index >= candidates.len() { fail pick_error(std.sys.IoKind.Invalid, "pick index is outside the snapshot") }
+        out.push_str(candidates[index])
+        out.push_byte(0u8)
+    }
+    if out.len() > MAX_PICK_RAW_BYTES {
+        fail pick_error(std.sys.IoKind.Invalid, "pick raw output exceeds its bound")
+    }
+    out
+}
