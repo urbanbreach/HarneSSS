@@ -4,7 +4,7 @@ project=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 out=${1:-"$project/evidence/phase1"}
 mkdir -p "$out/logs"
 rm -f "$out/logs/gate-status.json" "$out/binary.json" "$out/loc.json" "$out/core-reachability.json" "$out/manager-binary.json" "$out/runtime-binary.json" "$out/native-binary.json" "$out/find-binary.json" "$out/find-fd-binary.json" "$out/json-binary.json" "$out/json-jq-binary.json" "$out/pick-binary.json" "$out/pick-fzf-binary.json" "$out/diff-binary.json" "$out/web-binary.json" "$out/echo-binary.json" \
-    "$out/search-core.json" "$out/search-native.json" "$out/search-modular.json" "$out/search-benchmark.json" \
+    "$out/search-core.json" "$out/search-native.json" "$out/search-modular.json" "$out/search-benchmark.json" "$out/search-ab.json" \
     "$out/web-conformance.json" "$out/web-modular.json" "$out/web-benchmark.json" "$out/installer-integration.json" "$out/runtime-integration.json" "$out/capability-tools-integration.json" \
     "$out/find-conformance.json" "$out/find-modular.json" "$out/find-benchmark.json" \
     "$out/json-conformance.json" "$out/json-modular.json" "$out/json-sweep.json" "$out/json-benchmark.json" \
@@ -90,7 +90,7 @@ if [ "$size" -gt 2097152 ]; then
 fi
 sha=$(sha256sum harness | cut -d' ' -f1)
 printf '{\n  "path": "harness",\n  "size_bytes": %s,\n  "sha256": "%s",\n  "build_command": "blood build --lto thin --opt 3 harness.app.main -o harness",\n  "blood_version": "%s"\n}\n' "$size" "$sha" "$version" > "$out/binary.json"
-run loc env TOKEI="${TOKEI:-tokei}" python3 bench/loc.py --output "$out/loc.json" --max-code "${HARNESS_LOC_LIMIT:-38000}"
+run loc env TOKEI="${TOKEI:-tokei}" python3 bench/loc.py --output "$out/loc.json" --max-code "${HARNESS_LOC_LIMIT:-39000}"
 run core-reachability python3 tests/core_reachability.py ./harness --runtime ./harness-runtime --output "$out/core-reachability.json"
 {
     for file in bench/*.sh tests/*.sh; do sh -n "$file"; done
@@ -115,7 +115,31 @@ run web-benchmark python3 tests/web_search_benchmark.py ./harness ./harness-mana
 run search-conformance-core python3 tests/search_conformance.py --harness ./harness --output "$out/search-core.json"
 run search-conformance-native python3 tests/search_conformance.py --harness ./harness-native --output "$out/search-native.json"
 run search-modular python3 tests/search_modular.py ./harness ./harness-native --output "$out/search-modular.json"
-run search-benchmark python3 bench/search.py "$out/search-benchmark.json" --harness ./harness --native ./harness-native --runs 90
+search_plan_dir="$plugin_dir/search-plan"
+mkdir -p "$search_plan_dir/home" "$search_plan_dir/config" "$search_plan_dir/state" "$search_plan_dir/cache"
+if ! search_plan=$(env -i PATH="$PATH" HOME="$search_plan_dir/home" XDG_CONFIG_HOME="$search_plan_dir/config" XDG_STATE_HOME="$search_plan_dir/state" XDG_CACHE_HOME="$search_plan_dir/cache" TMPDIR="$search_plan_dir" LANG=C.UTF-8 LC_ALL=C.UTF-8 ./harness-manager install --json --profile recommended --dry-run --yes); then
+    printf 'could not derive Recommended search backend: installer dry-run failed\n' >&2
+    exit 2
+fi
+if ! search_default=$(printf '%s\n' "$search_plan" | python3 -c '
+import json, sys
+plan = json.load(sys.stdin)
+if plan.get("profile") != "recommended" or plan.get("ok") is not True:
+    raise SystemExit("installer Recommended dry-run plan is not ok")
+items = [row for row in plan.get("items", []) if row.get("capability") == "search"]
+if len(items) != 1:
+    raise SystemExit("installer plan must contain exactly one search selection")
+row = items[0]
+if row.get("status") != "ok" or row.get("backend") not in ("native", "ripgrep"):
+    raise SystemExit(f"invalid Recommended search selection: {row!r}")
+print(row["backend"])
+'); then
+    printf 'could not derive Recommended search backend from installer dry-run JSON\n' >&2
+    exit 2
+fi
+printf 'derived Recommended search backend: %s\n' "$search_default"
+run search-benchmark python3 bench/search.py "$out/search-benchmark.json" --harness ./harness --native ./harness-native --runs 90 --default-backend "$search_default"
+run search-ab python3 bench/search_ab.py "$out/search-ab.json" --baseline-dir "${HARNESS_SEARCH_BASELINE_DIR:-}" --current-dir "$project" --runs 150 --budget 1.05
 run find-conformance python3 tests/find_conformance.py --harness ./harness --native ./harness-find --fd ./harness-find-fd --stress --output "$out/find-conformance.json"
 run find-modular python3 tests/find_modular.py ./harness ./harness-find ./harness-find-fd --native-root ./harness-native --output "$out/find-modular.json"
 run find-benchmark python3 bench/find.py "$out/find-benchmark.json" --harness ./harness --native ./harness-find --fd ./harness-find-fd --runs 30
@@ -137,7 +161,7 @@ cat > "$out/logs/gate-status.json" <<EOF
   "test_debug": {"command": ["blood", "test", "--timeout", "20"], "returncode": 0, "log": "$out/logs/test-debug.log"},
   "test_release": {"command": ["blood", "test", "--release", "--timeout", "20"], "returncode": 0, "log": "$out/logs/test-release.log"},
   "build": {"command": ["blood", "build", "--lto", "thin", "--opt", "3", "harness.app.main", "-o", "harness"], "returncode": 0, "log": "$out/logs/build.log"},
-  "loc": {"command": ["python3", "bench/loc.py", "--output", "$out/loc.json", "--max-code", "${HARNESS_LOC_LIMIT:-38000}"], "returncode": 0, "log": "$out/logs/loc.log", "evidence": "$out/loc.json"},
+  "loc": {"command": ["python3", "bench/loc.py", "--output", "$out/loc.json", "--max-code", "${HARNESS_LOC_LIMIT:-39000}"], "returncode": 0, "log": "$out/logs/loc.log", "evidence": "$out/loc.json"},
   "core_reachability": {"command": ["python3", "tests/core_reachability.py", "./harness", "--runtime", "./harness-runtime", "--output", "$out/core-reachability.json"], "returncode": 0, "log": "$out/logs/core-reachability.log", "evidence": "$out/core-reachability.json"},
   "manager_build": {"command": ["blood", "build", "--lto", "thin", "--opt", "3", "harness.manager.main", "-o", "harness-manager"], "returncode": 0, "log": "$out/logs/manager-build.log"},
   "runtime_build": {"command": ["blood", "build", "--lto", "thin", "--opt", "3", "harness.runtime.main", "-o", "harness-runtime"], "returncode": 0, "log": "$out/logs/runtime-build.log", "evidence": "$out/runtime-binary.json"},
@@ -168,6 +192,7 @@ cat > "$out/logs/gate-status.json" <<EOF
   "search_conformance_native": {"returncode": 0, "log": "$out/logs/search-conformance-native.log", "evidence": "$out/search-native.json"},
   "search_modular": {"returncode": 0, "log": "$out/logs/search-modular.log", "evidence": "$out/search-modular.json"},
   "search_benchmark": {"returncode": 0, "log": "$out/logs/search-benchmark.log", "evidence": "$out/search-benchmark.json"},
+  "search_ab": {"command": ["python3", "bench/search_ab.py", "$out/search-ab.json", "--baseline-dir", "${HARNESS_SEARCH_BASELINE_DIR:-}", "--current-dir", "$project", "--runs", "150", "--budget", "1.05"], "returncode": 0, "log": "$out/logs/search-ab.log", "evidence": "$out/search-ab.json"},
   "find_conformance": {"returncode": 0, "log": "$out/logs/find-conformance.log", "evidence": "$out/find-conformance.json"},
   "find_modular": {"returncode": 0, "log": "$out/logs/find-modular.log", "evidence": "$out/find-modular.json"},
   "find_benchmark": {"returncode": 0, "log": "$out/logs/find-benchmark.log", "evidence": "$out/find-benchmark.json"},

@@ -1611,6 +1611,33 @@ def test_tui_stalled_refresh_responsiveness():
               time.monotonic() - quit_started)
 
 
+# ---- test 23: startup theme mode precedence, delegated versus direct ----
+
+def test_theme_mode_precedence():
+    case = Case("theme mode precedence")
+    case.install("light-theme", b"light\n", kind="theme")
+    case.manager("content", "select", "light-theme")
+    modes = (("delegated content theme", BIN, {}, b"48;2;244;247;251", b"48;2;15;18;22"),
+             ("delegated explicit beats content", BIN, {"HARNESS_THEME": "dark"}, b"48;2;15;18;22", b"48;2;244;247;251"),
+             ("direct unmarked ignores content theme", RUNTIME, {}, b"48;2;15;18;22", b"48;2;244;247;251"))
+    for label, executable, extra, expected, absent in modes:
+        with ready_tui(executable, case, env=case.env(extra={**extra, "TERM": "xterm-256color", "COLORTERM": "truecolor"})) as tui:
+            tui.send(b"/quit\r")
+            check(label, tui.exit() == 0 and expected in tui.out and absent not in tui.out)
+    case.install("dark-theme", b"dark\n", kind="theme")
+    case.manager("content", "select", "dark-theme")
+    check("headless ask rejects two selected themes", case.ask("hello", code=1).stderr == CONTENT_ERROR)
+    for label, executable in (("delegated", BIN), ("direct", RUNTIME)):
+        result = subprocess.run([executable, "tui", "--fake"], cwd=case.workspace, capture_output=True, timeout=15,
+                                env=case.env(extra={"HARNESS_THEME": "dark"}))
+        check(f"{label} duplicate themes fail closed despite explicit theme",
+              result.returncode == 1 and result.stderr == CONTENT_ERROR and not result.stdout)
+    case.manager("content", "deselect", "dark-theme")
+    (case.lock_path.parent / "light-theme/1.0.0/body.txt").write_bytes(b"tampered\n")
+    result = case.runtime("tui", "--fake", env=case.env(extra={"HARNESS_THEME": "light"}), code=1)
+    check("direct tampered theme fails closed despite explicit theme", result.stderr == CONTENT_ERROR and not result.stdout)
+
+
 # ---- run all ----
 
 def cleanup():
@@ -1633,7 +1660,8 @@ def run_all():
                      test_prompt_manager_missing_fallback, test_prompt_fake_manager_argv,
                      test_tui_live_prompt_proxy, test_tui_failures_and_resume_retry,
                      test_tui_post_user_persistence_warning_order, test_tui_external_refresh_and_display,
-                     test_tui_permission_and_mutation_outcomes, test_tui_stalled_refresh_responsiveness):
+                     test_tui_permission_and_mutation_outcomes, test_tui_stalled_refresh_responsiveness,
+                     test_theme_mode_precedence):
             test()
     finally:
         cleanup()
