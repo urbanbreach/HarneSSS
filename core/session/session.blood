@@ -432,8 +432,93 @@ pub fn inspect_bytes(data: [u8]) -> Inspection {
     scan(data, 0u64, 0u64)
 }
 
-pub fn inspect(path: str) -> Inspection needs { std.sys.Fs } fails { std.sys.IoError } {
-    inspect_bytes(std.sys.Fs.read(path)?)
+/// Opens the directory containing the session file `path` component-wise no-follow:
+/// absolute paths walk from `/` (every component verified no-follow), relative paths
+/// open the parent directly no-follow (ancestors resolved by the OS exactly as
+/// today's relative opens). Reuses the harness.tools walk helpers; every failure is
+/// tagged with `path` so rendered error strings are unchanged.
+pub fn open_session_dir(path: str) -> std.os.DirFd needs { std.os.Libc } fails { std.sys.IoError } {
+    let parent: str = std.path.parent(path) ?? "."
+    let dir: str = if parent.is_empty() { "." } else { parent }
+    if std.path.is_abs(dir) {
+        let root: std.os.DirFd = harness.tools.open_root_nofollow("/", path)?
+        harness.tools.walk_dir_at(move root, dir, path)?
+    } else {
+        harness.tools.open_root_nofollow(dir, path)?
+    }
+}
+
+/// The leaf name of a session file path. A path with no leaf (empty, a root,
+/// `.` or `..`) maps to `io_of(ENOENT, path)` — NotFound tagged with the path.
+/// Review F3 residual (recorded in decisions.md): the old path-based open
+/// produced `IsDir` for a root path where this mapping produces `NotFound`;
+/// the difference is unreachable in production because session paths always
+/// end in `session.log`/`snapshot.bin` beneath a named session directory.
+pub fn session_leaf(path: str) -> str fails { std.sys.IoError } {
+    let leaf: Option<str> = try std.path.file_name(path)
+    match move leaf {
+        .Some(name) => name,
+        .None => fail std.sys.io_of(std.os.ENOENT, path),
+    }
+}
+
+/// Component-wise no-follow `make_dir_all` for a session directory: mode `0777` less
+/// umask per component, `Exists` for a non-directory blocker and `Invalid` for an
+/// empty path, all matching `Fs.make_dir_all`, but symlinked components are refused
+/// where `make_dir_all` would follow them. Returns the opened directory descriptor
+/// owned by the caller.
+pub fn ensure_session_dir(path: str) -> std.os.DirFd needs { std.os.Libc } fails { std.sys.IoError } {
+    if path.is_empty() {
+        fail std.sys.io_of(std.os.EINVAL, path)
+    }
+    if path == "." {
+        let dir: std.os.DirFd = harness.tools.open_root_nofollow(".", path)?
+        return dir
+    }
+    if std.path.is_abs(path) {
+        let root: std.os.DirFd = harness.tools.open_root_nofollow("/", path)?
+        harness.tools.ensure_dir_at(move root, path, path)?
+    } else {
+        let root: std.os.DirFd = harness.tools.open_root_nofollow(".", path)?
+        harness.tools.ensure_dir_at(move root, path, path)?
+    }
+}
+
+/// Descriptor-relative `inspect`: the leaf is opened no-follow beneath `dir`,
+/// verified regular (`IsDir` for a directory, `Invalid` for any other
+/// non-regular kind), and read whole through the descriptor exactly as
+/// `inspect_fd` does. Review F4 residual (recorded in decisions.md): the
+/// no-follow open refuses a final-symlinked log (the lock opens were already
+/// no-follow, so this aligns inspect with the lock protocol), and a fifo log
+/// fails `Invalid` here where the old path-based `Fs.read` would have blocked
+/// on the open.
+pub fn inspect_at(dir: std.os.DirFd, leaf: str, display: str) -> Inspection needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let leaf_bytes: Vec<u8> = std.bytes.of_str(leaf)
+    let fd: std.os.Fd = try {
+        dir.open_at_bytes(leaf_bytes.view_of(), std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow(), 0u32)?
+    } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, display),
+    }
+    defer std.os.close_quiet(move fd)
+    let st: std.sys.CStat = try {
+        fd.fstat()?
+    } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, display),
+    }
+    let meta: std.sys.Stat = std.sys.stat_meta(st)
+    if !(meta.kind is std.sys.FileKind.File) {
+        let kind: std.sys.IoKind = if meta.kind is std.sys.FileKind.Dir { std.sys.IoKind.IsDir } else { std.sys.IoKind.Invalid }
+        fail std.sys.io(kind, display)
+    }
+    inspect_fd(fd)?
+}
+
+/// Path form of [[inspect_at]]: opens the session directory per call, walks it
+/// no-follow, and reads the leaf beneath the pinned descriptor.
+pub fn inspect(path: str) -> Inspection needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let dir: std.os.DirFd = open_session_dir(path)?
+    defer dir.close_quiet()
+    inspect_at(dir, session_leaf(path)?, path)?
 }
 
 priv fn close_pair(move first: std.os.Fd, move second: std.os.Fd) needs { std.sys.Fs } {
@@ -452,45 +537,63 @@ priv fn same_file(first: std.os.Fd, second: std.os.Fd) -> bool needs { std.sys.F
     a.dev == b.dev && a.inode == b.inode && a.inode_hi == b.inode_hi
 }
 
-priv fn lock_file(path: str, mode: std.os.FlockMode) -> (std.os.Fd, std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let how = if mode is std.os.FlockMode.Shared { std.sys.OpenHow.ReadNonBlockNoFollow } else { std.sys.OpenHow.ReadWriteCreateNoFollow }
-    let second_how = if mode is std.os.FlockMode.Shared { std.sys.OpenHow.ReadNonBlockNoFollow } else { std.sys.OpenHow.Append }
-    let first = std.sys.Fs.open(path, how)?
-    let second = try {
-        std.sys.Fs.open(path, second_how)?
-    } catch {
-        err => {
-            std.sys.Fs.close_quiet(move first)
-            fail err
-        }
-    }
-    let valid = try {
-        same_file(first, second)?
-    } catch {
-        err => {
-            close_pair(move first, move second)
-            fail err
-        }
-    }
-    if !valid {
-        close_pair(move first, move second)
+/// The two-open identity guard and lock acquisition of [[lock_file_at]], extracted so
+/// the guard is directly testable: both descriptors must name the same inode
+/// (`session lock inode changed`), the first must be a regular file, and the flock is
+/// taken on the first descriptor. On failure the caller closes both descriptors.
+priv fn verify_lock_pair(first: std.os.Fd, second: std.os.Fd, mode: std.os.FlockMode, display: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !same_file(first, second)? {
         fail std.sys.io(std.sys.IoKind.Invalid, "session lock inode changed")
     }
+    let stat = std.sys.Fs.stat_fd(first)?
+    if !(stat.kind is std.sys.FileKind.File) {
+        fail std.sys.io(std.sys.IoKind.Invalid, display)
+    }
+    std.sys.Fs.lock(first, mode)?
+}
+
+/// Descriptor-relative `lock_file`: both opens happen beneath `dir` for `leaf`, with
+/// flag-for-flag the `OpenHow` flags of the path-based original — first open
+/// `O_RDWR|O_CREAT|O_NOFOLLOW` exclusive / `O_RDONLY|O_NONBLOCK|O_NOFOLLOW` shared,
+/// second open `O_WRONLY|O_CREAT|O_APPEND` exclusive (deliberately without
+/// `O_NOFOLLOW`, exactly as today's `OpenHow.Append`) / the same read flags shared —
+/// and creation mode `0644` less umask exactly as `Fs.open`. The same-file inode
+/// check guards the no-follow-less second open; the flock protocol is unchanged.
+priv fn lock_file_at(dir: std.os.DirFd, leaf: str, mode: std.os.FlockMode, display: str) -> (std.os.Fd, std.os.Fd) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let leaf_bytes: Vec<u8> = std.bytes.of_str(leaf)
+    let first_flags: i32 = if mode is std.os.FlockMode.Shared { std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow() } else { std.os.O_RDWR | std.os.O_CREAT | std.os.o_nofollow() }
+    let second_flags: i32 = if mode is std.os.FlockMode.Shared { std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow() } else { std.os.O_WRONLY | std.os.O_CREAT | std.os.O_APPEND }
+    let first: std.os.Fd = try {
+        dir.open_at_bytes(leaf_bytes.view_of(), first_flags, 420u32)?
+    } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, display),
+    }
+    let second: std.os.Fd = try {
+        dir.open_at_bytes(leaf_bytes.view_of(), second_flags, 420u32)?
+    } catch {
+        std.os.Errno { code } => {
+            std.sys.Fs.close_quiet(move first)
+            fail std.sys.io_of(code, display)
+        },
+    }
     let acquired: Option<std.sys.IoError> = try {
-        let stat = std.sys.Fs.stat_fd(first)?
-        if !(stat.kind is std.sys.FileKind.File) {
-            fail std.sys.io(std.sys.IoKind.Invalid, path)
-        }
-        std.sys.Fs.lock(first, mode)?
+        verify_lock_pair(first, second, mode, display)?
         .None
     } catch {
-        err => .Some(err)
+        err => .Some(err),
     }
     if acquired is .Some { value: err } {
         close_pair(move first, move second)
         fail err
     }
     (first, second)
+}
+
+/// Path form of [[lock_file_at]]: opens the session directory per call.
+priv fn lock_file(path: str, mode: std.os.FlockMode) -> (std.os.Fd, std.os.Fd) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let dir: std.os.DirFd = open_session_dir(path)?
+    defer dir.close_quiet()
+    lock_file_at(dir, session_leaf(path)?, mode, path)?
 }
 
 priv fn unlock_file(move first: std.os.Fd, move second: std.os.Fd) needs { std.sys.Fs } {
@@ -514,16 +617,23 @@ priv fn issue_error(issue: Issue) -> Error {
     }
 }
 
-pub fn valid_prefix(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Error } {
-    let inspection = inspect(path)?
+pub fn valid_prefix_at(dir: std.os.DirFd, leaf: str, display: str) -> u64 needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, Error } {
+    let inspection = inspect_at(dir, leaf, display)?
     if inspection.issue is .SequenceMismatch || inspection.issue is .AmbiguousCorruption || inspection.issue is .UnsupportedVersion || inspection.issue is .InvalidFrame {
         fail issue_error(inspection.issue)
     }
     inspection.valid_bytes
 }
 
-pub fn recover(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Error } {
-    let (lock, writer) = lock_file(path, std.os.FlockMode.Exclusive)?
+/// Path form of [[valid_prefix_at]]: opens the session directory per call.
+pub fn valid_prefix(path: str) -> u64 needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, Error } {
+    let dir: std.os.DirFd = open_session_dir(path)?
+    defer dir.close_quiet()
+    valid_prefix_at(dir, session_leaf(path)?, path)?
+}
+
+pub fn recover_at(dir: std.os.DirFd, leaf: str, display: str) -> u64 needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, Error } {
+    let (lock, writer) = lock_file_at(dir, leaf, std.os.FlockMode.Exclusive, display)?
     defer unlock_file(move lock, move writer)
     let inspection = inspect_fd(lock)?
     if inspection.issue is .Clean {
@@ -545,6 +655,13 @@ pub fn recover(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, E
     inspection.valid_bytes
 }
 
+/// Path form of [[recover_at]]: opens the session directory per call.
+pub fn recover(path: str) -> u64 needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, Error } {
+    let dir: std.os.DirFd = open_session_dir(path)?
+    defer dir.close_quiet()
+    recover_at(dir, session_leaf(path)?, path)?
+}
+
 priv fn check_append(fd: std.os.Fd, sequence: u64) -> Inspection needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     let inspection = inspect_fd(fd)?
     if !(inspection.issue is .Clean) {
@@ -561,12 +678,19 @@ priv fn write_appended(fd: std.os.Fd, encoded: [u8]) needs { std.sys.Fs } fails 
     std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
 }
 
-pub fn append(path: str, sequence: u64, payload: [u8]) needs { std.sys.Fs } fails { std.sys.IoError, harness.frame.Error, Error } {
+pub fn append_at(dir: std.os.DirFd, leaf: str, display: str, sequence: u64, payload: [u8]) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, harness.frame.Error, Error } {
     let encoded = encode_record(sequence, payload)?
-    let (lock, writer) = lock_file(path, std.os.FlockMode.Exclusive)?
+    let (lock, writer) = lock_file_at(dir, leaf, std.os.FlockMode.Exclusive, display)?
     defer unlock_file(move lock, move writer)
     let _ = check_append(lock, sequence)?
     write_appended(writer, encoded.view_of())?
+}
+
+/// Path form of [[append_at]]: opens the session directory per call.
+pub fn append(path: str, sequence: u64, payload: [u8]) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, harness.frame.Error, Error } {
+    let dir: std.os.DirFd = open_session_dir(path)?
+    defer dir.close_quiet()
+    append_at(dir, session_leaf(path)?, path, sequence, payload)?
 }
 
 priv fn side_encode(payload: [u8]) -> std.bytes.Bytes fails { Error } {
@@ -609,12 +733,13 @@ priv fn side_decode(bytes: [u8]) -> Vec<u8> fails { Error } {
     std.slice.to_vec(payload)
 }
 
-pub fn read_side_file(path: str, expected: SideReference) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+pub fn read_side_file_at(dir: std.os.DirFd, name: str, expected: SideReference, display: str) -> Vec<u8> needs { std.os.Libc } fails { std.sys.IoError, Error } {
     if expected.len > MAX_SIDE_BYTES {
         fail Error.InvalidSideReference
     }
+    let name_bytes: Vec<u8> = std.bytes.of_str(name)
     let bytes = try {
-        std.sys.Fs.read_regular_bounded_nofollow(path, SIDE_HEADER_LEN + expected.len)?
+        harness.tools.read_regular_bounded_at(dir, name_bytes.view_of(), SIDE_HEADER_LEN + expected.len, display)?
     } catch {
         std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => fail Error.SideFileMissing,
         err => fail err,
@@ -626,31 +751,69 @@ pub fn read_side_file(path: str, expected: SideReference) -> Vec<u8> needs { std
     payload
 }
 
-pub fn write_side_file(path: str, payload: [u8]) -> SideReference needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+/// Path form of [[read_side_file_at]]: opens the session directory per call.
+pub fn read_side_file(path: str, expected: SideReference) -> Vec<u8> needs { std.os.Libc } fails { std.sys.IoError, Error } {
+    let dir: std.os.DirFd = open_session_dir(path)?
+    defer dir.close_quiet()
+    read_side_file_at(dir, session_leaf(path)?, expected, path)?
+}
+
+/// Descriptor-relative `write_side_file`: the temporary `"${name}.tmp"` leaf lives
+/// beneath `dir` beside the target; a pre-existing temp is removed no-follow
+/// (`fstatat` + `unlink_at`, so a squatted symlink temp is cleared where the
+/// path-based original would fail `Exists` on its exclusive create); the publish is
+/// `link_at_bytes(dir, tmp, dir, name)` with the same idempotent same-payload retry
+/// and different-payload `SideFileCorrupt` refusal. `display` is the full target path
+/// string so every error renders exactly as today; the returned reference carries the
+/// leaf `name`, matching the persisted record format.
+pub fn write_side_file_at(dir: std.os.DirFd, name: str, payload: [u8], display: str) -> SideReference needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, Error } {
     let encoded = side_encode(payload)?
-    let reference = SideReference { path: path.clone(), len: payload.len(), crc32c: std.hash.crc32c(payload) }
-    let temporary = "${path}.tmp"
-    if std.sys.Fs.exists(temporary)? {
-        std.sys.Fs.remove(temporary)?
+    let reference = SideReference { path: name.clone(), len: payload.len(), crc32c: std.hash.crc32c(payload) }
+    let name_bytes: Vec<u8> = std.bytes.of_str(name)
+    let temp_name: str = "${name}.tmp"
+    let temp_bytes: Vec<u8> = std.bytes.of_str(temp_name)
+    let temp_display: str = "${display}.tmp"
+    let temp_st: Option<std.sys.CStat> = try {
+        .Some { value: dir.fstatat_bytes(temp_bytes.view_of(), std.os.AT_SYMLINK_NOFOLLOW)? }
+    } catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT { .None } else { fail std.sys.io_of(code, temp_display) }
+        },
     }
-    let fd = std.sys.Fs.open(temporary, std.sys.OpenHow.ReadWriteCreateNew)?
+    if temp_st.is_some() {
+        try {
+            dir.unlink_at_bytes(temp_bytes.view_of(), 0)?
+        } catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, temp_display),
+        }
+    }
+    let fd: std.os.Fd = try {
+        dir.open_at_bytes(temp_bytes.view_of(), std.os.O_RDWR | std.os.O_CREAT | std.os.O_EXCL, 420u32)?
+    } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, temp_display),
+    }
     defer std.sys.Fs.close_quiet(move fd)
     std.sys.Fs.write_all(fd, encoded.view_of())?
     std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
-    let verified = read_side_file(temporary, reference)?
+    let verified = read_side_file_at(dir, temp_name, reference, temp_display)?
     if verified != payload {
         fail Error.SideFileCorrupt
     }
-    let published = try {
-        std.sys.Fs.link_os(std.path.OsPath.from_str(temporary), std.path.OsPath.from_str(path))?
+    let published: bool = try {
+        dir.link_at_bytes(temp_bytes.view_of(), dir, name_bytes.view_of(), 0)?
         true
     } catch {
-        std.sys.IoError { kind: std.sys.IoKind.Exists, .. } => false,
-        err => fail err,
+        std.os.Errno { code } => {
+            if code == std.os.EEXIST { false } else { fail std.sys.io_of(code, display) }
+        },
     }
-    std.sys.Fs.remove(temporary)?
+    try {
+        dir.unlink_at_bytes(temp_bytes.view_of(), 0)?
+    } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, temp_display),
+    }
     if !published {
-        let existing = read_side_file(path, reference)?
+        let existing = read_side_file_at(dir, name, reference, display)?
         if existing != payload {
             fail Error.SideFileCorrupt
         }
@@ -658,60 +821,102 @@ pub fn write_side_file(path: str, payload: [u8]) -> SideReference needs { std.sy
     reference
 }
 
-priv fn side_path(log_path: str, name: str) -> str {
-    let parent = std.path.parent(log_path) ?? "."
-    std.path.join(parent, name)
+/// Path form of [[write_side_file_at]]: opens the session directory per call.
+pub fn write_side_file(path: str, payload: [u8]) -> SideReference needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, Error } {
+    let dir: std.os.DirFd = open_session_dir(path)?
+    defer dir.close_quiet()
+    write_side_file_at(dir, session_leaf(path)?, payload, path)?
 }
 
-priv fn resolve_record(log_path: str, move record: Record) -> Record needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+/// Descriptor-relative `resolve_record`: all side files live beneath the one session
+/// directory, so the reference's leaf is read directly beneath `dir`; `log_display`
+/// is the log's full path string, used only to render the side file's display path
+/// exactly as the path-based original did.
+priv fn resolve_record_at(dir: std.os.DirFd, log_display: str, move record: Record) -> Record needs { std.os.Libc } fails { std.sys.IoError, Error } {
     if record.kind is .Side {
         let reference = record.side.clone()
-        let path = side_path(log_path, reference.path)
-        record.payload = read_side_file(path, reference)?
+        let side_display: str = std.path.join(std.path.parent(log_display) ?? ".", reference.path)
+        record.payload = read_side_file_at(dir, reference.path, reference, side_display)?
     }
     record
 }
 
-pub fn append_side(log_path: str, sequence: u64, name: str, payload: [u8]) needs { std.sys.Fs } fails { std.sys.IoError, harness.frame.Error, Error } {
+pub fn append_side_at(dir: std.os.DirFd, log_leaf: str, log_display: str, sequence: u64, name: str, payload: [u8]) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, harness.frame.Error, Error } {
     if !valid_side_name(name) {
         fail Error.InvalidSideReference
     }
-    let (lock, writer) = lock_file(log_path, std.os.FlockMode.Exclusive)?
+    let (lock, writer) = lock_file_at(dir, log_leaf, std.os.FlockMode.Exclusive, log_display)?
     defer unlock_file(move lock, move writer)
     let _ = check_append(lock, sequence)?
-    let parent = std.path.parent(log_path) ?? "."
-    let path = std.path.join(parent, name)
-    let written = write_side_file(path, payload)?
+    let side_display: str = std.path.join(std.path.parent(log_display) ?? ".", name)
+    let written = write_side_file_at(dir, name, payload, side_display)?
     let reference = SideReference { path: name.clone(), len: written.len, crc32c: written.crc32c }
     let encoded = encode_side_record(sequence, reference)?
     write_appended(writer, encoded.view_of())?
 }
 
-pub fn append_operation(log_path: str, sequence: u64, operation: Operation) needs { std.sys.Fs } fails { std.sys.IoError, harness.frame.Error, Error } {
+/// Path form of [[append_side_at]]: opens the session directory per call.
+pub fn append_side(log_path: str, sequence: u64, name: str, payload: [u8]) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, harness.frame.Error, Error } {
+    let dir: std.os.DirFd = open_session_dir(log_path)?
+    defer dir.close_quiet()
+    append_side_at(dir, session_leaf(log_path)?, log_path, sequence, name, payload)?
+}
+
+pub fn append_operation_at(dir: std.os.DirFd, log_leaf: str, log_display: str, sequence: u64, operation: Operation) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, harness.frame.Error, Error } {
     let encoded = encode_operation_record(sequence, operation)?
-    let (lock, writer) = lock_file(log_path, std.os.FlockMode.Exclusive)?
+    let (lock, writer) = lock_file_at(dir, log_leaf, std.os.FlockMode.Exclusive, log_display)?
     defer unlock_file(move lock, move writer)
     let _ = check_append(lock, sequence)?
     write_appended(writer, encoded.view_of())?
 }
 
-pub fn append_payload(log_path: str, sequence: u64, payload: [u8]) needs { std.sys.Fs } fails { std.sys.IoError, harness.frame.Error, Error } {
+/// Path form of [[append_operation_at]]: opens the session directory per call.
+pub fn append_operation(log_path: str, sequence: u64, operation: Operation) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, harness.frame.Error, Error } {
+    let dir: std.os.DirFd = open_session_dir(log_path)?
+    defer dir.close_quiet()
+    append_operation_at(dir, session_leaf(log_path)?, log_path, sequence, operation)?
+}
+
+pub fn append_payload_at(dir: std.os.DirFd, log_leaf: str, log_display: str, sequence: u64, payload: [u8]) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, harness.frame.Error, Error } {
     if payload.len() > SIDE_FILE_THRESHOLD {
-        let identity = std.text.fmt_hex_u64(std.hash.crc32c(std.bytes.of_str(log_path)).to_u64(), 8u64)
+        // The automatic side name embeds crc32c of the display log path string, so
+        // existing sessions resume with identical names.
+        let identity = std.text.fmt_hex_u64(std.hash.crc32c(std.bytes.of_str(log_display)).to_u64(), 8u64)
         let checksum = std.text.fmt_hex_u64(std.hash.crc32c(payload).to_u64(), 8u64)
         let name = "payload-${identity}-${sequence}-${checksum}.blob"
-        append_side(log_path, sequence, name, payload)?
+        append_side_at(dir, log_leaf, log_display, sequence, name, payload)?
     } else {
-        append(log_path, sequence, payload)?
+        append_at(dir, log_leaf, log_display, sequence, payload)?
     }
 }
 
-pub fn append_message(log_path: str, sequence: u64, message: harness.provider.Message) needs { std.sys.Fs } fails { std.sys.IoError, harness.frame.Error, Error } {
-    append_payload(log_path, sequence, encode_message(message))?
+/// Path form of [[append_payload_at]]: opens the session directory per call.
+pub fn append_payload(log_path: str, sequence: u64, payload: [u8]) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, harness.frame.Error, Error } {
+    let dir: std.os.DirFd = open_session_dir(log_path)?
+    defer dir.close_quiet()
+    append_payload_at(dir, session_leaf(log_path)?, log_path, sequence, payload)?
 }
 
-pub fn append_agent_state(log_path: str, sequence: u64, state: AgentState) needs { std.sys.Fs } fails { std.sys.IoError, harness.frame.Error, Error } {
-    append_payload(log_path, sequence, encode_agent_state(state))?
+pub fn append_message_at(dir: std.os.DirFd, log_leaf: str, log_display: str, sequence: u64, message: harness.provider.Message) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, harness.frame.Error, Error } {
+    append_payload_at(dir, log_leaf, log_display, sequence, encode_message(message))?
+}
+
+/// Path form of [[append_message_at]]: opens the session directory per call.
+pub fn append_message(log_path: str, sequence: u64, message: harness.provider.Message) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, harness.frame.Error, Error } {
+    let dir: std.os.DirFd = open_session_dir(log_path)?
+    defer dir.close_quiet()
+    append_message_at(dir, session_leaf(log_path)?, log_path, sequence, message)?
+}
+
+pub fn append_agent_state_at(dir: std.os.DirFd, log_leaf: str, log_display: str, sequence: u64, state: AgentState) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, harness.frame.Error, Error } {
+    append_payload_at(dir, log_leaf, log_display, sequence, encode_agent_state(state))?
+}
+
+/// Path form of [[append_agent_state_at]]: opens the session directory per call.
+pub fn append_agent_state(log_path: str, sequence: u64, state: AgentState) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, harness.frame.Error, Error } {
+    let dir: std.os.DirFd = open_session_dir(log_path)?
+    defer dir.close_quiet()
+    append_agent_state_at(dir, session_leaf(log_path)?, log_path, sequence, state)?
 }
 
 priv fn snapshot_payload(inspection: Inspection, snapshot: [u8]) -> std.bytes.Bytes {
@@ -726,11 +931,11 @@ priv fn snapshot_payload(inspection: Inspection, snapshot: [u8]) -> std.bytes.By
     out
 }
 
-pub fn write_snapshot(snapshot_path: str, log_path: str, snapshot: [u8]) needs { std.sys.Fs } fails { std.sys.IoError, harness.frame.Error, Error } {
-    if snapshot_path == log_path {
-        fail Error.InvalidSnapshot
-    }
-    let (lock, reader) = lock_file(log_path, std.os.FlockMode.Shared)?
+/// The shared-lock clean check and durable publish of `write_snapshot`, over explicit
+/// log and snapshot directories so the path form can still serve split-directory
+/// callers; the equality guard lives in the callers, exactly as today.
+priv fn write_snapshot_core(log_dir: std.os.DirFd, log_leaf: str, log_display: str, snap_dir: std.os.DirFd, snap_leaf: str, snap_display: str, snapshot: [u8]) -> () needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, harness.frame.Error, Error } {
+    let (lock, reader) = lock_file_at(log_dir, log_leaf, std.os.FlockMode.Shared, log_display)?
     defer unlock_file(move lock, move reader)
     let inspection = inspect_fd(lock)?
     if !(inspection.issue is .Clean) || inspection.valid_bytes != inspection.total_bytes {
@@ -738,11 +943,46 @@ pub fn write_snapshot(snapshot_path: str, log_path: str, snapshot: [u8]) needs {
     }
     let payload = snapshot_payload(inspection, snapshot)
     let encoded = harness.frame.encode(payload.view_of())?
-    std.sys.Fs.write_durable(snapshot_path, encoded.view_of(), std.os.SyncMode.Stable)?
+    // The descriptor-relative replica of `Fs.write_durable(..., SyncMode.Stable)`:
+    // exclusive sibling temp at mode `0644` less umask, write_all, file sync, close
+    // before rename, atomic rename over the leaf, then the parent directory sync —
+    // a post-rename directory-sync failure leaves the new file in place, exactly as
+    // `AtomicFile.commit_durable` does.
+    harness.tools.publish_at(snap_dir, snap_leaf, snap_display, 420u32, encoded.view_of())?
 }
 
-priv fn read_snapshot(path: str) -> (Vec<u8>, u64, u64, u64, u32) needs { std.sys.Fs } fails { std.sys.IoError, harness.frame.Error, Error } {
-    let encoded = std.sys.Fs.read_regular_bounded_nofollow(path, harness.frame.HEADER_LEN + harness.frame.MAX_PAYLOAD)?
+/// Single-session-directory form of [[write_snapshot_core]]: log, snapshot and side
+/// files all live beneath `dir`.
+pub fn write_snapshot_at(dir: std.os.DirFd, snap_leaf: str, log_leaf: str, snapshot: [u8], snap_display: str, log_display: str) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, harness.frame.Error, Error } {
+    if snap_leaf == log_leaf {
+        fail Error.InvalidSnapshot
+    }
+    write_snapshot_core(dir, log_leaf, log_display, dir, snap_leaf, snap_display, snapshot)?
+}
+
+/// Path form of [[write_snapshot_core]]: opens the session directory (both, when a
+/// caller splits log and snapshot across directories) per call.
+pub fn write_snapshot(snapshot_path: str, log_path: str, snapshot: [u8]) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, harness.frame.Error, Error } {
+    if snapshot_path == log_path {
+        fail Error.InvalidSnapshot
+    }
+    let log_dir: std.os.DirFd = open_session_dir(log_path)?
+    let snap_dir: std.os.DirFd = try {
+        open_session_dir(snapshot_path)?
+    } catch {
+        err => {
+            log_dir.close_quiet()
+            fail err
+        },
+    }
+    defer snap_dir.close_quiet()
+    defer log_dir.close_quiet()
+    write_snapshot_core(log_dir, session_leaf(log_path)?, log_path, snap_dir, session_leaf(snapshot_path)?, snapshot_path, snapshot)?
+}
+
+priv fn read_snapshot_at(dir: std.os.DirFd, leaf: str, display: str) -> (Vec<u8>, u64, u64, u64, u32) needs { std.os.Libc } fails { std.sys.IoError, harness.frame.Error, Error } {
+    let leaf_bytes: Vec<u8> = std.bytes.of_str(leaf)
+    let encoded = harness.tools.read_regular_bounded_at(dir, leaf_bytes.view_of(), harness.frame.HEADER_LEN + harness.frame.MAX_PAYLOAD, display)?
     let payload = harness.frame.decode(encoded.view_of())?
     if payload.len() < SNAPSHOT_HEADER_LEN {
         fail Error.InvalidSnapshot
@@ -810,14 +1050,14 @@ priv fn decode_tail(data: [u8], initial_sequence: u64, initial_frame_len: u64) -
     (records, inspection.last_sequence, inspection.last_frame_len)
 }
 
-pub fn resume(snapshot_path: str, log_path: str) -> Resume needs { std.sys.Fs } fails { std.sys.IoError, harness.frame.Error, Error } {
-    resume_with_options(snapshot_path, log_path, ResumeOptions.default())?
-}
-
-pub fn resume_with_options(snapshot_path: str, log_path: str, options: ResumeOptions) -> Resume needs { std.sys.Fs } fails { std.sys.IoError, harness.frame.Error, Error } {
-    let (lock, reader) = lock_file(log_path, std.os.FlockMode.Shared)?
+/// The resume protocol over explicit log and snapshot directories: shared lock on the
+/// log, bounded snapshot read, tail bound, boundary checks, prefix verification, side
+/// resolution beneath the log's directory, and uncertain-operation reporting — all
+/// unchanged from the path-based original.
+priv fn resume_core(log_dir: std.os.DirFd, log_leaf: str, log_display: str, snap_dir: std.os.DirFd, snap_leaf: str, snap_display: str, options: ResumeOptions) -> Resume needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, harness.frame.Error, Error } {
+    let (lock, reader) = lock_file_at(log_dir, log_leaf, std.os.FlockMode.Shared, log_display)?
     defer unlock_file(move lock, move reader)
-    let (snapshot, offset, sequence, frame_len, expected_crc) = read_snapshot(snapshot_path)?
+    let (snapshot, offset, sequence, frame_len, expected_crc) = read_snapshot_at(snap_dir, snap_leaf, snap_display)?
     let size = std.sys.Fs.size(lock)?
     check_boundary(offset, sequence, frame_len, size)?
     let tail_len = size - offset
@@ -855,7 +1095,7 @@ pub fn resume_with_options(snapshot_path: str, log_path: str, options: ResumeOpt
         if record.kind is .Side {
             side_bytes_read += SIDE_HEADER_LEN + record.side.len
         }
-        resolved.push(resolve_record(log_path, move record)?)
+        resolved.push(resolve_record_at(log_dir, log_display, move record)?)
     }
     Resume {
         snapshot,
@@ -873,6 +1113,32 @@ pub fn resume_with_options(snapshot_path: str, log_path: str, options: ResumeOpt
     }
 }
 
-pub fn resume_full_prefix(snapshot_path: str, log_path: str) -> Resume needs { std.sys.Fs } fails { std.sys.IoError, harness.frame.Error, Error } {
+/// Single-session-directory form of [[resume_core]].
+pub fn resume_with_options_at(dir: std.os.DirFd, snap_leaf: str, log_leaf: str, options: ResumeOptions, snap_display: str, log_display: str) -> Resume needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, harness.frame.Error, Error } {
+    resume_core(dir, log_leaf, log_display, dir, snap_leaf, snap_display, options)?
+}
+
+/// Path form of [[resume_core]]: opens the session directory (both, when a caller
+/// splits log and snapshot across directories) per call.
+pub fn resume_with_options(snapshot_path: str, log_path: str, options: ResumeOptions) -> Resume needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, harness.frame.Error, Error } {
+    let log_dir: std.os.DirFd = open_session_dir(log_path)?
+    let snap_dir: std.os.DirFd = try {
+        open_session_dir(snapshot_path)?
+    } catch {
+        err => {
+            log_dir.close_quiet()
+            fail err
+        },
+    }
+    defer snap_dir.close_quiet()
+    defer log_dir.close_quiet()
+    resume_core(log_dir, session_leaf(log_path)?, log_path, snap_dir, session_leaf(snapshot_path)?, snapshot_path, options)?
+}
+
+pub fn resume(snapshot_path: str, log_path: str) -> Resume needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, harness.frame.Error, Error } {
+    resume_with_options(snapshot_path, log_path, ResumeOptions.default())?
+}
+
+pub fn resume_full_prefix(snapshot_path: str, log_path: str) -> Resume needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, harness.frame.Error, Error } {
     resume_with_options(snapshot_path, log_path, ResumeOptions { max_tail_bytes: MAX_TAIL_BYTES, verify_prefix: true })?
 }

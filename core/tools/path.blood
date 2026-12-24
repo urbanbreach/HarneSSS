@@ -1,10 +1,44 @@
 namespace harness.tools
 
+/// A parsed tool path. `original`/`resolved`/`inside` are the approval display
+/// and confinement strings (unchanged). `exists`/`dev`/`ino` bind the approval
+/// to the target inode captured at parse time; for a not-yet-created target
+/// (the write-create case) `parent_dev`/`parent_ino`/`leaf` bind it to the
+/// parent directory plus leaf name instead. Identity is captured
+/// descriptor-relative beneath a freshly opened root (design brief §2c).
+/// `identity_available` is false when the best-effort capture degraded
+/// (review F1: missing parent chain, unopenable root, `/` root-fstat failure,
+/// …); same_resolution then falls back to the previous string+inside
+/// comparison for that approval — an enumerated residual where identity
+/// binding is weaker.
 @derive(Eq)
 pub struct ResolvedPath {
     pub original: str
     pub resolved: str
     pub inside: bool
+    pub identity_available: bool
+    pub exists: bool
+    pub dev: u64
+    pub ino: u64
+    pub parent_dev: u64
+    pub parent_ino: u64
+    pub leaf: str
+}
+
+priv struct CapturedIdentity {
+    available: bool
+    exists: bool
+    dev: u64
+    ino: u64
+    parent_dev: u64
+    parent_ino: u64
+    leaf: str
+}
+
+/// The identity-unavailable fill: no inode binding was captured, so
+/// same_resolution falls back to the previous string+inside comparison.
+priv fn identity_unavailable() -> CapturedIdentity {
+    CapturedIdentity { available: false, exists: false, dev: 0u64, ino: 0u64, parent_dev: 0u64, parent_ino: 0u64, leaf: "" }
 }
 
 priv fn within(root: str, candidate: str) -> bool {
@@ -12,7 +46,91 @@ priv fn within(root: str, candidate: str) -> bool {
     relative != ".." && !relative.starts_with("../") && !relative.starts_with("/")
 }
 
-pub fn resolve_action_path(workspace: str, path: str, tool: str) -> ResolvedPath needs { std.sys.Fs } fails { std.sys.IoError } {
+/// Best-effort parse-time identity capture (review F1): descriptor-relative
+/// beneath a freshly opened root — walk no-follow to the parent,
+/// `fstatat(AT_SYMLINK_NOFOLLOW)` the leaf, and — when the leaf opens — verify
+/// the opened descriptor's dev/ino (the opened fd wins as the later
+/// observation; open failures fall back to the fstatat identity so
+/// unopenable targets keep today's use-time error taxonomy). A resolved path
+/// of `/` takes its identity from the root descriptor itself with an empty
+/// leaf, so read/list/shell on `/` keep the previous prompt-then-outcome
+/// behavior. Every other capture failure — a missing parent chain (ENOENT),
+/// an unopenable root, a non-ENOENT fstatat error — degrades to
+/// identity-unavailable instead of failing the parse, preserving the previous
+/// prompt and error taxonomy for non-hostile inputs; same_resolution then
+/// falls back to the previous string+inside comparison for that approval
+/// (an enumerated residual where identity binding is weaker). The
+/// operation-side no-follow re-walk is unchanged, so containment never
+/// depends on this fallback.
+priv fn capture_identity(resolved: str, display: str) -> CapturedIdentity needs { std.os.Libc } {
+    // Best-effort capture expressed without a catch-all arm (lint
+    // silent_catch): plain `try` yields Option, and the explicit .None
+    // branch degrades to identity-unavailable exactly as the old wildcard
+    // arm did — same semantics, no arm silently drops a failure.
+    let root_opt: Option<std.os.DirFd> = try open_root_nofollow("/", display)
+    let .Some(root) = root_opt else { return identity_unavailable() }
+    let comps: Vec<str> = walk_components_of(resolved)
+    if comps.len() == 0u64 {
+        // `/` (or all slashes): the target is the root directory itself, so
+        // its identity comes from the root descriptor with an empty leaf.
+        let st: Option<std.sys.CStat> = try root.borrow().fstat()
+        match move st {
+            .Some(s) => {
+                let dev: u64 = std.sys.stat_dev(s)
+                let ino: u64 = std.sys.stat_ino(s)
+                root.close_quiet()
+                return CapturedIdentity { available: true, exists: true, dev, ino, parent_dev: dev, parent_ino: ino, leaf: "" }
+            },
+            .None => {
+                root.close_quiet()
+                return identity_unavailable()
+            },
+        }
+    }
+    let walked: Option<(std.os.DirFd, str)> = try walk_parent_at(move root, resolved, display)
+    let .Some((parent, leaf)) = walked else { return identity_unavailable() }
+    defer parent.close_quiet()
+    let leaf_bytes: Vec<u8> = std.bytes.of_str(leaf)
+    let parent_st: Option<std.sys.CStat> = try parent.borrow().fstat()
+    let .Some(ps) = parent_st else { return identity_unavailable() }
+    let parent_dev: u64 = std.sys.stat_dev(ps)
+    let parent_ino: u64 = std.sys.stat_ino(ps)
+    let leaf_result: std.Result<std.sys.CStat, i32> = try {
+        .Ok(parent.fstatat_bytes(leaf_bytes.view_of(), std.os.AT_SYMLINK_NOFOLLOW)?)
+    } catch {
+        std.os.Errno { code } => .Err(code),
+    }
+    match move leaf_result {
+        .Err(code) => {
+            if code != std.os.ENOENT { return identity_unavailable() }
+            // Leaf absent beneath an existing parent: the not-yet-created
+            // (write-create) case keeps its parent+leaf binding.
+            return CapturedIdentity { available: true, exists: false, dev: 0u64, ino: 0u64, parent_dev, parent_ino, leaf }
+        },
+        .Ok(ls) => {
+            let opened: Option<std.os.Fd> = try {
+                parent.open_at_bytes(leaf_bytes.view_of(), std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow(), 0u32)?
+            }
+            match move opened {
+                .Some(fd) => {
+                    defer std.os.close_quiet(move fd)
+                    let ost: Option<std.sys.CStat> = try fd.fstat()
+                    match move ost {
+                        .Some(os) => CapturedIdentity { available: true, exists: true, dev: std.sys.stat_dev(os), ino: std.sys.stat_ino(os), parent_dev, parent_ino, leaf },
+                        // The descriptor opened but fstat failed: keep the
+                        // fstatat identity rather than losing the binding.
+                        .None => CapturedIdentity { available: true, exists: true, dev: std.sys.stat_dev(ls), ino: std.sys.stat_ino(ls), parent_dev, parent_ino, leaf },
+                    }
+                },
+                // Unopenable target (permissions, special files): keep the
+                // fstatat identity so the use-time error taxonomy is unchanged.
+                .None => CapturedIdentity { available: true, exists: true, dev: std.sys.stat_dev(ls), ino: std.sys.stat_ino(ls), parent_dev, parent_ino, leaf },
+            }
+        },
+    }
+}
+
+pub fn resolve_action_path(workspace: str, path: str, tool: str) -> ResolvedPath needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
     if path.is_empty() {
         fail std.sys.io(std.sys.IoKind.Invalid, "${tool} path is empty")
     }
@@ -24,10 +142,23 @@ pub fn resolve_action_path(workspace: str, path: str, tool: str) -> ResolvedPath
     let lexical_inside = within(lexical_root, lexical_candidate)
     let root = std.sys.Fs.resolve(lexical_root)?
     let resolved = std.sys.Fs.resolve(lexical_candidate)?
-    ResolvedPath { original: path.clone(), resolved, inside: lexical_inside && within(root, resolved) }
+    let inside = lexical_inside && within(root, resolved)
+    let identity: CapturedIdentity = capture_identity(resolved, resolved)
+    ResolvedPath {
+        original: path.clone(),
+        resolved,
+        inside,
+        identity_available: identity.available,
+        exists: identity.exists,
+        dev: identity.dev,
+        ino: identity.ino,
+        parent_dev: identity.parent_dev,
+        parent_ino: identity.parent_ino,
+        leaf: identity.leaf,
+    }
 }
 
-pub fn resolve_inside_path(workspace: str, path: str, tool: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn resolve_inside_path(workspace: str, path: str, tool: str) -> str needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
     let resolved = resolve_action_path(workspace, path, tool)?
     if !resolved.inside {
         fail std.sys.io(std.sys.IoKind.Denied, "${tool} path escapes workspace")
@@ -35,14 +166,54 @@ pub fn resolve_inside_path(workspace: str, path: str, tool: str) -> str needs { 
     resolved.resolved
 }
 
-pub fn resolve_read_path(workspace: str, path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn resolve_read_path(workspace: str, path: str) -> str needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
     resolve_inside_path(workspace, path, "read_file")?
 }
 
-pub fn same_resolution(workspace: str, approved: ResolvedPath, tool: str) -> bool needs { std.sys.Fs } {
+/// Re-resolve the approved original and require the string comparison (as
+/// today) plus inode identity whenever the parse-time capture produced one:
+/// for an existing target the re-captured dev/ino must equal the parse-time
+/// capture; for a previously-missing target the parent dev/ino and leaf must
+/// match and the leaf must still be absent. A same-path/different-inode
+/// exchange fails where the old string-only check passed; callers render the
+/// existing `… path changed after approval` strings. Review F1: when the
+/// parse-time capture was unavailable (missing parent chain, unopenable
+/// root, …), the check falls back to the previous string+inside comparison
+/// so the approval prompt and the use-time error taxonomy are preserved —
+/// an enumerated residual where identity binding is weaker. When the
+/// parse-time identity IS available but the re-capture degraded (the chain
+/// was destroyed or symlinked between parse and use), the check fails closed
+/// rather than falling back. Residual window (recorded in decisions.md, same
+/// class as P5.1 L-1): between this re-validation and the operation's own
+/// no-follow re-walk/re-open a leaf swap is not detected — containment still
+/// holds because the operation re-walks no-follow beneath a freshly opened
+/// root, so the swap can only redirect within the walked tree or fail.
+pub fn same_resolution(workspace: str, approved: ResolvedPath, tool: str) -> bool needs { std.sys.Fs, std.os.Libc } {
     let current: Option<ResolvedPath> = try resolve_action_path(workspace, approved.original, tool)
     match current {
-        .Some(value) => value.resolved == approved.resolved && value.inside == approved.inside,
         .None => false,
+        .Some(value) => {
+            if value.resolved != approved.resolved || value.inside != approved.inside {
+                return false
+            }
+            if !approved.identity_available {
+                // Review F1 fallback: no parse-time identity to bind, so the
+                // previous string+inside comparison decides (residual).
+                return true
+            }
+            if !value.identity_available {
+                // The chain was destroyed or symlinked between parse and use:
+                // fail closed rather than falling back.
+                return false
+            }
+            if value.exists != approved.exists {
+                return false
+            }
+            if approved.exists {
+                value.dev == approved.dev && value.ino == approved.ino
+            } else {
+                value.parent_dev == approved.parent_dev && value.parent_ino == approved.parent_ino && value.leaf == approved.leaf
+            }
+        },
     }
 }

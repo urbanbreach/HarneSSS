@@ -1,8 +1,10 @@
 namespace harness.tools
 
-priv fn run_shell(cwd: str, move command: str, env: Vec<EnvEntry>, timeout_ms: u64, max_bytes: u64) -> (str, bool) needs { std.sys.Process, std.sys.Fs } {
+priv fn run_shell(cwd: str, move command: str, env: Vec<EnvEntry>, timeout_ms: u64, max_bytes: u64) -> (str, bool) needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
     let session = try {
-        start_shell(cwd, move command, env, timeout_ms, max_bytes)?
+        let root: std.os.DirFd = open_root_nofollow("/", cwd)?
+        let pinned: std.os.DirFd = walk_dir_at(move root, cwd, cwd)?
+        start_shell(cwd, move pinned, move command, env, timeout_ms, max_bytes)?
     } catch {
         err => return ("ERROR ${err.kind.message()}: ${err.path}", false),
     }
@@ -34,7 +36,13 @@ priv fn text_or_empty(path: str) -> str needs { std.sys.Fs } {
 }
 
 priv fn pid_valid(pid: str) -> bool {
-    !pid.is_empty() && !pid.starts_with("ERROR")
+    // A real pid is all digits: anything else (including a literal `$` from a
+    // mis-escaped `$$` in a Blood string) must not pass vacuously.
+    if pid.is_empty() || pid.starts_with("ERROR") { return false }
+    for scalar in pid.chars() {
+        if scalar < '0' || scalar > '9' { return false }
+    }
+    true
 }
 
 priv fn process_state(pid: str) -> str needs { std.sys.Process } {
@@ -52,7 +60,7 @@ priv fn process_running(pid: str) -> bool needs { std.sys.Process } {
 }
 
 test "shell merges output ordering and reports exit status" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let temp = std.r#test.TempDir.with_prefix("harness-shell-order")?
         defer temp.close()?
         let (content, uncertain) = run_shell(temp.path(), "printf 'out1\\n'; printf 'err1\\n' >&2; printf 'out2\\n'; exit 7", [], 10_000u64, 4096u64)
@@ -62,7 +70,7 @@ test "shell merges output ordering and reports exit status" {
 }
 
 test "shell uses approved cwd and a minimal explicit environment" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let temp = std.r#test.TempDir.with_prefix("harness-shell-env")?
         defer temp.close()?
         let cwd = temp.join("cwd")?
@@ -79,7 +87,7 @@ test "shell uses approved cwd and a minimal explicit environment" {
 }
 
 test "shell deadline aborts and reports uncertainty" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let temp = std.r#test.TempDir.with_prefix("harness-shell-timeout")?
         defer temp.close()?
         let started = std.perf.now_ns()
@@ -90,7 +98,7 @@ test "shell deadline aborts and reports uncertainty" {
 }
 
 test "shell output limit is enforced while streaming" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let temp = std.r#test.TempDir.with_prefix("harness-shell-output")?
         defer temp.close()?
         let (content, uncertain) = run_shell(temp.path(), "python3 -c 'import sys; sys.stdout.write(\"x\" * 200000)'", [], 10_000u64, 1024u64)
@@ -101,12 +109,14 @@ test "shell output limit is enforced while streaming" {
 
 test "shell abort kills the shell process group" {
     if std.os.target_os() >= 2u8 { return }
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let temp = std.r#test.TempDir.with_prefix("harness-shell-cancel")?
         defer temp.close()?
         let shell_path = std.path.join(temp.path(), "shell.pid")
         let child_path = std.path.join(temp.path(), "child.pid")
-        let session = start_shell(temp.path(), "printf '%s' \"$$\" > shell.pid; sleep 30 & printf '%s' \"$!\" > child.pid; wait", [], 5_000u64, 4096u64)?
+        let root_fd: std.os.DirFd = open_root_nofollow("/", temp.path())?
+        let pinned: std.os.DirFd = walk_dir_at(move root_fd, temp.path(), temp.path())?
+        let session = start_shell(temp.path(), move pinned, "printf '%s' \"$$$$\" > shell.pid; sleep 30 & printf '%s' \"$!\" > child.pid; wait", [], 5_000u64, 4096u64)?
         let shell_pid = ""
         let child_pid = ""
         let deadline = std.perf.now_ns() + 2_000_000_000u64
@@ -130,5 +140,44 @@ test "shell abort kills the shell process group" {
         }
         assert !process_running(shell_pid)
         assert !process_running(child_pid)
+    }
+}
+
+test "shell child starts inside the pinned cwd inode" {
+    if !std.os.linux() { return }
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-shell-cwdpin")?
+        defer temp.close()?
+        let cwd = temp.join("cwd")?
+        std.sys.Fs.make_dir_all(cwd)?
+        let pid_path = std.path.join(cwd, "child.pid")
+        let root_fd: std.os.DirFd = open_root_nofollow("/", cwd)?
+        let pinned: std.os.DirFd = walk_dir_at(move root_fd, cwd, cwd)?
+        // The command writes its pid relative to its cwd, so the pid file landing in
+        // cwd already proves the chdir target; /proc/<pid>/cwd proves the inode.
+        let session = start_shell(cwd, move pinned, "printf '%s' \"$$$$\" > child.pid; sleep 30", [], 5_000u64, 4096u64)?
+        let pid = ""
+        let deadline = std.perf.now_ns() + 2_000_000_000u64
+        loop {
+            let (next, poll) = session.poll()
+            session = next
+            pid = text_or_empty(pid_path)
+            if pid_valid(pid) { break }
+            if std.perf.now_ns() >= deadline || poll is .Complete {
+                session.abort()
+                assert false
+                break
+            }
+        }
+        let same_inode = try {
+            let child_cwd = std.sys.Fs.resolve("/proc/${pid}/cwd")?
+            let child_st = std.sys.Fs.stat(child_cwd)?
+            let approved_st = std.sys.Fs.stat(cwd)?
+            child_st.kind is std.sys.FileKind.Dir && child_st.dev == approved_st.dev && child_st.inode == approved_st.inode && child_st.inode_hi == approved_st.inode_hi
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        session.abort()
+        assert same_inode
     }
 }

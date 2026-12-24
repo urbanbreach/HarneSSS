@@ -1,6 +1,6 @@
 namespace harness.tools
 
-priv fn io_failure(workspace: str, path: str, expected: std.sys.IoKind) -> bool needs { std.sys.Fs } {
+priv fn io_failure(workspace: str, path: str, expected: std.sys.IoKind) -> bool needs { std.sys.Fs, std.os.Libc } {
     try {
         let _ = read_file(workspace, path)?
         false
@@ -11,7 +11,7 @@ priv fn io_failure(workspace: str, path: str, expected: std.sys.IoKind) -> bool 
 }
 
 test "read_file reads empty and UTF8 files" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let temp = std.r#test.TempDir.with_prefix("harness-read")?
         defer temp.close()?
         let root = temp.path()
@@ -27,7 +27,7 @@ test "read_file reads empty and UTF8 files" {
 }
 
 test "read_file rejects binary and oversized inputs without unbounded reads" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let temp = std.r#test.TempDir.with_prefix("harness-read-formats")?
         defer temp.close()?
         let root = temp.path()
@@ -48,7 +48,7 @@ test "read_file rejects binary and oversized inputs without unbounded reads" {
 }
 
 test "read_file preserves missing unreadable and workspace errors" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let temp = std.r#test.TempDir.with_prefix("harness-read-errors")?
         defer temp.close()?
         let root = temp.path()
@@ -69,7 +69,7 @@ test "read_file preserves missing unreadable and workspace errors" {
 }
 
 test "read_file resolves internal links and refuses parent symlink escapes" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let temp = std.r#test.TempDir.with_prefix("harness-read-links")?
         defer temp.close()?
         let root = temp.join("workspace")?
@@ -87,5 +87,129 @@ test "read_file resolves internal links and refuses parent symlink escapes" {
         assert read_file(root, "alias")?.content == "inside\n"
         assert io_failure(root, "link/secret", std.sys.IoKind.Denied)
         assert io_failure(root, "final", std.sys.IoKind.Denied)
+    }
+}
+
+test "intermediate symlink swaps are refused by the walk and fail approval closed" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-read-symlinkswap")?
+        defer temp.close()?
+        let root = temp.path()
+        std.sys.Fs.make_dir_all(temp.join("real")?)?
+        std.sys.Fs.write(std.path.join(temp.join("real")?, "secret"), std.bytes.of_str("good\n"))?
+        std.sys.Fs.make_dir_all(temp.join("evil")?)?
+        std.sys.Fs.write(std.path.join(temp.join("evil")?, "secret"), std.bytes.of_str("evil\n"))?
+        let link = harness.process.command("/bin/ln", ["-s", temp.join("real")?, temp.join("link")?])
+        let _ = std.sys.Process.run(link)?
+        // Helper level: the no-follow walk refuses the symlink component instead of
+        // following it, for both directory walks and bounded leaf reads.
+        let root_fd: std.os.DirFd = open_root_nofollow("/", root)?
+        let refused_dir = try {
+            let dir: std.os.DirFd = walk_dir_at(move root_fd, std.path.join(root, "link"), root)?
+            dir.close_quiet()
+            false
+        } catch {
+            std.sys.IoError { .. } => true,
+        }
+        assert refused_dir
+        let root_fd2: std.os.DirFd = open_root_nofollow("/", root)?
+        let refused_read = try {
+            let _ = read_resolved_at(move root_fd2, std.path.join(std.path.join(root, "link"), "secret"), root)?
+            false
+        } catch {
+            std.sys.IoError { .. } => true,
+            std.Malformed { .. } => false,
+        }
+        assert refused_read
+        // Action level: an approved read whose intermediate directory is replaced by a
+        // symlink after approval fails closed with the existing approval error and
+        // never reads through the link.
+        let ws = temp.join("ws")?
+        std.sys.Fs.make_dir_all(std.path.join(ws, "d"))?
+        std.sys.Fs.write(std.path.join(std.path.join(ws, "d"), "f"), std.bytes.of_str("good\n"))?
+        let action = parse_action(ws, "read_file", "{\"path\":\"d/f\"}")?
+        std.sys.Fs.rename(std.path.join(ws, "d"), std.path.join(ws, "d_moved"))?
+        let swap = harness.process.command("/bin/ln", ["-s", temp.join("evil")?, std.path.join(ws, "d")])
+        let _ = std.sys.Process.run(swap)?
+        let started = start_action(ws, move action, true)
+        match move started {
+            .Complete { completion } => {
+                assert completion.content.contains("changed after approval")
+                assert !completion.uncertain
+            },
+            .Running { shell } => {
+                shell.abort()
+                assert false
+            },
+            .RunningCapability { session } => {
+                session.abort()
+                assert false
+            },
+        }
+        assert std.sys.Fs.read_text(std.path.join(temp.join("evil")?, "secret"))? == "evil\n"
+        assert std.sys.Fs.read_text(std.path.join(std.path.join(ws, "d_moved"), "f"))? == "good\n"
+    }
+}
+
+test "walks stay confined beneath the opened root descriptor across a root swap" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-read-rootswap")?
+        defer temp.close()?
+        let a = temp.join("a")?
+        std.sys.Fs.make_dir_all(std.path.join(a, "sub"))?
+        std.sys.Fs.write(std.path.join(std.path.join(a, "sub"), "f"), std.bytes.of_str("good\n"))?
+        // Pin the root descriptor on a BEFORE the swap; the descriptor keeps referring
+        // to the original directory after the path string is repointed. The swap runs
+        // inside one try so the descriptor is closed on every exit path.
+        let root_fd: std.os.DirFd = open_root_nofollow(a, "sub/f")?
+        let swapped = try {
+            std.sys.Fs.rename(a, temp.join("b")?)?
+            std.sys.Fs.make_dir_all(std.path.join(temp.join("a")?, "sub"))?
+            std.sys.Fs.write(std.path.join(std.path.join(temp.join("a")?, "sub"), "f"), std.bytes.of_str("evil\n"))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !swapped {
+            root_fd.close_quiet()
+            assert false
+            return
+        }
+        // Helper level: walking beneath the pinned descriptor still lands in the
+        // ORIGINAL directory, never in the replacement the path string now names.
+        let (parent, leaf): (std.os.DirFd, str) = walk_parent_at(move root_fd, "sub/f", "sub/f")?
+        defer parent.close_quiet()
+        let leaf_bytes: Vec<u8> = std.bytes.of_str(leaf)
+        let bytes: std.bytes.Bytes = read_regular_bounded_at(parent, leaf_bytes.view_of(), MAX_READ_BYTES, "sub/f")?
+        assert bytes.to_str()? == "good\n"
+        assert std.sys.Fs.read_text(std.path.join(std.path.join(temp.join("b")?, "sub"), "f"))? == "good\n"
+        assert std.sys.Fs.read_text(std.path.join(std.path.join(temp.join("a")?, "sub"), "f"))? == "evil\n"
+        // Action level: swapping the whole workspace root keeps the same resolved
+        // string, so the old string-only check would have passed and read the
+        // replacement; the identity binding fails closed instead.
+        let ws = temp.join("ws")?
+        std.sys.Fs.make_dir_all(ws)?
+        std.sys.Fs.write(std.path.join(ws, "f"), std.bytes.of_str("good\n"))?
+        let action = parse_action(ws, "read_file", "{\"path\":\"f\"}")?
+        std.sys.Fs.rename(ws, temp.join("ws_moved")?)?
+        std.sys.Fs.make_dir_all(ws)?
+        std.sys.Fs.write(std.path.join(ws, "f"), std.bytes.of_str("evil\n"))?
+        let started = start_action(ws, move action, true)
+        match move started {
+            .Complete { completion } => {
+                assert completion.content.contains("changed after approval")
+                assert !completion.uncertain
+            },
+            .Running { shell } => {
+                shell.abort()
+                assert false
+            },
+            .RunningCapability { session } => {
+                session.abort()
+                assert false
+            },
+        }
+        assert std.sys.Fs.read_text(std.path.join(ws, "f"))? == "evil\n"
+        assert std.sys.Fs.read_text(std.path.join(temp.join("ws_moved")?, "f"))? == "good\n"
     }
 }

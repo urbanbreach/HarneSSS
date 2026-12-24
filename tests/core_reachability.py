@@ -11,6 +11,13 @@ import json
 from pathlib import Path
 
 CORE_LIMIT = 2_097_152
+# Runtime ceiling re-baselined from 2 MiB to 2 MiB + 64 KiB by the measured
+# decision in docs/decisions.md ("P5.3 runtime ceiling re-baseline"): descriptor-
+# relative tool/session I/O provably cannot fit the old ceiling (every scope
+# subset, reclamation route, and implementation lever was measured). Launcher
+# and ACP keep CORE_LIMIT. Any further runtime increase needs its own measured
+# recorded decision, and each growing increment must include a dedup audit.
+RUNTIME_LIMIT = 2_162_688
 REQUIRED = (
     b"harness/installer/config.json",
     b"--harness-internal-manager-delegate",
@@ -176,14 +183,14 @@ def main():
             "evidence_scope": "raw byte markers only; not call-graph reachability proof",
             "path": str(args.runtime),
             "size_bytes": len(runtime_raw),
-            "size_limit": CORE_LIMIT,
-            "size_ok": len(runtime_raw) <= CORE_LIMIT,
+            "size_limit": RUNTIME_LIMIT,
+            "size_ok": len(runtime_raw) <= RUNTIME_LIMIT,
             "sha256": hashlib.sha256(runtime_raw).hexdigest(),
             "required_markers": [marker.decode() for marker in RUNTIME_REQUIRED],
             "missing_required_markers": runtime_missing,
             "forbidden_markers": [marker.decode() for marker in RUNTIME_FORBIDDEN],
             "linked_forbidden_markers": runtime_linked,
-            "ok": not runtime_missing and not runtime_linked and len(runtime_raw) <= CORE_LIMIT,
+            "ok": not runtime_missing and not runtime_linked and len(runtime_raw) <= RUNTIME_LIMIT,
         }
         report["ok"] = report["ok"] and report["runtime"]["ok"]
     if args.acp:
