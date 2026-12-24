@@ -100,16 +100,27 @@ pub fn valid_capability_environment(workspace: str, environment: [str]) -> bool 
     true
 }
 
-priv fn launcher_path(spawn: CapabilitySpawn) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+/// Resolve the capability launcher to a spawn target plus a held, preflighted
+/// descriptor (P5.4 stage 3): the fixed sibling / fixed executable is opened
+/// no-follow, preflighted from its descriptor, and FD_CLOEXEC-cleared, so the
+/// spawn execs "/proc/self/fd/N" and sees the verified inode. The caller holds
+/// the descriptor across the spawn and releases it via close_fd_option.
+priv fn launcher_path(spawn: CapabilitySpawn) -> Option<(str, Option<std.os.Fd>)> needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
     if !spawn.configured { return .None }
-    if spawn.program.is_empty() { return harness.process.fixed_sibling("harness") }
-    harness.process.fixed_executable(spawn.program)
+    let resolved = if spawn.program.is_empty() {
+        harness.process.fixed_sibling("harness")
+    } else {
+        harness.process.fixed_executable(spawn.program)
+    }
+    let .Some((path, held)) = resolved else { return .None }
+    let program = harness.tools.spawn_target(path, held)
+    .Some((program, held))
 }
 
 priv fn capability_new_token() -> Option<str> needs { std.sys.Fs } {
     let opened: Option<std.os.Fd> = try std.sys.Fs.open("/dev/urandom", std.sys.OpenHow.Read)
     let .Some(fd) = opened else { return .None }
-    defer std.sys.Fs.close_quiet(move fd)
+    defer close_fd_safe(move fd)
     let out = std.bytes.Bytes.with_capacity(16u64)
     while out.len() < 16u64 {
         let remaining = 16u64 - out.len()
@@ -130,7 +141,12 @@ pub fn start_capability(workspace: str, request: CapabilityRequest, spawn: Capab
     let stat: Option<std.sys.Stat> = try std.sys.Fs.stat(workspace)
     let .Some(stat) = stat else { return capability_fail(request, "capability workspace is unavailable") }
     if !(stat.kind is std.sys.FileKind.Dir) { return capability_fail(request, "capability workspace is unavailable") }
-    let .Some(program) = launcher_path(spawn) else { return capability_fail(request, "capability launcher is unavailable") }
+    let launched = launcher_path(spawn)
+    let .Some((program, held)) = launched else { return capability_fail(request, "capability launcher is unavailable") }
+    // P5.4 stage 3: hold the verified-exec descriptor across the spawn so the
+    // child execs "/proc/self/fd/N" (the verified inode); the defer releases the
+    // parent's copy on every exit path (linear-fd discipline).
+    defer harness.tools.close_fd_option(move held)
     let timeout_ms = request.timeout_ms()
     if timeout_ms == 0u64 || timeout_ms > 60_000u64 { return capability_fail(request, "invalid capability timeout") }
     let now = std.perf.now_ns()
@@ -154,11 +170,11 @@ pub fn start_capability(workspace: str, request: CapabilityRequest, spawn: Capab
     let command = harness.process.command(program, capability_argv(request).view_of())
     command.env = .Some(environment)
     if !cwd_current(resolved_ws, dir) {
-        dir.close_quiet()
+        close_dir(move dir)
         return capability_fail(request, "capability workspace is unavailable")
     }
     if std.os.linux() {
-        std.sys.in_dir(mut command, "/proc/self/fd/${dir.raw_fd()}")
+        std.sys.in_dir(mut command, dir_fd_name(dir))
     } else {
         std.sys.in_dir(mut command, workspace)
     }
@@ -171,7 +187,7 @@ pub fn start_capability(workspace: str, request: CapabilityRequest, spawn: Capab
         reset_sigpipe: true,
     }
     let child: Option<std.sys.IoChild> = try std.sys.spawn_io(command, options)
-    dir.close_quiet()
+    close_dir(move dir)
     let .Some(child) = child else { return capability_fail(request, "capability launcher is unavailable") }
     .Running { session: .Running {
         child,

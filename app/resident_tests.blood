@@ -7,7 +7,7 @@ priv fn resident_plugin(mode: str, extra: str, base_ms: u64, move guard: Option<
     args.push(script)
     args.push(mode.clone())
     if !extra.is_empty() { args.push(extra.clone()) }
-    Resident.new("python3", args, base_ms, move guard)
+    Resident.new("python3", args, base_ms, move guard, .None)
 }
 
 priv fn resident_error(move outcome: ResidentOutcome, kind: harness.extension.ClientErrorKind) -> (Resident, bool) {
@@ -31,6 +31,30 @@ priv fn resident_payload(move outcome: ResidentOutcome, expected: str) -> (Resid
         .None => false,
     }
     (resident, valid)
+}
+
+/// Create an executable copy of the sidecar fixture inside `temp` and open it
+/// through the production P5.4 stage-2 entry mechanism (no-follow open, then
+/// FD_CLOEXEC cleared), answering the held descriptor and its /proc/self/fd/N
+/// name. The descriptor stays open and owned by the caller.
+priv fn resident_fd_entry(temp: std.r#test.TempDir, name: str) -> (std.os.Fd, str) needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let root = std.sys.Env.var("HARNES_PROJECT_ROOT") ?? "."
+    let source = std.path.join(root, "tests/fixtures/sidecar_plugin.py")
+    let bytes = std.sys.Fs.read(source)?
+    let script = temp.join(name)?
+    let created: Option<std.os.Fd> = try harness.tools.open_file_raw(script, std.os.O_RDWR | std.os.O_CREAT | std.os.O_EXCL, 448u32)
+    let .Some(write_fd) = created else { fail std.sys.io(std.sys.IoKind.Other { code: 1 }, script) }
+    let written: Option<()> = try std.os.write_all(write_fd, bytes.view_of())
+    harness.tools.close_fd_raw(move write_fd)
+    if written.is_none() { fail std.sys.io(std.sys.IoKind.Other { code: 1 }, script) }
+    let opened = harness.tools.open_nofollow(script)
+    let .Some(entry_fd) = opened else { fail std.sys.io(std.sys.IoKind.NotFound, script) }
+    let entry_name = harness.tools.exec_fd_name(entry_fd)
+    let .Some(resolved) = entry_name else {
+        harness.tools.close_fd_safe(move entry_fd)
+        fail std.sys.io(std.sys.IoKind.Other { code: 1 }, script)
+    }
+    (entry_fd, resolved)
 }
 
 test "resident backoff precedes restart and success resets it" {
@@ -109,5 +133,72 @@ test "resident send timeout holds guard until abort releases it" {
         Resident.abort(move resident)
         let acquired = acquire_extension_guard(std.os.FlockMode.ExclusiveNonBlocking)?
         release_extension_guard(move acquired)
+    }
+}
+
+test "resident execs a shebang script entry through the verified descriptor" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Env.Test, std.os.Libc } {
+        if !std.os.linux() { return }
+        let temp = std.r#test.TempDir.with_prefix("harness-resident-fd-shebang")?
+        defer temp.close()?
+        // The fixture carries a #!/usr/bin/env python3 shebang, so the exec
+        // only succeeds when the interpreter can re-open /proc/self/fd/N: the
+        // descriptor must be inheritable (FD_CLOEXEC cleared) and held.
+        let (entry_fd, entry_name) = resident_fd_entry(temp, "entry script.py")?
+        assert entry_name.starts_with("/proc/self/fd/")
+        let args = Vec.new<str>()
+        args.push("protocol")
+        let resident = Resident.new(entry_name, args, 10u64, .None, .Some(move entry_fd))
+        let (resident, ok) = resident_payload(Resident.call(move resident, move "echo", move "echo", move "via-fd", 2_000_000_000u64), "via-fd")
+        assert ok
+        Resident.abort(move resident)
+    }
+}
+
+test "resident execs the verified inode after the entry path is unlinked" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Env.Test, std.os.Libc } {
+        if !std.os.linux() { return }
+        let temp = std.r#test.TempDir.with_prefix("harness-resident-fd-unlinked")?
+        defer temp.close()?
+        let script = temp.join("unlinked entry.py")?
+        let (entry_fd, entry_name) = resident_fd_entry(temp, "unlinked entry.py")?
+        std.os.unlink_quiet(script)
+        let gone: Option<bool> = try std.sys.Fs.exists(script)
+        assert gone == .Some(false)
+        // The pathname is gone; only the open descriptor still names the
+        // verified inode, so a successful call proves the fd pinned it.
+        let args = Vec.new<str>()
+        args.push("protocol")
+        let resident = Resident.new(entry_name, args, 10u64, .None, .Some(move entry_fd))
+        let (resident, ok) = resident_payload(Resident.call(move resident, move "echo", move "echo", move "unlinked", 2_000_000_000u64), "unlinked")
+        assert ok
+        Resident.abort(move resident)
+    }
+}
+
+test "resident restart re-execs the same verified inode through the held descriptor" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Env.Test, std.os.Libc } {
+        if !std.os.linux() { return }
+        let temp = std.r#test.TempDir.with_prefix("harness-resident-fd-restart")?
+        defer temp.close()?
+        let script = temp.join("restart entry.py")?
+        let marker = temp.join("crashed")?
+        let (entry_fd, entry_name) = resident_fd_entry(temp, "restart entry.py")?
+        std.os.unlink_quiet(script)
+        let gone: Option<bool> = try std.sys.Fs.exists(script)
+        assert gone == .Some(false)
+        let args = Vec.new<str>()
+        args.push("flaky")
+        args.push(marker)
+        let resident = Resident.new(entry_name, args, 10u64, .None, .Some(move entry_fd))
+        let (resident, first) = resident_error(Resident.call(move resident, move "echo", move "echo", move "one", 2_000_000_000u64), .Transport)
+        assert first && Resident.failures(resident) == 1u64
+        // The entry path no longer exists: only the descriptor this Resident
+        // holds across the restart can still exec. A restart that re-resolved
+        // the persisted program string as a path, or that had released the
+        // descriptor, would fail here instead of answering.
+        let (resident, second) = resident_payload(Resident.call(move resident, move "echo", move "echo", move "two", 2_000_000_000u64), "two")
+        assert second && Resident.failures(resident) == 0u64
+        Resident.abort(move resident)
     }
 }

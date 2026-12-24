@@ -256,7 +256,17 @@ def main():
                         cmd = proc_bytes(pid, "cmdline")
                         if b"/usr/bin/curl" in cmd:
                             curl_pids.append(pid)
-                        elif b"plugin binary" in cmd and b"web-search" in cmd:
+                            continue
+                        # P5.4 exec-on-verified-descriptors: the resident now
+                        # execs the entry through /proc/self/fd/N, so argv[0]
+                        # no longer names the entry path. /proc/<pid>/exe still
+                        # resolves to the exec'd inode's own path, which names
+                        # the entry file, so identify the sidecar by it.
+                        try:
+                            exe = os.readlink(f"/proc/{pid}/exe").encode()
+                        except (FileNotFoundError, ProcessLookupError, PermissionError):
+                            exe = b""
+                        if b"plugin binary" in exe and b"web-search" in exe:
                             sidecar_pids.append(pid)
                     if not curl_pids:
                         time.sleep(0.01)

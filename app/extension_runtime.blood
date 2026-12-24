@@ -28,6 +28,33 @@ priv fn runtime_error(kind: harness.extension.ClientErrorKind, message: str) -> 
     (.None, .None, .Some(harness.extension.ClientError { kind, message: message.clone() }))
 }
 
+/// Read the entry from its open descriptor, mirroring the
+/// std.sys.Fs.read_regular_bounded_nofollow contract (regular file only, at
+/// most max_bytes refused before allocating, concurrent growth past the
+/// descriptor's stated length refused) so every failure maps to the existing
+/// "extension entry is missing or unreadable" error. Reads go through pread,
+/// so the descriptor's own offset is never moved. P5.4 stage 2: the bytes the
+/// SHA-256 check verifies are the bytes of the same descriptor the sidecar
+/// will exec through /proc/self/fd/N.
+priv fn read_entry_fd(fd: std.os.Fd, max_bytes: u64) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
+    let stat: Option<std.sys.Stat> = try std.sys.Fs.stat_fd(fd)
+    let .Some(stat) = stat else { return .None }
+    if !(stat.kind is std.sys.FileKind.File) { return .None }
+    if stat.len > max_bytes { return .None }
+    let into = std.bytes.Bytes.with_capacity(stat.len)
+    while into.len() < stat.len {
+        let remaining = stat.len - into.len()
+        let count: Option<u64> = try std.sys.Fs.read_at(fd, into.len(), remaining, mut into)
+        let .Some(count) = count else { return .None }
+        if count == 0u64 || count > remaining { return .None }
+    }
+    let probe = std.bytes.Bytes.new()
+    let probed: Option<u64> = try std.sys.Fs.read_at(fd, stat.len, 1u64, mut probe)
+    let .Some(probed) = probed else { return .None }
+    if probed > 0u64 { return .None }
+    .Some(into)
+}
+
 /// Compatibility entry point: callers which do not explicitly approve network
 /// or web-search access still reach the same runtime choke point and are denied.
 pub fn call_extension(id: str, capability: str, operation: str, payload: str, timeout_ns: u64) -> (Option<Resident>, Option<harness.extension.Response>, Option<harness.extension.ClientError>) needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock } {
@@ -59,10 +86,34 @@ pub fn call_extension_with_permission(id: str, capability: str, operation: str, 
     let path: Option<str> = try extension_entry_path(manifest)
     let .Some(path) = path else { return runtime_error(.Protocol, "extension entry path is invalid") }
     if web_search && path.contains("=") { return runtime_error(.Remote, "invalid: extension entry path contains unsupported equals") }
-    let bytes: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded_nofollow(path, MAX_ENTRY_BYTES)
-    let .Some(bytes) = bytes else { return runtime_error(.Transport, "extension entry is missing or unreadable") }
-    if extension_sha256(bytes.view_of()) != manifest.sha256 { return runtime_error(.Transport, "extension SHA-256 mismatch") }
-    let program = path.clone()
+    // P5.4 stage 2: the entry is opened no-follow and read + SHA-256-verified
+    // FROM THE DESCRIPTOR, then exec'd as /proc/self/fd/N with the descriptor
+    // held by the Resident for its whole lifetime, so sidecar restarts re-exec
+    // the same verified inode instead of a path that can be swapped after the
+    // check. Off-Linux the manager extension entry exec fails closed (recorded
+    // P5.4 decision): the verification cannot be bound to the exec there.
+    if !std.os.linux() { return runtime_error(.Transport, "extension entry is missing or unreadable") }
+    // F1: this site genuinely reads the entry for SHA-256, so it deliberately
+    // keeps the O_RDONLY helper rather than the preflight-only O_PATH helper.
+    let opened = harness.tools.open_nofollow(path)
+    let .Some(entry_fd) = opened else { return runtime_error(.Transport, "extension entry is missing or unreadable") }
+    let bytes = read_entry_fd(entry_fd, MAX_ENTRY_BYTES)
+    let .Some(bytes) = bytes else {
+        harness.tools.close_fd_safe(move entry_fd)
+        return runtime_error(.Transport, "extension entry is missing or unreadable")
+    }
+    if extension_sha256(bytes.view_of()) != manifest.sha256 {
+        harness.tools.close_fd_safe(move entry_fd)
+        return runtime_error(.Transport, "extension SHA-256 mismatch")
+    }
+    let entry_name = harness.tools.exec_fd_name(entry_fd)
+    let .Some(entry_name) = entry_name else {
+        harness.tools.close_fd_safe(move entry_fd)
+        return runtime_error(.Transport, "extension entry is missing or unreadable")
+    }
+    let held_entry: Option<std.os.Fd> = .Some(entry_fd)
+    defer harness.tools.close_fd_option(move held_entry)
+    let program = entry_name.clone()
     let args = Vec.new<str>()
     if web_search {
         let capability_token: Option<str> = match std.sys.Env.var(harness.tools.CAPABILITY_TOKEN_ENV) {
@@ -101,12 +152,23 @@ pub fn call_extension_with_permission(id: str, capability: str, operation: str, 
         if std.sys.Env.var("HARNESS_MANAGER_DELEGATING") == .Some("1") {
             args.push("HARNESS_MANAGER_DELEGATING=1")
         }
-        args.push(path.clone())
+        // The /usr/bin/env hop receives the verified descriptor name, never
+        // the entry pathname, so the scrubbed child execs the same inode the
+        // SHA-256 check verified (P5.4 stage 2).
+        args.push(entry_name.clone())
     }
+    // Disarm and check the entry descriptor first: the guard defer declared
+    // at the top of this function is still armed here, so every exit path
+    // releases exactly what it holds.
+    let transferred_entry = std.mem.replace<Option<std.os.Fd>>(mut held_entry, .None)
+    let .Some(entry) = transferred_entry else { return runtime_error(.Transport, "extension entry is missing or unreadable") }
     let transferred = std.mem.replace<Option<std.os.Fd>>(mut guard, .None)
     let resident = match move transferred {
-        .Some(fd) => Resident.new(program, args, 10u64, .Some(move fd)),
-        .None => return runtime_error(.Remote, "extension guard is unavailable"),
+        .Some(guard_fd) => Resident.new(program, args, 10u64, .Some(move guard_fd), .Some(move entry)),
+        .None => {
+            harness.tools.close_fd_safe(move entry)
+            return runtime_error(.Remote, "extension guard is unavailable")
+        },
     }
     let outcome = Resident.call(move resident, capability.clone(), operation.clone(), payload.clone(), timeout_ns)
     let ResidentOutcome { resident, response, error } = move outcome

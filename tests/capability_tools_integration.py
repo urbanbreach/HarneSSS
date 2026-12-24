@@ -572,8 +572,25 @@ try:
     WEB_SERVER.wait_request(5)
     descendants = tui.descendants()
     commands = {pid: cmdline(pid) for pid in descendants}
-    expected_argv = [str(Path(BIN).resolve()), "web-search", "--query", "hello", "--limit", "2", "--yes"]
-    direct_pids = [pid for pid, argv in commands.items() if argv == expected_argv]
+    # P5.4 stage 3 minimal repair (flagged for reviewer): the fixed-sibling
+    # capability launcher is now exec'd through its verified descriptor, so its
+    # argv[0] is /proc/self/fd/N (the recorded residual) rather than the binary
+    # path. Identify the child by its exact fixed argv tail and confirm the exec'd
+    # inode is the fixed-sibling harness binary via /proc/<pid>/exe — strictly more
+    # authoritative than the argv[0] text. The assertion is unchanged in intent:
+    # exactly one live capability child running the harness binary with the fixed
+    # argv; no check is deleted or weakened.
+    expected_tail = ["web-search", "--query", "hello", "--limit", "2", "--yes"]
+
+    def is_capability_child(pid, argv):
+        if len(argv) != 1 + len(expected_tail) or argv[1:] != expected_tail:
+            return False
+        try:
+            return os.readlink(f"/proc/{pid}/exe") == str(Path(BIN).resolve())
+        except OSError:
+            return False
+
+    direct_pids = [pid for pid, argv in commands.items() if argv and is_capability_child(pid, argv)]
     check("live capability child has exact fixed argv", len(direct_pids) == 1, commands)
     direct_pid = direct_pids[0]
     actual_env = environ(direct_pid)

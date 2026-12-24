@@ -1,0 +1,181 @@
+namespace harness.process
+
+// P5.4 stage-3 tests: the fd-returning fixed_executable/fixed_sibling and the
+// core verified-exec helpers in harness.tools (fdwall). These prove the
+// descriptor is valid, pinned to the resolved inode (observed through
+// /proc/self/fd/N), released by the consumer, and that a shebang script and an
+// unlinked-after-open target both exec through the core helpers.
+//
+// Linear-fd discipline: every test that binds a descriptor releases it with
+// `defer harness.tools.close_fd(move fd)` so all exit paths (including `?` and
+// assert) close it exactly once; the dedicated release test closes explicitly
+// with no fallible operation between the bind and the close.
+
+priv fn write_exec_script(temp: std.r#test.TempDir, name: str, body: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = temp.join(name)?
+    std.sys.Fs.write(path, std.bytes.of_str(body))?
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer harness.tools.close_fd_safe(move fd)
+    std.sys.set_file_mode(fd, 493u32)?
+    path
+}
+
+/// Consume a linear fixed_executable/fixed_sibling result, closing any held
+/// descriptor, and answer whether it was refused (.None). Lets refusal tests
+/// assert on the Option without leaking the linear descriptor.
+priv fn fixed_refused(move result: Option<(str, Option<std.os.Fd>)>) -> bool needs { std.sys.Fs } {
+    match move result {
+        .Some((_, held)) => {
+            harness.tools.close_fd_option(move held)
+            false
+        },
+        .None => true,
+    }
+}
+
+priv fn exit_zero(status: std.sys.Exit) -> bool {
+    match status {
+        std.sys.Exit.Code { code: 0u8 } => true,
+        _ => false,
+    }
+}
+
+test "fixed_executable answers a valid descriptor pinned to the resolved inode" {
+    provide { std.sys.Host, std.os.Libc } {
+        if !std.os.linux() { return }
+        let temp = std.r#test.TempDir.with_prefix("harness-fixed-executable-fd")?
+        defer temp.close()?
+        let script = write_exec_script(temp, "tool", "#!/bin/sh\nexit 0\n")?
+        let expected = std.sys.Fs.resolve(script)?
+        let resolved = fixed_executable(script)
+        let .Some((path, held)) = resolved else { assert false }
+        assert path == expected
+        let .Some(fd) = held else { assert false }
+        defer harness.tools.close_fd(move fd)
+        // The descriptor is valid and preflighted as a regular executable.
+        let st = harness.tools.stat_from_fd(fd)
+        let .Some(stat) = st else { assert false }
+        assert stat.kind is std.sys.FileKind.File
+        assert stat.mode & 73u16 != 0u16
+        // Correct inode: the descriptor's own fstat answers the same dev/ino as
+        // stating the resolved path, and the /proc/self/fd/N name is live. (The
+        // shebang and unlinked exec tests below prove the /proc/self/fd/N name
+        // resolves to this inode at exec time.)
+        let name = harness.tools.fd_name(fd)
+        assert name.starts_with("/proc/self/fd/")
+        let via_fd = std.sys.Fs.stat_fd(fd)?
+        let direct = std.sys.Fs.stat(path)?
+        assert via_fd.dev == direct.dev && via_fd.inode == direct.inode && via_fd.inode_hi == direct.inode_hi
+        let proc_live: Option<bool> = try std.sys.Fs.exists(name)
+        assert proc_live == .Some(true)
+    }
+}
+
+test "fixed_executable consumer releases the descriptor after use" {
+    provide { std.sys.Host, std.os.Libc } {
+        if !std.os.linux() { return }
+        let temp = std.r#test.TempDir.with_prefix("harness-fixed-executable-release")?
+        defer temp.close()?
+        let script = write_exec_script(temp, "tool", "#!/bin/sh\nexit 0\n")?
+        let resolved = fixed_executable(script)
+        let .Some((_, held)) = resolved else { assert false }
+        let .Some(fd) = held else { assert false }
+        // No fallible operation between the bind and this explicit close.
+        let name = harness.tools.fd_name(fd)
+        harness.tools.close_fd(move fd)
+        let gone: Option<bool> = try std.sys.Fs.exists(name)
+        assert gone == .Some(false)
+    }
+}
+
+test "fixed_executable execs a mode-0111 ELF through the O_PATH descriptor" {
+    provide { std.sys.Host, std.os.Libc } {
+        if !std.os.linux() { return }
+        let temp = std.r#test.TempDir.with_prefix("harness-fixed-executable-opath")?
+        defer temp.close()?
+        let target = temp.join("exec-only-echo")?
+        let bytes = std.sys.Fs.read("/bin/echo")?
+        std.sys.Fs.write(target, bytes)?
+        let mode_fd = std.sys.Fs.open(target, std.sys.OpenHow.Read)?
+        defer harness.tools.close_fd_safe(move mode_fd)
+        std.sys.set_file_mode(mode_fd, 73u32)?
+        let resolved = fixed_executable(target)
+        let .Some((path, held)) = resolved else { assert false }
+        let program = harness.tools.spawn_target(path, held)
+        defer harness.tools.close_fd_option(move held)
+        let cmd = command(program, ["exec-only-ok"])
+        let out: Option<std.sys.BytesOutput> = try std.sys.run_bytes(cmd, 4096u64)
+        let .Some(output) = out else { assert false }
+        assert exit_zero(output.status)
+        assert output.stdout.view_of() == std.bytes.of_str("exec-only-ok\n").view_of()
+    }
+}
+
+test "fixed_executable refuses non-executable, missing, and relative targets" {
+    provide { std.sys.Host, std.os.Libc } {
+        if !std.os.linux() { return }
+        let temp = std.r#test.TempDir.with_prefix("harness-fixed-executable-refuse")?
+        defer temp.close()?
+        let plain = temp.join("plain")?
+        std.sys.Fs.write(plain, std.bytes.of_str("not executable\n"))?
+        // Mode 0644 (no exec bit): refused, and no descriptor is leaked.
+        assert fixed_refused(fixed_executable(plain))
+        assert fixed_refused(fixed_executable(temp.join("absent")?))
+        assert fixed_refused(fixed_executable("relative/path"))
+    }
+}
+
+test "fixed_sibling refuses a name with no such sibling binary" {
+    provide { std.sys.Host, std.os.Libc } {
+        if !std.os.linux() { return }
+        assert fixed_refused(fixed_sibling("definitely-not-a-sibling-binary"))
+    }
+}
+
+test "core helpers exec a shebang script through the verified descriptor" {
+    provide { std.sys.Host, std.os.Libc } {
+        if !std.os.linux() { return }
+        let temp = std.r#test.TempDir.with_prefix("harness-fdwall-shebang")?
+        defer temp.close()?
+        // The interpreter re-opens /proc/self/fd/N after exec, so this only
+        // succeeds when FD_CLOEXEC is cleared and the descriptor is held.
+        let script = write_exec_script(temp, "hello", "#!/bin/sh\nprintf 'fd-exec-ok\\n'\n")?
+        let opened = harness.tools.open_path_nofollow(script)
+        let .Some(fd) = opened else { assert false }
+        defer harness.tools.close_fd(move fd)
+        let st = harness.tools.stat_from_fd(fd)
+        let .Some(stat) = st else { assert false }
+        assert stat.kind is std.sys.FileKind.File
+        assert harness.tools.clear_cloexec(fd)
+        let name = harness.tools.fd_name(fd)
+        assert name.starts_with("/proc/self/fd/")
+        let cmd = command(name, [])
+        let out: Option<std.sys.BytesOutput> = try std.sys.run_bytes(cmd, 4096u64)
+        let .Some(output) = out else { assert false }
+        assert exit_zero(output.status)
+        assert output.stdout.view_of() == std.bytes.of_str("fd-exec-ok\n").view_of()
+    }
+}
+
+test "core helpers exec the verified inode after the target is unlinked" {
+    provide { std.sys.Host, std.os.Libc } {
+        if !std.os.linux() { return }
+        let temp = std.r#test.TempDir.with_prefix("harness-fdwall-unlinked")?
+        defer temp.close()?
+        let script = write_exec_script(temp, "gone", "#!/bin/sh\nprintf 'unlinked-ok\\n'\n")?
+        let opened = harness.tools.open_path_nofollow(script)
+        let .Some(fd) = opened else { assert false }
+        defer harness.tools.close_fd(move fd)
+        assert harness.tools.clear_cloexec(fd)
+        let name = harness.tools.fd_name(fd)
+        // Unlink after open: the pathname is gone, only the descriptor pins the inode.
+        std.os.unlink_quiet(script)
+        let gone: Option<bool> = try std.sys.Fs.exists(script)
+        assert gone == .Some(false)
+        let cmd = command(name, [])
+        let out: Option<std.sys.BytesOutput> = try std.sys.run_bytes(cmd, 4096u64)
+        let .Some(output) = out else { assert false }
+        assert exit_zero(output.status)
+        assert output.stdout.view_of() == std.bytes.of_str("unlinked-ok\n").view_of()
+    }
+}
