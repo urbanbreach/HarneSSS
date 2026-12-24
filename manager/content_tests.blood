@@ -13,6 +13,34 @@ priv fn content_test_manifest(kind: str) -> ContentManifest {
     }
 }
 
+/// Test helper: run open_walk_child, closing any returned descriptor, and
+/// report whether the child opened, verified, and listed cleanly.
+priv fn walk_child_open_ok(dir: std.os.DirFd, child: AgentChild) -> bool needs { std.os.Libc } {
+    let outcome: Option<()> = try {
+        let (fd, names): (std.os.DirFd, Vec<str>) = open_walk_child(dir, child)?
+        fd.close_quiet()
+        let _ = names
+        Option.Some(())
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    outcome.is_some()
+}
+
+/// Test helper: create `count` empty entries inside `dir` descriptor-relative.
+priv fn fill_dir_entries(dir: str, count: u64) -> () needs { std.os.Libc } fails { std.os.Errno } {
+    let dir_bytes: Vec<u8> = std.bytes.of_str(dir)
+    let fd: std.os.DirFd = std.os.DirFd.open_dir_nofollow_bytes(dir_bytes.view_of())?
+    defer fd.close_quiet()
+    let index: u64 = 0u64
+    while index < count {
+        let name: Vec<u8> = std.bytes.of_str("f${index}")
+        let file: std.os.Fd = fd.open_at_bytes(name.view_of(), std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL, 384u32)?
+        std.os.close_quiet(move file)
+        index += 1u64
+    }
+}
+
 test "content manifest and workspace validation are strict" {
     let manifest = content_test_manifest("skill")
     assert validate_content_manifest(manifest.clone())? == manifest
@@ -273,4 +301,211 @@ test "content row appends are atomic at row aggregate and notice boundaries" {
     assert notice_out.len() == MAX_CONTENT_LIST_BYTES
     let notice_rejected = std.text.repeat("n", MAX_CONTENT_LIST_BYTES - CONTENT_LIST_TRUNCATED_NOTICE.len() + 1u64)
     assert !append_content_list_row(mut notice_rejected, CONTENT_LIST_TRUNCATED_NOTICE, 0u64)
+}
+
+test "content AGENTS walk refuses intermediate symlinks and never leaves the root" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-content-agents-symlink")?
+        defer temp.close()?
+        let workspace = temp.join("workspace")?
+        let outside = temp.join("outside")?
+        std.sys.Fs.make_dir_all(std.path.join(workspace, "real/deep"))?
+        std.sys.Fs.make_dir_all(std.path.join(workspace, "a"))?
+        std.sys.Fs.make_dir_all(std.path.join(outside, "nested"))?
+        std.sys.write_text(std.path.join(workspace, "real/AGENTS.md"), "real\n")?
+        std.sys.write_text(std.path.join(workspace, "real/deep/AGENTS.md"), "deep\n")?
+        std.sys.write_text(std.path.join(outside, "AGENTS.md"), "outside\n")?
+        std.sys.write_text(std.path.join(outside, "nested/AGENTS.md"), "outside-nested\n")?
+        // A top-level directory symlink, an intermediate symlink inside a real
+        // directory, a symlink chain back into the workspace, and a symlinked
+        // AGENTS.md leaf: none of them may be traversed.
+        std.sys.Fs.symlink(outside, std.path.join(workspace, "link-out"))?
+        std.sys.Fs.symlink(outside, std.path.join(workspace, "real/deep-link"))?
+        std.sys.Fs.symlink(std.path.join(workspace, "real"), std.path.join(workspace, "a/chain-in"))?
+        std.sys.Fs.symlink(std.path.join(outside, "AGENTS.md"), std.path.join(workspace, "a/AGENTS.md"))?
+        let files = discover_agents(workspace)?
+        let relatives = Vec.new<str>()
+        for file in files.view_of() { relatives.push(file.relative.clone()) }
+        assert relatives == ["real/AGENTS.md", "real/deep/AGENTS.md"]
+    }
+}
+
+test "content AGENTS walk fails closed on a rename-swap between listing and open" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-content-agents-swap")?
+        defer temp.close()?
+        let workspace = temp.join("workspace")?
+        let outside = temp.join("outside")?
+        std.sys.Fs.make_dir_all(std.path.join(workspace, "sub"))?
+        std.sys.Fs.make_dir_all(outside)?
+        std.sys.write_text(std.path.join(workspace, "sub/AGENTS.md"), "sub\n")?
+        std.sys.write_text(std.path.join(outside, "AGENTS.md"), "outside\n")?
+        let workspace_bytes: Vec<u8> = std.bytes.of_str(workspace)
+        let dir: std.os.DirFd = std.os.DirFd.open_dir_nofollow_bytes(workspace_bytes.view_of())?
+        defer dir.close_quiet()
+        let sub_bytes: Vec<u8> = std.bytes.of_str("sub")
+        let st: std.sys.CStat = dir.fstatat_bytes(sub_bytes.view_of(), std.os.AT_SYMLINK_NOFOLLOW)?
+        let listed = AgentChild { name: "sub", dev: std.sys.stat_dev(st), ino: std.sys.stat_ino(st) }
+        // Positive control: the identity captured at listing time opens cleanly.
+        assert walk_child_open_ok(dir, listed)
+        // Rename-swap: replace the listed directory with a different real
+        // directory before the open; the stale identity must fail closed.
+        std.sys.Fs.rename(std.path.join(workspace, "sub"), std.path.join(workspace, "sub-moved"))?
+        std.sys.Fs.rename(outside, std.path.join(workspace, "sub"))?
+        assert !walk_child_open_ok(dir, listed)
+        // Symlink-swap: replace it with a symlink; the no-follow open refuses.
+        std.sys.Fs.remove_tree(std.path.join(workspace, "sub"))?
+        std.sys.Fs.symlink(std.path.join(workspace, "sub-moved"), std.path.join(workspace, "sub"))?
+        assert !walk_child_open_ok(dir, listed)
+    }
+}
+
+test "content AGENTS walk refuses non-UTF-8 entry names" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-content-agents-utf8")?
+        defer temp.close()?
+        let workspace = temp.join("workspace")?
+        std.sys.Fs.make_dir_all(workspace)?
+        std.sys.write_text(std.path.join(workspace, "AGENTS.md"), "root\n")?
+        let clean = discover_agents(workspace)?
+        assert clean.len() == 1u64
+        // Create an entry whose name is not UTF-8, descriptor-relative.
+        let workspace_bytes: Vec<u8> = std.bytes.of_str(workspace)
+        let dir: std.os.DirFd = std.os.DirFd.open_dir_nofollow_bytes(workspace_bytes.view_of())?
+        defer dir.close_quiet()
+        let bad_name: Vec<u8> = [0xffu8, 0xfeu8]
+        let file: std.os.Fd = dir.open_at_bytes(bad_name.view_of(), std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL, 384u32)?
+        std.os.close_quiet(move file)
+        let refused: Option<Vec<AgentFile>> = try discover_agents(workspace)
+        assert refused.is_none()
+    }
+}
+
+test "content AGENTS walk enforces the depth cap" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-content-agents-depth")?
+        defer temp.close()?
+        let ok_workspace = temp.join("ok")?
+        let deep_workspace = temp.join("deep")?
+        // MAX_AGENTS_DEPTH levels below the root still walk cleanly.
+        let ok_path = ok_workspace.clone()
+        let level: u64 = 0u64
+        while level < MAX_AGENTS_DEPTH {
+            ok_path = std.path.join(ok_path, "d")
+            level += 1u64
+        }
+        std.sys.Fs.make_dir_all(ok_path)?
+        std.sys.write_text(std.path.join(ok_workspace, "AGENTS.md"), "root\n")?
+        let ok_files = discover_agents(ok_workspace)?
+        assert ok_files.len() == 1u64
+        // One level more: scanning the depth-capped directory finds a child.
+        let deep_path = deep_workspace.clone()
+        let deep_level: u64 = 0u64
+        while deep_level < MAX_AGENTS_DEPTH + 1u64 {
+            deep_path = std.path.join(deep_path, "d")
+            deep_level += 1u64
+        }
+        std.sys.Fs.make_dir_all(deep_path)?
+        let refused: Option<Vec<AgentFile>> = try discover_agents(deep_workspace)
+        assert refused.is_none()
+    }
+}
+
+test "content AGENTS walk enforces the directory and total entry caps" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-content-agents-caps")?
+        defer temp.close()?
+        // Per-directory cap: exactly MAX_AGENTS_DIRECTORY_ENTRIES entries fit.
+        let fit_workspace = temp.join("fit")?
+        std.sys.Fs.make_dir_all(fit_workspace)?
+        fill_dir_entries(fit_workspace, MAX_AGENTS_DIRECTORY_ENTRIES)?
+        let fit_files = discover_agents(fit_workspace)?
+        assert fit_files.len() == 0u64
+        let over_workspace = temp.join("over")?
+        std.sys.Fs.make_dir_all(over_workspace)?
+        fill_dir_entries(over_workspace, MAX_AGENTS_DIRECTORY_ENTRIES + 1u64)?
+        let over_refused: Option<Vec<AgentFile>> = try discover_agents(over_workspace)
+        assert over_refused.is_none()
+        // Total cap: entries spread across directories, each under the
+        // per-directory cap, still fail once the cumulative bound is exceeded.
+        let total_workspace = temp.join("total")?
+        std.sys.Fs.make_dir_all(total_workspace)?
+        let dir_index: u64 = 0u64
+        while dir_index < 16u64 {
+            let sub = std.path.join(total_workspace, "d${dir_index}")
+            std.sys.Fs.make_dir_all(sub)?
+            fill_dir_entries(sub, MAX_AGENTS_DIRECTORY_ENTRIES)?
+            dir_index += 1u64
+        }
+        let total_refused: Option<Vec<AgentFile>> = try discover_agents(total_workspace)
+        assert total_refused.is_none()
+    }
+}
+
+test "content AGENTS walk refuses a symlink, file, or missing root" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-content-agents-root")?
+        defer temp.close()?
+        let real = temp.join("real")?
+        std.sys.Fs.make_dir_all(real)?
+        std.sys.write_text(std.path.join(real, "AGENTS.md"), "root\n")?
+        let link = temp.join("link")?
+        std.sys.Fs.symlink(real, link)?
+        let link_refused: Option<Vec<AgentFile>> = try discover_agents(link)
+        assert link_refused.is_none()
+        let file_root = temp.join("file")?
+        std.sys.write_text(file_root, "not a directory\n")?
+        let file_refused: Option<Vec<AgentFile>> = try discover_agents(file_root)
+        assert file_refused.is_none()
+        let missing = temp.join("missing")?
+        let missing_refused: Option<Vec<AgentFile>> = try discover_agents(missing)
+        assert missing_refused.is_none()
+        let ok_files = discover_agents(real)?
+        assert ok_files.len() == 1u64
+    }
+}
+
+test "content AGENTS body reads are descriptor-relative and no-follow" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-content-agents-body")?
+        defer temp.close()?
+        let workspace = temp.join("workspace")?
+        let outside = temp.join("outside")?
+        std.sys.Fs.make_dir_all(std.path.join(workspace, "sub"))?
+        std.sys.Fs.make_dir_all(outside)?
+        std.sys.write_text(std.path.join(workspace, "AGENTS.md"), "root body\n")?
+        std.sys.write_text(std.path.join(workspace, "sub/AGENTS.md"), "sub body\n")?
+        std.sys.write_text(std.path.join(outside, "AGENTS.md"), "outside body\n")?
+        let message = "workspace AGENTS.md is missing or unreadable"
+        // Root-level and nested bodies read descriptor-relative.
+        let root_body = read_workspace_agents_body(workspace, "AGENTS.md", std.path.join(workspace, "AGENTS.md"), MAX_CONTENT_BODY_BYTES, false, message)?
+        assert root_body.view_of() == std.bytes.of_str("root body\n").view_of()
+        let sub_body = read_workspace_agents_body(workspace, "sub/AGENTS.md", std.path.join(workspace, "sub/AGENTS.md"), MAX_CONTENT_BODY_BYTES, false, message)?
+        assert sub_body.view_of() == std.bytes.of_str("sub body\n").view_of()
+        // A symlinked leaf is refused, not followed (direct leaf read).
+        let workspace_bytes: Vec<u8> = std.bytes.of_str(workspace)
+        let dir: std.os.DirFd = std.os.DirFd.open_dir_nofollow_bytes(workspace_bytes.view_of())?
+        defer dir.close_quiet()
+        let sub_bytes: Vec<u8> = std.bytes.of_str("sub")
+        let sub_dir: std.os.DirFd = dir.open_dir_at_nofollow_bytes(sub_bytes.view_of())?
+        defer sub_dir.close_quiet()
+        std.sys.Fs.remove_tree(std.path.join(workspace, "sub/AGENTS.md"))?
+        std.sys.Fs.symlink(std.path.join(outside, "AGENTS.md"), std.path.join(workspace, "sub/AGENTS.md"))?
+        let leaf: Vec<u8> = std.bytes.of_str("AGENTS.md")
+        let leaf_refused: Option<std.bytes.Bytes> = try read_leaf_body_at(sub_dir, leaf.view_of(), std.path.join(workspace, "sub/AGENTS.md"), MAX_CONTENT_BODY_BYTES, false, message)
+        assert leaf_refused.is_none()
+        // An intermediate symlinked component fails closed end-to-end.
+        std.sys.Fs.remove_tree(std.path.join(workspace, "sub"))?
+        std.sys.Fs.symlink(outside, std.path.join(workspace, "sub"))?
+        let mid_refused: Option<std.bytes.Bytes> = try read_workspace_agents_body(workspace, "sub/AGENTS.md", std.path.join(workspace, "sub/AGENTS.md"), MAX_CONTENT_BODY_BYTES, false, message)
+        assert mid_refused.is_none()
+        // A missing body fails with the not-found message path.
+        let missing_refused: Option<std.bytes.Bytes> = try read_workspace_agents_body(workspace, "gone/AGENTS.md", std.path.join(workspace, "gone/AGENTS.md"), MAX_CONTENT_BODY_BYTES, false, message)
+        assert missing_refused.is_none()
+        // The body size bound is enforced on the descriptor read.
+        let big = std.text.repeat("x", MAX_CONTENT_BODY_BYTES + 1u64)
+        std.sys.write_text(std.path.join(workspace, "AGENTS.md"), big)?
+        let big_refused: Option<std.bytes.Bytes> = try read_workspace_agents_body(workspace, "AGENTS.md", std.path.join(workspace, "AGENTS.md"), MAX_CONTENT_BODY_BYTES, false, message)
+        assert big_refused.is_none()
+    }
 }
