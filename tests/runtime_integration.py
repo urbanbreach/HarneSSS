@@ -17,8 +17,11 @@ parser.add_argument("--output", type=Path)
 args = parser.parse_args()
 CORE = args.core.resolve()
 RUNTIME = args.runtime.resolve()
+ACP = CORE.parent / "harness-acp"
 FLAG = "--harness-internal-runtime-delegate"
 MARKER = "HARNESS_RUNTIME_DELEGATING"
+ACP_FLAG = "--harness-internal-acp-delegate"
+ACP_MARKER = "HARNESS_ACP_DELEGATING"
 CHECKS = []
 
 
@@ -67,6 +70,10 @@ with tempfile.TemporaryDirectory(prefix="harness runtime integration ") as tempo
     def run(binary, arguments, env=None):
         return subprocess.run([str(binary), *map(str, arguments)], cwd=workspace,
                               env=env or base, capture_output=True, timeout=10)
+
+    def run_with_input(binary, arguments, data, env=None):
+        return subprocess.run([str(binary), *map(str, arguments)], cwd=workspace,
+                              env=env or base, input=data, capture_output=True, timeout=10)
 
     def write_json(path, row, mode=0o600):
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -117,6 +124,34 @@ with tempfile.TemporaryDirectory(prefix="harness runtime integration ") as tempo
         result = run(RUNTIME, arguments, env)
         check(f"runtime refuses unpaired {label}", result.returncode == 2 and b"recursive runtime delegate refused" in result.stderr)
 
+    for label, arguments, env in [
+        ("environment marker", ["acp", "--fake"], environment(**{ACP_MARKER: "1"})),
+        ("argv marker", [ACP_FLAG, "acp", "--fake"], base),
+    ]:
+        result = run(CORE, arguments, env)
+        check(f"core refuses acp {label}", result.returncode == 2
+              and result.stderr == b"harness: recursive acp delegate refused\n",
+              (result.returncode, result.stderr))
+    for label, arguments, env in [
+        ("environment marker", ["acp", "--fake"], environment(**{ACP_MARKER: "1"})),
+        ("argv marker", [ACP_FLAG, "acp", "--fake"], base),
+    ]:
+        result = run(ACP, arguments, env)
+        check(f"acp adapter refuses unpaired {label}", result.returncode == 2
+              and result.stderr == b"harness: recursive acp delegate refused\n",
+              (result.returncode, result.stderr))
+
+    initialize_line = b'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}\n'
+    for label, binary in [("direct unmarked adapter", ACP), ("launcher acp hop", CORE)]:
+        result = run_with_input(binary, ["acp", "--fake"], initialize_line)
+        rows = result.stdout.splitlines()
+        check(f"{label} initialize works over stdio",
+              result.returncode == 0 and not result.stderr and len(rows) == 1
+              and json.loads(rows[0]).get("jsonrpc") == "2.0"
+              and json.loads(rows[0]).get("result", {}).get("protocolVersion") == 1
+              and json.loads(rows[0]).get("result", {}).get("agentInfo") == {"name": "harness", "version": "0.1.0"},
+              (result.returncode, result.stdout, result.stderr))
+
     hostile = run(CORE, ask, environment(HARNESS_RUNTIME=CORE))
     check("hostile core sibling cannot recurse", hostile.returncode == 2 and b"recursive runtime delegate refused" in hostile.stderr)
     missing = run(CORE, ask, environment(HARNESS_RUNTIME=root / "missing runtime"))
@@ -128,6 +163,16 @@ with tempfile.TemporaryDirectory(prefix="harness runtime integration ") as tempo
     nonexecutable.chmod(0o600)
     denied = run(CORE, ask, environment(HARNESS_RUNTIME=nonexecutable))
     check("non-executable runtime is refused", denied.returncode == 1)
+
+    bare_acp = run(CORE, ["acp", "--fake"], environment(HARNESS_ACP="harness-acp"))
+    check("bare acp override is refused", bare_acp.returncode == 1
+          and bare_acp.stderr == b"harness-acp is unavailable\n", (bare_acp.returncode, bare_acp.stderr))
+    relative_acp = run(CORE, ["acp", "--fake"], environment(HARNESS_ACP="relative/harness-acp"))
+    check("non-absolute acp override is refused", relative_acp.returncode == 1
+          and relative_acp.stderr == b"harness-acp is unavailable\n", (relative_acp.returncode, relative_acp.stderr))
+    denied_acp = run(CORE, ["acp", "--fake"], environment(HARNESS_ACP=nonexecutable))
+    check("non-executable acp override is refused", denied_acp.returncode == 1
+          and denied_acp.stderr == b"harness-acp is unavailable\n", (denied_acp.returncode, denied_acp.stderr))
 
     odd_runtime = root / "runtime = café"
     shutil.copy2(RUNTIME, odd_runtime)
@@ -142,6 +187,10 @@ with tempfile.TemporaryDirectory(prefix="harness runtime integration ") as tempo
     check("version is lazy and needs no runtime", version.returncode == 0 and version.stdout == b"harness 0.1.0\n")
     unavailable = run(solo, ask)
     check("ask without its runtime fails closed", unavailable.returncode == 1 and unavailable.stderr == b"harness-runtime is unavailable\n")
+    acp_unavailable = run(solo, ["acp", "--fake"])
+    check("acp without its adapter fails closed", acp_unavailable.returncode == 1
+          and acp_unavailable.stderr == b"harness-acp is unavailable\n",
+          (acp_unavailable.returncode, acp_unavailable.stderr))
 
     prompt_parts = ["prompt with spaces", "=", "café"]
     prompted = run(CORE, ["ask", "--json", "--fake", "--session", "args", *prompt_parts])
@@ -254,6 +303,21 @@ with open(os.environ["CAPTURE"], "w") as out:
           direct_invalid.returncode == 2 and not direct_invalid.stdout
           and direct_invalid.stderr == b"harness: arguments are not valid UTF-8\n",
           (direct_invalid.returncode, direct_invalid.stdout, direct_invalid.stderr))
+
+    acp_invalid = subprocess.run([os.fsencode(CORE), b"acp", b"\xff"],
+                                 cwd=os.fsencode(workspace), env=raw_environment(),
+                                 capture_output=True, timeout=10)
+    check("launcher rejects non-UTF-8 argv on the acp path",
+          acp_invalid.returncode == 2 and not acp_invalid.stdout
+          and acp_invalid.stderr == b"harness: arguments are not valid UTF-8\n",
+          (acp_invalid.returncode, acp_invalid.stdout, acp_invalid.stderr))
+    direct_acp_invalid = subprocess.run([os.fsencode(ACP), b"acp", b"\xff"],
+                                        cwd=os.fsencode(workspace), env=raw_environment(),
+                                        capture_output=True, timeout=10)
+    check("direct acp adapter rejects non-UTF-8 argv",
+          direct_acp_invalid.returncode == 2 and not direct_acp_invalid.stdout
+          and direct_acp_invalid.stderr == b"harness: arguments are not valid UTF-8\n",
+          (direct_acp_invalid.returncode, direct_acp_invalid.stdout, direct_acp_invalid.stderr))
 
     invalid_env = raw_environment(HARNESS_RUNTIME=b"/tmp/\xff")
     invalid = subprocess.run([os.fsencode(CORE), *map(os.fsencode, ask)], cwd=os.fsencode(workspace),

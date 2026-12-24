@@ -22,6 +22,12 @@ REQUIRED = (
     b"harness.app:harness.app.runtime_delegate",
     b"harness.app:harness.app.parse_installer_status",
     b"harness.app:harness.app.encode_status",
+    # ACP adapter delegation (app/acp_launcher.blood): the launcher carries the
+    # delegate flag, the env marker name, and the acp_delegate body, but never
+    # the ACP server itself.
+    b"--harness-internal-acp-delegate",
+    b"HARNESS_ACP_DELEGATING",
+    b"harness.app:harness.app.acp_delegate",
 )
 FORBIDDEN = (
     b"harness.app:harness.app.installer_defaulted_args",
@@ -36,6 +42,11 @@ FORBIDDEN = (
     b"harness.app:harness.app.ui.draw_view",
     b"harness.manager:harness.manager.content_main",
     b"harness.manager:harness.manager.resolve_content",
+    # The launcher must not link the ACP server entry, its dispatch, or the
+    # shared agent core.
+    b"harness.app:harness.app.acp_main",
+    b"harness.acp:harness.acp.main",
+    b"harness:harness.agent.Agent.next",
 )
 RUNTIME_REQUIRED = (
     b"harness.app:harness.app.ui.tui_main",
@@ -100,6 +111,37 @@ RUNTIME_FORBIDDEN = (
     b"harness.manager:harness.manager.content_row_text",
     b"harness.manager:harness.manager.append_content_list_row",
     b"harness.manager:harness.manager.sha256_bytes",
+    # The runtime must not link the ACP server entry or its dispatch.
+    b"harness.app:harness.app.acp_main",
+    b"harness.acp:harness.acp.main",
+)
+
+# ACP adapter audit (harness-acp, --acp PATH). Two spellings from the placement
+# decision cannot be required as raw bytes and are covered transitively instead,
+# exactly like the prepare_new_input_timeout wrapper in RUNTIME_REQUIRED above:
+# * harness.acp:harness.acp.main — the acp package entry is inlined under thin
+#   LTO (harness.runtime:harness.runtime.main is likewise absent from
+#   harness-runtime, which is why RUNTIME_REQUIRED never listed it). The usage
+#   line only acp_run emits and the marker-gate refusal line keep the entry
+#   path covered.
+# * --harness-internal-acp-delegate — the string pool splits the flag into
+#   "--harness-intern" plus a suffix-merged "al-acp-delegate" (the same split
+#   hides --harness-internal-runtime-delegate inside harness-runtime). The
+#   refusal line plus HARNESS_ACP_DELEGATING keep the marker-pair gate covered.
+# Both absences were verified against the built binary with this file's raw-byte
+# method; they are reported to the parent instead of weakening the audit.
+ACP_REQUIRED = (
+    b"harness.app:harness.app.acp_main",
+    b"harness:harness.agent.Agent.next",
+    b"HARNESS_ACP_DELEGATING",
+    b"harness: recursive acp delegate refused",
+    b"usage: harness-acp acp [--fake] [--yes]",
+)
+ACP_FORBIDDEN = (
+    b"harness.app:harness.app.ui.tui_main",
+    b"harness.app:harness.app.ui.draw_view",
+    b"harness.app:harness.app.runtime_delegate",
+    b"harness.app:harness.app.ask_main",
 )
 
 
@@ -107,6 +149,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("binary", type=Path)
     parser.add_argument("--runtime", type=Path)
+    parser.add_argument("--acp", type=Path)
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     raw = args.binary.read_bytes()
@@ -143,6 +186,24 @@ def main():
             "ok": not runtime_missing and not runtime_linked and len(runtime_raw) <= CORE_LIMIT,
         }
         report["ok"] = report["ok"] and report["runtime"]["ok"]
+    if args.acp:
+        acp_raw = args.acp.read_bytes()
+        acp_missing = [marker.decode() for marker in ACP_REQUIRED if marker not in acp_raw]
+        acp_linked = [marker.decode() for marker in ACP_FORBIDDEN if marker in acp_raw]
+        report["acp"] = {
+            "evidence_scope": "raw byte markers only; not call-graph reachability proof",
+            "path": str(args.acp),
+            "size_bytes": len(acp_raw),
+            "size_limit": CORE_LIMIT,
+            "size_ok": len(acp_raw) <= CORE_LIMIT,
+            "sha256": hashlib.sha256(acp_raw).hexdigest(),
+            "required_markers": [marker.decode() for marker in ACP_REQUIRED],
+            "missing_required_markers": acp_missing,
+            "forbidden_markers": [marker.decode() for marker in ACP_FORBIDDEN],
+            "linked_forbidden_markers": acp_linked,
+            "ok": not acp_missing and not acp_linked and len(acp_raw) <= CORE_LIMIT,
+        }
+        report["ok"] = report["ok"] and report["acp"]["ok"]
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(json.dumps(report, indent=2) + "\n")

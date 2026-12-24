@@ -1,0 +1,635 @@
+namespace harness.app
+
+// Tests for the ACP v1 stdio server in app/acp.blood. Pure frame/parsing tests
+// need no layers; driver tests provide SystemFs/SystemProcess/Env.Test/
+// Stdio.Capture so sessions persist inside a TempDir and stdout is asserted
+// byte-for-byte.
+
+priv fn acp_expected(frames: [str]) -> str {
+    let out = ""
+    for frame in frames {
+        out.push(frame)
+        out.push("\n")
+    }
+    out
+}
+
+priv fn acp_test_server(fake: bool, yes: bool) -> AcpServer {
+    AcpServer {
+        sessions: Vec.new_linear<AcpSession>(),
+        initialized: false,
+        session_counter: 0u64,
+        server_counter: 0u64,
+        fake,
+        yes,
+    }
+}
+
+priv fn acp_test_call_stream(name: str, arguments: str) -> str {
+    let out = ""
+    out.push(r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"#)
+    out.push(std.json.encode<str>(name))
+    out.push(r#","arguments":"#)
+    out.push(std.json.encode<str>(arguments))
+    out.push(r#"}}]},"finish_reason":"tool_calls"}]}"#)
+    out.push("\n\ndata: [DONE]\n\n")
+    out
+}
+
+priv fn acp_test_delta_stream(text: str) -> str {
+    let out = ""
+    out.push(r#"data: {"choices":[{"delta":{"content":"#)
+    out.push(std.json.encode<str>(text))
+    out.push(r#"},"finish_reason":null}]}"#)
+    out.push("\n\n")
+    out
+}
+
+priv fn acp_test_text_stream(text: str) -> str {
+    let out = ""
+    out.push(r#"data: {"choices":[{"delta":{"content":"#)
+    out.push(std.json.encode<str>(text))
+    out.push(r#"},"finish_reason":"stop"}]}"#)
+    out.push("\n\ndata: [DONE]\n\n")
+    out
+}
+
+priv fn acp_test_config(move streams: Vec<str>) -> harness.provider.ProviderConfig {
+    let turns = Vec.new<harness.provider.FakeTurn>()
+    for stream in move streams {
+        let chunks = Vec.new<std.bytes.Bytes>()
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_str(stream)
+        chunks.push(bytes)
+        turns.push(harness.provider.FakeTurn { chunks })
+    }
+    harness.provider.ProviderConfig.fake(move turns)
+}
+
+/// Mirror server_loop's dispatch for one line: idle handling, then the turn
+/// with an empty inbound channel, then reinsert the answered session.
+priv fn acp_test_drive(mut server: AcpServer, line: str, input: std.sync.Channel<AcpInput>) -> () needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+    let action = handle_idle_line(mut server, std.bytes.of_str(line))
+    match move action {
+        .Continue => (),
+        .Exit { code } => assert false,
+        .StartTurn { session, prompt_id_raw } => {
+            let outcome = run_turn(input, move session, prompt_id_raw, server.yes, mut server.server_counter)
+            match move outcome {
+                .Answered { session, server_counter } => {
+                    server.server_counter = server_counter
+                    server.sessions.push_linear(move session)
+                },
+                .Closed { server_counter } => server.server_counter = server_counter,
+                .Exit { code } => assert false,
+            }
+        },
+    }
+}
+
+priv fn acp_test_captured() -> str needs { std.sys.Stdio.CaptureControl } {
+    let out: Option<str> = try std.sys.Stdio.Capture.stdout_text()
+    let .Some(out) = out else { return "" }
+    out
+}
+
+priv fn acp_test_cat(a: str, b: str) -> str {
+    let out = a.clone()
+    out.push(b)
+    out
+}
+
+priv fn acp_test_inject(mut server: AcpServer, cwd: str, move config: harness.provider.ProviderConfig, move allow: Vec<str>, move deny: Vec<str>) -> () {
+    server.sessions.push_linear(AcpSession {
+        id: "acp-1",
+        cwd: cwd.clone(),
+        config: .Some(move config),
+        secrets: [],
+        store: SessionStore.disabled_with_secrets([]),
+        agent: .None,
+        cursor: 0u64,
+        allow,
+        deny,
+    })
+}
+
+test "acp frames are compact with a fixed key order" {
+    assert respond_result("1", r#"{"stopReason":"end_turn"}"#) == "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"stopReason\":\"end_turn\"}}\n"
+    assert respond_result("\"abc\"", "{}") == "{\"jsonrpc\":\"2.0\",\"id\":\"abc\",\"result\":{}}\n"
+    assert respond_error("null", -32700i64, "Parse error", "") == "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Parse error\"}}\n"
+    assert respond_error("7", -32002i64, "Unknown session", r#"{"sessionId":"acp-9"}"#) == "{\"jsonrpc\":\"2.0\",\"id\":7,\"error\":{\"code\":-32002,\"message\":\"Unknown session\",\"data\":{\"sessionId\":\"acp-9\"}}}\n"
+    assert notify_frame("session/update", "{}") == "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{}}\n"
+    assert server_request_frame("acp-s-1", "session/request_permission", "{}") == "{\"jsonrpc\":\"2.0\",\"id\":\"acp-s-1\",\"method\":\"session/request_permission\",\"params\":{}}\n"
+}
+
+test "acp chunks redact secrets and escape dynamic strings" {
+    assert text_chunk_update("agent_message_chunk", "key test-key here", ["test-key"]) == r#"{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"key [REDACTED] here"}}"#
+    assert text_chunk_update("user_message_chunk", "a\nb\"c", []) == r#"{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"a\nb\"c"}}"#
+    assert tool_call_frame("call_1", "read_file", "read_file", r#"{"path":"LICENSE"}"#, []) == r#"{"sessionUpdate":"tool_call","toolCallId":"call_1","title":"read_file","name":"read_file","kind":"read","status":"pending","rawInput":"{\"path\":\"LICENSE\"}"}"#
+    assert tool_result_frame("call_1", "MIT\n", []) == r#"{"sessionUpdate":"tool_call_update","toolCallId":"call_1","status":"completed","rawOutput":"MIT\n"}"#
+    assert tool_result_frame("call_1", "top test-key", ["test-key"]) == r#"{"sessionUpdate":"tool_call_update","toolCallId":"call_1","status":"completed","rawOutput":"top [REDACTED]"}"#
+    assert tool_result_frame("call_1", "ERROR permission denied", []) == r#"{"sessionUpdate":"tool_call_update","toolCallId":"call_1","status":"failed","rawOutput":"ERROR permission denied"}"#
+    assert permission_params("acp-1", "call_1", "shell", []) == r#"{"sessionId":"acp-1","toolCall":{"toolCallId":"call_1","title":"shell","status":"pending"},"options":[{"optionId":"allow-once","name":"Allow once","kind":"allow_once"},{"optionId":"reject-once","name":"Reject","kind":"reject_once"},{"optionId":"allow-always","name":"Always allow for this session","kind":"allow_always"},{"optionId":"reject-always","name":"Always reject for this session","kind":"reject_always"}]}"#
+    assert session_update_frame("acp-1", text_chunk_update("agent_message_chunk", "hi", []), []) == acp_test_cat(r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hi"}}}}"#, "\n")
+}
+
+test "acp tool kinds map tool names" {
+    assert tool_kind_for("read_file") == "read"
+    assert tool_kind_for("list_files") == "read"
+    assert tool_kind_for("write_file") == "edit"
+    assert tool_kind_for("shell") == "execute"
+    assert tool_kind_for("search") == "search"
+    assert tool_kind_for("find") == "search"
+    assert tool_kind_for("web_search") == "other"
+    assert tool_kind_for("") == "other"
+}
+
+test "acp envelope parsing classifies JSON-RPC messages" {
+    assert parse_envelope(std.bytes.of_str(r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#).view_of()) == .Request { id_raw: "1", method: "initialize" }
+    assert parse_envelope(std.bytes.of_str(r#"{"jsonrpc":"2.0","id":"abc","method":"session/new","params":{}}"#).view_of()) == .Request { id_raw: "\"abc\"", method: "session/new" }
+    assert parse_envelope(std.bytes.of_str(r#"{"jsonrpc":"2.0","id":null,"method":"x"}"#).view_of()) == .Request { id_raw: "null", method: "x" }
+    assert parse_envelope(std.bytes.of_str(r#"{"jsonrpc":"2.0","method":"initialized"}"#).view_of()) == .Notification { method: "initialized" }
+    assert parse_envelope(std.bytes.of_str(r#"{"jsonrpc":"2.0","id":7,"result":{}}"#).view_of()) == .Response { id_raw: "7" }
+    assert parse_envelope(std.bytes.of_str(r#"{"jsonrpc":"2.0","id":"acp-s-1","result":{"outcome":{"outcome":"cancelled"}}}"#).view_of()) == .Response { id_raw: "\"acp-s-1\"" }
+    assert parse_envelope(std.bytes.of_str(r#"[{"jsonrpc":"2.0","id":1,"method":"x"}]"#).view_of()) == .InvalidRequest
+    assert parse_envelope(std.bytes.of_str("not json").view_of()) == .ParseError
+    assert parse_envelope(std.bytes.of_str(r#"{"jsonrpc":"2.0","id":1,"method":"x"} trailing"#).view_of()) == .ParseError
+    assert parse_envelope(std.bytes.of_str(r#" {"jsonrpc":"2.0","id":1,"method":"x"}"#).view_of()) == .ParseError
+    assert parse_envelope(std.bytes.of_str(r#"{"jsonrpc":"1.0","id":1,"method":"x"}"#).view_of()) == .InvalidRequest
+    assert parse_envelope(std.bytes.of_str(r#"{"id":1,"method":"x"}"#).view_of()) == .InvalidRequest
+    assert parse_envelope(std.bytes.of_str(r#"{"jsonrpc":"2.0","id":1.5,"method":"x"}"#).view_of()) == .InvalidRequest
+    assert parse_envelope(std.bytes.of_str(r#"{"jsonrpc":"2.0","id":true,"method":"x"}"#).view_of()) == .InvalidRequest
+    assert parse_envelope(std.bytes.of_str(r#"{"jsonrpc":"2.0","id":{"a":1},"method":"x"}"#).view_of()) == .InvalidRequest
+    assert parse_envelope(std.bytes.of_str(r#"{"jsonrpc":"2.0","id":[1],"method":"x"}"#).view_of()) == .InvalidRequest
+    assert parse_envelope(std.bytes.of_str(r#"{"jsonrpc":"2.0","id":1}"#).view_of()) == .Response { id_raw: "1" }
+    assert parse_envelope(std.bytes.of_str(r#"{"jsonrpc":"2.0"}"#).view_of()) == .InvalidRequest
+    assert parse_envelope(std.bytes.of_str(r#"{"jsonrpc":"2.0","id":1,"method":42}"#).view_of()) == .InvalidRequest
+    assert parse_envelope(std.bytes.of_str("42").view_of()) == .InvalidRequest
+    assert parse_envelope(std.bytes.of_str("").view_of()) == .ParseError
+}
+
+test "acp prompt blocks join text and resource links" {
+    let bytes = std.bytes.of_str(r#"{"prompt":[{"type":"text","text":"hello"}]}"#)
+    assert parse_prompt_text(std.json.Cursor.new(bytes.view_of())) == .Some("hello")
+    let bytes = std.bytes.of_str(r#"{"prompt":[{"type":"text","text":"a"},{"type":"text","text":"b"}]}"#)
+    assert parse_prompt_text(std.json.Cursor.new(bytes.view_of())) == .Some("a\nb")
+    let bytes = std.bytes.of_str(r#"{"prompt":[{"type":"resource_link","name":"File","uri":"file:///x"}]}"#)
+    assert parse_prompt_text(std.json.Cursor.new(bytes.view_of())) == .Some("[resource: File file:///x]")
+    let bytes = std.bytes.of_str(r#"{"prompt":[{"type":"text","text":"a"},{"type":"resource_link","name":"F","uri":"u"}]}"#)
+    assert parse_prompt_text(std.json.Cursor.new(bytes.view_of())) == .Some("a\n[resource: F u]")
+    let bytes = std.bytes.of_str(r#"{"prompt":[{"type":"image","data":"x"}]}"#)
+    assert parse_prompt_text(std.json.Cursor.new(bytes.view_of())).is_none()
+    let bytes = std.bytes.of_str(r#"{"prompt":[{"type":"audio"}]}"#)
+    assert parse_prompt_text(std.json.Cursor.new(bytes.view_of())).is_none()
+    let bytes = std.bytes.of_str(r#"{"prompt":[{"type":"resource"}]}"#)
+    assert parse_prompt_text(std.json.Cursor.new(bytes.view_of())).is_none()
+    let bytes = std.bytes.of_str(r#"{"prompt":[{"type":"unknown"}]}"#)
+    assert parse_prompt_text(std.json.Cursor.new(bytes.view_of())).is_none()
+    let bytes = std.bytes.of_str(r#"{"prompt":[{"type":"text","text":""}]}"#)
+    assert parse_prompt_text(std.json.Cursor.new(bytes.view_of())).is_none()
+    let bytes = std.bytes.of_str(r#"{"prompt":[{"type":"text"}]}"#)
+    assert parse_prompt_text(std.json.Cursor.new(bytes.view_of())).is_none()
+    let bytes = std.bytes.of_str(r#"{"prompt":[]}"#)
+    assert parse_prompt_text(std.json.Cursor.new(bytes.view_of())).is_none()
+    let bytes = std.bytes.of_str(r#"{"prompt":"notarray"}"#)
+    assert parse_prompt_text(std.json.Cursor.new(bytes.view_of())).is_none()
+    let bytes = std.bytes.of_str("{}")
+    assert parse_prompt_text(std.json.Cursor.new(bytes.view_of())).is_none()
+    let bytes = std.bytes.of_str(r#"{"prompt":[{"type":"resource_link","name":"F"}]}"#)
+    assert parse_prompt_text(std.json.Cursor.new(bytes.view_of())).is_none()
+}
+
+test "acp turn lines route cancels and permission outcomes" {
+    provide { std.sys.Stdio.Capture } {
+        let cancel = std.bytes.of_str(r#"{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"acp-1"}}"#)
+        assert handle_turn_line(cancel.view_of(), "acp-1", .None) == .Cancel
+        assert handle_turn_line(cancel.view_of(), "acp-2", .None) == .Ignore
+        let pending: Option<PendingPermission> = .Some(PendingPermission { id_raw: "\"acp-s-1\"" })
+        let allow_once = std.bytes.of_str(r#"{"jsonrpc":"2.0","id":"acp-s-1","result":{"outcome":{"outcome":"selected","optionId":"allow-once"}}}"#)
+        assert handle_turn_line(allow_once.view_of(), "acp-1", pending) == .Permission { decision: .Approve }
+        let reject_once = std.bytes.of_str(r#"{"jsonrpc":"2.0","id":"acp-s-1","result":{"outcome":{"outcome":"selected","optionId":"reject-once"}}}"#)
+        assert handle_turn_line(reject_once.view_of(), "acp-1", pending) == .Permission { decision: .Reject }
+        let allow_always = std.bytes.of_str(r#"{"jsonrpc":"2.0","id":"acp-s-1","result":{"outcome":{"outcome":"selected","optionId":"allow-always"}}}"#)
+        assert handle_turn_line(allow_always.view_of(), "acp-1", pending) == .Permission { decision: .ApproveAlways }
+        let reject_always = std.bytes.of_str(r#"{"jsonrpc":"2.0","id":"acp-s-1","result":{"outcome":{"outcome":"selected","optionId":"reject-always"}}}"#)
+        assert handle_turn_line(reject_always.view_of(), "acp-1", pending) == .Permission { decision: .RejectAlways }
+        let cancelled = std.bytes.of_str(r#"{"jsonrpc":"2.0","id":"acp-s-1","result":{"outcome":{"outcome":"cancelled"}}}"#)
+        assert handle_turn_line(cancelled.view_of(), "acp-1", pending) == .Permission { decision: .CancelTurn }
+        let unknown_option = std.bytes.of_str(r#"{"jsonrpc":"2.0","id":"acp-s-1","result":{"outcome":{"outcome":"selected","optionId":"nope"}}}"#)
+        assert handle_turn_line(unknown_option.view_of(), "acp-1", pending) == .Permission { decision: .Reject }
+        // RequestPermissionOutcome is nested; the flat shape must fail closed.
+        let flat_outcome = std.bytes.of_str(r#"{"jsonrpc":"2.0","id":"acp-s-1","result":{"outcome":"selected","optionId":"allow-once"}}"#)
+        assert handle_turn_line(flat_outcome.view_of(), "acp-1", pending) == .Permission { decision: .Reject }
+        let error_response = std.bytes.of_str(r#"{"jsonrpc":"2.0","id":"acp-s-1","error":{"code":-32000,"message":"no"}}"#)
+        assert handle_turn_line(error_response.view_of(), "acp-1", pending) == .Permission { decision: .Reject }
+        assert handle_turn_line(allow_once.view_of(), "acp-1", .None) == .Ignore
+        let other_id = std.bytes.of_str(r#"{"jsonrpc":"2.0","id":"acp-s-9","result":{"outcome":{"outcome":"selected","optionId":"allow-once"}}}"#)
+        assert handle_turn_line(other_id.view_of(), "acp-1", pending) == .Ignore
+        let unknown_notification = std.bytes.of_str(r#"{"jsonrpc":"2.0","method":"initialized"}"#)
+        assert handle_turn_line(unknown_notification.view_of(), "acp-1", pending) == .Ignore
+        assert acp_test_captured().is_empty()
+    }
+}
+
+test "acp turn lines refuse busy requests and malformed input" {
+    provide { std.sys.Stdio.Capture } {
+        let busy = std.bytes.of_str(r#"{"jsonrpc":"2.0","id":9,"method":"session/new","params":{}}"#)
+        assert handle_turn_line(busy.view_of(), "acp-1", .None) == .Ignore
+        let unknown = std.bytes.of_str(r#"{"jsonrpc":"2.0","id":10,"method":"session/set_mode","params":{}}"#)
+        assert handle_turn_line(unknown.view_of(), "acp-1", .None) == .Ignore
+        let cancel_request = std.bytes.of_str(r#"{"jsonrpc":"2.0","id":11,"method":"session/cancel","params":{"sessionId":"acp-1"}}"#)
+        assert handle_turn_line(cancel_request.view_of(), "acp-1", .None) == .Ignore
+        let malformed = std.bytes.of_str("not json")
+        assert handle_turn_line(malformed.view_of(), "acp-1", .None) == .Ignore
+        assert acp_test_captured() == acp_expected([
+            r#"{"jsonrpc":"2.0","id":9,"error":{"code":-32602,"message":"Invalid params"}}"#,
+            r#"{"jsonrpc":"2.0","id":10,"error":{"code":-32601,"message":"Method not found"}}"#,
+            r#"{"jsonrpc":"2.0","id":11,"error":{"code":-32600,"message":"Invalid Request"}}"#,
+            r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}"#,
+        ])
+    }
+}
+
+test "acp reader frames lines, bounds oversized input, and signals EOF" {
+    provide { std.sys.Stdio.Capture, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.sys.Stdio.Capture.feed_text("{\"a\":1}\n{\"b\":2}\n")
+        let input = std.sync.Channel.new<AcpInput>(8u64)
+        scope {
+            let task = fork {
+                reader_loop(input)
+            }
+            let first: Option<AcpInput> = try input.recv()
+            assert first == .Some(.Line(std.bytes.of_str("{\"a\":1}")))
+            let second: Option<AcpInput> = try input.recv()
+            assert second == .Some(.Line(std.bytes.of_str("{\"b\":2}")))
+            let third: Option<AcpInput> = try input.recv()
+            assert third == .Some(.Eof)
+            input.close()
+            std.tasks.Task.join_ok(move task)
+        }
+        std.sync.Channel.release<AcpInput>(move input)
+    }
+    provide { std.sys.Stdio.Capture, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let oversized = std.text.repeat("x", ACP_MAX_LINE_BYTES + 16u64)
+        let fed = "${oversized}\n{\"a\":1}\n"
+        std.sys.Stdio.Capture.feed_text(fed)
+        let input = std.sync.Channel.new<AcpInput>(8u64)
+        scope {
+            let task = fork {
+                reader_loop(input)
+            }
+            let first: Option<AcpInput> = try input.recv()
+            assert first == .Some(.Oversized)
+            let second: Option<AcpInput> = try input.recv()
+            assert second == .Some(.Line(std.bytes.of_str("{\"a\":1}")))
+            let third: Option<AcpInput> = try input.recv()
+            assert third == .Some(.Eof)
+            input.close()
+            std.tasks.Task.join_ok(move task)
+        }
+        std.sync.Channel.release<AcpInput>(move input)
+    }
+}
+
+test "acp server refuses requests before initialize and drops notifications" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Stdio.Capture, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-acp-gate")?
+        defer temp.close()?
+        std.sys.Env.Test.set("XDG_STATE_HOME", temp.join("state")?)
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", temp.join("config")?)
+        let server = acp_test_server(true, false)
+        let input = std.sync.Channel.new<AcpInput>(8u64)
+        acp_test_drive(mut server, r#"{"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":"/tmp","mcpServers":[]}}"#, input)
+        acp_test_drive(mut server, r#"{"jsonrpc":"2.0","method":"initialized"}"#, input)
+        acp_test_drive(mut server, r#"{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"acp-1"}}"#, input)
+        acp_test_drive(mut server, "not json", input)
+        acp_test_drive(mut server, r#"[{"jsonrpc":"2.0","id":2,"method":"initialize"}]"#, input)
+        assert acp_test_captured() == acp_expected([
+            r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32600,"message":"Invalid Request"}}"#,
+            r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}"#,
+            r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid Request"}}"#,
+        ])
+        acp_close_sessions(move server)
+        std.sync.Channel.release<AcpInput>(move input)
+    }
+}
+
+test "acp initialize answer and session new param validation" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Stdio.Capture, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-acp-init")?
+        defer temp.close()?
+        std.sys.Env.Test.set("XDG_STATE_HOME", temp.join("state")?)
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", temp.join("config")?)
+        let server = acp_test_server(true, false)
+        let input = std.sync.Channel.new<AcpInput>(8u64)
+        acp_test_drive(mut server, r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{}}"#, input)
+        acp_test_drive(mut server, r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":99}}"#, input)
+        acp_test_drive(mut server, r#"{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":1}}"#, input)
+        acp_test_drive(mut server, r#"{"jsonrpc":"2.0","id":3,"method":"no/such","params":{}}"#, input)
+        acp_test_drive(mut server, r#"{"jsonrpc":"2.0","id":4,"method":"session/new","params":{"cwd":"relative","mcpServers":[]}}"#, input)
+        acp_test_drive(mut server, r#"{"jsonrpc":"2.0","id":5,"method":"session/new","params":{"cwd":"/tmp","mcpServers":[{"name":"x"}]}}"#, input)
+        acp_test_drive(mut server, r#"{"jsonrpc":"2.0","id":6,"method":"session/new","params":{"cwd":"/tmp","mcpServers":[],"systemPrompt":"x"}}"#, input)
+        acp_test_drive(mut server, r#"{"jsonrpc":"2.0","id":7,"method":"session/new","params":{"cwd":"/tmp"}}"#, input)
+        assert acp_test_captured() == acp_expected([
+            r#"{"jsonrpc":"2.0","id":0,"error":{"code":-32602,"message":"Invalid params"}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":false,"audio":false,"embeddedContext":false},"mcpCapabilities":{"http":false,"sse":false}},"authMethods":[],"agentInfo":{"name":"harness","version":"0.1.0"}}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32600,"message":"Invalid Request"}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"error":{"code":-32601,"message":"Method not found"}}"#,
+            r#"{"jsonrpc":"2.0","id":4,"error":{"code":-32602,"message":"Invalid params"}}"#,
+            r#"{"jsonrpc":"2.0","id":5,"error":{"code":-32602,"message":"Invalid params"}}"#,
+            r#"{"jsonrpc":"2.0","id":6,"error":{"code":-32602,"message":"Invalid params"}}"#,
+            r#"{"jsonrpc":"2.0","id":7,"error":{"code":-32602,"message":"Invalid params"}}"#,
+        ])
+        acp_close_sessions(move server)
+        std.sync.Channel.release<AcpInput>(move input)
+    }
+}
+
+test "acp fake prompt streams updates in order" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Stdio.Capture, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-acp-e2e")?
+        defer temp.close()?
+        std.sys.Fs.write(temp.join("LICENSE")?, std.bytes.of_str("MIT\n"))?
+        std.sys.Env.Test.set("XDG_STATE_HOME", temp.join("state")?)
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", temp.join("config")?)
+        let server = acp_test_server(true, false)
+        let input = std.sync.Channel.new<AcpInput>(8u64)
+        acp_test_drive(mut server, r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}"#, input)
+        let new_line = r#"{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"#
+        new_line.push(std.json.encode<str>(temp.path().clone()))
+        new_line.push(r#","mcpServers":[]}}"#)
+        acp_test_drive(mut server, new_line, input)
+        acp_test_drive(mut server, r#"{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"acp-1","prompt":[{"type":"text","text":"inspect"}]}}"#, input)
+        assert acp_test_captured() == acp_expected([
+            r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":false,"audio":false,"embeddedContext":false},"mcpCapabilities":{"http":false,"sse":false}},"authMethods":[],"agentInfo":{"name":"harness","version":"0.1.0"}}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"acp-1"}}"#,
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-1","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"inspect"}}}}"#,
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Reading"}}}}"#,
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-1","update":{"sessionUpdate":"tool_call","toolCallId":"call_1","title":"read_file","name":"read_file","kind":"read","status":"pending","rawInput":"{\"path\":\"LICENSE\"}"}}}"#,
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_1","status":"completed","rawOutput":"MIT\n"}}}"#,
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Done"}}}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}"#,
+        ])
+        acp_close_sessions(move server)
+        std.sync.Channel.release<AcpInput>(move input)
+    }
+}
+
+test "acp cancel before the first poll ends the turn cancelled" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Stdio.Capture, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-acp-cancel")?
+        defer temp.close()?
+        std.sys.Fs.write(temp.join("LICENSE")?, std.bytes.of_str("MIT\n"))?
+        std.sys.Env.Test.set("XDG_STATE_HOME", temp.join("state")?)
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", temp.join("config")?)
+        let server = acp_test_server(true, false)
+        server.initialized = true
+        let streams = Vec.new<str>()
+        streams.push(acp_test_text_stream("Done"))
+        acp_test_inject(mut server, temp.path().clone(), acp_test_config(move streams), [], [])
+        let input = std.sync.Channel.new<AcpInput>(8u64)
+        let cancel = std.bytes.of_str(r#"{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"acp-1"}}"#)
+        assert input.try_send(.Line(move cancel)).is_ok()
+        acp_test_drive(mut server, r#"{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"acp-1","prompt":[{"type":"text","text":"inspect"}]}}"#, input)
+        assert acp_test_captured() == acp_expected([
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-1","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"inspect"}}}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"result":{"stopReason":"cancelled"}}"#,
+        ])
+        acp_close_sessions(move server)
+        std.sync.Channel.release<AcpInput>(move input)
+    }
+}
+
+test "acp prompt errors map unknown and invalid sessions" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Stdio.Capture, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-acp-unknown")?
+        defer temp.close()?
+        std.sys.Env.Test.set("XDG_STATE_HOME", temp.join("state")?)
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", temp.join("config")?)
+        let server = acp_test_server(true, false)
+        server.initialized = true
+        let input = std.sync.Channel.new<AcpInput>(8u64)
+        acp_test_drive(mut server, r#"{"jsonrpc":"2.0","id":1,"method":"session/prompt","params":{"sessionId":"acp-9","prompt":[{"type":"text","text":"hi"}]}}"#, input)
+        acp_test_drive(mut server, r#"{"jsonrpc":"2.0","id":2,"method":"session/prompt","params":{"sessionId":"../x","prompt":[{"type":"text","text":"hi"}]}}"#, input)
+        acp_test_drive(mut server, r#"{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"acp-9","prompt":[{"type":"image","data":"x"}]}}"#, input)
+        assert acp_test_captured() == acp_expected([
+            r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32002,"message":"Unknown session","data":{"sessionId":"acp-9"}}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32602,"message":"Invalid params"}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"error":{"code":-32002,"message":"Unknown session","data":{"sessionId":"acp-9"}}}"#,
+        ])
+        acp_close_sessions(move server)
+        std.sync.Channel.release<AcpInput>(move input)
+    }
+}
+
+test "acp session load replays history before the result" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Stdio.Capture, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-acp-load")?
+        defer temp.close()?
+        std.sys.Fs.write(temp.join("LICENSE")?, std.bytes.of_str("MIT\n"))?
+        std.sys.Env.Test.set("XDG_STATE_HOME", temp.join("state")?)
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", temp.join("config")?)
+        let server = acp_test_server(true, false)
+        let input = std.sync.Channel.new<AcpInput>(8u64)
+        acp_test_drive(mut server, r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}"#, input)
+        let new_line = r#"{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"#
+        new_line.push(std.json.encode<str>(temp.path().clone()))
+        new_line.push(r#","mcpServers":[]}}"#)
+        acp_test_drive(mut server, new_line, input)
+        acp_test_drive(mut server, r#"{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"acp-1","prompt":[{"type":"text","text":"inspect"}]}}"#, input)
+        acp_close_sessions(move server)
+        std.sys.Stdio.Capture.clear_stdout()
+        let server = acp_test_server(true, false)
+        acp_test_drive(mut server, r#"{"jsonrpc":"2.0","id":10,"method":"initialize","params":{"protocolVersion":1}}"#, input)
+        let load_line = r#"{"jsonrpc":"2.0","id":11,"method":"session/load","params":{"sessionId":"acp-1","cwd":"#
+        load_line.push(std.json.encode<str>(temp.path().clone()))
+        load_line.push(r#","mcpServers":[]}}"#)
+        acp_test_drive(mut server, load_line, input)
+        acp_test_drive(mut server, r#"{"jsonrpc":"2.0","id":12,"method":"session/load","params":{"sessionId":"acp-99","cwd":"/tmp","mcpServers":[]}}"#, input)
+        acp_test_drive(mut server, r#"{"jsonrpc":"2.0","id":13,"method":"session/load","params":{"sessionId":"../x","cwd":"/tmp","mcpServers":[]}}"#, input)
+        let dup_line = r#"{"jsonrpc":"2.0","id":14,"method":"session/load","params":{"sessionId":"acp-1","cwd":"#
+        dup_line.push(std.json.encode<str>(temp.path().clone()))
+        dup_line.push(r#","mcpServers":[]}}"#)
+        acp_test_drive(mut server, dup_line, input)
+        assert acp_test_captured() == acp_expected([
+            r#"{"jsonrpc":"2.0","id":10,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":false,"audio":false,"embeddedContext":false},"mcpCapabilities":{"http":false,"sse":false}},"authMethods":[],"agentInfo":{"name":"harness","version":"0.1.0"}}}"#,
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-1","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"inspect"}}}}"#,
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-1","update":{"sessionUpdate":"tool_call","toolCallId":"call_1","title":"read_file","name":"read_file","kind":"read","status":"pending","rawInput":"{\"path\":\"LICENSE\"}"}}}"#,
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_1","status":"completed","rawOutput":"MIT\n"}}}"#,
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Done"}}}}"#,
+            r#"{"jsonrpc":"2.0","id":11,"result":{}}"#,
+            r#"{"jsonrpc":"2.0","id":12,"error":{"code":-32002,"message":"Unknown session","data":{"sessionId":"acp-99"}}}"#,
+            r#"{"jsonrpc":"2.0","id":13,"error":{"code":-32602,"message":"Invalid params"}}"#,
+            r#"{"jsonrpc":"2.0","id":14,"error":{"code":-32602,"message":"Invalid params"}}"#,
+        ])
+        acp_close_sessions(move server)
+        std.sync.Channel.release<AcpInput>(move input)
+    }
+}
+
+test "acp follow-up prompts reuse the agent" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Stdio.Capture, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-acp-followup")?
+        defer temp.close()?
+        std.sys.Fs.write(temp.join("LICENSE")?, std.bytes.of_str("MIT\n"))?
+        std.sys.Env.Test.set("XDG_STATE_HOME", temp.join("state")?)
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", temp.join("config")?)
+        let server = acp_test_server(true, false)
+        server.initialized = true
+        let streams = Vec.new<str>()
+        streams.push(acp_test_cat(acp_test_delta_stream("Reading"), acp_test_call_stream("read_file", r#"{"path":"LICENSE"}"#)))
+        streams.push(acp_test_text_stream("Done"))
+        streams.push(acp_test_text_stream("Again"))
+        acp_test_inject(mut server, temp.path().clone(), acp_test_config(move streams), [], [])
+        let input = std.sync.Channel.new<AcpInput>(8u64)
+        acp_test_drive(mut server, r#"{"jsonrpc":"2.0","id":1,"method":"session/prompt","params":{"sessionId":"acp-1","prompt":[{"type":"text","text":"first"}]}}"#, input)
+        acp_test_drive(mut server, r#"{"jsonrpc":"2.0","id":2,"method":"session/prompt","params":{"sessionId":"acp-1","prompt":[{"type":"text","text":"second"}]}}"#, input)
+        assert acp_test_captured() == acp_expected([
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-1","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"first"}}}}"#,
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Reading"}}}}"#,
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-1","update":{"sessionUpdate":"tool_call","toolCallId":"call_1","title":"read_file","name":"read_file","kind":"read","status":"pending","rawInput":"{\"path\":\"LICENSE\"}"}}}"#,
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_1","status":"completed","rawOutput":"MIT\n"}}}"#,
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Done"}}}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"result":{"stopReason":"end_turn"}}"#,
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-1","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"second"}}}}"#,
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Again"}}}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"result":{"stopReason":"end_turn"}}"#,
+        ])
+        acp_close_sessions(move server)
+        std.sync.Channel.release<AcpInput>(move input)
+    }
+}
+
+test "acp permissions auto-approve with yes or allow list and deny with deny list" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Stdio.Capture, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-acp-perm")?
+        defer temp.close()?
+        let workspace = temp.join("ws")?
+        std.sys.Fs.make_dir_all(workspace)?
+        std.sys.Fs.write(temp.join("outer.txt")?, std.bytes.of_str("TOP\n"))?
+        std.sys.Env.Test.set("XDG_STATE_HOME", temp.join("state")?)
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", temp.join("config")?)
+        let input = std.sync.Channel.new<AcpInput>(8u64)
+        let prompt = r#"{"jsonrpc":"2.0","id":1,"method":"session/prompt","params":{"sessionId":"acp-1","prompt":[{"type":"text","text":"inspect"}]}}"#
+        let ask_streams = Vec.new<str>()
+        ask_streams.push(acp_test_cat(acp_test_delta_stream("Reading"), acp_test_call_stream("read_file", r#"{"path":"../outer.txt"}"#)))
+        ask_streams.push(acp_test_text_stream("Done"))
+
+        let server = acp_test_server(true, true)
+        server.initialized = true
+        acp_test_inject(mut server, workspace, acp_test_config(move ask_streams), [], [])
+        acp_test_drive(mut server, prompt, input)
+        let out = acp_test_captured()
+        assert out.contains(r#""rawOutput":"TOP\n""#)
+        assert !out.contains("session/request_permission")
+        assert out.contains(r#"{"jsonrpc":"2.0","id":1,"result":{"stopReason":"end_turn"}}"#)
+        acp_close_sessions(move server)
+        std.sys.Stdio.Capture.clear_stdout()
+
+        let server = acp_test_server(true, false)
+        server.initialized = true
+        let streams = Vec.new<str>()
+        streams.push(acp_test_cat(acp_test_delta_stream("Reading"), acp_test_call_stream("read_file", r#"{"path":"../outer.txt"}"#)))
+        streams.push(acp_test_text_stream("Done"))
+        acp_test_inject(mut server, workspace, acp_test_config(move streams), ["read_file"], [])
+        acp_test_drive(mut server, prompt, input)
+        let out = acp_test_captured()
+        assert out.contains(r#""rawOutput":"TOP\n""#)
+        assert !out.contains("session/request_permission")
+        acp_close_sessions(move server)
+        std.sys.Stdio.Capture.clear_stdout()
+
+        let server = acp_test_server(true, false)
+        server.initialized = true
+        let streams = Vec.new<str>()
+        streams.push(acp_test_cat(acp_test_delta_stream("Reading"), acp_test_call_stream("read_file", r#"{"path":"../outer.txt"}"#)))
+        streams.push(acp_test_text_stream("Done"))
+        acp_test_inject(mut server, workspace, acp_test_config(move streams), [], ["read_file"])
+        acp_test_drive(mut server, prompt, input)
+        let out = acp_test_captured()
+        assert out.contains(r#""rawOutput":"ERROR permission denied""#)
+        assert out.contains(r#""status":"failed","rawOutput":"ERROR permission denied""#)
+        assert !out.contains("session/request_permission")
+        assert out.contains(r#"{"jsonrpc":"2.0","id":1,"result":{"stopReason":"end_turn"}}"#)
+        acp_close_sessions(move server)
+        std.sync.Channel.release<AcpInput>(move input)
+    }
+}
+
+test "acp permission request round trip answers allow-once" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Stdio.Capture, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("harness-acp-roundtrip")?
+        defer temp.close()?
+        let workspace = temp.join("ws")?
+        std.sys.Fs.make_dir_all(workspace)?
+        std.sys.Fs.write(temp.join("outer.txt")?, std.bytes.of_str("TOP\n"))?
+        std.sys.Env.Test.set("XDG_STATE_HOME", temp.join("state")?)
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", temp.join("config")?)
+        let server = acp_test_server(true, false)
+        server.initialized = true
+        let streams = Vec.new<str>()
+        streams.push(acp_test_cat(acp_test_delta_stream("Reading"), acp_test_call_stream("read_file", r#"{"path":"../outer.txt"}"#)))
+        streams.push(acp_test_text_stream("Done"))
+        acp_test_inject(mut server, workspace, acp_test_config(move streams), [], [])
+        let input = std.sync.Channel.new<AcpInput>(8u64)
+        let action = handle_idle_line(mut server, std.bytes.of_str(r#"{"jsonrpc":"2.0","id":1,"method":"session/prompt","params":{"sessionId":"acp-1","prompt":[{"type":"text","text":"inspect"}]}}"#))
+        match move action {
+            .StartTurn { session, prompt_id_raw } => {
+                let counter = 0u64
+                scope {
+                    let task = fork {
+                        let found = false
+                        let spins = 0u64
+                        while spins < 100_000u64 && !found {
+                            let out: Option<str> = try std.sys.Stdio.Capture.stdout_text()
+                            if out is .Some(text) && text.contains("session/request_permission") {
+                                found = true
+                                break
+                            }
+                            spins += 1u64
+                        }
+                        if found {
+                            let response = std.bytes.of_str(r#"{"jsonrpc":"2.0","id":"acp-s-1","result":{"outcome":{"outcome":"selected","optionId":"allow-once"}}}"#)
+                            let _ = input.try_send(.Line(move response))
+                        } else {
+                            let cancel = std.bytes.of_str(r#"{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"acp-1"}}"#)
+                            let _ = input.try_send(.Line(move cancel))
+                        }
+                        found
+                    }
+                    let outcome = run_turn(input, move session, prompt_id_raw, false, mut counter)
+                    let found = std.tasks.Task.join_ok(move task)
+                    assert found
+                    match move outcome {
+                        .Answered { session, .. } => server.sessions.push_linear(move session),
+                        .Closed { .. } => (),
+                        .Exit { .. } => (),
+                    }
+                }
+            },
+            .Continue => assert false,
+            .Exit { code } => assert false,
+        }
+        let out = acp_test_captured()
+        assert out.contains(r#"{"jsonrpc":"2.0","id":"acp-s-1","method":"session/request_permission","params":{"sessionId":"acp-1","toolCall":{"toolCallId":"call_1","title":"read_file","status":"pending"},"options":[{"optionId":"allow-once","name":"Allow once","kind":"allow_once"},{"optionId":"reject-once","name":"Reject","kind":"reject_once"},{"optionId":"allow-always","name":"Always allow for this session","kind":"allow_always"},{"optionId":"reject-always","name":"Always reject for this session","kind":"reject_always"}]}}"#)
+        assert out.contains(r#""rawOutput":"TOP\n""#)
+        assert out.contains(r#"{"jsonrpc":"2.0","id":1,"result":{"stopReason":"end_turn"}}"#)
+        acp_close_sessions(move server)
+        std.sync.Channel.release<AcpInput>(move input)
+    }
+}
+
+test "acp launcher refuses bare override names" {
+    provide { std.sys.SystemProcess, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HARNESS_ACP", "harness-acp")
+        assert acp_path().is_none()
+        std.sys.Env.Test.set("HARNESS_ACP", "")
+        assert acp_path().is_none()
+        std.sys.Env.Test.set("HARNESS_ACP", "/tmp/custom-acp")
+        assert acp_path() == .Some("/tmp/custom-acp")
+        std.sys.Env.Test.unset("HARNESS_ACP")
+        let sibling = acp_path()
+        assert sibling.is_some()
+        assert sibling.unwrap_or("").ends_with("harness-acp")
+    }
+}
