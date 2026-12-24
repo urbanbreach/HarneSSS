@@ -19,21 +19,30 @@ priv fn literal_prefix_len(pattern: str) -> u64 {
     count
 }
 
-priv fn map_search_file(path: str, max_bytes: u64) -> std.ReadMap needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+/// Read one search file with bounded pread instead of mmap. A mapping can raise SIGBUS when
+/// another process truncates the file after the sizing fstat; a short pread answers
+/// UnexpectedEof instead, so the crash class is deleted rather than narrowed. The post-read
+/// length re-check on the same descriptor fails closed on growth or truncation during the read.
+/// A rename that replaces the path during the read is NOT detected here: the descriptor pins its
+/// inode, so the read returns one consistent snapshot of the originally opened file, and comparing
+/// file_id on the same descriptor would be vacuous. Path-based replacement detection remains
+/// P5.3 descriptor-walk scope. The guarantee here covers truncation, growth, and rename: no crash
+/// and no mixed-inode read. Same-length in-place concurrent writes are a pre-existing exposure,
+/// identical to the old mapping, and outside this increment's contract.
+priv fn read_search_file(path: str, max_bytes: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?
     defer std.sys.Fs.close_quiet(move fd)
     let stat = std.sys.Fs.stat_fd(fd)?
     if !(stat.kind is std.sys.FileKind.File) || stat.len > max_bytes {
         fail harness.tools.search_error(std.sys.IoKind.Invalid, "search file changed or exceeds 1 MiB")
     }
-    let mapped: Option<std.ReadMap> = try std.os.mmap_ro_fd(fd.borrow(), stat.len)
-    let .Some(map) = mapped else { fail harness.tools.search_error(std.sys.IoKind.Invalid, "search file cannot be mapped") }
-    let advice: Option<()> = try map.advise(std.MmapAdvice.Sequential)
-    match move advice {
-        .Some(()) => (),
-        .None => (), // Sequential advice is optional; mapping and bounds checks are mandatory.
+    let read: Option<Vec<u8>> = try std.sys.Fs.read_exact_at(fd, 0u64, stat.len)
+    let .Some(content) = read else { fail harness.tools.search_error(std.sys.IoKind.Invalid, "search file changed or exceeds 1 MiB") }
+    let after = std.sys.Fs.stat_fd(fd)?
+    if after.len != stat.len {
+        fail harness.tools.search_error(std.sys.IoKind.Invalid, "search file changed or exceeds 1 MiB")
     }
-    map
+    content
 }
 
 priv struct SearchFile {
@@ -145,10 +154,9 @@ priv fn find_regex_match(matcher: Option<NativeMatcher>, bytes: [u8], at: u64) -
     }
 }
 
-priv fn search_file_parallel(file: SearchFile, pattern: str, matcher: Option<NativeMatcher>, literal: bool, prefix_len: u64, deadline: u64, stop: std.sync.Atomic<bool>, output_bytes: std.sync.Atomic<u64>, move matches: Vec<harness.tools.SearchMatch>) -> Vec<harness.tools.SearchMatch> needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
-    let map = map_search_file(file.path, harness.tools.MAX_SEARCH_FILE_BYTES)?
-    defer { let _ = try std.ReadMap.close(move map) }
-    let content = map.view_of()
+priv fn search_file_parallel(file: SearchFile, pattern: str, matcher: Option<NativeMatcher>, literal: bool, prefix_len: u64, deadline: u64, stop: std.sync.Atomic<bool>, output_bytes: std.sync.Atomic<u64>, move matches: Vec<harness.tools.SearchMatch>) -> Vec<harness.tools.SearchMatch> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let buffer = read_search_file(file.path, harness.tools.MAX_SEARCH_FILE_BYTES)?
+    let content = buffer.view_of()
     if content.len() == 0u64 || has_nul(content) { return matches }
     let pattern_bytes: [u8] = pattern
     let line_start = 0u64
@@ -205,7 +213,7 @@ priv fn search_file_parallel(file: SearchFile, pattern: str, matcher: Option<Nat
     matches
 }
 
-priv fn search_worker(files: [SearchFile], pattern: str, matcher: Option<NativeMatcher>, literal: bool, prefix_len: u64, deadline: u64, next: std.sync.Atomic<u64>, stop: std.sync.Atomic<bool>, output_bytes: std.sync.Atomic<u64>) -> SearchWorkerOut needs { std.sys.Fs, std.os.Libc } {
+priv fn search_worker(files: [SearchFile], pattern: str, matcher: Option<NativeMatcher>, literal: bool, prefix_len: u64, deadline: u64, next: std.sync.Atomic<u64>, stop: std.sync.Atomic<bool>, output_bytes: std.sync.Atomic<u64>) -> SearchWorkerOut needs { std.sys.Fs } {
     if std.perf.now_ns() >= deadline {
         stop.store(true, std.sync.Ordering.Release)
         return SearchWorkerOut { matches: [], error: .Some(std.sys.IoKind.TimedOut) }
