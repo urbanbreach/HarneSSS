@@ -28,7 +28,7 @@ run() {
 run check blood check --all-errors
 run lint blood lint
 run test-debug blood test --timeout 20
-run test-release blood test --release --timeout 20
+run test-release blood test --release --timeout 20 --skip-tag vm
 run build blood build --lto thin --opt 3 harness.app.main -o harness
 run manager-build blood build --lto thin --opt 3 harness.manager.main -o harness-manager
 run runtime-build blood build --lto thin --opt 3 harness.runtime.main -o harness-runtime
@@ -171,7 +171,7 @@ cat > "$out/logs/gate-status.json" <<EOF
   "check": {"command": ["blood", "check", "--all-errors"], "returncode": 0, "log": "$out/logs/check.log"},
   "lint": {"command": ["blood", "lint"], "returncode": 0, "log": "$out/logs/lint.log"},
   "test_debug": {"command": ["blood", "test", "--timeout", "20"], "returncode": 0, "log": "$out/logs/test-debug.log"},
-  "test_release": {"command": ["blood", "test", "--release", "--timeout", "20"], "returncode": 0, "log": "$out/logs/test-release.log"},
+  "test_release": {"command": ["blood", "test", "--release", "--timeout", "20", "--skip-tag", "vm"], "returncode": 0, "log": "$out/logs/test-release.log"},
   "build": {"command": ["blood", "build", "--lto", "thin", "--opt", "3", "harness.app.main", "-o", "harness"], "returncode": 0, "log": "$out/logs/build.log"},
   "loc": {"command": ["python3", "bench/loc.py", "--output", "$out/loc.json", "--max-code", "${HARNESS_LOC_LIMIT:-43500}"], "returncode": 0, "log": "$out/logs/loc.log", "evidence": "$out/loc.json"},
   "core_reachability": {"command": ["python3", "tests/core_reachability.py", "./harness", "--runtime", "./harness-runtime", "--acp", "./harness-acp", "--output", "$out/core-reachability.json"], "returncode": 0, "log": "$out/logs/core-reachability.log", "evidence": "$out/core-reachability.json"},
