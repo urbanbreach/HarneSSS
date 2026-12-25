@@ -26,6 +26,14 @@ The Python orchestration and C measurement runner are development-only tools. Th
 
 Reference versions, official archive URLs, published checksums, and acquisition commands are preserved in `evidence/phase0/reference-manifest.json`. Reference binaries are deliberately not committed.
 
+## Reproducible scorecard
+
+```sh
+python3 bench/scorecard.py --out evidence/phase5/p5-8-scorecard --reps 30 --sidecar-reps 10 --tool-runs 15
+```
+
+`bench/scorecard.py` imports the comparison methodology from `bench/compare.py` and produces a single reproducible scorecard: interleaved warm `--version`/`--help`, absolute HarneSSS `status --json`, fresh-HOME `--version`, startup peak RSS (`ru_maxrss`; not interactive idle RSS), binary sizes, four Blood microbenchmarks (median/p95, allocs/iter, heap bytes/iter, copies/iter), search CLI (`bench/search.py` native vs ripgrep), JSON conversion (`bench/json_bench.py` native vs jq), dispatch, session resume, and sidecar overhead. Every startup run is output-hash verified via the C runner; feature benchmarks verify their own output/checksums. It builds `harness-native`, `harness-json`, and `harness-json-jq` on demand if absent. The page cache is never dropped; cold page-cache measurement requires root and is recorded as skipped when unprivileged. Outputs `scorecard.md`, `scorecard.json`, raw JSONL under `startup/`, and the per-feature raw JSON/logs. No "fastest" claim is made without independent reproduction.
+
 ## Microbenchmarks and source size
 
 ```sh
