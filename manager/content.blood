@@ -70,6 +70,15 @@ priv struct AgentFile {
     relative: str
 }
 
+/// Discovery result plus the opened root's identity. The identity is captured
+/// with fstat on the discovery descriptor, not from the earlier path lstat;
+/// body reads compare a freshly re-opened root against both values.
+priv struct AgentDiscovery {
+    files: Vec<AgentFile>
+    root_dev: u64
+    root_ino: u64
+}
+
 /// One child directory found while scanning a walk frame: the leaf name plus
 /// the device/inode identity fstatat reported at listing time, so a
 /// rename-swap between listing and open is detected instead of followed.
@@ -100,7 +109,7 @@ priv struct AgentAncestor {
 priv fn close_walk_ancestor(move ancestor: AgentAncestor) needs { std.os.Libc } {
     match move ancestor {
         AgentAncestor { dir, frame } => {
-            dir.close_quiet()
+            harness.tools.close_dir(move dir)
             let _ = frame
         },
     }
@@ -266,6 +275,13 @@ pub fn content_root() -> str needs { std.sys.Env } fails { std.sys.IoError } {
     std.path.join(config_home()?, "harness/content")
 }
 
+/// Common anchor for every content-store read. lock/guard/body live beneath
+/// `content/`; trust.json is a sibling of content/, so pinning content/ alone
+/// cannot cover trust without an unsafe `..` walk.
+priv fn content_store_anchor_path() -> str needs { std.sys.Env } fails { std.sys.IoError } {
+    std.path.join(config_home()?, "harness")
+}
+
 pub fn content_lock_path() -> str needs { std.sys.Env } fails { std.sys.IoError } {
     std.path.join(content_root()?, "lock.json")
 }
@@ -297,9 +313,30 @@ pub fn content_body_path(manifest: ContentManifest) -> str needs { std.sys.Env }
     std.path.join(directory, manifest.entry_point)
 }
 
+/// Store-relative validation deliberately has no aggregate 256-byte limit:
+/// valid_content_entry_point already bounds each submitted entry path, and the
+/// old absolute store paths did not impose a new combined-path limit here.
+priv fn valid_content_store_relative(path: str) -> bool {
+    if path.is_empty() || path.starts_with("/") || path.contains("\\") || path.contains("\0") { return false }
+    for component in std.text.split(path, "/") {
+        if component.is_empty() || component == "." || component == ".." { return false }
+    }
+    true
+}
+
+priv fn content_store_relative(path: str) -> str needs { std.sys.Env } fails { std.sys.IoError } {
+    let relative = std.path.relative(content_store_anchor_path()?, path)
+    if !valid_content_store_relative(relative) {
+        fail std.sys.io(std.sys.IoKind.Invalid, "content input is not a regular non-symlink file")
+    }
+    relative
+}
+
 /// Read one bounded regular-file snapshot without following a final symlink.
-/// The before/after identity check detects pathname replacement during the
-/// read. Private store files additionally must have exactly mode 0600.
+/// This path-based reader is retained only for arbitrary install-source
+/// manifest/body paths outside the store; store-owned reads use the pinned
+/// descriptor-relative helpers below. The before/after identity check detects
+/// pathname replacement during an install-source read. Private files additionally must have exactly mode 0600.
 priv fn read_content_snapshot(path: str, limit: u64, private: bool) -> Option<std.bytes.Bytes> needs { std.sys.Fs } fails { std.sys.IoError } {
     let outcome: Option<std.bytes.Bytes> = try {
         let before = std.sys.Fs.lstat(path)?
@@ -335,7 +372,7 @@ priv fn read_required_content_snapshot(path: str, limit: u64, private: bool, mes
 /// before/after file_id check, which only detected replacement.
 priv fn read_leaf_body_at(dir: std.os.DirFd, leaf: [u8], display_path: str, limit: u64, private: bool, message: str) -> std.bytes.Bytes needs { std.os.Libc } fails { std.sys.IoError } {
     let st: std.sys.CStat = try {
-        dir.fstatat_bytes(leaf, std.os.AT_SYMLINK_NOFOLLOW)?
+        harness.tools.fstatat_raw(dir, leaf, std.os.AT_SYMLINK_NOFOLLOW)?
     } catch {
         std.os.Errno { code } => {
             if code == std.os.ENOENT { fail std.sys.io(std.sys.IoKind.NotFound, message) }
@@ -346,16 +383,16 @@ priv fn read_leaf_body_at(dir: std.os.DirFd, leaf: [u8], display_path: str, limi
     if !(meta.kind is std.sys.FileKind.File) { fail std.sys.io(std.sys.IoKind.Invalid, "content input is not a regular non-symlink file") }
     if private && meta.mode & 511u16 != 384u16 { fail std.sys.io(std.sys.IoKind.Denied, "content file must have mode 0600") }
     let fd: std.os.Fd = try {
-        dir.open_at_bytes(leaf, std.os.O_RDONLY | std.os.o_nofollow() | std.os.O_NONBLOCK, 0u32)?
+        harness.tools.open_at_raw(dir, leaf, std.os.O_RDONLY | std.os.o_nofollow() | std.os.O_NONBLOCK, 0u32)?
     } catch {
         std.os.Errno { code } => {
             if code == std.os.ENOENT { fail std.sys.io(std.sys.IoKind.NotFound, message) }
             fail std.sys.io_of(code, display_path)
         },
     }
-    defer std.os.close_quiet(move fd)
+    defer harness.tools.close_fd_raw(move fd)
     let opened: std.sys.CStat = try {
-        fd.fstat()?
+        harness.tools.fstat_fd(fd)?
     } catch {
         std.os.Errno { code } => fail std.sys.io_of(code, display_path),
     }
@@ -401,12 +438,12 @@ priv fn open_agents_parent(move root: std.os.DirFd, components: [str], count: u6
         root.open_dir_at_nofollow_bytes(first_leaf.view_of())?
     } catch {
         std.os.Errno { code } => {
-            root.close_quiet()
+            harness.tools.close_dir(move root)
             if code == std.os.ENOENT { fail std.sys.io(std.sys.IoKind.NotFound, message) }
             fail std.sys.io_of(code, display_path)
         },
     }
-    root.close_quiet()
+    harness.tools.close_dir(move root)
     loop (cur: std.os.DirFd = move first, i: u64 = 1u64) {
         if i >= count { break cur }
         let leaf: Vec<u8> = std.bytes.of_str(components[i])
@@ -415,21 +452,116 @@ priv fn open_agents_parent(move root: std.os.DirFd, components: [str], count: u6
             cur.open_dir_at_nofollow_bytes(leaf.view_of())?
         } catch {
             std.os.Errno { code } => {
-                cur.close_quiet()
+                harness.tools.close_dir(move cur)
                 if code == std.os.ENOENT { fail std.sys.io(std.sys.IoKind.NotFound, message) }
                 fail std.sys.io_of(code, display_path)
             },
         }
-        cur.close_quiet()
+        harness.tools.close_dir(move cur)
         continue(move next, i + 1u64)
     }
 }
 
+/// Open the common store anchor without creating anything. Read-only empty
+/// state therefore keeps its existing no-creation behavior.
+priv fn open_content_store_anchor() -> std.os.DirFd needs { std.sys.Env, std.os.Libc } fails { std.sys.IoError } {
+    let path = content_store_anchor_path()?
+    let bytes: Vec<u8> = std.bytes.of_str(path)
+    let root: std.os.DirFd = try {
+        std.os.DirFd.open_dir_nofollow_bytes(bytes.view_of())?
+    } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, path),
+    }
+    root
+}
+
+/// Descriptor-relative analogue of read_content_snapshot for store-owned
+/// paths. Every parent component is walked no-follow beneath the pinned anchor;
+/// the leaf reader pins and verifies the opened file inode. NotFound retains
+/// the old optional-snapshot empty-on-missing contract.
+priv fn read_content_snapshot_at(move root: std.os.DirFd, relative: str, display_path: str, limit: u64, private: bool) -> Option<std.bytes.Bytes> needs { std.os.Libc } fails { std.sys.IoError } {
+    if !valid_content_store_relative(relative) {
+        harness.tools.close_dir(move root)
+        fail std.sys.io(std.sys.IoKind.Invalid, "content input is not a regular non-symlink file")
+    }
+    let components: Vec<str> = std.text.split(relative, "/")
+    let parent: std.os.DirFd = try {
+        open_agents_parent(move root, components.view_of(), components.len() - 1u64, display_path, display_path)?
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => return .None,
+        err => fail err,
+    }
+    let leaf: Vec<u8> = std.bytes.of_str(components[components.len() - 1u64])
+    let bytes: std.bytes.Bytes = try {
+        read_leaf_body_at(parent, leaf.view_of(), display_path, limit, private, display_path)?
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => {
+            harness.tools.close_dir(move parent)
+            return .None
+        },
+        err => {
+            harness.tools.close_dir(move parent)
+            fail err
+        },
+    }
+    harness.tools.close_dir(move parent)
+    .Some(bytes)
+}
+
+priv fn read_store_snapshot(path: str, limit: u64, private: bool) -> Option<std.bytes.Bytes> needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let relative = content_store_relative(path)?
+    let root: std.os.DirFd = try {
+        open_content_store_anchor()?
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => return .None,
+        err => fail err,
+    }
+    read_content_snapshot_at(move root, relative, path, limit, private)?
+}
+
+priv fn read_required_store_snapshot(path: str, limit: u64, private: bool, message: str) -> std.bytes.Bytes needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let bytes = read_store_snapshot(path, limit, private)?
+    let .Some(bytes) = bytes else { fail std.sys.io(std.sys.IoKind.NotFound, message) }
+    bytes
+}
+
+/// fstatat(AT_SYMLINK_NOFOLLOW) on one store leaf beneath a freshly pinned
+/// anchor and no-follow parent walk. Doctor's exists/mode helpers collapse any
+/// failure to false exactly as the old path-based helpers did.
+priv fn content_store_leaf_stat(path: str) -> std.sys.CStat needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let relative = content_store_relative(path)?
+    let root = open_content_store_anchor()?
+    let components: Vec<str> = std.text.split(relative, "/")
+    let parent = open_agents_parent(move root, components.view_of(), components.len() - 1u64, path, path)?
+    defer harness.tools.close_dir(move parent)
+    let leaf: Vec<u8> = std.bytes.of_str(components[components.len() - 1u64])
+    let st: std.sys.CStat = try {
+        harness.tools.fstatat_raw(parent, leaf.view_of(), std.os.AT_SYMLINK_NOFOLLOW)?
+    } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, path),
+    }
+    st
+}
+
+priv fn content_store_exists(path: str) -> bool needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let st: Option<std.sys.CStat> = try content_store_leaf_stat(path)
+    st.is_some()
+}
+
+priv fn content_store_file_mode_is(path: str, expected: u16) -> bool needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let st: Option<std.sys.CStat> = try content_store_leaf_stat(path)
+    let .Some(st) = st else { return false }
+    let meta = std.sys.stat_meta(st)
+    if !(meta.kind is std.sys.FileKind.File) { return false }
+    meta.mode & 511u16 == expected
+}
+
 /// Read one discovered workspace AGENTS.md body descriptor-relative: open the
-/// workspace root no-follow, walk the discovery-time relative components
-/// no-follow to the parent directory, and read the leaf beneath it.
+/// workspace root no-follow, fstat it, and require the discovery-time dev/ino
+/// before walking the discovery-time relative components no-follow. A root
+/// exchange therefore fails closed instead of reading a replacement tree.
 /// `display_path` is used only in error strings; no read uses a path string.
-priv fn read_workspace_agents_body(workspace: str, relative: str, display_path: str, limit: u64, private: bool, message: str) -> std.bytes.Bytes needs { std.os.Libc } fails { std.sys.IoError } {
+priv fn read_workspace_agents_body(workspace: str, root_dev: u64, root_ino: u64, relative: str, display_path: str, limit: u64, private: bool, message: str) -> std.bytes.Bytes needs { std.os.Libc } fails { std.sys.IoError } {
     if relative.is_empty() { fail std.sys.io(std.sys.IoKind.NotFound, message) }
     let root_bytes: Vec<u8> = std.bytes.of_str(workspace)
     let root: std.os.DirFd = try {
@@ -440,34 +572,100 @@ priv fn read_workspace_agents_body(workspace: str, relative: str, display_path: 
             fail std.sys.io_of(code, display_path)
         },
     }
+    let reopened: std.sys.CStat = try {
+        harness.tools.fstat_borrowed(root.borrow())?
+    } catch {
+        std.os.Errno { code } => {
+            harness.tools.close_dir(move root)
+            fail std.sys.io_of(code, display_path)
+        },
+    }
+    if std.sys.stat_dev(reopened) != root_dev || std.sys.stat_ino(reopened) != root_ino {
+        harness.tools.close_dir(move root)
+        // The same Invalid/listing-bound taxonomy used for a listing-to-open
+        // identity mismatch in open_walk_child; no new error string is added.
+        fail std.sys.io(std.sys.IoKind.Invalid, "workspace directory listing failed or exceeded its bound")
+    }
     let components: Vec<str> = std.text.split(relative, "/")
     let parent: std.os.DirFd = open_agents_parent(move root, components.view_of(), components.len() - 1u64, display_path, message)?
-    defer parent.close_quiet()
+    defer harness.tools.close_dir(move parent)
     let leaf: Vec<u8> = std.bytes.of_str(components[components.len() - 1u64])
     read_leaf_body_at(parent, leaf.view_of(), display_path, limit, private, message)?
 }
 
-pub fn load_content_lock() -> ContentLock needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
-    let bytes = read_content_snapshot(content_lock_path()?, MAX_CONTENT_LOCK_BYTES, true)?
+pub fn load_content_lock() -> ContentLock needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let bytes = read_store_snapshot(content_lock_path()?, MAX_CONTENT_LOCK_BYTES, true)?
     let .Some(bytes) = bytes else { return empty_content_lock() }
     let decoded: Option<ContentLock> = try decode_content_lock(bytes.view_of())
     let .Some(lock) = decoded else { fail std.sys.io(std.sys.IoKind.Invalid, "content lock is invalid") }
     lock
 }
 
-pub fn load_content_trust() -> ContentTrust needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
-    let bytes = read_content_snapshot(content_trust_path()?, MAX_CONTENT_TRUST_BYTES, true)?
+pub fn load_content_trust() -> ContentTrust needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let bytes = read_store_snapshot(content_trust_path()?, MAX_CONTENT_TRUST_BYTES, true)?
     let .Some(bytes) = bytes else { return empty_content_trust() }
     let decoded: Option<ContentTrust> = try decode_content_trust(bytes.view_of())
     let .Some(trust) = decoded else { fail std.sys.io(std.sys.IoKind.Invalid, "content trust file is invalid") }
     trust
 }
 
-priv fn ensure_content_root() -> () needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
-    let root = content_root()?
-    if !std.sys.Fs.exists(root)? { std.sys.Fs.make_dir_all(root)? }
-    let stat = std.sys.Fs.lstat(root)?
+/// Create or verify the `content` component beneath an owned store anchor.
+/// New roots use 0755 (subject to umask), matching the old make_dir_all root;
+/// downloaded content subdirectories continue to use ensure_content_component_at's 0700.
+priv fn ensure_content_root_component_at(dir: std.os.DirFd, display_path: str) -> () needs { std.os.Libc } fails { std.sys.IoError } {
+    let leaf: Vec<u8> = std.bytes.of_str("content")
+    let st: std.sys.CStat = try {
+        harness.tools.fstatat_raw(dir, leaf.view_of(), std.os.AT_SYMLINK_NOFOLLOW)?
+    } catch {
+        std.os.Errno { code } => {
+            if code != std.os.ENOENT { fail std.sys.io_of(code, display_path) }
+            try {
+                harness.tools.mkdir_at_raw(dir, leaf.view_of(), 493u32)?
+            } catch {
+                std.os.Errno { code: mkdir_code } => fail std.sys.io_of(mkdir_code, display_path),
+            }
+            try {
+                harness.tools.fstatat_raw(dir, leaf.view_of(), std.os.AT_SYMLINK_NOFOLLOW)?
+            } catch {
+                std.os.Errno { code: restat_code } => fail std.sys.io_of(restat_code, display_path),
+            }
+        },
+    }
+    let meta = std.sys.stat_meta(st)
+    if !(meta.kind is std.sys.FileKind.Dir) { fail std.sys.io(std.sys.IoKind.Invalid, "content root must be a non-symlink directory") }
+}
+
+/// Ensure and pin the common harness/ anchor, then create or verify content/
+/// beneath that descriptor. Only initial anchor creation remains path-based.
+priv fn ensure_content_store_anchor() -> std.os.DirFd needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let anchor_path = content_store_anchor_path()?
+    if !std.sys.Fs.exists(anchor_path)? { std.sys.Fs.make_dir_all(anchor_path)? }
+    let stat = std.sys.Fs.lstat(anchor_path)?
     if !(stat.kind is std.sys.FileKind.Dir) { fail std.sys.io(std.sys.IoKind.Invalid, "content root must be a non-symlink directory") }
+    let anchor_bytes: Vec<u8> = std.bytes.of_str(anchor_path)
+    let anchor: std.os.DirFd = try {
+        std.os.DirFd.open_dir_nofollow_bytes(anchor_bytes.view_of())?
+    } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, anchor_path),
+    }
+    let failure: Option<std.sys.IoError> = try {
+        ensure_content_root_component_at(anchor, content_root()?)?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    match move failure {
+        .Some(err) => {
+            harness.tools.close_dir(move anchor)
+            fail err
+        },
+        .None => anchor,
+    }
+}
+
+priv fn ensure_content_root() -> () needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let anchor = ensure_content_store_anchor()?
+    harness.tools.close_dir(move anchor)
 }
 
 /// Create or verify each destination component beneath the already checked
@@ -484,7 +682,7 @@ priv fn ensure_content_directories(root: str, relative: str) -> () needs { std.o
     } catch {
         std.os.Errno { code } => fail std.sys.io_of(code, root),
     }
-    defer root_fd.close_quiet()
+    defer harness.tools.close_dir(move root_fd)
     let components: Vec<str> = std.text.split(relative, "/")
     ensure_content_component_at(root_fd, components.view_of(), 0u64, root)?
 }
@@ -495,17 +693,17 @@ priv fn ensure_content_component_at(dir: std.os.DirFd, components: [str], index:
     let joined: str = std.path.join(prefix, component)
     let leaf: Vec<u8> = std.bytes.of_str(component)
     let st: std.sys.CStat = try {
-        dir.fstatat_bytes(leaf.view_of(), std.os.AT_SYMLINK_NOFOLLOW)?
+        harness.tools.fstatat_raw(dir, leaf.view_of(), std.os.AT_SYMLINK_NOFOLLOW)?
     } catch {
         std.os.Errno { code } => {
             if code != std.os.ENOENT { fail std.sys.io_of(code, joined) }
             try {
-                dir.mkdir_at_bytes(leaf.view_of(), 448u32)?
+                harness.tools.mkdir_at_raw(dir, leaf.view_of(), 448u32)?
             } catch {
                 std.os.Errno { code: mkdir_code } => fail std.sys.io_of(mkdir_code, joined),
             }
             try {
-                dir.fstatat_bytes(leaf.view_of(), std.os.AT_SYMLINK_NOFOLLOW)?
+                harness.tools.fstatat_raw(dir, leaf.view_of(), std.os.AT_SYMLINK_NOFOLLOW)?
             } catch {
                 std.os.Errno { code: restat_code } => fail std.sys.io_of(restat_code, joined),
             }
@@ -521,21 +719,30 @@ priv fn ensure_content_component_at(dir: std.os.DirFd, components: [str], index:
     } catch {
         std.os.Errno { code } => fail std.sys.io_of(code, joined),
     }
-    defer child.close_quiet()
+    defer harness.tools.close_dir(move child)
     ensure_content_component_at(child, components, index + 1u64, joined)?
 }
 
-/// The stable guard is never renamed. Lock and trust replacement therefore
-/// cannot invalidate the inode on which writers and resolvers synchronize.
+/// The stable guard is never renamed by cooperating code. It is opened once
+/// per acquisition, no-follow beneath the walked content/ parent, and the open
+/// descriptor remains the synchronization inode on which writers/resolvers lock.
 pub fn acquire_content_guard(mode: std.os.FlockMode) -> std.os.Fd needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
-    ensure_content_root()?
     let path = content_guard_path()?
-    let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreateNoFollow)?
+    let anchor = ensure_content_store_anchor()?
+    let components: Vec<str> = ["content"]
+    let parent = open_agents_parent(move anchor, components.view_of(), 1u64, path, "content root must be a non-symlink directory")?
+    defer harness.tools.close_dir(move parent)
+    let leaf: Vec<u8> = std.bytes.of_str("guard.lock")
+    let fd: std.os.Fd = try {
+        harness.tools.open_at_raw(parent, leaf.view_of(), std.os.O_RDWR | std.os.O_CREAT | std.os.o_nofollow() | std.os.O_CLOEXEC, 384u32)?
+    } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, path),
+    }
     let failure: Option<std.sys.IoError> = try {
         let stat = std.sys.Fs.stat_fd(fd)?
         if !(stat.kind is std.sys.FileKind.File) { fail std.sys.io(std.sys.IoKind.Invalid, path) }
         let _ = provide { std.os.Libc } {
-            std.os.fchmod(fd.borrow().raw_fd(), 384u32)?
+            harness.tools.fchmod_borrowed(fd.borrow(), 384u32)?
         }
         std.sys.Fs.lock(fd, mode)?
         .None
@@ -545,7 +752,7 @@ pub fn acquire_content_guard(mode: std.os.FlockMode) -> std.os.Fd needs { std.sy
     }
     match move failure {
         .Some(err) => {
-            std.sys.Fs.close_quiet(move fd)
+            harness.tools.close_fd_safe(move fd)
             fail err
         },
         .None => fd,
@@ -553,7 +760,7 @@ pub fn acquire_content_guard(mode: std.os.FlockMode) -> std.os.Fd needs { std.sy
 }
 
 pub fn release_content_guard(move fd: std.os.Fd) needs { std.sys.Fs } {
-    std.sys.Fs.close_quiet(move fd)
+    harness.tools.close_fd_safe(move fd)
 }
 
 priv fn save_content_lock(move lock: ContentLock) -> ContentLock needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
@@ -595,8 +802,8 @@ priv fn content_trust_contains(trust: ContentTrust, root: str) -> bool {
     false
 }
 
-priv fn content_file_state(path: str, expected: [u8], limit: u64) -> ContentFileState needs { std.sys.Fs } fails { std.sys.IoError } {
-    let existing = read_content_snapshot(path, limit, true)?
+priv fn content_file_state(path: str, expected: [u8], limit: u64) -> ContentFileState needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let existing = read_store_snapshot(path, limit, true)?
     let .Some(existing) = existing else { return .Missing }
     if existing == expected { return .Match }
     .Differ
@@ -834,18 +1041,18 @@ priv fn open_walk_child(parent: std.os.DirFd, child: AgentChild) -> (std.os.DirF
     let opened: Option<std.os.DirFd> = try parent.open_dir_at_nofollow_bytes(leaf.view_of())
     let .Some(fd) = opened else { fail std.sys.io(std.sys.IoKind.Invalid, "workspace directory listing failed or exceeded its bound") }
     let verified: bool = try {
-        let st: std.sys.CStat = fd.borrow().fstat()?
+        let st: std.sys.CStat = harness.tools.fstat_borrowed(fd.borrow())?
         std.sys.stat_dev(st) == child.dev && std.sys.stat_ino(st) == child.ino
     } catch {
         std.os.Errno { .. } => false,
     }
     if !verified {
-        fd.close_quiet()
+        harness.tools.close_dir(move fd)
         fail std.sys.io(std.sys.IoKind.Invalid, "workspace directory listing failed or exceeded its bound")
     }
     let listed: Option<Vec<str>> = list_agents_names_fd(fd)
     let .Some(names) = listed else {
-        fd.close_quiet()
+        harness.tools.close_dir(move fd)
         fail std.sys.io(std.sys.IoKind.Invalid, "workspace directory listing failed or exceeded its bound")
     }
     (fd, names)
@@ -859,7 +1066,7 @@ priv fn open_walk_child(parent: std.os.DirFd, child: AgentChild) -> (std.os.DirF
 /// per entry, and no-follow opens for child directories, so no intermediate
 /// component is ever followed and a rename-swap between listing and open fails
 /// closed. AgentFile.path strings are retained for display/diagnostics only.
-priv fn discover_agents(workspace: str) -> Vec<AgentFile> needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+priv fn discover_agents(workspace: str) -> AgentDiscovery needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
     // The lstat keeps the existing root refusal and its error strings exactly;
     // the no-follow open beneath it pins the root fd as the walk's containment
     // boundary and fails closed if the root is swapped after the lstat.
@@ -870,6 +1077,16 @@ priv fn discover_agents(workspace: str) -> Vec<AgentFile> needs { std.sys.Fs, st
         std.os.DirFd.open_dir_nofollow_bytes(root_bytes.view_of())?
     } catch {
         std.os.Errno { .. } => fail std.sys.io(std.sys.IoKind.Invalid, "workspace directory listing failed or exceeded its bound"),
+    }
+    let root_identity: Option<(u64, u64)> = try {
+        let st: std.sys.CStat = harness.tools.fstat_borrowed(root.borrow())?
+        .Some((std.sys.stat_dev(st), std.sys.stat_ino(st)))
+    } catch {
+        std.os.Errno { .. } => .None,
+    }
+    let .Some((root_dev, root_ino)) = root_identity else {
+        harness.tools.close_dir(move root)
+        fail std.sys.io(std.sys.IoKind.Invalid, "workspace directory listing failed or exceeded its bound")
     }
     let files: Vec<AgentFile> = Vec.new<AgentFile>()
     let ancestors: Vec<AgentAncestor> = Vec.new<AgentAncestor>()
@@ -892,7 +1109,7 @@ priv fn discover_agents(workspace: str) -> Vec<AgentFile> needs { std.sys.Fs, st
                 let entry_path: str = std.path.join(cur_frame.directory, name)
                 let leaf: Vec<u8> = std.bytes.of_str(name)
                 let st: std.sys.CStat = try {
-                    cur_dir.fstatat_bytes(leaf.view_of(), std.os.AT_SYMLINK_NOFOLLOW)?
+                    harness.tools.fstatat_raw(cur_dir, leaf.view_of(), std.os.AT_SYMLINK_NOFOLLOW)?
                 } catch {
                     std.os.Errno { code } => fail std.sys.io_of(code, entry_path),
                 }
@@ -930,7 +1147,7 @@ priv fn discover_agents(workspace: str) -> Vec<AgentFile> needs { std.sys.Fs, st
             let (parent_dir, parent_frame): (std.os.DirFd, AgentFrame) = match move ancestor {
                 AgentAncestor { dir, frame } => (dir, frame),
             }
-            cur_dir.close_quiet()
+            harness.tools.close_dir(move cur_dir)
             cur_dir = parent_dir
             cur_frame = parent_frame
             continue
@@ -940,14 +1157,14 @@ priv fn discover_agents(workspace: str) -> Vec<AgentFile> needs { std.sys.Fs, st
         err => .Err(err),
     }
     // Unwind every still-open directory fd on both the success and error paths.
-    cur_dir.close_quiet()
+    harness.tools.close_dir(move cur_dir)
     Vec.drain_with(move ancestors, |move ancestor: AgentAncestor| {
         close_walk_ancestor(move ancestor)
     })
     match move outcome {
         .Ok(found) => {
             if found.len() > MAX_AGENTS_BLOCKS { fail std.sys.io(std.sys.IoKind.Invalid, "too many workspace AGENTS.md files") }
-            found
+            AgentDiscovery { files: found, root_dev, root_ino }
         },
         .Err(err) => fail err,
     }
@@ -1017,7 +1234,7 @@ priv fn read_verified_content_body(workspace: str, target: EffectiveContent) -> 
         fail std.sys.io(std.sys.IoKind.Denied, "project content origin is not trusted")
     }
     let path = content_body_path(current.manifest)?
-    let body = read_required_content_snapshot(path, MAX_CONTENT_BODY_BYTES, true, "selected content body is missing or unreadable")?
+    let body = read_required_store_snapshot(path, MAX_CONTENT_BODY_BYTES, true, "selected content body is missing or unreadable")?
     validate_content_body(current.manifest.kind, body.view_of())?
     // Verification stays inside the shared guard and uses the exact bytes
     // later framed. The external helper avoids unaudited Blood crypto; its
@@ -1040,7 +1257,7 @@ priv fn resolve_frames(raw_workspace: str, select: Option<str>, skip_prompts: bo
         // Discover project instructions without creating state; any AGENTS.md
         // still requires the same explicit grant and fails closed without one.
         let agents = discover_agents(workspace)?
-        if !agents.is_empty() {
+        if !agents.files.is_empty() {
             fail std.sys.io(std.sys.IoKind.Denied, "workspace AGENTS.md requires an exact trust grant")
         }
         if select.is_some() {
@@ -1054,7 +1271,7 @@ priv fn resolve_frames(raw_workspace: str, select: Option<str>, skip_prompts: bo
     let lock = load_content_lock()?
     let trust = load_content_trust()?
     let agents = discover_agents(workspace)?
-    if !agents.is_empty() && !content_trust_contains(trust, workspace) {
+    if !agents.files.is_empty() && !content_trust_contains(trust, workspace) {
         fail std.sys.io(std.sys.IoKind.Denied, "workspace AGENTS.md requires an exact trust grant")
     }
 
@@ -1083,14 +1300,14 @@ priv fn resolve_frames(raw_workspace: str, select: Option<str>, skip_prompts: bo
         blocks.push(ContentBlock { kind, body })
     }
 
-    for agent in agents.view_of() {
+    for agent in agents.files.view_of() {
         let current_trust = load_content_trust()?
         if !content_trust_contains(current_trust, workspace) {
             fail std.sys.io(std.sys.IoKind.Denied, "workspace AGENTS.md trust was revoked")
         }
         // Descriptor-relative read beneath a freshly opened workspace root fd;
         // agent.path is display-only and never used for the read.
-        let body = read_workspace_agents_body(workspace, agent.relative, agent.path, MAX_CONTENT_BODY_BYTES, false, "workspace AGENTS.md is missing or unreadable")?
+        let body = read_workspace_agents_body(workspace, agents.root_dev, agents.root_ino, agent.relative, agent.path, MAX_CONTENT_BODY_BYTES, false, "workspace AGENTS.md is missing or unreadable")?
         validate_content_body("agents", body.view_of())?
         if body.len() > MAX_FRAME_BODY_BYTES - total { fail std.sys.io(std.sys.IoKind.Invalid, "content frame body bytes exceed the aggregate limit") }
         total += body.len()
@@ -1151,26 +1368,26 @@ pub fn resolve_runtime_prompt(raw_workspace: str, id: str) -> std.bytes.Bytes ne
 
 /// Read-only doctor inspection. Expected state problems are returned as
 /// issues; the caller aggregates them into its existing issues array.
-pub fn content_doctor_issues() -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+pub fn content_doctor_issues() -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
     let issues = Vec.new<str>()
     let lock_path = content_lock_path()?
     let trust_path = content_trust_path()?
     let guard_path = content_guard_path()?
-    if std.sys.Fs.exists(guard_path)? && !file_mode_is(guard_path, 384u16) {
+    if content_store_exists(guard_path) && !content_store_file_mode_is(guard_path, 384u16) {
         issues.push("content guard must be a regular non-symlink file with mode 0600")
     }
-    let lock_present = std.sys.Fs.exists(lock_path)?
-    if lock_present && !file_mode_is(lock_path, 384u16) {
+    let lock_present = content_store_exists(lock_path)
+    if lock_present && !content_store_file_mode_is(lock_path, 384u16) {
         issues.push("content lock must be a regular non-symlink file with mode 0600")
     }
-    let trust_present = std.sys.Fs.exists(trust_path)?
-    if trust_present && !file_mode_is(trust_path, 384u16) {
+    let trust_present = content_store_exists(trust_path)
+    if trust_present && !content_store_file_mode_is(trust_path, 384u16) {
         issues.push("content trust must be a regular non-symlink file with mode 0600")
     }
 
     let lock = empty_content_lock()
     let lock_valid = false
-    if !lock_present || file_mode_is(lock_path, 384u16) {
+    if !lock_present || content_store_file_mode_is(lock_path, 384u16) {
         let loaded: Option<ContentLock> = try load_content_lock()
         match move loaded {
             .Some(value) => {
@@ -1182,7 +1399,7 @@ pub fn content_doctor_issues() -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.
     }
     let trust = empty_content_trust()
     let trust_valid = false
-    if !trust_present || file_mode_is(trust_path, 384u16) {
+    if !trust_present || content_store_file_mode_is(trust_path, 384u16) {
         let loaded: Option<ContentTrust> = try load_content_trust()
         match move loaded {
             .Some(value) => {
@@ -1202,10 +1419,10 @@ pub fn content_doctor_issues() -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.
             issues.push("content ${identity} project origin is not trusted")
         }
         let manifest_path = content_manifest_path(manifest.id, manifest.version)?
-        if !file_mode_is(manifest_path, 384u16) {
+        if !content_store_file_mode_is(manifest_path, 384u16) {
             issues.push("content ${identity} content.json must be a regular non-symlink file with mode 0600")
         } else {
-            let bytes: Option<std.bytes.Bytes> = try read_required_content_snapshot(manifest_path, MAX_CONTENT_MANIFEST_BYTES, true, "content.json is unreadable")
+            let bytes: Option<std.bytes.Bytes> = try read_required_store_snapshot(manifest_path, MAX_CONTENT_MANIFEST_BYTES, true, "content.json is unreadable")
             match move bytes {
                 .Some(bytes) => {
                     let decoded: Option<ContentManifest> = try decode_content_manifest(bytes.view_of())
@@ -1220,11 +1437,11 @@ pub fn content_doctor_issues() -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.
             }
         }
         let body_path = content_body_path(manifest)?
-        if !file_mode_is(body_path, 384u16) {
+        if !content_store_file_mode_is(body_path, 384u16) {
             issues.push("content ${identity} body must be a regular non-symlink file with mode 0600")
             continue
         }
-        let body: Option<std.bytes.Bytes> = try read_required_content_snapshot(body_path, MAX_CONTENT_BODY_BYTES, true, "content body is unreadable")
+        let body: Option<std.bytes.Bytes> = try read_required_store_snapshot(body_path, MAX_CONTENT_BODY_BYTES, true, "content body is unreadable")
         let .Some(body) = body else {
             issues.push("content ${identity} body is missing or unreadable")
             continue

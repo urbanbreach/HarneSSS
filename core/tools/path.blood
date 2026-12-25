@@ -8,9 +8,9 @@ namespace harness.tools
 /// descriptor-relative beneath a freshly opened root (design brief §2c).
 /// `identity_available` is false when the best-effort capture degraded
 /// (review F1: missing parent chain, unopenable root, `/` root-fstat failure,
-/// …); same_resolution then falls back to the previous string+inside
-/// comparison for that approval — an enumerated residual where identity
-/// binding is weaker.
+/// …); only two degraded captures use the previous string+inside comparison.
+/// Availability transitions fail closed under the R1 narrowing. The
+/// double-degraded residual remains explicit.
 @derive(Eq)
 pub struct ResolvedPath {
     pub original: str
@@ -35,8 +35,31 @@ priv struct CapturedIdentity {
     leaf: str
 }
 
-/// The identity-unavailable fill: no inode binding was captured, so
-/// same_resolution falls back to the previous string+inside comparison.
+/// The result of approval re-validation. `Verified` moves the actual T2 walked
+/// parent and the T2 `ResolvedPath` identity to the operation; `LegacyFallback`
+/// is used only when the best-effort capture cannot supply a safe descriptor.
+/// Every verified parent is linear and is closed by the consumer exactly once.
+pub enum ResolutionHandoff {
+    Changed
+    LegacyFallback { resolved: ResolvedPath }
+    Verified { parent: std.os.DirFd, resolved: ResolvedPath }
+}
+
+/// Boolean adapter for shell/capability, whose spawn authorities are unchanged.
+/// A verified but unused handoff parent is closed here on every path.
+pub fn resolution_matches(move handoff: ResolutionHandoff) -> bool needs { std.os.Libc } {
+    match move handoff {
+        .Changed => false,
+        .LegacyFallback { .. } => true,
+        .Verified { parent, .. } => {
+            close_dir(move parent)
+            true
+        },
+    }
+}
+
+/// The identity-unavailable fill: no inode binding was captured. Only a second
+/// degraded capture uses the legacy comparison; availability changes fail closed.
 priv fn identity_unavailable() -> CapturedIdentity {
     CapturedIdentity { available: false, exists: false, dev: 0u64, ino: 0u64, parent_dev: 0u64, parent_ino: 0u64, leaf: "" }
 }
@@ -57,18 +80,20 @@ priv fn within(root: str, candidate: str) -> bool {
 /// behavior. Every other capture failure — a missing parent chain (ENOENT),
 /// an unopenable root, a non-ENOENT fstatat error — degrades to
 /// identity-unavailable instead of failing the parse, preserving the previous
-/// prompt and error taxonomy for non-hostile inputs; same_resolution then
-/// falls back to the previous string+inside comparison for that approval
-/// (an enumerated residual where identity binding is weaker). The
-/// operation-side no-follow re-walk is unchanged, so containment never
+/// prompt and error taxonomy for non-hostile inputs. Only a second degraded
+/// capture uses the legacy string+inside fallback; unavailable→available
+/// fails closed under R1. Verified operations consume the T2 parent, while
+/// the legacy fallback retains its no-follow walk, so containment never
 /// depends on this fallback.
-priv fn capture_identity(resolved: str, display: str) -> CapturedIdentity needs { std.os.Libc } {
+priv fn capture_identity(resolved: str, display: str) -> (CapturedIdentity, Option<std.os.DirFd>) needs { std.os.Libc } {
     // Best-effort capture expressed without a catch-all arm (lint
     // silent_catch): plain `try` yields Option, and the explicit .None
     // branch degrades to identity-unavailable exactly as the old wildcard
-    // arm did — same semantics, no arm silently drops a failure.
+    // arm did — same semantics, no arm silently drops a failure. The optional
+    // parent is returned only when its identity and (for an existing leaf) the
+    // opened-leaf identity were verified; all other paths close it here.
     let root_opt: Option<std.os.DirFd> = try open_root_nofollow("/", display)
-    let .Some(root) = root_opt else { return identity_unavailable() }
+    let .Some(root) = root_opt else { return (identity_unavailable(), .None) }
     let comps: Vec<str> = walk_components_of(resolved)
     if comps.len() == 0u64 {
         // `/` (or all slashes): the target is the root directory itself, so
@@ -78,21 +103,22 @@ priv fn capture_identity(resolved: str, display: str) -> CapturedIdentity needs 
             .Some(s) => {
                 let dev: u64 = std.sys.stat_dev(s)
                 let ino: u64 = std.sys.stat_ino(s)
-                close_dir(move root)
-                return CapturedIdentity { available: true, exists: true, dev, ino, parent_dev: dev, parent_ino: ino, leaf: "" }
+                return (CapturedIdentity { available: true, exists: true, dev, ino, parent_dev: dev, parent_ino: ino, leaf: "" }, .Some(root))
             },
             .None => {
                 close_dir(move root)
-                return identity_unavailable()
+                return (identity_unavailable(), .None)
             },
         }
     }
     let walked: Option<(std.os.DirFd, str)> = try walk_parent_at(move root, resolved, display)
-    let .Some((parent, leaf)) = walked else { return identity_unavailable() }
-    defer close_dir(move parent)
+    let .Some((parent, leaf)) = walked else { return (identity_unavailable(), .None) }
     let leaf_bytes: Vec<u8> = std.bytes.of_str(leaf)
     let parent_st: Option<std.sys.CStat> = try fstat_borrowed(parent.borrow())
-    let .Some(ps) = parent_st else { return identity_unavailable() }
+    let .Some(ps) = parent_st else {
+        close_dir(move parent)
+        return (identity_unavailable(), .None)
+    }
     let parent_dev: u64 = std.sys.stat_dev(ps)
     let parent_ino: u64 = std.sys.stat_ino(ps)
     let leaf_result: std.Result<std.sys.CStat, i32> = try {
@@ -102,10 +128,13 @@ priv fn capture_identity(resolved: str, display: str) -> CapturedIdentity needs 
     }
     match move leaf_result {
         .Err(code) => {
-            if code != std.os.ENOENT { return identity_unavailable() }
+            if code != std.os.ENOENT {
+                close_dir(move parent)
+                return (identity_unavailable(), .None)
+            }
             // Leaf absent beneath an existing parent: the not-yet-created
             // (write-create) case keeps its parent+leaf binding.
-            return CapturedIdentity { available: true, exists: false, dev: 0u64, ino: 0u64, parent_dev, parent_ino, leaf }
+            return (CapturedIdentity { available: true, exists: false, dev: 0u64, ino: 0u64, parent_dev, parent_ino, leaf }, .Some(parent))
         },
         .Ok(ls) => {
             let opened: Option<std.os.Fd> = try {
@@ -116,21 +145,30 @@ priv fn capture_identity(resolved: str, display: str) -> CapturedIdentity needs 
                     defer close_fd_raw(move fd)
                     let ost: Option<std.sys.CStat> = try fstat_fd(fd)
                     match move ost {
-                        .Some(os) => CapturedIdentity { available: true, exists: true, dev: std.sys.stat_dev(os), ino: std.sys.stat_ino(os), parent_dev, parent_ino, leaf },
+                        .Some(os) => (CapturedIdentity { available: true, exists: true, dev: std.sys.stat_dev(os), ino: std.sys.stat_ino(os), parent_dev, parent_ino, leaf }, .Some(parent)),
                         // The descriptor opened but fstat failed: keep the
-                        // fstatat identity rather than losing the binding.
-                        .None => CapturedIdentity { available: true, exists: true, dev: std.sys.stat_dev(ls), ino: std.sys.stat_ino(ls), parent_dev, parent_ino, leaf },
+                        // fstatat identity for approval comparison, but do not
+                        // hand off a parent whose leaf was not fd-verified.
+                        .None => {
+                            close_dir(move parent)
+                            (CapturedIdentity { available: true, exists: true, dev: std.sys.stat_dev(ls), ino: std.sys.stat_ino(ls), parent_dev, parent_ino, leaf }, .None)
+                        },
                     }
                 },
                 // Unopenable target (permissions, special files): keep the
                 // fstatat identity so the use-time error taxonomy is unchanged.
-                .None => CapturedIdentity { available: true, exists: true, dev: std.sys.stat_dev(ls), ino: std.sys.stat_ino(ls), parent_dev, parent_ino, leaf },
+                // The operation takes the legacy path because no opened-leaf
+                // identity is available for a verified handoff.
+                .None => {
+                    close_dir(move parent)
+                    (CapturedIdentity { available: true, exists: true, dev: std.sys.stat_dev(ls), ino: std.sys.stat_ino(ls), parent_dev, parent_ino, leaf }, .None)
+                },
             }
         },
     }
 }
 
-pub fn resolve_action_path(workspace: str, path: str, tool: str) -> ResolvedPath needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+priv fn resolve_action_path_captured(workspace: str, path: str, tool: str) -> (ResolvedPath, Option<std.os.DirFd>) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
     if path.is_empty() {
         fail std.sys.io(std.sys.IoKind.Invalid, "${tool} path is empty")
     }
@@ -143,8 +181,8 @@ pub fn resolve_action_path(workspace: str, path: str, tool: str) -> ResolvedPath
     let root = std.sys.Fs.resolve(lexical_root)?
     let resolved = std.sys.Fs.resolve(lexical_candidate)?
     let inside = lexical_inside && within(root, resolved)
-    let identity: CapturedIdentity = capture_identity(resolved, resolved)
-    ResolvedPath {
+    let (identity, parent): (CapturedIdentity, Option<std.os.DirFd>) = capture_identity(resolved, resolved)
+    let captured = ResolvedPath {
         original: path.clone(),
         resolved,
         inside,
@@ -156,13 +194,25 @@ pub fn resolve_action_path(workspace: str, path: str, tool: str) -> ResolvedPath
         parent_ino: identity.parent_ino,
         leaf: identity.leaf,
     }
+    (captured, parent)
+}
+
+pub fn resolve_action_path(workspace: str, path: str, tool: str) -> ResolvedPath needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let (resolved, parent) = resolve_action_path_captured(workspace, path, tool)?
+    close_dir_option(move parent)
+    resolved
+}
+
+pub fn require_inside(move resolved: ResolvedPath, tool: str) -> ResolvedPath fails { std.sys.IoError } {
+    if !resolved.inside {
+        fail std.sys.io(std.sys.IoKind.Denied, "${tool} path escapes workspace")
+    }
+    resolved
 }
 
 pub fn resolve_inside_path(workspace: str, path: str, tool: str) -> str needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
     let resolved = resolve_action_path(workspace, path, tool)?
-    if !resolved.inside {
-        fail std.sys.io(std.sys.IoKind.Denied, "${tool} path escapes workspace")
-    }
+    let resolved = require_inside(move resolved, tool)?
     resolved.resolved
 }
 
@@ -170,49 +220,49 @@ pub fn resolve_read_path(workspace: str, path: str) -> str needs { std.sys.Fs, s
     resolve_inside_path(workspace, path, "read_file")?
 }
 
-/// Re-resolve the approved original and require the string comparison (as
-/// today) plus inode identity whenever the parse-time capture produced one:
-/// for an existing target the re-captured dev/ino must equal the parse-time
-/// capture; for a previously-missing target the parent dev/ino and leaf must
-/// match and the leaf must still be absent. A same-path/different-inode
-/// exchange fails where the old string-only check passed; callers render the
-/// existing `… path changed after approval` strings. Review F1: when the
-/// parse-time capture was unavailable (missing parent chain, unopenable
-/// root, …), the check falls back to the previous string+inside comparison
-/// so the approval prompt and the use-time error taxonomy are preserved —
-/// an enumerated residual where identity binding is weaker. When the
-/// parse-time identity IS available but the re-capture degraded (the chain
-/// was destroyed or symlinked between parse and use), the check fails closed
-/// rather than falling back. Residual window (recorded in decisions.md, same
-/// class as P5.1 L-1): between this re-validation and the operation's own
-/// no-follow re-walk/re-open a leaf swap is not detected — containment still
-/// holds because the operation re-walks no-follow beneath a freshly opened
-/// root, so the swap can only redirect within the walked tree or fail.
-pub fn same_resolution(workspace: str, approved: ResolvedPath, tool: str) -> bool needs { std.sys.Fs, std.os.Libc } {
-    let current: Option<ResolvedPath> = try resolve_action_path(workspace, approved.original, tool)
+priv fn identity_matches(approved: ResolvedPath, current: ResolvedPath) -> bool {
+    // Availability is part of the identity comparison. In particular, an
+    // unavailable parse capture must not adopt a newly-available T2 identity
+    // and then fall back to strings alone (R1 narrowing); that transition is
+    // changed. Two degraded captures remain the explicit legacy fallback.
+    if approved.identity_available != current.identity_available { return false }
+    if !approved.identity_available { return true }
+    if approved.exists != current.exists { return false }
+    if approved.exists {
+        approved.dev == current.dev && approved.ino == current.ino
+    } else {
+        approved.parent_dev == current.parent_dev && approved.parent_ino == current.parent_ino && approved.leaf == current.leaf
+    }
+}
+
+/// Re-resolve the approved original, require the unchanged string/inside and
+/// identity comparisons, and move the T2-captured parent plus identity to the
+/// operation. Existing targets compare opened-fd dev/ino; missing targets
+/// compare parent dev/ino and leaf. Availability mismatches fail in both
+/// directions: available→degraded and the R1 unavailable→available narrowing.
+/// Only two degraded captures use the legacy string+inside fallback, preserving
+/// non-hostile prompt/use-time errors. A matched capture without an fd-verified
+/// leaf also takes that legacy path rather than claiming a safe handoff.
+pub fn same_resolution(workspace: str, approved: ResolvedPath, tool: str) -> ResolutionHandoff needs { std.sys.Fs, std.os.Libc } {
+    let current: Option<(ResolvedPath, Option<std.os.DirFd>)> = try resolve_action_path_captured(workspace, approved.original, tool)
     match current {
-        .None => false,
-        .Some(value) => {
+        .None => .Changed,
+        .Some((value, parent)) => {
             if value.resolved != approved.resolved || value.inside != approved.inside {
-                return false
+                close_dir_option(move parent)
+                return .Changed
             }
-            if !approved.identity_available {
-                // Review F1 fallback: no parse-time identity to bind, so the
-                // previous string+inside comparison decides (residual).
-                return true
+            if !approved.identity_available && !value.identity_available {
+                close_dir_option(move parent)
+                return .LegacyFallback { resolved: value }
             }
-            if !value.identity_available {
-                // The chain was destroyed or symlinked between parse and use:
-                // fail closed rather than falling back.
-                return false
+            if !identity_matches(approved, value) {
+                close_dir_option(move parent)
+                return .Changed
             }
-            if value.exists != approved.exists {
-                return false
-            }
-            if approved.exists {
-                value.dev == approved.dev && value.ino == approved.ino
-            } else {
-                value.parent_dev == approved.parent_dev && value.parent_ino == approved.parent_ino && value.leaf == approved.leaf
+            match move parent {
+                .Some(dir) => .Verified { parent: dir, resolved: value },
+                .None => .LegacyFallback { resolved: value },
             }
         },
     }

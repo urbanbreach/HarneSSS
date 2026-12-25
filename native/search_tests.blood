@@ -1,9 +1,38 @@
 namespace harness.native
 
-/// Deterministic coverage for the bounded-pread search file reader. The concurrent-truncation
-/// and replacement races themselves are proven by the preserved old-versus-new differential
-/// experiment in evidence/phase5/p5-2-pread-search/diagnostics, because a Blood unit test cannot
-/// schedule another process between the sizing fstat and the read without a production hook.
+priv fn read_current_search_file(path: str, max_bytes: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let stat = std.sys.Fs.stat(path)?
+    read_search_file(path, max_bytes, stat.dev, stat.inode)?
+}
+
+priv fn search_read_error(path: str, max_bytes: u64, expected_dev: u64, expected_ino: u64) -> Option<(std.sys.IoKind, str)> needs { std.sys.Fs } {
+    let failure: Option<(std.sys.IoKind, str)> = try {
+        let _ = read_search_file(path, max_bytes, expected_dev, expected_ino)?
+        .None
+    } catch {
+        std.sys.IoError { kind, path: error_path } => .Some((kind, error_path.clone())),
+    }
+    failure
+}
+
+/// Test-only deterministic mutation between the reader's sizing fstat and its bounded pread.
+/// A separate writable descriptor is required because the reader correctly holds O_RDONLY.
+/// Every other operation forwards to the real Fs; production contains no mutation hook.
+priv layer MutateReadFs(path: str, new_len: u64): std.sys.Fs needs { std.sys.Fs } {
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        if at == 0u64 {
+            let mutation_fd = std.sys.Fs.open(path, std.sys.OpenHow.WriteOnlyNoFollow)?
+            defer std.sys.Fs.close_quiet(move mutation_fd)
+            std.sys.Fs.truncate(mutation_fd, new_len)?
+        }
+        std.sys.Fs.read_at(fd, at, len, mut into)?
+    }
+    ..
+}
+
+/// Deterministic coverage for the bounded-pread search file reader. The test-only layer above
+/// schedules truncation/growth without a production hook; preserved old-versus-new differential
+/// experiments in evidence/phase5/p5-5-residual-closure/diagnostics cover the external races.
 test "native search file reads are bounded and fail closed" {
     provide { std.sys.SystemFs, std.sys.Env.Test } {
         let temp = std.r#test.TempDir.with_prefix("harness-native-search-read")?
@@ -13,25 +42,25 @@ test "native search file reads are bounded and fail closed" {
         let file = std.path.join(root, "a.txt")
         std.sys.write_text(file, "hello\n")?
 
-        let content = read_search_file(file, 1024u64)?
+        let content = read_current_search_file(file, 1024u64)?
         assert content == std.bytes.of_str("hello\n")
-        let exact = read_search_file(file, 6u64)?
+        let exact = read_current_search_file(file, 6u64)?
         assert exact == std.bytes.of_str("hello\n")
-        let too_small: Option<Vec<u8>> = try read_search_file(file, 5u64)
+        let too_small: Option<Vec<u8>> = try read_current_search_file(file, 5u64)
         assert too_small.is_none()
 
         let empty = std.path.join(root, "empty.txt")
         std.sys.write_text(empty, "")?
-        let empty_content = read_search_file(empty, 1024u64)?
+        let empty_content = read_current_search_file(empty, 1024u64)?
         assert empty_content.len() == 0u64
 
-        let directory: Option<Vec<u8>> = try read_search_file(root, 1024u64)
+        let directory: Option<Vec<u8>> = try read_current_search_file(root, 1024u64)
         assert directory.is_none()
-        let missing: Option<Vec<u8>> = try read_search_file(std.path.join(root, "missing.txt"), 1024u64)
+        let missing: Option<Vec<u8>> = try read_search_file(std.path.join(root, "missing.txt"), 1024u64, 0u64, 0u64)
         assert missing.is_none()
         let link = std.path.join(root, "link.txt")
         std.sys.Fs.symlink(file, link)?
-        let linked: Option<Vec<u8>> = try read_search_file(link, 1024u64)
+        let linked: Option<Vec<u8>> = try read_search_file(link, 1024u64, 0u64, 0u64)
         assert linked.is_none()
     }
 }
@@ -44,24 +73,100 @@ test "native search file reads use the current length after a truncation" {
         std.sys.Fs.make_dir_all(root)?
         let file = std.path.join(root, "a.txt")
         std.sys.write_text(file, "hello world\n")?
-        let before = read_search_file(file, 1024u64)?
+        let before = read_current_search_file(file, 1024u64)?
         assert before == std.bytes.of_str("hello world\n")
 
         // A truncation that completes before the open is a consistent shorter file, not an error:
         // the reader must size from its own fstat rather than from any earlier observation.
         std.sys.write_text(file, "hi")?
-        let shortened = read_search_file(file, 1024u64)?
+        let shortened = read_current_search_file(file, 1024u64)?
         assert shortened == std.bytes.of_str("hi")
 
         // The refusal carries the pre-existing error string, not a new user-visible taxonomy.
-        let refused: Option<Vec<u8>> = try read_search_file(file, 1u64)
+        let refused: Option<Vec<u8>> = try read_current_search_file(file, 1u64)
         assert refused.is_none()
         let message: Option<str> = try {
-            let _ = read_search_file(file, 1u64)?
+            let _ = read_current_search_file(file, 1u64)?
             Option.Some("")
         } catch {
             std.sys.IoError { path, .. } => Option.Some(path.clone()),
         }
         assert message == .Some("search file changed or exceeds 1 MiB")
+    }
+}
+
+test "native search file identity capture preserves unchanged reads" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let temp = std.r#test.TempDir.with_prefix("harness-native-search-unchanged")?
+        defer temp.close()?
+        let root = temp.join("w")?
+        std.sys.Fs.make_dir_all(root)?
+        let file = std.path.join(root, "a.txt")
+        std.sys.write_text(file, "hello\n")?
+        let stat = std.sys.Fs.stat(file)?
+        let direct = read_search_file(file, 1024u64, stat.dev, stat.inode)?
+        let captured = read_current_search_file(file, 1024u64)?
+        assert direct == std.bytes.of_str("hello\n")
+        assert captured == direct
+    }
+}
+
+test "native search file rejects same-path different-inode replacement" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let temp = std.r#test.TempDir.with_prefix("harness-native-search-replace")?
+        defer temp.close()?
+        let root = temp.join("w")?
+        std.sys.Fs.make_dir_all(root)?
+        let file = std.path.join(root, "a.txt")
+        let replacement = std.path.join(root, "replacement.txt")
+        let moved = std.path.join(root, "moved.txt")
+        std.sys.write_text(file, "original\n")?
+        std.sys.write_text(replacement, "replacement\n")?
+        let enumerated = std.sys.Fs.stat(file)?
+        let before = read_search_file(file, 1024u64, enumerated.dev, enumerated.inode)?
+        assert before == std.bytes.of_str("original\n")
+
+        std.sys.Fs.rename(file, moved)?
+        std.sys.Fs.rename(replacement, file)?
+        let after = std.sys.Fs.stat(file)?
+        assert after.inode != enumerated.inode
+        let failure = search_read_error(file, 1024u64, enumerated.dev, enumerated.inode)
+        assert failure == .Some((std.sys.IoKind.Invalid, "search file changed or exceeds 1 MiB"))
+    }
+}
+
+test "native search file bounded pread fails closed on truncation during read" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let temp = std.r#test.TempDir.with_prefix("harness-native-search-read-truncate")?
+        defer temp.close()?
+        let root = temp.join("w")?
+        std.sys.Fs.make_dir_all(root)?
+        let file = std.path.join(root, "a.txt")
+        std.sys.write_text(file, "hello world\n")?
+        let enumerated = std.sys.Fs.stat(file)?
+        provide { MutateReadFs(file, 2u64) } {
+            let failure = search_read_error(file, 1024u64, enumerated.dev, enumerated.inode)
+            assert failure == .Some((std.sys.IoKind.Invalid, "search file changed or exceeds 1 MiB"))
+        }
+        let after = std.sys.Fs.stat(file)?
+        assert after.len == 2u64
+    }
+}
+
+test "native search file bounded pread fails closed on growth during read" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let temp = std.r#test.TempDir.with_prefix("harness-native-search-read-grow")?
+        defer temp.close()?
+        let root = temp.join("w")?
+        std.sys.Fs.make_dir_all(root)?
+        let file = std.path.join(root, "a.txt")
+        std.sys.write_text(file, "hello world\n")?
+        let enumerated = std.sys.Fs.stat(file)?
+        provide { MutateReadFs(file, 64u64) } {
+            let failure = search_read_error(file, 1024u64, enumerated.dev, enumerated.inode)
+            assert failure == .Some((std.sys.IoKind.Invalid, "search file changed or exceeds 1 MiB"))
+        }
+        let after = std.sys.Fs.stat(file)?
+        assert after.len == 64u64
     }
 }

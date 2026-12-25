@@ -39,6 +39,25 @@ priv fn start_completed(workspace: str, move action: Action, approved: bool) -> 
     }
 }
 
+/// White-box T2 boundary for the Stage-3 handoff tests. The returned parent is
+/// linear and must be moved into exactly one verified consumer.
+priv fn verified_handoff(workspace: str, approved: ResolvedPath, tool: str) -> (std.os.DirFd, ResolvedPath) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    match same_resolution(workspace, approved, tool) {
+        .Verified { parent, resolved } => (parent, resolved),
+        .Changed => fail std.sys.io(std.sys.IoKind.Invalid, "test expected a verified handoff, got Changed"),
+        .LegacyFallback { .. } => fail std.sys.io(std.sys.IoKind.Invalid, "test expected a verified handoff, got LegacyFallback"),
+    }
+}
+
+priv fn handoff_io_error(result: Option<std.sys.IoError>, expected_path: str) -> () {
+    let .Some(err) = result else {
+        assert false
+        return
+    }
+    assert err.kind is std.sys.IoKind.Invalid
+    assert err.path == expected_path
+}
+
 test "read and list actions share validation and fail closed outside" {
     provide { std.sys.Host, std.os.Libc } {
         let temp = std.r#test.TempDir.with_prefix("harness-action-read")?
@@ -374,5 +393,363 @@ test "write on root path keeps the byte-identical base error string (review N1)"
         assert list.ask
         let listed = start_completed(root, list, true)
         assert !listed.content.starts_with("ERROR") && listed.content.contains("\"tmp\"")
+    }
+}
+
+test "T2 handoff refuses leaf replacement for read list and write" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-stage3-leaf-handoff")?
+        defer temp.close()?
+        let root = temp.path()
+
+        std.sys.Fs.write(temp.join("note")?, std.bytes.of_str("old\n"))?
+        let approved = resolve_action_path(root, "note", "read_file")?
+        let (parent, resolved) = verified_handoff(root, approved, "read_file")?
+        let swapped = try {
+            std.sys.Fs.rename(temp.join("note")?, temp.join("note_moved")?)?
+            std.sys.Fs.write(temp.join("note")?, std.bytes.of_str("replacement\n"))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !swapped {
+            close_dir(move parent)
+            assert false
+            return
+        }
+        let read_error: Option<std.sys.IoError> = try {
+            let _ = read_verified_resolved_at(move parent, resolved)?
+            .None
+        } catch {
+            std.sys.IoError { kind, path } => .Some(std.sys.io(kind, path)),
+            std.Malformed { .. } => .None,
+        }
+        handoff_io_error(read_error, "read_file path changed after approval")
+        assert std.sys.Fs.read_text(temp.join("note")?)? == "replacement\n"
+        assert std.sys.Fs.read_text(temp.join("note_moved")?)? == "old\n"
+
+        std.sys.Fs.make_dir_all(temp.join("dir")?)?
+        std.sys.Fs.write(std.path.join(temp.join("dir")?, "old"), std.bytes.of_str("old"))?
+        let approved = resolve_action_path(root, "dir", "list_files")?
+        let (parent, resolved) = verified_handoff(root, approved, "list_files")?
+        let swapped = try {
+            std.sys.Fs.rename(temp.join("dir")?, temp.join("dir_moved")?)?
+            std.sys.Fs.make_dir_all(temp.join("dir")?)?
+            std.sys.Fs.write(std.path.join(temp.join("dir")?, "new"), std.bytes.of_str("new"))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !swapped {
+            close_dir(move parent)
+            assert false
+            return
+        }
+        let list_error: Option<std.sys.IoError> = try {
+            let _ = list_verified_resolved_at(move parent, resolved, 10u64)?
+            .None
+        } catch {
+            std.sys.IoError { kind, path } => .Some(std.sys.io(kind, path)),
+        }
+        handoff_io_error(list_error, "list_files path changed after approval")
+        assert std.sys.Fs.exists(std.path.join(temp.join("dir_moved")?, "old"))?
+
+        std.sys.Fs.write(temp.join("target")?, std.bytes.of_str("one"))?
+        let approved = resolve_action_path(root, "target", "write_file")?
+        let (parent, resolved) = verified_handoff(root, approved, "write_file")?
+        let swapped = try {
+            std.sys.Fs.rename(temp.join("target")?, temp.join("target_moved")?)?
+            std.sys.Fs.write(temp.join("target")?, std.bytes.of_str("one"))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !swapped {
+            close_dir(move parent)
+            assert false
+            return
+        }
+        let write_error: Option<std.sys.IoError> = try {
+            let _ = write_verified_resolved_at(move parent, resolved, "two", .Some("one"))?
+            .None
+        } catch {
+            std.sys.IoError { kind, path } => .Some(std.sys.io(kind, path)),
+            std.Malformed { .. } => .None,
+        }
+        handoff_io_error(write_error, "write_file path changed after approval")
+        assert std.sys.Fs.read_text(temp.join("target")?)? == "one"
+        assert std.sys.Fs.read_text(temp.join("target_moved")?)? == "one"
+    }
+}
+
+test "T2 handoff refuses absent leaf creation and preserves still-absent errors" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-stage3-absent-handoff")?
+        defer temp.close()?
+        let root = temp.path()
+
+        let approved = resolve_action_path(root, "created", "read_file")?
+        assert !approved.exists
+        let (parent, resolved) = verified_handoff(root, approved, "read_file")?
+        let swapped = try {
+            std.sys.Fs.write(temp.join("created")?, std.bytes.of_str("new"))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !swapped {
+            close_dir(move parent)
+            assert false
+            return
+        }
+        let read_error: Option<std.sys.IoError> = try {
+            let _ = read_verified_resolved_at(move parent, resolved)?
+            .None
+        } catch {
+            std.sys.IoError { kind, path } => .Some(std.sys.io(kind, path)),
+            std.Malformed { .. } => .None,
+        }
+        handoff_io_error(read_error, "read_file path changed after approval")
+
+        let approved = resolve_action_path(root, "created-dir", "list_files")?
+        let (parent, resolved) = verified_handoff(root, approved, "list_files")?
+        let swapped = try {
+            std.sys.Fs.make_dir_all(temp.join("created-dir")?)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !swapped {
+            close_dir(move parent)
+            assert false
+            return
+        }
+        let list_error: Option<std.sys.IoError> = try {
+            let _ = list_verified_resolved_at(move parent, resolved, 10u64)?
+            .None
+        } catch {
+            std.sys.IoError { kind, path } => .Some(std.sys.io(kind, path)),
+        }
+        handoff_io_error(list_error, "list_files path changed after approval")
+
+        let approved = resolve_action_path(root, "created-write", "write_file")?
+        let (parent, resolved) = verified_handoff(root, approved, "write_file")?
+        let swapped = try {
+            std.sys.Fs.write(temp.join("created-write")?, std.bytes.of_str("foreign"))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !swapped {
+            close_dir(move parent)
+            assert false
+            return
+        }
+        let write_error: Option<std.sys.IoError> = try {
+            let _ = write_verified_resolved_at(move parent, resolved, "mine", .None)?
+            .None
+        } catch {
+            std.sys.IoError { kind, path } => .Some(std.sys.io(kind, path)),
+            std.Malformed { .. } => .None,
+        }
+        handoff_io_error(write_error, "write_file path changed after approval")
+        assert std.sys.Fs.read_text(temp.join("created-write")?)? == "foreign"
+
+        let approved = resolve_action_path(root, "still-missing", "read_file")?
+        let (parent, resolved) = verified_handoff(root, approved, "read_file")?
+        let missing_path = resolved.resolved.clone()
+        let missing: Option<std.sys.IoError> = try {
+            let _ = read_verified_resolved_at(move parent, resolved)?
+            .None
+        } catch {
+            std.sys.IoError { kind, path } => .Some(std.sys.io(kind, path)),
+            std.Malformed { .. } => .None,
+        }
+        let .Some(err) = missing else {
+            assert false
+            return
+        }
+        assert err.kind is std.sys.IoKind.NotFound
+        assert err.path == missing_path
+    }
+}
+
+test "T2 handoff pins the parent and closes descriptors on success and failure" {
+    provide { std.sys.Host, std.os.Libc } {
+        if !std.os.linux() { return }
+        let temp = std.r#test.TempDir.with_prefix("harness-stage3-fd-ownership")?
+        defer temp.close()?
+        let root = temp.path()
+        std.sys.Fs.make_dir_all(temp.join("dir")?)?
+        std.sys.Fs.write(std.path.join(temp.join("dir")?, "file"), std.bytes.of_str("good\n"))?
+        let before = std.sys.Fs.list("/proc/self/fd")?.len()
+
+        for _ in 0..24u64 {
+            let approved = resolve_action_path(root, "dir/file", "read_file")?
+            assert resolution_matches(same_resolution(root, approved, "read_file"))
+        }
+
+        let approved = resolve_action_path(root, "dir/file", "read_file")?
+        let (parent, resolved) = verified_handoff(root, approved, "read_file")?
+        let swapped = try {
+            std.sys.Fs.rename(temp.join("dir")?, temp.join("dir_moved")?)?
+            std.sys.Fs.make_dir_all(temp.join("dir")?)?
+            std.sys.Fs.write(std.path.join(temp.join("dir")?, "file"), std.bytes.of_str("evil\n"))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !swapped {
+            close_dir(move parent)
+            assert false
+            return
+        }
+        let pinned = read_verified_resolved_at(move parent, resolved)?
+        assert pinned.content == "good\n"
+        assert std.sys.Fs.read_text(std.path.join(temp.join("dir_moved")?, "file"))? == "good\n"
+        assert std.sys.Fs.read_text(std.path.join(temp.join("dir")?, "file"))? == "evil\n"
+
+        // A post-handoff leaf failure must release the verified parent too.
+        let approved = resolve_action_path(root, "dir/file", "read_file")?
+        let (parent, resolved) = verified_handoff(root, approved, "read_file")?
+        let swapped = try {
+            std.sys.Fs.rename(std.path.join(temp.join("dir")?, "file"), std.path.join(temp.join("dir")?, "file_moved"))?
+            std.sys.Fs.write(std.path.join(temp.join("dir")?, "file"), std.bytes.of_str("newer\n"))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !swapped {
+            close_dir(move parent)
+            assert false
+            return
+        }
+        let failed: Option<std.sys.IoError> = try {
+            let _ = read_verified_resolved_at(move parent, resolved)?
+            .None
+        } catch {
+            std.sys.IoError { kind, path } => .Some(std.sys.io(kind, path)),
+            std.Malformed { .. } => .None,
+        }
+        handoff_io_error(failed, "read_file path changed after approval")
+        let after = std.sys.Fs.list("/proc/self/fd")?.len()
+        assert after == before
+    }
+}
+
+test "R1 availability transitions fail closed while double-degraded fallback remains" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-stage3-fallback-transitions")?
+        defer temp.close()?
+        let root = temp.path()
+
+        // Parse capture is unavailable because the parent is missing. Creating
+        // the chain before use makes T2 available; R1 must not adopt strings alone.
+        let action = parse_action(root, "read_file", "{\"path\":\"later/file\"}")?
+        std.sys.Fs.make_dir_all(temp.join("later")?)?
+        std.sys.Fs.write(std.path.join(temp.join("later")?, "file"), std.bytes.of_str("created\n"))?
+        let completed = start_completed(root, action, true)
+        assert completed.content == "ERROR Invalid argument: read_file path changed after approval"
+        assert !completed.uncertain
+
+        // Available at parse, degraded at T2 after the parent disappears: the
+        // pre-existing fail-closed direction and exact string are unchanged.
+        std.sys.Fs.make_dir_all(temp.join("gone")?)?
+        std.sys.Fs.write(std.path.join(temp.join("gone")?, "file"), std.bytes.of_str("old\n"))?
+        let action = parse_action(root, "read_file", "{\"path\":\"gone/file\"}")?
+        std.sys.Fs.rename(temp.join("gone")?, temp.join("gone_moved")?)?
+        let completed = start_completed(root, action, true)
+        assert completed.content == "ERROR Invalid argument: read_file path changed after approval"
+
+        // Both captures degraded: retain the old use-time NotFound, not a parse
+        // failure and not the hostile-transition error.
+        let action = parse_action(root, "read_file", "{\"path\":\"absent/file\"}")?
+        let completed = start_completed(root, action, true)
+        assert completed.content == "ERROR No such file or directory: ${root}/absent/file"
+        assert !completed.uncertain
+    }
+}
+
+test "verified publish recheck removes staging after a pre-rename exchange" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-stage3-publish-recheck")?
+        defer temp.close()?
+        let root = temp.path()
+        std.sys.Fs.write(temp.join("target")?, std.bytes.of_str("old"))?
+        let approved = resolve_action_path(root, "target", "write_file")?
+        let (parent, resolved) = verified_handoff(root, approved, "write_file")?
+        defer close_dir(move parent)
+        let display = resolved.resolved.clone()
+        std.sys.Fs.rename(temp.join("target")?, temp.join("target_moved")?)?
+        std.sys.Fs.write(temp.join("target")?, std.bytes.of_str("replacement"))?
+        let payload = std.bytes.of_str("staged")
+        let published: Option<std.sys.IoError> = try {
+            publish_verified_at(parent, move resolved, display, 420u32, payload.view_of())?
+            .None
+        } catch {
+            std.sys.IoError { kind, path } => .Some(std.sys.io(kind, path)),
+        }
+        handoff_io_error(published, "write_file path changed after approval")
+        assert std.sys.Fs.read_text(temp.join("target")?)? == "replacement"
+        assert std.sys.Fs.read_text(temp.join("target_moved")?)? == "old"
+        for entry in std.sys.Fs.list(root)?.view_of() {
+            assert !entry.name.contains(".blood-tmp-")
+        }
+    }
+}
+
+test "ripgrep cwd pin holds the original inode and closes its descriptor" {
+    if !std.os.linux() { return }
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-stage3-rg-cwdpin")?
+        defer temp.close()?
+        let root = temp.join("root")?
+        let moved = temp.join("root-moved")?
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Fs.write(std.path.join(root, "search.txt"), std.bytes.of_str("ORIGINAL needle\n"))?
+        let original = std.sys.Fs.stat(root)?
+        let pinned = pin_search_root(root)?
+        let swapped = try {
+            std.sys.Fs.rename(root, moved)?
+            std.sys.Fs.make_dir_all(root)?
+            std.sys.Fs.write(std.path.join(root, "search.txt"), std.bytes.of_str("REPLACEMENT needle\n"))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !swapped {
+            close_dir_option(move pinned)
+            assert false
+            return
+        }
+        let command = harness.process.command("/bin/sh", ["-c", "stat -c '%d:%i' .; pwd", "harness-rg-cwd"])
+        let pinned: Option<std.os.DirFd> = match move pinned {
+            .Some(dir) => {
+                std.sys.in_dir(mut command, dir_fd_name(dir))
+                .Some(dir)
+            },
+            .None => {
+                std.sys.in_dir(mut command, root)
+                .None
+            },
+        }
+        let output: Option<std.sys.BytesOutput> = try std.sys.run_bytes(command, 4096u64)
+        close_dir_option(move pinned)
+        let .Some(output) = output else {
+            assert false
+            return
+        }
+        assert output.status is std.sys.Exit.Code { code: 0u8 }
+        let expected = "${original.dev}:${original.inode}\n${moved}\n"
+        assert output.stdout.view_of() == std.bytes.of_str(expected).view_of()
+
+        // Exercise the real search entry after the white-box spawn probe and
+        // prove its production success path releases the pinned descriptor.
+        let before = std.sys.Fs.list("/proc/self/fd")?.len()
+        let found = search(root, "needle", .Ripgrep, 10u64, 5_000u64, true)?
+        let after = std.sys.Fs.list("/proc/self/fd")?.len()
+        assert after == before
+        assert found.matches.len() == 1u64
+        assert found.matches[0u64].text == "REPLACEMENT needle"
     }
 }

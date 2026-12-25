@@ -13,9 +13,7 @@ pub struct WriteFile {
 /// Descriptor-relative `file_mode`: `fstatat(AT_SYMLINK_NOFOLLOW)` beneath the
 /// walked parent, same kind check, `mode & 511`, 0 → 420 default, and the same
 /// error construction as the path-based original.
-priv fn file_mode_at(parent: std.os.DirFd, leaf: [u8], display: str) -> u32 needs { std.os.Libc } fails { std.sys.IoError } {
-    let st: std.sys.CStat = stat_leaf_at(parent, leaf, display)?
-    let meta: std.sys.Stat = std.sys.stat_meta(st)
+priv fn file_mode_meta(meta: std.sys.Stat) -> u32 fails { std.sys.IoError } {
     if !(meta.kind is std.sys.FileKind.File) {
         fail std.sys.io(std.sys.IoKind.Invalid, "write_file target is not a regular file")
     }
@@ -23,9 +21,16 @@ priv fn file_mode_at(parent: std.os.DirFd, leaf: [u8], display: str) -> u32 need
     if mode == 0u32 { 420u32 } else { mode }
 }
 
+priv fn file_mode_at(parent: std.os.DirFd, leaf: [u8], display: str) -> u32 needs { std.os.Libc } fails { std.sys.IoError } {
+    let st: std.sys.CStat = stat_leaf_at(parent, leaf, display)?
+    file_mode_meta(std.sys.stat_meta(st))?
+}
+
 /// Descriptor-relative `Fs.exists`: missing entry or not-a-directory parent
 /// answers false, any other failure fails (matches the `Fs.exists` contract).
-priv fn exists_at(parent: std.os.DirFd, leaf: [u8], display: str) -> bool needs { std.os.Libc } fails { std.sys.IoError } {
+/// Shared with the session store so its check and subsequent resume use the
+/// same walked directory descriptor.
+pub fn exists_at(parent: std.os.DirFd, leaf: [u8], display: str) -> bool needs { std.os.Libc } fails { std.sys.IoError } {
     let outcome: std.Result<std.sys.CStat, std.sys.IoError> = try {
         .Ok(fstatat_raw(parent, leaf, std.os.AT_SYMLINK_NOFOLLOW)?)
     } catch {
@@ -42,11 +47,10 @@ priv fn exists_at(parent: std.os.DirFd, leaf: [u8], display: str) -> bool needs 
 /// Descriptor-relative `replacement`: bounded no-follow read of the leaf beneath
 /// the walked parent, then the identical exactly-one-`old_str` semantics and
 /// error strings.
-priv fn replacement_at(parent: std.os.DirFd, leaf: [u8], display: str, content: str, old: str) -> str needs { std.os.Libc } fails { std.sys.IoError, std.Malformed } {
+priv fn replacement_text(bytes: std.bytes.Bytes, content: str, old: str) -> str fails { std.sys.IoError, std.Malformed } {
     if old.is_empty() {
         fail std.sys.io(std.sys.IoKind.Invalid, "write_file old_str must not be empty")
     }
-    let bytes: std.bytes.Bytes = read_regular_bounded_at(parent, leaf, MAX_EDIT_BYTES, display)?
     let text = bytes.to_str()?
     let first: Option<u64> = try text.find(old)
     let .Some(at) = first else {
@@ -61,6 +65,14 @@ priv fn replacement_at(parent: std.os.DirFd, leaf: [u8], display: str, content: 
     out.push(content)
     out.push(text[at + old.len()..])
     out
+}
+
+priv fn replacement_at(parent: std.os.DirFd, leaf: [u8], display: str, content: str, old: str) -> str needs { std.os.Libc } fails { std.sys.IoError, std.Malformed } {
+    if old.is_empty() {
+        fail std.sys.io(std.sys.IoKind.Invalid, "write_file old_str must not be empty")
+    }
+    let bytes: std.bytes.Bytes = read_regular_bounded_at(parent, leaf, MAX_EDIT_BYTES, display)?
+    replacement_text(bytes, content, old)?
 }
 
 /// The `.<leaf>.blood-tmp-<pid>-<n>` sibling leaf std's AtomicFile stages
@@ -107,7 +119,7 @@ priv fn stage_loop(parent: std.os.DirFd, leaf: str, display: str, mode: u32, pid
 /// `AtomicFile.commit_durable` — so the conservatively-uncertain write error
 /// contract is preserved. Errors are re-tagged with the target display path
 /// exactly as `AtomicFile` does.
-pub fn publish_at(parent: std.os.DirFd, leaf: str, display: str, mode: u32, bytes: [u8]) -> () needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+priv fn publish_at_impl(parent: std.os.DirFd, leaf: str, display: str, mode: u32, bytes: [u8], move expected: Option<ResolvedPath>) -> () needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
     let leaf_bytes: Vec<u8> = std.bytes.of_str(leaf)
     let (pid, seed): (i32, u64) = std.sys.Fs.temp_seed(leaf)
     let (fd, tmp_leaf): (std.os.Fd, Vec<u8>) = stage_loop(parent, leaf, display, mode, pid, seed)?
@@ -137,6 +149,31 @@ pub fn publish_at(parent: std.os.DirFd, leaf: str, display: str, mode: u32, byte
             fail std.sys.io(err.kind, display)
         },
     }
+    match move expected {
+        .Some(approved) => {
+            // Re-check immediately before rename, after staging; the separate check/rename
+            // window remains an R9 residual. Any failure removes the temporary leaf.
+            let identity_check: std.Result<(), std.sys.IoError> = try {
+                if approved.exists {
+                    let (verify_fd, _) = open_verified_leaf_at(parent, leaf_bytes.view_of(), approved.dev, approved.ino, "write_file path changed after approval")?
+                    close_fd_raw(move verify_fd)
+                } else if exists_at(parent, leaf_bytes.view_of(), display)? {
+                    fail std.sys.io(std.sys.IoKind.Invalid, "write_file path changed after approval")
+                }
+                .Ok(())
+            } catch {
+                err => .Err(err),
+            }
+            match move identity_check {
+                .Ok(()) => (),
+                .Err(err) => {
+                    let _ = try unlink_at_raw(parent, tmp_leaf.view_of(), 0)
+                    fail err
+                },
+            }
+        },
+        .None => (),
+    }
     try {
         rename_at_raw(parent, tmp_leaf.view_of(), parent, leaf_bytes.view_of())?
     } catch {
@@ -150,6 +187,17 @@ pub fn publish_at(parent: std.os.DirFd, leaf: str, display: str, mode: u32, byte
     } catch {
         std.os.Errno { code } => fail std.sys.io_of(code, std.path.parent(display) ?? display),
     }
+}
+
+pub fn publish_at(parent: std.os.DirFd, leaf: str, display: str, mode: u32, bytes: [u8]) -> () needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    publish_at_impl(parent, leaf, display, mode, bytes, .None)?
+}
+
+/// Verified-handoff publish: the parent is the T2 walked directory and the
+/// expected leaf identity is re-checked immediately before atomic rename.
+pub fn publish_verified_at(parent: std.os.DirFd, move approved: ResolvedPath, display: str, mode: u32, bytes: [u8]) -> () needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let leaf = approved.leaf.clone()
+    publish_at_impl(parent, leaf, display, mode, bytes, .Some(approved))?
 }
 
 /// Descriptor-relative form of the old path-based `write_resolved`: walk
@@ -193,8 +241,74 @@ pub fn write_resolved_at(move root: std.os.DirFd, resolved: str, display: str, m
     WriteFile { path: display.clone(), bytes: written, edit }
 }
 
+priv fn write_verified_resolved_at(move parent: std.os.DirFd, move approved: ResolvedPath, move content: str, move old_str: Option<str>) -> WriteFile needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.Malformed } {
+    defer close_dir(move parent)
+    if content.len() > MAX_WRITE_BYTES {
+        fail std.sys.io(std.sys.IoKind.Invalid, "write_file content exceeds 1 MiB")
+    }
+    let display = approved.resolved.clone()
+    if display == "/" {
+        fail std.sys.io(std.sys.IoKind.Invalid, "write_file target is not a regular file")
+    }
+    let edit = old_str.is_some()
+    let leaf = approved.leaf.clone()
+    let leaf_bytes: Vec<u8> = std.bytes.of_str(leaf)
+    let mode: u32 = 420u32
+    if approved.exists {
+        let (fd, meta) = open_verified_leaf_at(parent, leaf_bytes.view_of(), approved.dev, approved.ino, "write_file path changed after approval")?
+        let verified_mode: u32 = try {
+            file_mode_meta(meta)?
+        } catch {
+            err => {
+                close_fd_raw(move fd)
+                fail err
+            },
+        }
+        mode = verified_mode
+        if edit {
+            let old: str = old_str.unwrap_or("")
+            if old.is_empty() {
+                close_fd_raw(move fd)
+                fail std.sys.io(std.sys.IoKind.Invalid, "write_file old_str must not be empty")
+            }
+            let bytes: std.bytes.Bytes = read_opened_bounded(move fd, meta, MAX_EDIT_BYTES, display)?
+            content = replacement_text(bytes, content, old)?
+            if content.len() > MAX_WRITE_BYTES {
+                fail std.sys.io(std.sys.IoKind.Invalid, "write_file edited content exceeds 1 MiB")
+            }
+        } else {
+            close_fd_raw(move fd)
+        }
+    } else {
+        if exists_at(parent, leaf_bytes.view_of(), display)? {
+            fail std.sys.io(std.sys.IoKind.Invalid, "write_file path changed after approval")
+        }
+        if edit {
+            // Missing-edit keeps the original file_mode/NotFound precedence.
+            // Success here would mean a leaf appeared after the absent capture.
+            let _ = file_mode_at(parent, leaf_bytes.view_of(), display)?
+            fail std.sys.io(std.sys.IoKind.Invalid, "write_file path changed after approval")
+        }
+    }
+    let written = content.len()
+    let body: Vec<u8> = std.bytes.of_str(content)
+    publish_verified_at(parent, move approved, display, mode, body.view_of())?
+    WriteFile { path: display.clone(), bytes: written, edit }
+}
+
+pub fn write_approved_path(workspace: str, approved: ResolvedPath, move content: str, move old_str: Option<str>) -> WriteFile needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.Malformed } {
+    match same_resolution(workspace, approved, "write_file") {
+        .Changed => fail std.sys.io(std.sys.IoKind.Invalid, "write_file path changed after approval"),
+        .LegacyFallback { resolved } => {
+            let root: std.os.DirFd = open_root_nofollow("/", resolved.resolved)?
+            write_resolved_at(move root, resolved.resolved, resolved.resolved, move content, move old_str)?
+        },
+        .Verified { parent, resolved } => write_verified_resolved_at(move parent, move resolved, move content, move old_str)?,
+    }
+}
+
 pub fn write_file(workspace: str, path: str, move content: str, move old_str: Option<str>) -> WriteFile needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.Malformed } {
-    let resolved: str = resolve_inside_path(workspace, path, "write_file")?
-    let root: std.os.DirFd = open_root_nofollow("/", resolved)?
-    write_resolved_at(move root, resolved, resolved, move content, move old_str)?
+    let resolved = resolve_action_path(workspace, path, "write_file")?
+    let resolved = require_inside(move resolved, "write_file")?
+    write_approved_path(workspace, resolved, move content, move old_str)?
 }

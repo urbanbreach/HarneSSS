@@ -280,3 +280,116 @@ test "session dir replaced by a symlink between flushes disables persistence wit
         assert inspection.last_sequence == 1u64
     }
 }
+
+test "session exists_at preserves missing NotDir and other-error contracts" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-store-exists-contract")?
+        defer temp.close()?
+        let log = temp.join("session.log")?
+        let dir: std.os.DirFd = harness.session.open_session_dir(log)?
+        defer harness.tools.close_dir(move dir)
+        let missing = std.bytes.of_str("missing")
+        assert !harness.tools.exists_at(dir, missing.view_of(), log)?
+        std.sys.Fs.write(temp.join("present")?, [])?
+        let present = std.bytes.of_str("present")
+        assert harness.tools.exists_at(dir, present.view_of(), log)?
+        // A regular-file intermediate component produces NotDir, which is
+        // another false result rather than a failed open.
+        std.sys.Fs.write(temp.join("blocker")?, [])?
+        let not_dir = std.bytes.of_str("blocker/leaf")
+        assert !harness.tools.exists_at(dir, not_dir.view_of(), log)?
+        // An invalid leaf is an other-error case and must remain an error.
+        let invalid = std.bytes.of_str("invalid")
+        invalid.push_byte(0u8)
+        let outcome: std.Result<bool, std.sys.IoError> = try {
+            .Ok(harness.tools.exists_at(dir, invalid.view_of(), "invalid-leaf")?)
+        } catch {
+            err => .Err(err),
+        }
+        match move outcome {
+            .Ok(_) => assert false,
+            .Err(err) => {
+                assert !(err.kind is std.sys.IoKind.NotFound)
+                assert !(err.kind is std.sys.IoKind.NotDir)
+            },
+        }
+    }
+}
+
+test "session exists check and resume share the pinned dir across a swap" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-store-check-swap")?
+        defer temp.close()?
+        let original = temp.join("original")?
+        let replacement = temp.join("replacement")?
+        let moved = temp.join("moved")?
+        std.sys.Fs.make_dir_all(original)?
+        std.sys.Fs.make_dir_all(replacement)?
+        let original_log = std.path.join(original, "session.log")
+        let original_snapshot = std.path.join(original, "snapshot.bin")
+        let replacement_log = std.path.join(replacement, "session.log")
+        let replacement_snapshot = std.path.join(replacement, "snapshot.bin")
+        std.sys.Fs.write(original_log, [])?
+        std.sys.Fs.write(replacement_log, [])?
+        harness.session.write_snapshot(original_snapshot, original_log, "original")?
+        harness.session.write_snapshot(replacement_snapshot, replacement_log, "replacement")?
+        let dir: std.os.DirFd = harness.session.open_session_dir(original_log)?
+        defer harness.tools.close_dir(move dir)
+        let leaf = std.bytes.of_str("session.log")
+        assert harness.tools.exists_at(dir, leaf.view_of(), original_log)?
+        // Exchange the path's directory after the check. The descriptor still
+        // names the original inode, so the resume cannot be redirected to the
+        // replacement directory.
+        std.sys.Fs.rename(original, moved)?
+        std.sys.Fs.rename(replacement, original)?
+        let resumed = harness.session.resume_with_options_at(dir, "snapshot.bin", "session.log", harness.session.ResumeOptions.default(), original_snapshot, original_log)?
+        assert resumed.snapshot == std.bytes.of_str("original")
+        // A fresh path-form call deliberately re-walks and sees the replacement;
+        // this is the per-call behavior R3 preserves between separate calls.
+        let fresh = harness.session.resume(original_snapshot, original_log)?
+        assert fresh.snapshot == std.bytes.of_str("replacement")
+    }
+}
+
+test "first-install foreign log race keeps empty acceptance and SequenceMismatch contract" {
+    provide { std.sys.Host, std.os.Libc } {
+        let empty_temp = std.r#test.TempDir.with_prefix("harness-store-foreign-empty")?
+        defer empty_temp.close()?
+        let empty_log = empty_temp.join("session.log")?
+        let empty_snapshot = empty_temp.join("snapshot.bin")?
+        let (empty_store, empty_existing) = SessionStore.open(empty_log, empty_snapshot, [])?
+        assert empty_existing.is_none()
+        // The foreign leaf appears after the empty fast path. The unchanged
+        // O_CREAT-without-O_EXCL protocol accepts a zero-byte log as sequence 0.
+        std.sys.Fs.write(empty_log, [])?
+        let empty_agent = harness.agent.Agent.new(store_config(move [store_final_stream()]), empty_temp.path(), "inspect", 4u64)
+        let (_empty_store, empty_initialized) = initialize_ok(empty_store, empty_agent)
+        harness.agent.Agent.close(move empty_agent)
+        assert empty_initialized
+        assert harness.session.inspect(empty_log)?.last_sequence == 1u64
+
+        let full_temp = std.r#test.TempDir.with_prefix("harness-store-foreign-full")?
+        defer full_temp.close()?
+        let full_log = full_temp.join("session.log")?
+        let full_snapshot = full_temp.join("snapshot.bin")?
+        let (full_store, full_existing) = SessionStore.open(full_log, full_snapshot, [])?
+        assert full_existing.is_none()
+        harness.session.append(full_log, 1u64, "foreign")?
+        let before = std.sys.Fs.read(full_log)?
+        let full_agent = harness.agent.Agent.new(store_config(move [store_final_stream()]), full_temp.path(), "inspect", 4u64)
+        let (_full_store, full_initialized) = initialize_ok(full_store, full_agent)
+        harness.agent.Agent.close(move full_agent)
+        assert !full_initialized
+        assert std.sys.Fs.read(full_log)? == before
+        // Pin the exact public error as well as the unchanged bytes.
+        let mismatch = try {
+            harness.session.append_payload(full_log, 1u64, "mine")?
+            false
+        } catch {
+            harness.session.Error.SequenceMismatch => true,
+            _ => ?,
+        }
+        assert mismatch
+        assert std.sys.Fs.read(full_log)? == before
+    }
+}
