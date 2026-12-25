@@ -11,7 +11,7 @@ blood test --timeout 20
 blood test --release --timeout 20 --skip-tag vm
 ```
 
-Blood 0.0.19 release/guard/sanitizer modes are native-only and refuse tape/VM tests, so the release command skips `@tag("vm")` tests; the debug suite runs everything including VM tape/fuzz roots. `@tag("budget")` tests run in debug/release gates; guard/sanitizer lanes skip `vm` and `budget` tags where allocator/mode differences apply.
+Blood 0.0.23 release/guard/sanitizer modes are native-only and refuse tape/VM tests, so the release command skips `@tag("vm")` tests; the debug suite runs everything including VM tape/fuzz roots. `@tag("budget")` tests run in debug/release gates; guard/sanitizer lanes skip `vm` and `budget` tags where allocator/mode differences apply.
 
 Seed, fuzz, and sanitizer lanes for parsers and session/IPC frames:
 

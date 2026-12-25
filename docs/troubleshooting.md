@@ -21,7 +21,7 @@ Run `blood check`/`blood lint` and the focused suites in [conformance-testing.md
 | `unknown configuration key` | Only the documented keys are accepted. Project config permits `model`, `max_turns`, `timeout_ms` only; provider/base_url/api_key/theme/approval belong in user config or environment. |
 | `base_url must be an HTTPS URL or loopback HTTP URL without credentials` | Use `https://…` or exact `http://localhost`, `http://127.0.0.1`, or `http://[::1]`; remove userinfo, query, fragment, backslash, or control/whitespace bytes. |
 | `a valid model is required` / API key denied | Provide a single-line `model` and `api_key` (≤4096 bytes); environment values cannot be empty or contain newlines. |
-| `blood ...` fails with missing package provenance receipt | Run `blood pkg fetch` with the same store/XDG environment as the build, or use the CI-installed pinned Blood + store; verify `blood --version` is `0.0.19`. |
+| `blood ...` fails with missing package provenance receipt | Run `blood pkg fetch` with the same store/XDG environment as the build, or use the CI-installed pinned Blood + store; verify `blood --version` is `0.0.23`. |
 | `harness: recursive manager delegate refused` / runtime/ACP delegate refused | A launcher/manager marker pair was forged or mis-set (`HARNESS_MANAGER_DELEGATING`, `HARNESS_*_DELEGATE_FLAG`, etc.). Unset internal markers; invoke the launcher normally. |
 
 ## Installer and backends
@@ -70,9 +70,10 @@ Run `blood check`/`blood lint` and the focused suites in [conformance-testing.md
 |---|---|
 | `code-line ceiling exceeded` | LOC ceiling (release 46,000; gate `HARNESS_LOC_LIMIT=46000`) was exceeded; run `bench/loc.py --output /tmp/loc.json` and inspect per-file code counts. Do not delete safety tests to fit. |
 | Binary size cap failure | Check `harness`/`harness-acp` (≤2 MiB) or `harness-runtime` (≤2,162,688 B). Build with never/strip? No — run gate/reachability audit and record a measured decision; do not silently change ceilings. |
-| `blood test --release` refuses tape/VM tests | Expected: Blood 0.0.19 release mode is native-only. Use `--skip-tag vm` (the gate does); run `@tag("vm")` tests in debug, seed, and fuzz lanes. |
+| `blood test --release` refuses tape/VM tests | Expected: Blood 0.0.23 release mode is native-only. Use `--skip-tag vm` (the gate does); run `@tag("vm")` tests in debug, seed, and fuzz lanes. |
 | `blood profile --lines` unavailable | Host has no `perf` and SIGPROF line sampling is unsupported; use `--alloc`, `--heap-live`, and `--asm` (P5.7 M-5). |
 | `fuzz` produced a `bt1_…` token | Re-run `blood test --replay '<token>'` on the same source; do not delete the failing case. |
+| `blood test` reports `VM byte cap spent (67108864)` | Blood `0.0.23` caps interpreted VM execution per test; reduce per-seed VM work or run pure VM candidates with `--seed`/native lanes where applicable. |
 | `bench/search_ab.py` says `identical-binaries` or missing baseline | Supply `HARNESS_SEARCH_BASELINE_DIR` containing `harness`, `harness-native`, `harness-manager` built from an earlier commit (not copies of current binaries); see [benchmarking.md](benchmarking.md). |
 | `catalog/SHA256SUMS` mismatch or `cmp` failure | Curated catalog artifacts were rebuilt/changed; restore exact pinned binaries/manifests (`harness-echo`, `harness-web-search`) or update hashes only through a reviewed integer/pin change. |
 | CI fails at pinned Blood archive/checksum | Check `BLOOD_VERSION`/archive URL/SHA256SUMS from the official release; do not bypass checksum verification. |

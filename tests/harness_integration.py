@@ -765,7 +765,7 @@ try:
     true_light = theme_outputs[("truecolor", "light")]
     assert b"48;2;15;18;22" in true_dark and b"48;2;244;247;251" not in true_dark
     assert b"48;2;244;247;251" in true_light and b"48;2;15;18;22" not in true_light
-    assert b"38;2;222;226;231" in true_dark and b"38;2;30;34;39" in true_light
+    assert b"38;2;222;224;225" in true_dark and b"38;2;59;63;65" in true_light
     c256_dark = theme_outputs[("c256", "dark")]
     c256_light = theme_outputs[("c256", "light")]
     assert b"48;5;233" in c256_dark and b"48;5;255" not in c256_dark
