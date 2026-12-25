@@ -6,9 +6,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 REF = Path(os.environ.get("HARNES_REF_ROOT", "/tmp/harnes-refs"))
 TOKEI = os.environ.get("TOKEI", "/tmp/harnes-tools/bin/tokei")
-COMMITS = {"R3": "1d0af9bd082fcf8422b4d04fb3c8d3b22f45e6a4",
-           "R1": "1613b10da5634e08db378a9e3d03d557b2abd44f",
-           "R2": "dd5a0d961cb284010fdf4d4e38a56788d72273d4"}
+# The reference clone manifest lives outside the repository so local
+# acquisitions are never encoded in source. Expected shape:
+# {"refs": {"label": {"dir": "clone-directory", "commit": "40-hex"}}}
+LOC_MANIFEST = Path(os.environ.get("HARNES_REF_LOC", REF / "refs-loc.json"))
 
 
 def output(args, cwd):
@@ -17,9 +18,14 @@ def output(args, cwd):
 
 def main():
     destination = Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / "evidence/phase0/reference-loc.json")
+    if not LOC_MANIFEST.exists():
+        print(f"reference LOC manifest not configured: {LOC_MANIFEST}")
+        return
+    manifest = json.loads(LOC_MANIFEST.read_text())
     repositories = {}
-    for name, expected in COMMITS.items():
-        repo = REF / "src" / name
+    for name, spec in sorted(manifest.get("refs", {}).items()):
+        expected = spec["commit"]
+        repo = REF / "src" / spec["dir"]
         commit = output(["git", "rev-parse", "HEAD"], repo).strip()
         assert commit == expected, (name, commit, expected)
         assert not output(["git", "status", "--porcelain"], repo), f"{name}: dirty clone"

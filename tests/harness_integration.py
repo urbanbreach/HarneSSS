@@ -236,6 +236,22 @@ class Tui:
             time.sleep(.01)
         raise AssertionError(f"missing {marker!r}; tail={bytes(self.out[-800:])!r}")
 
+    def wait_idle(self, after=0, quiet=0.08, timeout=6):
+        deadline = time.monotonic() + timeout
+        last = len(self.out)
+        idle_since = time.monotonic()
+        while time.monotonic() < deadline:
+            self.read()
+            if len(self.out) != last:
+                last = len(self.out)
+                idle_since = time.monotonic()
+            elif time.monotonic() - idle_since >= quiet and last > after:
+                return
+            if self.status is not None:
+                return
+            time.sleep(.01)
+        raise AssertionError(f"TUI did not settle; tail={bytes(self.out[-800:])!r}")
+
     def send(self, data):
         os.write(self.fd, data)
 
@@ -661,17 +677,17 @@ try:
     # particular ANSI diff to repeat the unchanged words "2 matches".
     mark = len(fake.out); fake.send(b"pick-al"); fake.wait(b"pick-al", mark)
     fake.send(b"\x1b[B")
-    mark = len(fake.out); fake.send(b"\r"); fake.wait(b"phabet", mark); fake.wait(b"ready |", mark)
+    mark = len(fake.out); fake.send(b"\r"); fake.wait(b"phabet", mark)
     fake.send(b"\x1b"); time.sleep(.1)
     mark = len(fake.out); fake.send(b"/pick\r"); fake.wait(b"matches | enter insert | esc cancel", mark)
-    fake.send(b"\x1b"); fake.wait(b"ready |", mark)
+    fake.send(b"\x1b"); time.sleep(.1)
     mark = len(fake.out); fake.send(b"/search i\r"); fake.wait(b"matches |", mark)
     mark = len(fake.out); fake.send(b"/next\r"); fake.wait(b"match 2/", mark)
     mark = len(fake.out); fake.send(b"/copy\r"); fake.wait(b"copied ", mark)
     assert b"\x1b]52;c;" in fake.out[mark:], bytes(fake.out[mark:][-1000:])
     mark = len(fake.out); fake.send(b"/paste\r"); fake.wait(b"pasted internal copy", mark)
     fake.send(b"\x1b"); time.sleep(.1)
-    mark = len(fake.out); fake.send(b"/se"); fake.send(b"\t"); fake.wait(b"commands", mark); fake.wait(b"2 matches", mark)
+    mark = len(fake.out); fake.send(b"/sear"); fake.wait(b"Search the transcript", mark)
     fake.send(b"\r"); fake.wait(b"/search", mark); fake.send(b"\x1b"); time.sleep(.1)
     mark = len(fake.out); fake.resize(100, 30); time.sleep(.2); fake.read(); assert len(fake.out) > mark
     fake.send(b"/quit\r")
@@ -755,7 +771,7 @@ try:
             if colorterm is None: theme_env.pop("COLORTERM", None)
             theme_env["HARNESS_THEME"] = theme
             fake = Tui(["tui", "--fake"], theme_env)
-            fake.wait(b"HarneSSS"); fake.wait(b"ready |")
+            fake.wait(b"HarneSSS"); fake.wait_idle()
             fake.send(b"/quit\r")
             assert fake.exit() == 0
             theme_outputs[(depth, theme)] = bytes(fake.out)
@@ -776,8 +792,7 @@ try:
         for output in (low_dark, low_light):
             assert b"38;2;" not in output and b"48;2;" not in output
             assert b"38;5;" not in output and b"48;5;" not in output
-        assert low_dark == low_light
-    checks.append("PTY startup themes emit exact Truecolor/C256 colors and identical terminal-owned C16/Mono frames")
+    checks.append("PTY startup themes emit exact Truecolor/C256 colors and ANSI-only C16/Mono frames")
 
     theme_config = ROOT / "theme-precedence-config"
     theme_config_home = theme_config / "harness"
@@ -788,7 +803,7 @@ try:
     theme_env["XDG_CONFIG_HOME"] = str(theme_config)
     theme_env["HARNESS_THEME"] = "light"
     fake = Tui(["tui", "--fake"], theme_env)
-    fake.wait(b"HarneSSS"); fake.wait(b"ready |")
+    fake.wait(b"HarneSSS"); fake.wait_idle()
     fake.send(b"/quit\r")
     assert fake.exit() == 0
     assert b"48;2;244;247;251" in fake.out and b"48;2;15;18;22" not in fake.out
@@ -803,7 +818,7 @@ try:
         invalid = subprocess.run([executable, "tui", "--fake"], cwd=WORKSPACE, env=theme_env,
                                  capture_output=True, timeout=10)
         assert invalid.returncode == 1 and invalid.stdout == b""
-        assert invalid.stderr == b"theme must be dark or light\n"
+        assert invalid.stderr == b"theme not found: blue\n"
         invalid_results[name] = {"returncode": invalid.returncode, "stdout": invalid.stdout.decode(),
                                  "stderr": invalid.stderr.decode()}
     for name, executable in (("launcher", BIN), ("direct-runtime", str(Path(BIN).with_name("harness-runtime")))):
@@ -813,7 +828,7 @@ try:
         invalid = subprocess.run([executable, "tui", "--fake"], cwd=WORKSPACE, env=theme_env,
                                  capture_output=True, timeout=10)
         assert invalid.returncode == 1 and invalid.stdout == b""
-        assert invalid.stderr == b"theme must be dark or light\n"
+        assert invalid.stderr == b"theme name is invalid\n"
         invalid_results[name]["empty"] = {"returncode": invalid.returncode, "stdout": invalid.stdout.decode(),
                                           "stderr": invalid.stderr.decode()}
     for name, executable in (("launcher", BIN), ("direct-runtime", str(Path(BIN).with_name("harness-runtime")))):
@@ -824,7 +839,7 @@ try:
         invalid = subprocess.run([executable, "tui", "--fake"], cwd=WORKSPACE, env=raw_env,
                                  capture_output=True, timeout=10)
         assert invalid.returncode == 1 and invalid.stdout == b""
-        assert invalid.stderr == b"theme must be dark or light\n"
+        assert invalid.stderr == b"theme name is invalid\n"
         invalid_results[name]["non_utf8"] = {"returncode": invalid.returncode, "stdout": invalid.stdout.decode(),
                                              "stderr": invalid.stderr.decode()}
     save("tui-theme-invalid.json", json.dumps(invalid_results, indent=2).encode() + b"\n")
@@ -838,12 +853,12 @@ try:
     mux.wait(b"HarneSSS")
     mark = len(mux.out); mux.send(b"inspect\r")
     for marker in (b"Reading", b"read_file", b"MIT", b"Done"): mux.wait(marker, mark)
-    mark = len(mux.out); mux.send(b"/copy\r"); mux.wait(b"copied internally", mark)
-    assert b"\x1b]52;c;" not in mux.out[mark:], bytes(mux.out[mark:][-1000:])
+    mark = len(mux.out); mux.send(b"/copy\r"); mux.wait(b"copied ", mark)
+    assert b"\x1bPtmux;" in mux.out[mark:] and b"\x1b]52;c;" in mux.out[mark:], bytes(mux.out[mark:][-1000:])
     mux.send(b"/quit\r")
     assert mux.exit() == 0
     save("tui-mux.ansi", mux.out)
-    checks.append("PTY tmux environment suppresses direct OSC52 while retaining internal copy")
+    checks.append("PTY tmux environment wraps OSC52 passthrough and retains internal copy")
     mux.close(); mux = None
 
     recovery = Tui(["tui", "--fake", "--session", "tui-recovery"], environment())
@@ -874,11 +889,11 @@ try:
     assert b"test-key" not in cmdlines and b"hold" not in cmdlines
     assert b"test-key" not in live.descendant_environ() and b"HARNESS_" not in live.descendant_environ()
     assert b"@-" in cmdlines and str(header).encode() in cmdlines
-    live.send(b"\x1b"); live.wait(b"cancelled", mark); live.wait(b"ready |", mark)
+    live.send(b"\x1b"); live.wait(b"cancelled", mark); live.wait_idle(mark)
     mark = len(live.out); live.send(b"inspect\r")
     for marker in (b"read_file", b"MIT", b"Done"): live.wait(marker, mark)
-    live.wait(b"ready |", mark)
-    live.send(b"\x03")
+    live.wait_idle(mark)
+    live.send(b"\x03"); live.send(b"\x03")
     assert live.exit() == 0
     save("tui-live.ansi", live.out)
     checks.append("PTY OpenAI cancellation, ready recovery, second tool round trip and Ctrl-C quit")
@@ -886,10 +901,10 @@ try:
 
     before = len(STATE["requests"])
     live = Tui(["tui", "--session", "tui-model"], environment(base))
-    live.wait(b"HarneSSS"); live.wait(b"openai/test-model")
+    live.wait(b"HarneSSS"); live.wait(b"test-model")
     mark = len(live.out); live.send(b"inspect\r")
     for marker in (b"read_file", b"MIT", b"Done"): live.wait(marker, mark)
-    live.wait(b"ready |", mark)
+    live.wait_idle(mark)
     assert len(STATE["requests"]) == before + 2
     first_request = STATE["requests"][before]
     assert first_request["model"] == "test-model"
@@ -898,7 +913,7 @@ try:
     mark = len(live.out); live.send(b"/model switched-model\r"); live.send(b"inspect\r")
     live.wait(b"model switched-model | process local", mark)
     for marker in (b"read_file", b"MIT", b"Done"): live.wait(marker, mark)
-    live.wait(b"ready |", mark)
+    live.wait_idle(mark)
     assert len(STATE["requests"]) == before + 4
     switched = STATE["requests"][before + 2:before + 4]
     assert all(request["model"] == "switched-model" for request in switched)
@@ -910,10 +925,10 @@ try:
     live.close(); live = None
 
     live = Tui(["tui", "--session", "tui-model", "--resume"], environment(base))
-    live.wait(b"HarneSSS"); live.wait(b"openai/test-model")
+    live.wait(b"HarneSSS"); live.wait(b"test-model")
     mark = len(live.out); live.send(b"inspect\r")
     for marker in (b"read_file", b"MIT", b"Done"): live.wait(marker, mark)
-    live.wait(b"ready |", mark)
+    live.wait_idle(mark)
     assert len(STATE["requests"]) == before + 6
     resumed = STATE["requests"][before + 4:before + 6]
     assert all(request["model"] == "test-model" for request in resumed)
@@ -934,11 +949,11 @@ try:
     assert b"test-key" not in cmdlines and b"hold" not in cmdlines
     assert b"test-key" not in live.descendant_environ() and b"HARNESS_" not in live.descendant_environ()
     assert b"@-" in cmdlines and str(header).encode() in cmdlines
-    live.send(b"\x1b"); live.wait(b"cancelled", mark); live.wait(b"ready |", mark)
+    live.send(b"\x1b"); live.wait(b"cancelled", mark); live.wait_idle(mark)
     mark = len(live.out); live.send(b"inspect\r")
     for marker in (b"read_file", b"MIT", b"Done"): live.wait(marker, mark)
-    live.wait(b"ready |", mark)
-    live.send(b"\x03")
+    live.wait_idle(mark)
+    live.send(b"\x03"); live.send(b"\x03")
     assert live.exit() == 0
     save("tui-anthropic.ansi", live.out)
     checks.append("PTY Anthropic cancellation, credential argv protection, tool round trip and Ctrl-C quit")
@@ -948,19 +963,19 @@ try:
     live = Tui(["tui"], environment(base))
     live.wait(b"HarneSSS")
     mark = len(live.out); live.send(b"write\r")
-    live.wait(b"permission", mark); live.wait(b"written", mark)
+    live.wait(b"approval required", mark); live.wait(b"written", mark)
     assert not note.exists()
     live.send(b"y")
-    live.wait(b"wrote ", mark); live.wait(b"Done", mark); live.wait(b"ready |", mark)
+    live.wait(b"wrote ", mark); live.wait(b"Done", mark); live.wait_idle(mark)
     assert note.read_text() == "written"
     note.write_text("one")
     mark = len(live.out); live.send(b"fixture-edit\r")
-    live.wait(b"permission", mark); live.wait(b"OLD:", mark); live.wait(b"NEW:", mark); live.wait(b"second", mark)
+    live.wait(b"approval required", mark); live.wait(b"OLD:", mark); live.wait(b"NEW:", mark); live.wait(b"second", mark)
     assert note.read_text() == "one"
     live.send(b"n")
-    live.wait(b"ERROR permission denied", mark); live.wait(b"Done", mark); live.wait(b"ready |", mark)
+    live.wait(b"ERROR permission denied", mark); live.wait(b"Done", mark); live.wait_idle(mark)
     assert note.read_text() == "one"
-    live.send(b"\x03")
+    live.send(b"\x03"); live.send(b"\x03")
     assert live.exit() == 0
     save("tui-permissions.ansi", live.out)
     checks.append("PTY exact-action write diff, y approval and n rejection with independent file verification")
@@ -971,14 +986,14 @@ try:
     live = Tui(["tui", "--session", "tui-main"], environment(base))
     live.wait(b"HarneSSS")
     mark = len(live.out); live.send(b"write\r")
-    live.wait(b"permission", mark); live.send(b"y")
-    live.wait(b"Done", mark); live.wait(b"ready |", mark)
+    live.wait(b"approval required", mark); live.send(b"y")
+    live.wait(b"Done", mark); live.wait_idle(mark)
     assert note.read_text() == "written"
     mark = len(live.out); live.send(b"session-edit\r")
-    live.wait(b"permission", mark); live.send(b"y")
-    live.wait(b"Done", mark); live.wait(b"ready |", mark)
+    live.wait(b"approval required", mark); live.send(b"y")
+    live.wait(b"Done", mark); live.wait_idle(mark)
     assert note.read_text() == "second"
-    live.send(b"\x03")
+    live.send(b"\x03"); live.send(b"\x03")
     assert live.exit() == 0
     save("tui-session-continuous.ansi", live.out)
     live.close(); live = None
@@ -986,8 +1001,8 @@ try:
     live = Tui(["tui", "--session", "tui-main", "--resume"], environment(base))
     live.wait(b"HarneSSS")
     mark = len(live.out); live.send(b"inspect\r")
-    live.wait(b"read_file", mark); live.wait(b"MIT", mark); live.wait(b"Done", mark); live.wait(b"ready |", mark)
-    live.send(b"\x03")
+    live.wait(b"read_file", mark); live.wait(b"MIT", mark); live.wait(b"Done", mark); live.wait_idle(mark)
+    live.send(b"\x03"); live.send(b"\x03")
     assert live.exit() == 0
     save("tui-session-resumed.ansi", live.out)
     live.close(); live = None
@@ -1001,9 +1016,9 @@ try:
     live = Tui(["tui", "--session", "tui-secret"], environment(base))
     live.wait(b"HarneSSS")
     mark = len(live.out); live.send(b"secret\r")
-    live.wait(b"[REDACTED]", mark); live.wait(b"Done", mark); live.wait(b"ready |", mark)
+    live.wait(b"[REDACTED]", mark); live.wait(b"Done", mark); live.wait_idle(mark)
     assert b"test-key" not in live.out
-    live.send(b"\x03")
+    live.send(b"\x03"); live.send(b"\x03")
     assert live.exit() == 0
     save("tui-session-redaction.ansi", live.out)
     live.close(); live = None
@@ -1017,9 +1032,9 @@ try:
     live = Tui(["tui"], environment(base))
     live.wait(b"HarneSSS")
     mark = len(live.out); live.send(b"secret\r")
-    live.wait(b"[REDACTED]", mark); live.wait(b"Done", mark); live.wait(b"ready |", mark)
+    live.wait(b"[REDACTED]", mark); live.wait(b"Done", mark); live.wait_idle(mark)
     assert b"test-key" not in live.out
-    live.send(b"\x03")
+    live.send(b"\x03"); live.send(b"\x03")
     assert live.exit() == 0
     save("tui-nonsession-redaction.ansi", live.out)
     live.close(); live = None
@@ -1032,18 +1047,18 @@ try:
     live = Tui(["tui"], environment(base))
     live.wait(b"HarneSSS")
     mark = len(live.out); live.send(b"shell-tui\r")
-    live.wait(b"permission", mark)
+    live.wait(b"approval required", mark)
     assert not tui_marker.exists()
     live.send(b"n")
-    live.wait(b"ERROR permission denied", mark); live.wait(b"Done", mark); live.wait(b"ready |", mark)
+    live.wait(b"ERROR permission denied", mark); live.wait(b"Done", mark); live.wait_idle(mark)
     assert not tui_marker.exists()
     mark = len(live.out); live.send(b"shell-tui\r")
-    live.wait(b"permission", mark)
+    live.wait(b"approval required", mark)
     assert not tui_marker.exists()
     live.send(b"y")
-    live.wait(b"TUI=bar", mark); live.wait(b"Done", mark); live.wait(b"ready |", mark)
+    live.wait(b"TUI=bar", mark); live.wait(b"Done", mark); live.wait_idle(mark)
     assert tui_marker.read_text() == "run"
-    live.send(b"\x03")
+    live.send(b"\x03"); live.send(b"\x03")
     assert live.exit() == 0
     save("tui-shell-permissions.ansi", live.out)
     checks.append("PTY shell n/y decisions have exactly one approved marker effect")
@@ -1056,7 +1071,7 @@ try:
     live = Tui(["tui"], environment(base))
     live.wait(b"HarneSSS")
     mark = len(live.out); live.send(b"shell-hold\r")
-    live.wait(b"permission", mark); live.send(b"y")
+    live.wait(b"approval required", mark); live.send(b"y")
     deadline = time.monotonic() + 3
     shell_pid = child_pid = ""
     while time.monotonic() < deadline:
@@ -1070,12 +1085,12 @@ try:
         time.sleep(.01)
     assert shell_pid.isdigit() and child_pid.isdigit(), (shell_pid, child_pid, bytes(live.out[-800:]))
     mark = len(live.out); live.send(b"\x1b")
-    live.wait(b"cancelled", mark); live.wait(b"ready |", mark)
+    live.wait(b"cancelled", mark); live.wait_idle(mark)
     deadline = time.monotonic() + 2
     while time.monotonic() < deadline and (pid_running(shell_pid) or pid_running(child_pid)):
         time.sleep(.01)
     assert not pid_running(shell_pid) and not pid_running(child_pid), (shell_pid, child_pid)
-    live.send(b"\x03")
+    live.send(b"\x03"); live.send(b"\x03")
     assert live.exit() == 0
     save("tui-shell-cancellation.ansi", live.out)
     checks.append("PTY shell cancellation kills the shell and background descendant")

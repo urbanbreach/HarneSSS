@@ -52,9 +52,9 @@ CAPS = [
     {"id": "search", "backends": [
         {"id": "native", "kind": "native", "tool": "", "min_version": ""},
         {"id": "ripgrep", "kind": "tool", "tool": "rg", "min_version": "14.0.0"}]},
-    {"id": "find", "backends": [
+        {"id": "find", "backends": [
         {"id": "native", "kind": "native", "tool": "", "min_version": ""},
-        {"id": "fd", "kind": "tool", "tool": "fd", "min_version": "10.0.0"}]},
+        {"id": "fd", "kind": "tool", "tool": "fd", "min_version": "10.5.2"}]},
     {"id": "json", "backends": [
         {"id": "native", "kind": "native", "tool": "", "min_version": ""},
         {"id": "jq", "kind": "tool", "tool": "jq", "min_version": "1.8.0"}]},
@@ -127,7 +127,8 @@ def drop_tool(name):
 
 def install_all_tools():
     make_tool("rg", "ripgrep 14.1.0")
-    make_tool("fd", "fd 10.2.0")
+    make_tool("fd", "fd 10.5.2")
+    make_tool("stat", "stat (GNU coreutils) 9.12")
     make_tool("jq", "jq-1.8.2")
     make_tool("fzf", "0.55.0 (devel)")
     make_tool("git", "git version 2.56.1")
@@ -404,6 +405,13 @@ try:
           item(classic, "find")["backend"] == "fd" and item(classic, "json")["backend"] == "jq"
           and item(classic, "pick")["backend"] == "fzf" and item(classic, "diff")["backend"] == "git"
           and item(classic, "web-search")["backend"] == "off", classic["items"])
+    drop_tool("stat")
+    classic_missing_stat = json.loads(ok(install(dry_env, "classic", dry_run=True), 1).stdout)
+    check("classic requires companion stat for fd",
+          item(classic_missing_stat, "find")["status"] == "missing"
+          and any("stat" in issue for issue in classic_missing_stat["issues"]),
+          classic_missing_stat["issues"])
+    make_tool("stat", "stat (GNU coreutils) 9.12")
     blood = json.loads(ok(install(dry_env, "blood-only", dry_run=True)).stdout)
     check("blood-only notes are gate-scoped and do not claim parity",
           all(row["backend"] in ("native", "off") for row in blood["items"])
@@ -440,7 +448,7 @@ try:
     check("recommended and classic report missing selected ripgrep",
           item(recommended_missing, "search")["status"] == "missing"
           and item(classic_missing, "search")["status"] == "missing")
-    make_tool("fd", "fd 10.2.0")
+    make_tool("fd", "fd 10.5.2")
     make_tool("rg", "ripgrep 13.0.0")
     mismatch = json.loads(ok(install(dry_env, "custom", sets=("search=ripgrep",), dry_run=True), 1).stdout)
     check("doctor-plan detection reports version mismatch",

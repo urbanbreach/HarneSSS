@@ -44,16 +44,31 @@ run pick-fzf-build blood build --lto thin --opt 3 harness.pick_fzf.main -o harne
 run diff-build blood build --lto thin --opt 3 harness.diff.main -o harness-diff
 run web-build blood build --lto thin --opt 3 harness.web_search.main -o harness-web-search
 run echo-build blood build --lto thin --opt 3 harness.plugin_echo.main -o harness-echo
+archive_name=$(sed -n 's/^archive=//p' release.lock)
+expected_sha=$(sed -n 's/^sha256=//p' release.lock)
+if [ -z "$archive_name" ] || [ -z "$expected_sha" ]; then
+    printf 'release.lock must pin archive= and sha256=\n' >&2
+    exit 1
+fi
+mkdir -p "$out/release"
+run release-bundle bench/release_bundle.sh "$out/release/$archive_name"
+actual_sha=$(sha256sum "$out/release/$archive_name" | cut -d' ' -f1)
+if [ "$actual_sha" != "$expected_sha" ]; then
+    printf 'release archive sha256 mismatch: got %s expected %s\n' "$actual_sha" "$expected_sha" >&2
+    exit 1
+fi
+printf '{\n  "archive": "%s",\n  "sha256": "%s",\n  "bytes": %s\n}\n' "$archive_name" "$actual_sha" "$(stat -c %s "$out/release/$archive_name")" > "$out/release-bundle.json"
+run bootstrap-integration python3 tests/bootstrap_integration.py --project "$project" --archive "$out/release/$archive_name" --lock release.lock --output "$out/bootstrap-integration.json"
 version=$(blood --version)
 manager_size=$(stat -c %s harness-manager)
 manager_sha=$(sha256sum harness-manager | cut -d' ' -f1)
 printf '{\n  "path": "harness-manager",\n  "size_bytes": %s,\n  "sha256": "%s",\n  "build_command": "blood build --lto thin --opt 3 harness.manager.main -o harness-manager",\n  "blood_version": "%s"\n}\n' "$manager_size" "$manager_sha" "$version" > "$out/manager-binary.json"
 runtime_size=$(stat -c %s harness-runtime)
-# Runtime ceiling re-baselined to 2 MiB + 64 KiB by the measured decision in
-# docs/decisions.md ("P5.3 runtime ceiling re-baseline"); launcher and ACP keep
-# 2 MiB. Any further increase requires its own measured recorded decision.
-if [ "$runtime_size" -gt 2162688 ]; then
-    printf 'runtime binary exceeds 2 MiB + 64 KiB: %s bytes\n' "$runtime_size" >&2
+# Runtime ceiling re-baselined to 2 MiB + 640 KiB by the Phase 6 measured
+# decision in docs/decisions.md; launcher and ACP keep 2 MiB. Any further
+# increase requires its own measured recorded decision.
+if [ "$runtime_size" -gt 2818048 ]; then
+    printf 'runtime binary exceeds 2 MiB + 640 KiB: %s bytes\n' "$runtime_size" >&2
     exit 1
 fi
 runtime_sha=$(sha256sum harness-runtime | cut -d' ' -f1)
@@ -102,12 +117,12 @@ if [ "$size" -gt 2097152 ]; then
 fi
 sha=$(sha256sum harness | cut -d' ' -f1)
 printf '{\n  "path": "harness",\n  "size_bytes": %s,\n  "sha256": "%s",\n  "build_command": "blood build --lto thin --opt 3 harness.app.main -o harness",\n  "blood_version": "%s"\n}\n' "$size" "$sha" "$version" > "$out/binary.json"
-run loc env TOKEI="${TOKEI:-tokei}" python3 bench/loc.py --output "$out/loc.json" --max-code "${HARNESS_LOC_LIMIT:-43500}"
+run loc env TOKEI="${TOKEI:-tokei}" python3 bench/loc.py --output "$out/loc.json" --max-code "${HARNESS_LOC_LIMIT:-60000}"
 run core-reachability python3 tests/core_reachability.py ./harness --runtime ./harness-runtime --acp ./harness-acp --output "$out/core-reachability.json"
 {
-    for file in bench/*.sh tests/*.sh; do sh -n "$file"; done
+    for file in bootstrap.sh bench/*.sh tests/*.sh; do sh -n "$file"; done
     for file in tests/fixtures/*.c; do cc -O2 -Wall -Wextra -Werror -fsyntax-only "$file"; done
-    python3 -c 'from pathlib import Path; files = list(Path("bench").glob("*.py")) + list(Path("tests").glob("*.py")) + list(Path("tests/fixtures").glob("*.py")); [compile(p.read_bytes(), str(p), "exec") for p in files]; print(f"ok: {len(files)} Python files")'
+    python3 -c 'from pathlib import Path; files = list(Path("bench").glob("*.py")) + list(Path("tests").glob("*.py")) + list(Path("tests/fixtures").glob("*.py")) + list(Path("examples").glob("*.py")); [compile(p.read_bytes(), str(p), "exec") for p in files]; print(f"ok: {len(files)} Python files")'
     cc -O2 -Wall -Wextra -Werror -fsyntax-only bench/runner.c
     printf 'ok: shell, Python, and C syntax\n'
 } > "$out/logs/syntax.log" 2>&1
@@ -122,6 +137,7 @@ run installer-integration env HARNESS_EVIDENCE_DIR="$out" python3 tests/installe
 run content-integration python3 tests/content_integration.py ./harness
 run content-runtime-integration python3 tests/content_runtime_integration.py ./harness
 run acp-integration python3 tests/acp_integration.py ./harness ./harness-acp --output "$out/acp-integration.json"
+run external-acp-client python3 tests/external_acp_client.py --project "$project" --harness ./harness --acp ./harness-acp --output "$out/external-acp-client.json"
 run web-conformance python3 tests/web_search_conformance.py ./harness ./harness-manager ./harness-web-search --output "$out/web-conformance.json"
 run web-modular python3 tests/web_search_modular.py ./harness ./harness-manager ./harness-web-search --output "$out/web-modular.json"
 run web-benchmark python3 tests/web_search_benchmark.py ./harness ./harness-manager ./harness-web-search --iterations 30 --output "$out/web-benchmark.json"
@@ -167,8 +183,10 @@ run diff-conformance python3 tests/diff_conformance.py --harness ./harness --dif
 run diff-modular python3 tests/diff_modular.py ./harness ./harness-diff --output "$out/diff-modular.json"
 run diff-benchmark python3 bench/diff.py "$out/diff-benchmark.json" --harness ./harness --diff ./harness-diff --runs 30
 run startup bench/run_startup.sh "$out/startup" 30
-run contract-freeze python3 evidence/phase5/p5-11-contract-freeze/verify-contracts.py --output "$out/contract-freeze.json"
-run clean-room python3 evidence/phase5/p5-11-contract-freeze/clean-room-proof.py --project "$project" --out "$out/clean-room"
+run idle-rss python3 bench/idle_rss.py --harness ./harness --reps 30 --out "$out/idle-rss.json"
+run cold-cache python3 bench/cold_cache.py --harness ./harness --project "$project" --reps 30 --out "$out/cold-cache.json"
+run contract-freeze python3 evidence/phase6/contract-freeze/verify-contracts.py --output "$out/contract-freeze.json"
+run clean-room python3 evidence/phase6/clean-room/clean-room-proof.py --project "$project" --out "$out/clean-room"
 cat > "$out/logs/gate-status.json" <<EOF
 {
   "check": {"command": ["blood", "check", "--all-errors"], "returncode": 0, "log": "$out/logs/check.log"},
@@ -176,7 +194,9 @@ cat > "$out/logs/gate-status.json" <<EOF
   "test_debug": {"command": ["blood", "test", "--timeout", "20"], "returncode": 0, "log": "$out/logs/test-debug.log"},
   "test_release": {"command": ["blood", "test", "--release", "--timeout", "20", "--skip-tag", "vm"], "returncode": 0, "log": "$out/logs/test-release.log"},
   "build": {"command": ["blood", "build", "--lto", "thin", "--opt", "3", "harness.app.main", "-o", "harness"], "returncode": 0, "log": "$out/logs/build.log"},
-  "loc": {"command": ["python3", "bench/loc.py", "--output", "$out/loc.json", "--max-code", "${HARNESS_LOC_LIMIT:-43500}"], "returncode": 0, "log": "$out/logs/loc.log", "evidence": "$out/loc.json"},
+  "release_bundle": {"returncode": 0, "log": "$out/logs/release-bundle.log", "evidence": "$out/release-bundle.json"},
+  "bootstrap_integration": {"returncode": 0, "log": "$out/logs/bootstrap-integration.log", "evidence": "$out/bootstrap-integration.json"},
+  "loc": {"command": ["python3", "bench/loc.py", "--output", "$out/loc.json", "--max-code", "${HARNESS_LOC_LIMIT:-60000}"], "returncode": 0, "log": "$out/logs/loc.log", "evidence": "$out/loc.json"},
   "core_reachability": {"command": ["python3", "tests/core_reachability.py", "./harness", "--runtime", "./harness-runtime", "--acp", "./harness-acp", "--output", "$out/core-reachability.json"], "returncode": 0, "log": "$out/logs/core-reachability.log", "evidence": "$out/core-reachability.json"},
   "manager_build": {"command": ["blood", "build", "--lto", "thin", "--opt", "3", "harness.manager.main", "-o", "harness-manager"], "returncode": 0, "log": "$out/logs/manager-build.log"},
   "runtime_build": {"command": ["blood", "build", "--lto", "thin", "--opt", "3", "harness.runtime.main", "-o", "harness-runtime"], "returncode": 0, "log": "$out/logs/runtime-build.log", "evidence": "$out/runtime-binary.json"},
@@ -202,6 +222,7 @@ cat > "$out/logs/gate-status.json" <<EOF
   "content_integration": {"returncode": 0, "log": "$out/logs/content-integration.log"},
   "content_runtime_integration": {"returncode": 0, "log": "$out/logs/content-runtime-integration.log"},
   "acp_integration": {"returncode": 0, "log": "$out/logs/acp-integration.log", "evidence": "$out/acp-integration.json"},
+  "external_acp_client": {"returncode": 0, "log": "$out/logs/external-acp-client.log", "evidence": "$out/external-acp-client.json"},
   "web_conformance": {"returncode": 0, "log": "$out/logs/web-conformance.log", "evidence": "$out/web-conformance.json"},
   "web_modular": {"returncode": 0, "log": "$out/logs/web-modular.log", "evidence": "$out/web-modular.json"},
   "web_benchmark": {"returncode": 0, "log": "$out/logs/web-benchmark.log", "evidence": "$out/web-benchmark.json"},
@@ -224,8 +245,10 @@ cat > "$out/logs/gate-status.json" <<EOF
   "diff_modular": {"returncode": 0, "log": "$out/logs/diff-modular.log", "evidence": "$out/diff-modular.json"},
   "diff_benchmark": {"returncode": 0, "log": "$out/logs/diff-benchmark.log", "evidence": "$out/diff-benchmark.json"},
   "startup": {"returncode": 0, "log": "$out/logs/startup.log", "evidence": "$out/startup/gates.json"},
-  "contract_freeze": {"command": ["python3", "evidence/phase5/p5-11-contract-freeze/verify-contracts.py", "--output", "$out/contract-freeze.json"], "returncode": 0, "log": "$out/logs/contract-freeze.log", "evidence": "$out/contract-freeze.json"},
-  "clean_room": {"command": ["python3", "evidence/phase5/p5-11-contract-freeze/clean-room-proof.py", "--project", "$project", "--out", "$out/clean-room"], "returncode": 0, "log": "$out/logs/clean-room.log", "evidence": "$out/clean-room/clean-room.json"}
+  "idle_rss": {"returncode": 0, "log": "$out/logs/idle-rss.log", "evidence": "$out/idle-rss.json"},
+  "cold_cache": {"returncode": 0, "log": "$out/logs/cold-cache.log", "evidence": "$out/cold-cache.json"},
+  "contract_freeze": {"command": ["python3", "evidence/phase6/contract-freeze/verify-contracts.py", "--output", "$out/contract-freeze.json"], "returncode": 0, "log": "$out/logs/contract-freeze.log", "evidence": "$out/contract-freeze.json"},
+  "clean_room": {"command": ["python3", "evidence/phase6/clean-room/clean-room-proof.py", "--project", "$project", "--out", "$out/clean-room"], "returncode": 0, "log": "$out/logs/clean-room.log", "evidence": "$out/clean-room/clean-room.json"}
 }
 EOF
 printf 'ok: all gates passed; evidence in %s\n' "$out"

@@ -7,6 +7,8 @@ pub const SESSION_PERSISTENCE_NOTICE: str = "session persistence disabled; turns
 pub const PREFIX_COLS: u16 = 2u16
 pub const NO_CONTENT_MESSAGE: str = "no content installed"
 pub const CONTENT_MUTATION_HINT: str = "harness content select|deselect ID"
+pub const MAX_QUEUED_PROMPTS: u64 = 16u64
+pub const MAX_EXPORT_BYTES: u64 = 2u64 * 1024u64 * 1024u64
 
 @derive(Eq, Copy)
 pub enum RowKind {
@@ -15,11 +17,24 @@ pub enum RowKind {
     Tool
     Error
     Status
+    Thinking
+}
+
+@derive(Eq, Copy)
+pub enum ToolState {
+    None
+    Pending
+    Success
+    Error
+    Permission
 }
 
 pub struct Row {
     pub kind: RowKind
     pub text: str
+    pub title: str = ""
+    pub body: str = ""
+    pub state: ToolState = .None
 }
 
 /// Correlated Prompt outcome for one request ID: User acceptance carries the
@@ -43,6 +58,7 @@ pub enum UiEvent {
     Agent(harness.agent.AgentEvent)
     Prompt { request_id: u64, outcome: PromptOutcome }
     Content { request_id: u64, outcome: ContentOutcome }
+    Notice { text: str, error: bool }
 }
 
 @derive(Eq, Copy)
@@ -55,6 +71,11 @@ pub enum PendingKind {
 pub struct PendingRequest {
     pub id: u64
     pub kind: PendingKind
+}
+
+pub struct QueuedPrompt {
+    pub text: str
+    pub follow_up: bool
 }
 
 pub struct ViewState {
@@ -87,6 +108,45 @@ pub struct ViewState {
     pub searching: bool
     pub clipboard_text: str
     pub caps: terminal.Caps
+
+    pub palette: Palette
+    pub theme_name: str
+    pub view: UiSettings
+    pub thinking: ThinkingLevel
+    pub menu: MenuState
+    pub tools_expanded: bool
+    pub startup_expanded: bool
+    pub queued: Vec<QueuedPrompt>
+    pub tokens_in: u64
+    pub tokens_out: u64
+    pub session_name: str
+    pub home: str = ""
+    pub git_branch: str
+    pub resources_context: Vec<str>
+    pub resources_skills: Vec<str>
+    pub resources_prompts: Vec<str>
+    pub resources_extensions: Vec<str>
+    pub resources_themes: Vec<str>
+
+    pub rendered: Vec<Vec<StyledLine>>
+    pub rendered_width: u16
+    pub viewport_rows: u16
+    pub ctrl_c_armed: bool
+    pub search_editing: bool
+    pub search_input: tui.TextInputState
+    pub pending_permission_row: Option<u64> = .None
+    pub session_messages: u64 = 0u64
+    pub session_switch: bool = false
+    pub session_target: str = ""
+    pub session_target_resume: bool = false
+    pub model_history: Vec<str> = []
+    pub scoped_models: Vec<str> = []
+    pub login_provider: str = ""
+    pub login_model: str = ""
+    pub provider_reload: bool = false
+    pub trust_action: u8 = 0u8
+    pub editor_request: bool = false
+    pub suspend_request: bool = false
 }
 
 pub fn ViewState.new() -> ViewState {
@@ -120,26 +180,47 @@ pub fn ViewState.new() -> ViewState {
         searching: false,
         clipboard_text: "",
         caps: terminal.caps_for_env("", "", .None, .None, false),
+        palette: Palette.dark(),
+        theme_name: "dark",
+        view: UiSettings.new(),
+        thinking: ThinkingLevel.Off,
+        menu: MenuState.new(),
+        tools_expanded: false,
+        startup_expanded: false,
+        queued: [],
+        tokens_in: 0u64,
+        tokens_out: 0u64,
+        session_name: "",
+        git_branch: "",
+        resources_context: [],
+        resources_skills: [],
+        resources_prompts: [],
+        resources_extensions: [],
+        resources_themes: [],
+        rendered: [],
+        rendered_width: 0u16,
+        viewport_rows: 1u16,
+        ctrl_c_armed: false,
+        search_editing: false,
+        search_input: tui.TextInputState.single_line(),
+        pending_permission_row: .None,
+        session_messages: 0u64,
+        session_switch: false,
+        session_target: "",
+        session_target_resume: false,
+        model_history: [],
+        scoped_models: Vec.new<str>(),
+        login_provider: "",
+        login_model: "",
+        provider_reload: false,
+        trust_action: 0u8,
+        editor_request: false,
+        suspend_request: false,
     }
 }
 
 pub fn body_height(rows: u16) -> u16 {
     if rows > 7u16 { rows - 7u16 } else { 1u16 }
-}
-
-pub fn content_width(cols: u16) -> u16 {
-    if cols > PREFIX_COLS { cols - PREFIX_COLS } else { 1u16 }
-}
-
-pub fn wrapped_height(text: str, cols: u16) -> i64 {
-    let width = if cols == 0u16 { 1u64 } else { cols.to_u64() }
-    let at = 0u64
-    let height = 0i64
-    loop {
-        let _line = ui.tokens.next_wrapped_line_with(text, width, mut at, ui.tokens.WidthMethod.Unicode)
-        height += 1i64
-        if at > text.len() { break height }
-    }
 }
 
 pub fn row_prefix(kind: RowKind) -> str {
@@ -149,12 +230,74 @@ pub fn row_prefix(kind: RowKind) -> str {
         .Tool => "? ",
         .Error => "! ",
         .Status => "* ",
+        .Thinking => "~ ",
     }
 }
 
-priv fn height_for(s: ViewState, text: str) -> i64 {
-    let height = wrapped_height(text, content_width(s.width))
-    if height > 65535i64 { 65535i64 } else { height }
+priv fn bounded_height(height: u64) -> i64 {
+    if height == 0u64 { 1i64 } else if height > 65535u64 { 65535i64 } else { height.to_i64() }
+}
+
+priv fn approx_tokens(text: str) -> u64 {
+    if text.is_empty() { return 0u64 }
+    let n = text.len() / 4u64
+    if n == 0u64 { 1u64 } else { n }
+}
+
+priv fn viewport(s: ViewState) -> i64 {
+    if s.viewport_rows > 0u16 { s.viewport_rows.to_i64() } else { body_height(s.height).to_i64() }
+}
+
+priv fn render_at(mut s: ViewState, at: u64) -> i64 {
+    let lines = render_row_lines(s, at)
+    let height = bounded_height(lines.len())
+    if at < s.rendered.len() { s.rendered[at] = lines } else if at == s.rendered.len() { s.rendered.push(lines) }
+    height
+}
+
+/// Rebuild cached styled lines when the width or palette/settings changed.
+pub fn ensure_rendered(mut s: ViewState) {
+    if s.width == 0u16 { return }
+    if s.rendered.len() != s.rows.len() || s.list.len() != s.rows.len() {
+        let follow = s.list.is_following_tail()
+        let old_offset = s.list.offset()
+        s.rendered.clear()
+        s.list.clear()
+        for i in 0..s.rows.len() {
+            let lines = render_row_lines(s, i)
+            let height = bounded_height(lines.len())
+            s.rendered.push(lines)
+            let _ = s.list.push(height)
+        }
+        s.rendered_width = s.width
+        if follow { s.list.set_follow_tail(true, viewport(s)) }
+        else { s.list.scroll_to(old_offset, viewport(s)) }
+        return
+    }
+    if s.rendered_width == s.width { return }
+    for i in 0..s.rows.len() {
+        let lines = render_row_lines(s, i)
+        let height = bounded_height(lines.len())
+        s.rendered[i] = lines
+        let _ = s.list.set_height(i, height)
+    }
+    s.rendered_width = s.width
+}
+
+pub fn invalidate_render(mut s: ViewState) {
+    s.rendered_width = 0u16
+    ensure_rendered(mut s)
+}
+
+pub fn refresh_rendered_row(mut s: ViewState, at: u64) {
+    if s.width == 0u16 || at >= s.rows.len() { return }
+    if s.rendered.len() != s.rows.len() || s.list.len() != s.rows.len() {
+        s.rendered_width = 0u16
+        ensure_rendered(mut s)
+        return
+    }
+    let height = render_at(mut s, at)
+    let _ = s.list.set_height(at, height)
 }
 
 priv fn trim_transcript(mut s: ViewState) {
@@ -163,18 +306,18 @@ priv fn trim_transcript(mut s: ViewState) {
     let start = s.rows.len() / 2u64
     let removed = 0i64
     for i in 0..start { removed += s.list.height(i) }
-    let kept = s.rows.slice(start, s.rows.len())
-    s.rows = kept
+    s.rows = s.rows.slice(start, s.rows.len())
+    s.rendered.clear()
     s.list.clear()
-    for row in s.rows {
-        let _ = s.list.push(height_for(s, row.text))
+    for i in 0..s.rows.len() {
+        let lines = render_row_lines(s, i)
+        let height = bounded_height(lines.len())
+        s.rendered.push(lines)
+        let _ = s.list.push(height)
     }
-    let viewport = body_height(s.height).to_i64()
-    if follow {
-        s.list.set_follow_tail(true, viewport)
-    } else {
-        s.list.scroll_to(old_offset - removed, viewport)
-    }
+    s.rendered_width = s.width
+    if follow { s.list.set_follow_tail(true, viewport(s)) }
+    else { s.list.scroll_to(old_offset - removed, viewport(s)) }
 }
 
 pub fn clear_search(mut s: ViewState) {
@@ -187,51 +330,125 @@ pub fn clear_search(mut s: ViewState) {
 pub fn push_row(mut s: ViewState, kind: RowKind, move text: str) {
     clear_search(mut s)
     if s.rows.len() >= MAX_TRANSCRIPT_ROWS { trim_transcript(mut s) }
-    let height = height_for(s, text)
+    let aligned = s.rendered.len() == s.rows.len() && s.list.len() == s.rows.len()
     s.rows.push(Row { kind, text })
-    let _ = s.list.push(height)
+    if aligned && s.width > 0u16 {
+        let at = s.rows.len() - 1u64
+        s.rendered.push(Vec.new<StyledLine>())
+        let height = render_at(mut s, at)
+        let _ = s.list.push(height)
+    } else if aligned {
+        s.rendered.push(Vec.new<StyledLine>())
+        let _ = s.list.push(1i64)
+        s.rendered_width = 0u16
+    } else {
+        s.rendered_width = 0u16
+        let _ = s.list.push(1i64)
+    }
+}
+
+pub fn append_thinking(mut s: ViewState, move delta: str) {
+    if delta.is_empty() { return }
+    clear_search(mut s)
+    if s.rows.is_empty() || !s.streaming || s.rows[s.rows.len() - 1u64].kind != .Thinking {
+        push_row(mut s, .Thinking, move delta)
+        s.streaming = true
+        s.tokens_out += approx_tokens(s.rows[s.rows.len() - 1u64].text)
+        return
+    }
+    let at = s.rows.len() - 1u64
+    s.rows[at].text.push(delta)
+    s.tokens_out += approx_tokens(if s.rows[at].text.len() > 64u64 { s.rows[at].text[s.rows[at].text.len() - 64u64..] } else { s.rows[at].text })
+    refresh_rendered_row(mut s, at)
 }
 
 pub fn append_text(mut s: ViewState, move delta: str) {
     if delta.is_empty() { return }
+    let delta_tokens = approx_tokens(delta)
     clear_search(mut s)
     if !s.streaming || s.rows.is_empty() {
         push_row(mut s, .Assistant, move delta)
         s.streaming = true
+        s.tokens_out += delta_tokens
         return
     }
     let at = s.rows.len() - 1u64
     if s.rows[at].kind != .Assistant {
         push_row(mut s, .Assistant, move delta)
         s.streaming = true
+        s.tokens_out += delta_tokens
         return
     }
     s.rows[at].text.push(delta)
-    let height = height_for(s, s.rows[at].text)
-    let _ = s.list.set_height(at, height)
+    s.tokens_out += delta_tokens
+    refresh_rendered_row(mut s, at)
+}
+
+priv fn push_tool_row(mut s: ViewState, kind: RowKind, move title: str, move body: str, state: ToolState, move combined: str) {
+    clear_search(mut s)
+    if s.rows.len() >= MAX_TRANSCRIPT_ROWS { trim_transcript(mut s) }
+    let aligned = s.rendered.len() == s.rows.len() && s.list.len() == s.rows.len()
+    s.rows.push(Row { kind, text: combined, title, body, state })
+    if aligned && s.width > 0u16 {
+        let at = s.rows.len() - 1u64
+        s.rendered.push(Vec.new<StyledLine>())
+        let height = render_at(mut s, at)
+        let _ = s.list.push(height)
+    } else if aligned {
+        s.rendered.push(Vec.new<StyledLine>())
+        let _ = s.list.push(1i64)
+        s.rendered_width = 0u16
+    } else {
+        s.rendered_width = 0u16
+        let _ = s.list.push(1i64)
+    }
 }
 
 pub fn apply_event(mut s: ViewState, move event: harness.agent.AgentEvent) {
     if !(event is .Pending) { s.notice = "" }
     match move event {
         .Pending => (),
+        .Thinking { delta } => append_thinking(mut s, move delta),
         .Text { delta } => append_text(mut s, move delta),
         .Permission { id, action } => {
             s.streaming = false
             s.busy = true
             s.permission = true
-            push_row(mut s, .Status, "permission ${id}\n${action}\ny approve | n reject | esc cancel")
+            let combined = "permission ${id}\n${action}\ny approve | n reject | esc cancel"
+            push_tool_row(mut s, .Tool, "permission ${id}", move action, .Permission, move combined)
+            s.pending_permission_row = .Some(s.rows.len() - 1u64)
         },
         .ToolResult { name, content } => {
             s.streaming = false
             s.permission = false
-            let text = "${name}\n${content}"
-            push_row(mut s, .Tool, move text)
+            let state = if content.starts_with("ERROR") { ToolState.Error } else { ToolState.Success }
+            let resolved = match s.pending_permission_row {
+                .Some(at) if at < s.rows.len() => {
+                    let resolved_title = if name.is_empty() { "tool" } else { name.clone() }
+                    s.rows[at].title = resolved_title.clone()
+                    s.rows[at].state = state
+                    s.rows[at].body = content.clone()
+                    s.rows[at].text = "${resolved_title}\n${content}"
+                    s.pending_permission_row = .None
+                    refresh_rendered_row(mut s, at)
+                    true
+                },
+                _ => {
+                    s.pending_permission_row = .None
+                    false
+                },
+            }
+            if !resolved {
+                let combined = "${name}\n${content}"
+                push_tool_row(mut s, .Tool, move name, move content, state, move combined)
+            }
+            s.session_messages += 1u64
         },
         .Done => {
             s.streaming = false
             s.busy = false
             s.permission = false
+            s.session_messages += 1u64
         },
         .Error { message } => {
             s.streaming = false
@@ -243,17 +460,130 @@ pub fn apply_event(mut s: ViewState, move event: harness.agent.AgentEvent) {
             s.streaming = false
             s.busy = false
             s.permission = false
+            match s.pending_permission_row {
+                .Some(at) if at < s.rows.len() => {
+                    s.rows[at].title = "action"
+                    s.rows[at].state = .Error
+                    s.rows[at].body = "cancelled"
+                    s.rows[at].text = "action\ncancelled"
+                    refresh_rendered_row(mut s, at)
+                },
+                _ => (),
+            }
+            s.pending_permission_row = .None
             push_row(mut s, .Status, "cancelled")
+            match take_queued_text(mut s) {
+                .Some(text) => {
+                    s.input.set_text(text)
+                    s.notice = "cancelled; queued messages returned to editor"
+                },
+                .None => (),
+            }
         },
     }
+}
+
+/// Rebuild visible transcript rows from a durable resumed agent state. Only
+/// displayable roles are projected; system instructions stay internal and tool
+/// calls are paired with their following result into one tool block.
+pub fn hydrate_transcript(mut s: ViewState, state: harness.session.AgentState, secrets: [str]) {
+    let pending_name = ""
+    for msg in state.messages.view_of() {
+        match msg.role {
+            .System => (),
+            .User => {
+                let text = harness.session.redact_text(msg.content.clone(), secrets)
+                s.session_messages += 1u64
+                s.tokens_in += approx_tokens(text)
+                push_row(mut s, .User, move text)
+            },
+            .Assistant => {
+                s.session_messages += 1u64
+                if !msg.content.trim().is_empty() {
+                    let text = harness.session.redact_text(msg.content.clone(), secrets)
+                    s.tokens_out += approx_tokens(text)
+                    push_row(mut s, .Assistant, move text)
+                }
+            },
+            .AssistantTool => {
+                if !msg.content.trim().is_empty() {
+                    let text = harness.session.redact_text(msg.content.clone(), secrets)
+                    s.tokens_out += approx_tokens(text)
+                    push_row(mut s, .Assistant, move text)
+                }
+                pending_name = msg.name.clone()
+            },
+            .ToolResult => {
+                let title = if pending_name.is_empty() { "tool" } else { pending_name.clone() }
+                let body = harness.session.redact_text(msg.content.clone(), secrets)
+                let status = if body.starts_with("ERROR") { ToolState.Error } else { ToolState.Success }
+                let combined = "${title}\n${body}"
+                s.session_messages += 1u64
+                push_tool_row(mut s, .Tool, move title, move body, status, move combined)
+                pending_name = ""
+            },
+        }
+    }
+    if !state.current.trim().is_empty() {
+        let text = harness.session.redact_text(state.current.clone(), secrets)
+        s.tokens_out += approx_tokens(text)
+        push_row(mut s, .Assistant, move text)
+    }
+    s.streaming = false
+    s.busy = false
+    s.permission = false
+    s.list.set_follow_tail(true, viewport(s))
+}
+
+/// Render the visible transcript as a bounded Markdown document for `/export`.
+/// Row text is sanitized so exported files never carry terminal controls.
+pub fn transcript_markdown(s: ViewState) -> str {
+    let out = "# HarneSSS transcript\n\n"
+    for row in s.rows.view_of() {
+        if out.len() >= MAX_EXPORT_BYTES { break }
+        let text = terminal.sanitize(row.text)
+        match row.kind {
+            .User => out.push("## User\n\n${text}\n\n"),
+            .Assistant => out.push("## Assistant\n\n${text}\n\n"),
+            .Thinking => out.push("### Thinking\n\n${text}\n\n"),
+            .Tool => {
+                let at_opt: Option<u64> = try row.text.find("\n")
+                let raw_title = if row.title.is_empty() {
+                    match at_opt {
+                        .Some(at) => row.text[0..at].clone(),
+                        .None => row.text.clone(),
+                    }
+                } else {
+                    row.title.clone()
+                }
+                let raw_body = if row.body.is_empty() && row.title.is_empty() {
+                    match at_opt {
+                        .Some(at) => row.text[at + 1u64..].clone(),
+                        .None => "",
+                    }
+                } else {
+                    row.body.clone()
+                }
+                let title = if raw_title.is_empty() { "tool" } else { terminal.sanitize(raw_title) }
+                let body = terminal.sanitize(raw_body)
+                out.push("### Tool: ${title}\n\n```\n${body}\n```\n\n")
+            },
+            .Error => out.push("> Error: ${text}\n\n"),
+            .Status => out.push("_${text}_\n\n"),
+        }
+    }
+    out
 }
 
 pub fn clear_transcript(mut s: ViewState) {
     clear_search(mut s)
     s.notice = ""
+    s.pending_permission_row = .None
     s.rows.clear()
+    s.rendered.clear()
     s.list.clear()
-    s.list.set_follow_tail(true, body_height(s.height).to_i64())
+    s.rendered_width = s.width
+    s.list.set_follow_tail(true, viewport(s))
     s.streaming = false
 }
 
@@ -262,10 +592,8 @@ pub fn resize(mut s: ViewState, cols: u16, rows: u16) {
     s.height = rows
     if s.width == width { return }
     s.width = width
-    for i in 0..s.rows.len() {
-        let height = height_for(s, s.rows[i].text)
-        let _ = s.list.set_height(i, height)
-    }
+    s.rendered_width = 0u16
+    ensure_rendered(mut s)
 }
 
 pub fn take_input(mut s: ViewState) -> Option<str> {
@@ -275,29 +603,19 @@ pub fn take_input(mut s: ViewState) -> Option<str> {
     s.history.push(text.clone())
     s.history_at = s.history.len()
     s.draft = ""
+    s.ctrl_c_armed = false
     .Some(text)
 }
 
 /// Allocate the next monotonic nonzero request ID and record the single
-/// pending request. The old optimistic `submit` row path is retired: no User
-/// row, busy, or started change happens here, so nothing can bypass the
-/// correlated outcome invariant.
+/// pending request.
 pub fn begin_pending(mut s: ViewState, kind: PendingKind) -> u64 {
-    // Nonzero IDs wrap rather than trap or plateau. With one pending request
-    // and a bounded ordered channel, an outcome from a previous full ID cycle
-    // cannot remain queued to alias a new request.
-    if s.next_request_id == std.u64.MAX {
-        s.next_request_id = 1u64
-    } else {
-        s.next_request_id += 1u64
-    }
+    if s.next_request_id == std.u64.MAX { s.next_request_id = 1u64 } else { s.next_request_id += 1u64 }
     let id = s.next_request_id
     s.pending = .Some(PendingRequest { id, kind })
     id
 }
 
-/// Clear the matching pending request only when both the ID and the kind
-/// match; stale or mismatched outcomes change no state.
 priv fn take_matching_pending(mut s: ViewState, request_id: u64, kind: PendingKind) -> bool {
     let .Some(pending) = s.pending else { return false }
     if pending.id != request_id || pending.kind != kind { return false }
@@ -309,27 +627,21 @@ priv fn apply_prompt_outcome(mut s: ViewState, request_id: u64, move outcome: Pr
     if !take_matching_pending(mut s, request_id, .Prompt) { return }
     match move outcome {
         .User { text } => {
-            // User acceptance: clear matching pending, set agent busy+started,
-            // and append exactly one redacted User row. No history entry is
-            // added here; raw input entered history once in take_input.
             s.notice = ""
             s.streaming = false
             s.busy = true
             s.started = true
             s.permission = false
+            s.tokens_in += approx_tokens(text)
+            s.session_messages += 1u64
             push_row(mut s, .User, move text)
         },
         .Error { message } => {
-            // Prompt Error or correlated cancellation before User: clear the
-            // matching pending only; agent busy/permission/started are preserved.
             push_row(mut s, .Error, move message)
         },
     }
 }
 
-/// Format validated content list text: empty output shows the fixed empty
-/// row; otherwise every validated line becomes a Status row. The mutation
-/// hint always follows so list/deselect stay available for remediation.
 priv fn show_content_rows(mut s: ViewState, move text: str) {
     if text.is_empty() {
         push_row(mut s, .Status, NO_CONTENT_MESSAGE.clone())
@@ -344,12 +656,9 @@ priv fn show_content_rows(mut s: ViewState, move text: str) {
 
 priv fn apply_content_outcome(mut s: ViewState, request_id: u64, move outcome: ContentOutcome) {
     if !take_matching_pending(mut s, request_id, .Content) { return }
-    // Content outcomes clear the matching Content pending only and never
-    // alter agent turn state.
     match move outcome {
         .Rows { text } => show_content_rows(mut s, move text),
         .Mutation { text } => {
-            // Show the exact validated select/deselect output lines.
             for line in move text.lines() {
                 if line.is_empty() { continue }
                 push_row(mut s, .Status, move line)
@@ -359,9 +668,6 @@ priv fn apply_content_outcome(mut s: ViewState, request_id: u64, move outcome: C
     }
 }
 
-/// Apply one correlated UI event. Returns false only for Agent.Pending, which
-/// keeps the existing no-redraw behavior. Agent events keep the existing turn
-/// behavior; Prompt/Content outcomes apply the mandatory pending transitions.
 pub fn apply_ui_event(mut s: ViewState, move event: UiEvent) -> bool {
     match move event {
         .Agent(inner) => {
@@ -381,6 +687,15 @@ pub fn apply_ui_event(mut s: ViewState, move event: UiEvent) -> bool {
         },
         .Content { request_id, outcome } => {
             apply_content_outcome(mut s, request_id, move outcome)
+            true
+        },
+        .Notice { text, error } => {
+            s.notice = ""
+            if error {
+                push_row(mut s, .Error, move text)
+            } else {
+                push_row(mut s, .Status, move text)
+            }
             true
         },
     }
@@ -406,23 +721,23 @@ pub fn history_next(mut s: ViewState) -> bool {
 }
 
 pub fn scroll_by(mut s: ViewState, delta: i64) {
-    s.list.scroll_by(delta, body_height(s.height).to_i64())
+    s.list.scroll_by(delta, viewport(s))
 }
 
 pub fn scroll_to_end(mut s: ViewState) {
-    s.list.set_follow_tail(true, body_height(s.height).to_i64())
+    s.list.set_follow_tail(true, viewport(s))
 }
 
 pub fn scroll_to_row(mut s: ViewState, row: u64) -> bool {
     if row >= s.rows.len() { return false }
     let top = s.list.top(row)
-    s.list.scroll_to(top, body_height(s.height).to_i64())
+    s.list.scroll_to(top, viewport(s))
     true
 }
 
 /// Literal, case-sensitive matching keeps Unicode text exact and avoids a
-/// second folding contract. The result is a snapshot; transcript mutations
-/// invalidate it through `clear_search`.
+/// second folding contract. The result is a snapshot invalidated by every
+/// transcript mutation.
 pub fn search_transcript(mut s: ViewState, query: str) -> u64 {
     clear_search(mut s)
     if query.is_empty() || query.len() > MAX_SEARCH_QUERY_BYTES || query.contains("\0") { return 0u64 }
@@ -463,3 +778,29 @@ pub fn copy_candidate(s: ViewState, requested: Option<u64>) -> Option<str> {
         },
     }
 }
+
+/// Queue a prompt submitted while a turn is active. The UI drains the queue
+/// when the current turn completes.
+pub fn queue_prompt(mut s: ViewState, move text: str, follow_up: bool) -> bool {
+    if s.queued.len() >= MAX_QUEUED_PROMPTS { return false }
+    s.queued.push(QueuedPrompt { text, follow_up })
+    true
+}
+
+pub fn pop_queued(mut s: ViewState) -> Option<QueuedPrompt> {
+    if s.queued.is_empty() { return .None }
+    let first: Option<QueuedPrompt> = try s.queued.remove(0u64)
+    match move first {
+        .Some(item) => .Some(item),
+        .None => .None,
+    }
+}
+
+pub fn take_queued_text(mut s: ViewState) -> Option<str> {
+    if s.queued.is_empty() { return .None }
+    let parts = Vec.new<str>()
+    for item in s.queued.view_of() { parts.push(item.text.clone()) }
+    s.queued.clear()
+    .Some(std.text.join(parts, "\n"))
+}
+

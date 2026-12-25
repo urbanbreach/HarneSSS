@@ -11,13 +11,13 @@ import json
 from pathlib import Path
 
 CORE_LIMIT = 2_097_152
-# Runtime ceiling re-baselined from 2 MiB to 2 MiB + 64 KiB by the measured
-# decision in docs/decisions.md ("P5.3 runtime ceiling re-baseline"): descriptor-
-# relative tool/session I/O provably cannot fit the old ceiling (every scope
-# subset, reclamation route, and implementation lever was measured). Launcher
-# and ACP keep CORE_LIMIT. Any further runtime increase needs its own measured
-# recorded decision, and each growing increment must include a dedup audit.
-RUNTIME_LIMIT = 2_162_688
+# Runtime ceiling re-baselined from 2 MiB + 64 KiB to 2 MiB + 640 KiB by the
+# Phase 6 measured decision in docs/decisions.md: the full TUI parity surface
+# (markdown, custom themes, session branches/settings, thinking blocks) measured
+# 2,696,104 bytes with Blood 0.0.23 and cannot fit the old ceiling without
+# deleting the accepted release-polish scope. Launcher and ACP keep CORE_LIMIT.
+# Any further runtime increase needs its own measured recorded decision.
+RUNTIME_LIMIT = 2_818_048
 REQUIRED = (
     b"harness/installer/config.json",
     b"--harness-internal-manager-delegate",

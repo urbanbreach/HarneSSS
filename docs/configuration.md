@@ -10,7 +10,7 @@ Allowed keys: `provider` (`openai` or `anthropic`), `base_url`, `model`, `api_ke
 
 - Defaults: `provider=openai`, `base_url` defaults to `https://api.openai.com/v1` or `https://api.anthropic.com/v1`, `max_turns=4` (1..16), `timeout_ms=30000` (1..300000). A nonempty `model` and `api_key` (≤4096 bytes, single line) are required at provider load.
 - `base_url` ≤2048 bytes and validated as **HTTPS or exact loopback HTTP** (`localhost`, `::1`, `127.0.0.1`) with no userinfo, backslash, query, or fragment. Remote plaintext HTTP is rejected.
-- `theme` is TUI-only (`dark`/`light` per startup help); user config may set it, project config cannot.
+- `theme` is TUI-only and defaults to `system`; user config may set any valid theme name (built-in `dark`, `light`, `system`, or a custom JSON theme), project config cannot. Custom themes live in `$XDG_CONFIG_HOME/harness/themes/<name>.json` (fallback `$HOME/.config/harness/themes/<name>.json`) and `<workspace>/.harness/themes/<name>.json`; workspace files override user files. Theme JSON uses `name`, optional `appearance` (`dark`/`light`), optional `vars`, required `colors`, and optional `export`; values accept empty terminal default, 256-color indices, `#rgb`/`#rrggbb`, `oklch()`, `okhsl()`, and variable references. Invalid files are ignored by the picker and rejected at startup. Press `/reload` to reload changed theme files.
 - The provider API key is written to `$XDG_CONFIG_HOME/harness/providers/<provider>.header` (mode 0600, directory 0700) as `Authorization: Bearer …` (OpenAI) or `x-api-key: …` (Anthropic). Curl receives `--header @<file>` and stdin body; the key itself is never passed in argv. Redaction uses the header value (`ProviderConfig.secrets`).
 
 ## Project configuration
@@ -35,7 +35,7 @@ Environment is applied after user + project configuration:
 | `HARNESS_OPENAI_MODEL`, `HARNESS_ANTHROPIC_MODEL` | Model name |
 | `HARNESS_MAX_TURNS` | Integer turn limit (1..16) |
 | `HARNESS_TIMEOUT_MS` | Provider timeout in ms (1..300000) |
-| `HARNESS_THEME` | Startup TUI theme (`dark`/`light`); also accepted in user config |
+| `HARNESS_THEME` | Startup TUI theme (`dark`/`light`/`system`/custom); also accepted in user config |
 | `HARNESS_GLYPHS` | TUI glyph mode environment knob (see `app/ui/run.blood`) |
 | `HARNESS_MANAGER`, `HARNESS_RUNTIME`, `HARNESS_ACP` | Trusted absolute launcher/delegate overrides used by the launcher; relative paths, invalid UTF-8, missing/non-executable files fail closed |
 | `HARNESS_WEB_SEARCH_BASE_URL`, `HARNESS_WEB_SEARCH_AUTH_FILE`, `HARNESS_WEB_SEARCH_TIMEOUT_MS` | Trusted web-search runtime configuration; only validated values cross into the scrubbed web-search sidecar |
@@ -50,6 +50,8 @@ Internal `HARNESS_*_DELEGATING` markers prevent delegation recursion. Do not set
 | `$XDG_CONFIG_HOME/harness/extensions/lock.json` (0600) | Locked extensions (enabled/trusted + manifests), immutable version dirs under `extensions/<id>/<version>/` (entry 0700, manifest 0600) |
 | `$XDG_CONFIG_HOME/harness/extensions/guard.lock` | Stable flock guard for shared calls/exclusive mutations |
 | `$XDG_CONFIG_HOME/harness/content/lock.json`, `$XDG_CONFIG_HOME/harness/content/<id>/<version>/...` | Versioned skill/theme/prompt/agent content |
+| `$XDG_CONFIG_HOME/harness/themes/<name>.json` (fallback `$HOME/.config/harness/themes/<name>.json`), `<workspace>/.harness/themes/<name>.json` | Custom TUI theme files (`dark`/`light`/`system` are built in) |
+| `$XDG_CONFIG_HOME/harness/tui.json` (0600) | Persisted TUI settings, last selected theme, and `scoped_models` (`version: 1`; strict schema, invalid files ignored fail-closed) |
 | `$XDG_CONFIG_HOME/harness/trust.json` | Exact normalized workspace trust roots for project content/AGENTS injection |
 | `$XDG_CONFIG_HOME/harness/providers/<provider>.header` (0600) | Provider auth header file passed to curl |
 | `$XDG_STATE_HOME/harness/sessions/<name>/session.log`, `snapshot.bin` | Durable sessions (name `[A-Za-z0-9_-]{1,64}`) |

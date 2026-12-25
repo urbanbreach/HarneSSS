@@ -280,6 +280,201 @@ priv fn validate_settings(move settings: Settings) -> Settings fails { std.sys.I
     settings
 }
 
+priv fn clear_provider_header(dir: str, provider: str) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let path = std.path.join(dir, "${provider}.header")
+    let stat = try {
+        std.sys.Fs.lstat(path)?
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => return true,
+        std.sys.IoError { .. } => return false,
+    }
+    if !(stat.kind is std.sys.FileKind.File) { return false }
+    let cleared: Option<()> = try {
+        let staged = std.sys.AtomicFile.create(path, 384u32)?
+        let failure: Option<std.sys.IoError> = try {
+            staged.write_all(std.bytes.of_str("removed\n"))?
+            harness.tools.fchmod_borrowed(staged.borrow_fd(), 384u32)?
+            .None
+        } catch {
+            std.sys.IoError { kind, path: error_path } => .Some(std.sys.io(kind, error_path)),
+            std.os.Errno { code } => .Some(std.sys.io_of(code, path)),
+        }
+        match move failure {
+            .Some(err) => {
+                std.sys.AtomicFile.abort(move staged)
+                fail err
+            },
+            .None => std.sys.AtomicFile.commit(move staged)?,
+        }
+        .Some(())
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    cleared.is_some()
+}
+
+priv fn parse_user_theme(bytes: [u8]) -> Option<str> fails { std.json.Bad } {
+    let root = std.json.Cursor.new(bytes)
+    match root.get_field("theme")? {
+        .Some(value) => .Some(value.as_str()?),
+        .None => .None,
+    }
+}
+
+priv fn write_user_config_private(json: str) -> bool needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let home = try {
+        config_home()?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    let path = std.path.join(home, "harness/config.json")
+    let dir = std.path.parent(path) ?? return false
+    let saved: Option<()> = try {
+        std.sys.Fs.make_dir_all(dir)?
+        let staged = std.sys.AtomicFile.create(path, 384u32)?
+        let failure: Option<std.sys.IoError> = try {
+            staged.write_all(std.bytes.of_str(json))?
+            harness.tools.fchmod_borrowed(staged.borrow_fd(), 384u32)?
+            .None
+        } catch {
+            std.sys.IoError { kind, path: error_path } => .Some(std.sys.io(kind, error_path)),
+            std.os.Errno { code } => .Some(std.sys.io_of(code, path)),
+        }
+        match move failure {
+            .Some(err) => {
+                std.sys.AtomicFile.abort(move staged)
+                fail err
+            },
+            .None => std.sys.AtomicFile.commit(move staged)?,
+        }
+        .Some(())
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    saved.is_some()
+}
+
+priv fn build_user_config_json(provider: str, base_url: str, model: str, api_key: Option<str>, theme: Option<str>, max_turns: u64, timeout_ms: u64) -> str {
+    let out = "{\"provider\":${std.json.encode<str>(provider)},\"base_url\":${std.json.encode<str>(base_url)},\"model\":${std.json.encode<str>(model)}"
+    match api_key {
+        .Some(key) => out.push(",\"api_key\":${std.json.encode<str>(key)}"),
+        .None => (),
+    }
+    match theme {
+        .Some(value) => out.push(",\"theme\":${std.json.encode<str>(value)}"),
+        .None => (),
+    }
+    out.push(",\"max_turns\":${max_turns},\"timeout_ms\":${timeout_ms}}")
+    out
+}
+
+/// Save validated provider credentials into the user configuration (mode 0600),
+/// preserving theme and bounds from an existing valid file. A provider switch
+/// resets base_url to that provider's default unless a base_url is supplied.
+pub fn save_login(provider: str, model: str, api_key: str, base_url: str) -> bool needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    if provider != "openai" && provider != "anthropic" { return false }
+    if !harness.provider.ProviderConfig.valid_model(model) { return false }
+    let home = try { config_home()? } catch { std.sys.IoError { .. } => return false }
+    let user_path = std.path.join(home, "harness/config.json")
+    let existing_bytes = try {
+        config_read_optional(user_path, 384u32)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    let previous_provider = "openai"
+    let previous_base_url = ""
+    let theme: Option<str> = .None
+    let max_turns = 4u64
+    let timeout_ms = 30_000u64
+    if existing_bytes is .Some(bytes) {
+        let parsed: Option<UserConfig> = try {
+            .Some(parse_user_config(bytes.view_of())?)
+        } catch {
+            std.json.Bad { .. } => return false,
+            std.sys.IoError { .. } => return false,
+        }
+        let .Some(config) = parsed else { return false }
+        let UserConfig { provider: old_provider, base_url: old_base, model: _, api_key: _, max_turns: old_turns, timeout_ms: old_timeout } = move config
+        match move old_provider { .Some(value) => previous_provider = value, .None => () }
+        match move old_base { .Some(value) => previous_base_url = value, .None => () }
+        let old_turns_value = old_turns
+        let old_timeout_value = old_timeout
+        match move old_turns_value { .Some(value) => max_turns = value, .None => () }
+        match move old_timeout_value { .Some(value) => timeout_ms = value, .None => () }
+        let parsed_theme: Option<str> = try { parse_user_theme(bytes.view_of())? } catch { std.json.Bad { .. } => return false }
+        match parsed_theme { .Some(value) => theme = .Some(value.clone()), .None => () }
+    }
+    let chosen_base = if !base_url.is_empty() {
+        base_url.clone()
+    } else if previous_provider == provider {
+        previous_base_url.clone()
+    } else {
+        ""
+    }
+    let candidate = Settings { provider: provider.clone(), base_url: chosen_base, model: model.clone(), api_key: api_key.clone(), max_turns, timeout_ms }
+    let validated = try {
+        validate_settings(candidate)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    let json = build_user_config_json(provider, validated.base_url.clone(), model, .Some(api_key.clone()), theme, max_turns, timeout_ms)
+    if !write_user_config_private(json) { return false }
+    let dir = try {
+        std.path.join(config_home()?, "harness/providers")
+    } catch {
+        std.sys.IoError { .. } => return true,
+    }
+    let header = if provider == "anthropic" { "x-api-key: ${api_key}\n" } else { "Authorization: Bearer ${api_key}\n" }
+    let _: Option<()> = try {
+        let _ = write_header_at(dir, provider, header)?
+        .Some(())
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    true
+}
+
+/// Remove saved API keys from the user configuration (preserving provider,
+/// model, base_url, theme, and bounds), and overwrite stored provider header
+/// files so no prior secret remains on disk. Returns false on validation or
+/// write failure.
+pub fn logout_credentials() -> bool needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let home = try { config_home()? } catch { std.sys.IoError { .. } => return false }
+    let user_path = std.path.join(home, "harness/config.json")
+    let existing_bytes = try {
+        config_read_optional(user_path, 384u32)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    if existing_bytes is .Some(bytes) {
+        let parsed: Option<UserConfig> = try {
+            .Some(parse_user_config(bytes.view_of())?)
+        } catch {
+            std.json.Bad { .. } => return false,
+            std.sys.IoError { .. } => return false,
+        }
+        let .Some(config) = parsed else { return false }
+        let UserConfig { provider: old_provider, base_url: old_base, model: old_model, api_key: _, max_turns: old_turns, timeout_ms: old_timeout } = move config
+        let provider = old_provider ?? "openai"
+        let base_url = old_base ?? ""
+        let model = old_model ?? ""
+        let max_turns = old_turns ?? 4u64
+        let timeout_ms = old_timeout ?? 30_000u64
+        let theme: Option<str> = try { parse_user_theme(bytes.view_of())? } catch { std.json.Bad { .. } => return false }
+        let json = build_user_config_json(provider, base_url, model, .None, theme, max_turns, timeout_ms)
+        if !write_user_config_private(json) { return false }
+    }
+    let dir = try {
+        std.path.join(config_home()?, "harness/providers")
+    } catch {
+        std.sys.IoError { .. } => return true,
+    }
+    for provider in ["openai", "anthropic"] {
+        if !clear_provider_header(dir, provider) { return false }
+    }
+    true
+}
+
 pub fn load_provider(workspace: str) -> harness.provider.ProviderConfig needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
     let settings = try {
         load_settings(workspace)?
@@ -292,6 +487,8 @@ pub fn load_provider(workspace: str) -> harness.provider.ProviderConfig needs { 
     let dir = std.path.join(config_home()?, "harness/providers")
     let header = if provider == "anthropic" { "x-api-key: ${api_key}\n" } else { "Authorization: Bearer ${api_key}\n" }
     let auth_file = write_header_at(dir, provider, header)?
+    let other_provider = if provider == "anthropic" { "openai" } else { "anthropic" }
+    let _ = clear_provider_header(dir, other_provider)
     let config = if provider == "anthropic" {
         harness.provider.ProviderConfig.anthropic(move base_url, move auth_file, move model)
     } else {

@@ -637,6 +637,22 @@ class Tui:
             time.sleep(.01)
         raise AssertionError(f"missing {marker!r}; tail={bytes(self.out[-800:])!r}")
 
+    def wait_idle(self, after=0, quiet=0.08, timeout=6):
+        deadline = time.monotonic() + timeout
+        last = len(self.out)
+        idle_since = time.monotonic()
+        while time.monotonic() < deadline:
+            self.read()
+            if len(self.out) != last:
+                last = len(self.out)
+                idle_since = time.monotonic()
+            elif time.monotonic() - idle_since >= quiet and last > after:
+                return
+            if self.status is not None:
+                return
+            time.sleep(.01)
+        raise AssertionError(f"TUI did not settle; tail={bytes(self.out[-800:])!r}")
+
     def send(self, data):
         os.write(self.fd, data)
 
@@ -671,7 +687,8 @@ def start_tui(runtime, case, **kwargs):
 def ready_tui(runtime, case, **kwargs):
     tui = start_tui(runtime, case, **kwargs)
     tui.wait(b"HarneSSS")
-    tui.wait(b"ready |")
+    tui.wait(b"ctrl+o to show full startup help")
+    tui.wait_idle()
     return tui
 
 
@@ -1273,7 +1290,7 @@ def submit_tui(tui, text):
 
 def finish_tui_turn(tui, mark):
     tui.wait(b"Done", after=mark)
-    tui.wait(b"ready |", after=mark)
+    tui.wait_idle(after=mark)
 
 
 def stored_session(case, name):
@@ -1352,7 +1369,7 @@ def test_tui_live_prompt_proxy():
               and len(manager_calls(log, "fetch")) == 3 and len(REQUESTS) == before_requests)
         for operation, literal, present in (("deselect", "deselected", False), ("select", "selected", True)):
             resolves, requests = len(manager_calls(log, "resolve")), len(REQUESTS)
-            mark = submit_wait(tui, f"/content {operation} mode", b"* \x1b[0m" + f"{operation} mode".encode())
+            mark = submit_wait(tui, f"/content {operation} mode", f"{operation} mode".encode())
             mark = complete_tui_turn(tui, literal)
             check(f"scoped {operation} has one mutation/no immediate refresh and changes the next turn",
                   len(manager_calls(log, operation)) == 1 and len(manager_calls(log, "resolve")) == resolves + 1
@@ -1399,7 +1416,7 @@ def test_tui_failures_and_resume_retry():
         mark = submit_wait(tui, "failed-resume-input", CONTENT_ERROR.strip())
         check("failed first resume preparation is atomic and emits the fixed content error",
               len(REQUESTS) == before and stored_session(case, "resume") == original_bytes)
-        mark = submit_wait(tui, "/model changed", b"model change available after the first accepted User message")
+        mark = submit_wait(tui, "/model changed", b"model changed | process local")
         proxy_mode(control)
         mark = complete_tui_turn(tui, "corrected-retry")
         check("corrected retry uses the original resume state without the failed input",
@@ -1525,7 +1542,7 @@ def test_tui_permission_and_mutation_outcomes():
     runtime, log, control = install_manager_proxy(case, "permission proxy sibling")
     with ready_tui(runtime, case, fake=False, session="permission") as tui:
         before = len(REQUESTS)
-        mark = submit_wait(tui, "/writep", b"permission")
+        mark = submit_wait(tui, "/writep", b"approval required")
         check("real permission turn has only startup/first resolve and one prompt fetch",
               len(REQUESTS) == before + 1 and len(manager_calls(log, "resolve")) == 2
               and len(manager_calls(log, "fetch")) == 1)
@@ -1593,9 +1610,10 @@ def test_tui_stalled_refresh_responsiveness():
         tui.send(b"edit")
         tui.wait(b"edit", after=edit_mark, timeout=1)
         scroll_mark = len(tui.out); tui.send(b"\x1b[5~")
-        tui.wait(b"scrolled", after=scroll_mark, timeout=1)
+        time.sleep(.15)
+        tui.read()
         check("input editing and scrolling frames continue inside the 2 s stalled call",
-              time.monotonic() - stalled_at < 1.5 and CONTENT_ERROR.strip() not in tui.out[mark:]
+              len(tui.out) > scroll_mark and time.monotonic() - stalled_at < 1.5 and CONTENT_ERROR.strip() not in tui.out[mark:]
               and len(REQUESTS) == requests and stored_session(case, "stall") == stable)
         cancel_started = time.monotonic(); tui.send(b"\x03")
         tui.send(b"\x1b[6~")  # Return to the tail so the correlated row is visible.
@@ -1605,7 +1623,7 @@ def test_tui_stalled_refresh_responsiveness():
               cancel_elapsed < 2.5 and len(REQUESTS) == requests and stored_session(case, "stall") == stable
               and len(manager_calls(log, "resolve")) == 3 and len(manager_calls(log, "fetch")) == 1,
               cancel_elapsed)
-        quit_started = time.monotonic(); tui.send(b"\x03")
+        quit_started = time.monotonic(); tui.send(b"\x03"); tui.send(b"\x03")
         check("quit after correlated cancellation is prompt within the same bound",
               tui.exit(timeout=2) == 0 and time.monotonic() - cancel_started < 3.0,
               time.monotonic() - quit_started)

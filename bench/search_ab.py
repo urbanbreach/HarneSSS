@@ -229,6 +229,8 @@ def main():
                         "current/baseline median ratio must be <= budget; point estimates stay disclosed"),
         "bootstrap": {"resamples": BOOTSTRAP_RESAMPLES, "seed": BOOTSTRAP_SEED, "confidence": 0.95,
                       "statistic": "median of per-round paired current/baseline ratios"},
+        "order_balance": ("all 12 version/path entries rotate through every position; baseline/current "
+                          "pair order swaps every 12-round block so neither version always runs second"),
         "hashes": hashes,
         "fixture_bytes": None,
         "file_count": FILE_COUNT,
@@ -268,6 +270,7 @@ def main():
                     base_env, version_root, binaries)
 
             entries = [(version, path) for path in PATHS for version in VERSIONS]
+            swapped_entries = [(version, path) for path in PATHS for version in reversed(VERSIONS)]
             entry_count = len(entries)
             for name, (pattern, expected) in WORKLOADS.items():
                 samples = {version: {path: [] for path in PATHS} for version in VERSIONS}
@@ -278,8 +281,11 @@ def main():
                 paired = {path: [] for path in PATHS}
                 for round_index in range(args.runs + 1):
                     warmup = round_index == 0
-                    rotation = 0 if warmup else (round_index - 1) % len(entries)
-                    order = entries[rotation:] + entries[:rotation]
+                    measured_round = 0 if warmup else round_index - 1
+                    rotation = measured_round % entry_count
+                    block = measured_round // entry_count
+                    source = entries if warmup or block % 2 == 0 else swapped_entries
+                    order = source[rotation:] + source[:rotation]
                     raw_outputs = {}
                     payloads = {}
                     elapsed_outputs = {}

@@ -1,0 +1,265 @@
+namespace harness.app.ui
+
+pub const MAX_SESSION_LIST: u64 = 128u64
+
+pub fn valid_session_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 64u64 { return false }
+    for scalar in name.chars() {
+        let valid = (scalar >= 'a' && scalar <= 'z') || (scalar >= 'A' && scalar <= 'Z')
+            || (scalar >= '0' && scalar <= '9') || scalar == '-' || scalar == '_'
+        if !valid { return false }
+    }
+    true
+}
+
+priv fn session_store_root() -> Option<str> needs { std.sys.Env } {
+    let state = match std.sys.Env.var("XDG_STATE_HOME") {
+        .Some(path) if path.starts_with("/") && path.len() > 1u64 => path,
+        _ => match std.sys.Env.var("HOME") {
+            .Some(home) if home.starts_with("/") => std.path.join(home, ".local/state"),
+            _ => return .None,
+        },
+    }
+    .Some(std.path.join(state, "harness/sessions"))
+}
+
+pub fn session_directory(name: str) -> Option<str> needs { std.sys.Env } {
+    if !valid_session_name(name) { return .None }
+    let root = session_store_root() ?? return .None
+    .Some(std.path.join(root, name))
+}
+
+pub fn session_name_exists(name: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let dir = session_directory(name) ?? return false
+    let stat = try {
+        std.sys.Fs.lstat(dir)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    stat.kind is std.sys.FileKind.Dir
+}
+
+pub fn session_has_log(name: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let dir = session_directory(name) ?? return false
+    let log = std.path.join(dir, "session.log")
+    let stat = try {
+        std.sys.Fs.lstat(log)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    stat.kind is std.sys.FileKind.File
+}
+
+priv fn remove_branch_dir(path: str) needs { std.sys.Fs } {
+    let _: Option<()> = try {
+        std.sys.Fs.remove_tree(path)?
+        .Some(())
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+pub const MAX_BRANCH_FILES: u64 = 256u64
+pub const MAX_BRANCH_BYTES: u64 = 256u64 * 1024u64 * 1024u64
+
+pub fn read_branch_parent(name: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let dir = session_directory(name) ?? return ""
+    let path = std.path.join(dir, "branch.json")
+    let bytes = try {
+        std.sys.Fs.read_regular_bounded_nofollow(path, 4096u64)?
+    } catch {
+        std.sys.IoError { .. } => return "",
+    }
+    let text = try {
+        bytes.to_str()?
+    } catch {
+        std.Malformed { .. } => return "",
+    }
+    let clean = text.trim()
+    let cursor_bytes: [u8] = clean
+    let root = std.json.Cursor.new(cursor_bytes)
+    let kind: Option<std.json.Kind> = try root.kind()
+    let .Some(kind) = kind else { return "" }
+    if kind != .Object { return "" }
+    let parent_opt: Option<Option<str>> = try root.opt_str("parent")
+    let parent: Option<str> = parent_opt ?? .None
+    match parent {
+        .Some(parent) => if valid_session_name(parent) { parent.clone() } else { "" },
+        .None => "",
+    }
+}
+
+priv fn write_branch_meta(name: str, parent: str, kind: str) -> bool needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let dir = session_directory(name) ?? return false
+    let path = std.path.join(dir, "branch.json")
+    let payload = "{\"version\":1,\"parent\":${std.json.encode<str>(parent)},\"kind\":${std.json.encode<str>(kind)}}\n"
+    let saved: Option<()> = try {
+        let staged = std.sys.AtomicFile.create(path, 384u32)?
+        let failure: Option<std.sys.IoError> = try {
+            staged.write_all(std.bytes.of_str(payload))?
+            harness.tools.fchmod_borrowed(staged.borrow_fd(), 384u32)?
+            .None
+        } catch {
+            std.sys.IoError { kind, path: error_path } => .Some(std.sys.io(kind, error_path)),
+            std.os.Errno { code } => .Some(std.sys.io_of(code, path)),
+        }
+        match move failure {
+            .Some(err) => {
+                std.sys.AtomicFile.abort(move staged)
+                fail err
+            },
+            .None => std.sys.AtomicFile.commit(move staged)?,
+        }
+        .Some(())
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    saved.is_some()
+}
+
+/// Copy a durable session directory into a new branch name. Session format v1
+/// stays unchanged; lineage lives in a bounded sidecar `branch.json`.
+pub fn copy_session_tree(src_name: str, dst_name: str, kind: str) -> bool needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    if !valid_session_name(src_name) || !valid_session_name(dst_name) || src_name == dst_name { return false }
+    if !session_has_log(src_name) || session_name_exists(dst_name) { return false }
+    let .Some(src_dir) = session_directory(src_name) else { return false }
+    let .Some(dst_dir) = session_directory(dst_name) else { return false }
+    let entries_opt: Option<Vec<std.sys.DirEntry>> = try {
+        .Some(std.sys.Fs.list(src_dir)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(entries) = entries_opt else { return false }
+    let copied: Option<()> = try {
+        std.sys.Fs.make_dir_all(dst_dir)?
+        let files = 0u64
+        let bytes = 0u64
+        for entry in entries.view_of() {
+            if files >= MAX_BRANCH_FILES { fail std.sys.io(std.sys.IoKind.Invalid, "branch copy exceeds file limit") }
+            if !(entry.kind is std.sys.FileKind.File) || entry.name == "branch.json" { continue }
+            let from = std.path.join(src_dir, entry.name)
+            let stat = std.sys.Fs.lstat(from)?
+            let size = stat.len
+            if bytes + size > MAX_BRANCH_BYTES { fail std.sys.io(std.sys.IoKind.Invalid, "branch copy exceeds byte limit") }
+            let to = std.path.join(dst_dir, entry.name)
+            let _ = std.sys.Fs.copy_file(from, to)?
+            let fd = std.sys.Fs.open(to, std.sys.OpenHow.Read)?
+            defer harness.tools.close_fd_safe(move fd)
+            std.sys.set_file_mode(fd, 384u32)?
+            files += 1u64
+            bytes += size
+        }
+        .Some(())
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if copied.is_none() {
+        remove_branch_dir(dst_dir)
+        return false
+    }
+    if !write_branch_meta(dst_name, src_name, kind) {
+        remove_branch_dir(dst_dir)
+        return false
+    }
+    true
+}
+
+pub fn list_session_names() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let out = Vec.new<str>()
+    let root = session_store_root() ?? return out
+    let listed: Option<Vec<std.sys.DirEntry>> = try {
+        .Some(std.sys.Fs.list(root)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(entries) = listed else { return out }
+    for entry in entries.view_of() {
+        if out.len() >= MAX_SESSION_LIST { break }
+        if !(entry.kind is std.sys.FileKind.Dir) { continue }
+        if !valid_session_name(entry.name) { continue }
+        if !session_has_log(entry.name) { continue }
+        out.push(entry.name.clone())
+    }
+    out.sort()
+    out
+}
+
+pub fn menu_rebuild_resume(mut s: ViewState) needs { std.sys.Env, std.sys.Fs } {
+    let out = Vec.new<MenuItem>()
+    let names = list_session_names()
+    if names.is_empty() {
+        out.push(MenuItem {
+            id: "none",
+            label: "(no saved sessions)",
+            value: "",
+            description: "Use /new [NAME] to start a durable session",
+        })
+    } else {
+        for name in names.view_of() {
+            let current = name == s.session_name
+            out.push(MenuItem {
+                id: "session:${name}",
+                label: name.clone(),
+                value: if current { "(current)" } else { "" },
+                description: if current { "Current session" } else { "Resume this session" },
+            })
+        }
+    }
+    s.menu.items = out
+}
+
+pub fn open_resume_menu(mut s: ViewState) needs { std.sys.Env, std.sys.Fs } {
+    s.menu.close()
+    s.menu.active = true
+    s.menu.kind = .Sessions
+    s.menu.search = true
+    menu_rebuild_resume(mut s)
+    s.menu.recompute()
+    if !s.session_name.is_empty() {
+        menu_select_id(mut s, "session:${s.session_name}")
+    }
+}
+
+pub fn menu_rebuild_tree(mut s: ViewState) needs { std.sys.Env, std.sys.Fs } {
+    let out = Vec.new<MenuItem>()
+    let names = list_session_names()
+    if names.is_empty() {
+        out.push(MenuItem {
+            id: "none",
+            label: "(no sessions)",
+            value: "",
+            description: "Send a turn in a named session to create a durable branch",
+        })
+    } else {
+        for name in names.view_of() {
+            let current = name == s.session_name
+            let parent = read_branch_parent(name)
+            let value = if current {
+                "(current)"
+            } else if !parent.is_empty() {
+                "from ${parent}"
+            } else {
+                ""
+            }
+            out.push(MenuItem {
+                id: "session:${name}",
+                label: name.clone(),
+                value,
+                description: if current { "Current session" } else { "Switch to this branch" },
+            })
+        }
+    }
+    s.menu.items = out
+}
+
+pub fn open_tree_menu(mut s: ViewState) needs { std.sys.Env, std.sys.Fs } {
+    s.menu.close()
+    s.menu.active = true
+    s.menu.kind = .Tree
+    s.menu.search = true
+    menu_rebuild_tree(mut s)
+    s.menu.recompute()
+    if !s.session_name.is_empty() {
+        menu_select_id(mut s, "session:${s.session_name}")
+    }
+}

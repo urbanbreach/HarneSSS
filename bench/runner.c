@@ -22,6 +22,7 @@
 #include <errno.h>
 #include <time.h>
 #include <unistd.h>
+#include <sched.h>
 #include <sys/wait.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
@@ -58,6 +59,10 @@ int main(int argc, char **argv) {
     char out_path[4096];
     char err_path[4096];
     const char *capdir;
+    const char *pin_env;
+    int pin_cpu = -1;
+    long pin_value;
+    char *pin_end = NULL;
     int out_fd = -1;
     int err_fd = -1;
     int fa_ready = 0;
@@ -91,8 +96,30 @@ int main(int argc, char **argv) {
             capdir = "/tmp";
         }
     }
+    pin_env = getenv("HARNES_CPU_PIN");
+    if (pin_env != NULL && pin_env[0] != '\0') {
+        errno = 0;
+        pin_value = strtol(pin_env, &pin_end, 10);
+        if (errno != 0 || pin_end == pin_env || *pin_end != '\0' ||
+            pin_value < 0 || pin_value >= CPU_SETSIZE) {
+            fprintf(stderr, "runner: invalid HARNES_CPU_PIN=%s\n", pin_env);
+            return 3;
+        }
+        pin_cpu = (int)pin_value;
+    }
     /* Keep the child environment identical to a direct (non-runner) run. */
     unsetenv("HARNES_CAPTURE_DIR");
+    unsetenv("HARNES_CPU_PIN");
+    if (pin_cpu >= 0) {
+        cpu_set_t set;
+        CPU_ZERO(&set);
+        CPU_SET(pin_cpu, &set);
+        if (sched_setaffinity(0, sizeof set, &set) != 0) {
+            fprintf(stderr, "runner: sched_setaffinity(cpu %d) failed: %s\n",
+                    pin_cpu, strerror(errno));
+            return 3;
+        }
+    }
 
     out_fd = make_capture(capdir, "stdout", out_path, sizeof out_path);
     if (out_fd < 0) {

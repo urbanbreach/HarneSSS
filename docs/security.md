@@ -2,7 +2,7 @@
 
 HarneSSS is a local, single-user coding harness for **Linux x86-64-v3 only**. Its security model is fail-closed permission/trust checks, protected credential files, exact-byte artifact verification, and an explicit trust boundary for plugins. It is **not** a multi-tenant sandbox or a cloud service.
 
-The independent P5.9 security review, finding dispositions, audit logs, and final **SHIP-READY** verdict are recorded in [../evidence/phase5/p5-9-security-review/README.md](../evidence/phase5/p5-9-security-review/README.md) and its `reviews/` directory.
+The independent P5.9 security review, finding dispositions, audit logs, and final **SHIP-READY** verdict are recorded in [../evidence/phase5/p5-9-security-review/README.md](../evidence/phase5/p5-9-security-review/README.md) and its `reviews/` directory. Phase 6 keeps the same boundaries and adds the pinned release bootstrap and standalone ACP client; its evidence is indexed under [../evidence/phase6/](../evidence/phase6/).
 
 ## Transport, TLS, and cryptography
 
@@ -14,7 +14,7 @@ The independent P5.9 security review, finding dispositions, audit logs, and fina
 
 - Catalog artifacts and manifests are pinned by compiled-in SHA-256 constants matching `catalog/SHA256SUMS` (`sha256sum -c` 4/4 in the gate). Verification reads each input once, checks its exact bytes through external `sha256sum` stdin, rejects symlinks/group-or-other-writable sources, and re-verifies snapshots at apply. Installed extension entries are verified from the held descriptor and executed via `/proc/self/fd/N`.
 - **Checksums, not signatures:** there is no signing key/certificate/signature verification; a custom `--catalog PATH` is a trusted administrator anchor. No publisher-authenticity claim is made.
-- **Real network bootstrap/downloads remain gated/default-denied.** Catalog decode/fetch reject network locations; no downloader exists. Production egress is limited to user/env-configured provider curl and default-off web-search curl (Custom profile, validated HTTPS/loopback-HTTP base URL, 0600 auth file, explicit `--yes` and capability approval).
+- **Release bootstrap is SHA-256 pinned and narrow.** `bootstrap.sh` downloads only the release archive named by `release.lock` over HTTPS (or strict exact loopback HTTP with a numeric port and no userinfo for local verification), using fixed host `/usr/bin/curl` with timeouts and no HTTP redirect downgrade; it verifies the exact archive SHA-256 with fixed `/usr/bin/sha256sum` (no environment overrides), rejects absolute/parent-traversal/symlink/hardlink/special members before extraction, stages and replaces the install prefix with backup restoration on installer failure or interruption (two renames, not an atomic directory exchange), and restores the previous prefix if the launched installer fails. Catalog manifest/artifact network locations remain denied (`network-denied`); no other downloader exists. Production egress is limited to this release bootstrap, user/env-configured provider curl, and default-off web-search curl (Custom profile, validated HTTPS/loopback-HTTP base URL, 0600 auth file, explicit `--yes` and capability approval).
 
 ## Credentials and redaction
 
@@ -36,7 +36,7 @@ The independent P5.9 security review, finding dispositions, audit logs, and fina
 - **Provider stream bound (M-3/N-1):** fixed — 8 MiB per turn including early-stop trailing drain; failing closed aborts the child.
 - **Plugin environment/permissions (M-1):** fixed env scrub and web-search approval; declarative fs/process permissions remain an accepted trust boundary (no OS sandbox).
 - **No external pentest or live-provider/TLS verification**, Linux x86-64 only; non-Linux paths are source-inspected only. CRC32C/session integrity retains P5.5 non-cooperating-writer/TOCTOU residuals.
-- **Cold-page-cache and idle RSS** are not measured in the scorecard; see [benchmarking.md](benchmarking.md).
+- **Cold-page-cache and idle RSS:** Phase 6 measures interactive idle RSS and a clearly labeled file-scoped cold startup (`POSIX_FADV_DONTNEED` on release binaries). A true system-wide cold run requires root to write `/proc/sys/vm/drop_caches`; `bench/cold_cache.py` performs it automatically when permitted and otherwise records the exact skip reason. Fresh HOME is never labeled cold. See [benchmarking.md](benchmarking.md).
 
 ## Reporting
 

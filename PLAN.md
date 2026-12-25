@@ -11,9 +11,9 @@
   - The license, compatibility policy, and the stability promise for configuration, session, extension, and headless API formats.
 - The scope is a small native coding harness, not a cloud platform. The core excludes GUI code, payments, remote execution, multiple bundled agent harnesses, subagents, plan mode, and Code Mode. Those may only be proposed later as separate extensions.
 - The reference decisions are explicit:
-  - From [R3](https://github.com/redacted/R3): a minimal extensible core, optional features, packaged extensions/skills/prompts/themes, and a differential TUI.
-  - From [R1](https://github.com/redacted/R1): one native binary, scriptable headless commands, strict startup benchmarks, lazy extension loading, and an embeddable core.
-  - From [R2](https://github.com/redacted/R2): append-only durable sessions, snapshots, side storage for large outputs, and reducing tool output before it enters model context. Its cloud, payment, and multi-harness scope is not copied.
+  - Core design: a minimal extensible core, optional features, packaged extensions/skills/prompts/themes, and a differential full-screen TUI.
+  - Native design: one native binary, scriptable headless commands, strict startup benchmarks, lazy extension loading, and an embeddable core.
+  - Durable session design: append-only durable sessions, snapshots, side storage for large outputs, and reducing tool output before it enters model context. Cloud, payment, and multi-harness scope is not copied.
 - Small executable spikes prove the risky Blood paths before their design is adopted:
   - `pkg/tui`/`pkg/terminal`: differential rendering, bounded viewport output for long lines and large transcripts, Unicode widths, resize, exact paste, and untrusted-terminal-input sanitization. Full transcript virtualization is a Phase 1 requirement, not a Phase 0 claim.
   - Process and PTY execution: streaming output, cancellation, timeout, exit status, and broken pipes.
@@ -40,7 +40,7 @@
 - Confirm the provider, platform, extension transport, security approach, initial plugin catalog, performance budgets, and LOC budget in the decision record before starting the vertical slice.
 - Reproduce the reference comparison on the same host with release builds and interleaved baseline/challenger runs. Do not use the phrase “fastest harness” until the final comparative gate passes.
 
-## Phase 1 — Build the smallest core and R3-style TUI vertical slice
+## Phase 1 — Build the smallest core and full-screen differential TUI vertical slice
 
 ### End product
 
@@ -105,7 +105,7 @@
 ### End product
 
 - A versioned extension contract defines identity, API version, entry point, provided capabilities, requested permissions, dependencies, integrity metadata, and configuration schema. Installed versions and hashes are pinned in a lockfile.
-- Extensions support discover, install, enable, disable, update, remove, and `doctor` operations. Project-supplied extensions require explicit trust; installation never runs arbitrary package lifecycle scripts.
+- Extensions support discover, install, enable, disable, update, remove, and `doctor` operations. `harness extension update MANIFEST ENTRY` performs immutable-version updates with failure rollback; the catalog installer pins versions and rejects changing an installed version (`update-rejected`) unless the operator removes and reinstalls or uses the extension update operation. Project-supplied extensions require explicit trust; installation never runs arbitrary package lifecycle scripts.
 - Use the transport selected in Phase 0. The recommended design keeps hot core paths in process and starts optional sidecar plugins lazily, keeps them resident while in use, and provides timeouts, cancellation, restart backoff, protocol negotiation, and crash isolation.
 - Official Blood plugins are separate small packages/binaries. Classic-tool adapters implement the same conformance suite, so switching backends does not change agent-loop or TUI code.
 - The first author-curated catalog contains a small set of capabilities with selectable backends:
@@ -121,15 +121,15 @@
 
 - Additional catalog entries, such as `yq`, `taplo`, `bat`, or Tree-sitter highlighting, must each add a conformance suite and a measured benefit before installation options are exposed.
 - Legacy `grep`, `find`, `vim`, `sed`, and `awk` are not offered as replacement harness providers. This does not restrict commands a user chooses to run in their own shell.
-- The first public installer is released only now, after plugin selection works end to end. Earlier binaries remain developer-only.
-- `harness install` provides interactive and unattended installation with these profiles:
+- The first public installer is packaged and pinned by `release.lock` (deterministic release archive + bootstrap), only after plugin selection works end to end. Earlier binaries remain developer-only; publishing the pinned GitHub asset is an external operator step.
+- `harness install` provides interactive and unattended installation with these profiles (interactive mode shows the computed plan and requires an explicit `y` confirmation; profile/backend/plugin choices are supplied by flags):
   - **Minimal:** native core only; no optional extensions.
   - **Recommended:** the fastest passing search/file backends plus native JSON, fuzzy picking, and diff support; web search remains off until authenticated.
   - **Blood-only:** native backends wherever correctness, security, and performance gates pass; any external fallback is explained explicitly.
   - **Classic:** established modern executables such as `rg`, `fd`, and `jq` behind the same Blood core and extension contract.
   - **Custom:** an independent Blood/classic choice for every capability and explicit plugin selection.
 - The installer detects existing tools, offers pinned official plugins, records defaults, and supports `--dry-run`, `--json`, `--yes`, `--profile`, `--set capability=backend`, and `--plugin id@version`.
-- A tiny bootstrap only downloads, verifies, and launches the pinned installer binary. Installation is idempotent, supports rollback, writes only approved XDG/project locations, and uses audited checksum/signature implementations.
+- A tiny bootstrap downloads, SHA-256-verifies, safely unpacks, atomically stages, and launches the pinned installer binary from `release.lock`, using fixed host `/usr/bin/curl` and `/usr/bin/sha256sum`; it supports an explicit loopback HTTPS/HTTP test URL, idempotence, and prefix rollback when installation fails. Checksums are pinned (not signatures; see docs/security.md).
 - `harness doctor` reports missing tools, version mismatches, permission problems, plugin health, and configuration errors without changing the system.
 
 ### Tests
@@ -143,7 +143,7 @@
 
 ### Verification
 
-- From a clean environment, run the actual bootstrap, select each profile, install the chosen plugins, run `harness doctor`, and complete a real fixture coding task with each selected backend.
+- From a clean environment, run the actual bootstrap (`tests/bootstrap_integration.py` and the release gate), select each profile in isolated fresh rooms, install the chosen plugins, run `harness doctor`, and run a loopback fixture coding task; every backend also passes its shared conformance suites.
 - Inspect the resulting config and lockfile to confirm that only requested components and permissions were installed.
 - Repeat installation with identical choices and confirm no changes; repeat with a forced download/install failure and confirm the previous working installation remains usable.
 - Run `blood test` across the workspace and every official plugin, then test the built artifacts rather than relying only on `blood run`.
@@ -153,9 +153,9 @@
 
 ### End product
 
-- The R3-inspired TUI is feature-complete but still sparse: multiline editing, paste, history, completion, slash commands, transcript search/scroll/copy, session resume, provider/model selection, tool diffs, permission prompts, plugin management, themes, and clear recoverable errors.
+- The initial TUI is feature-complete at the core level: multiline editing, paste, history, completion, slash commands, transcript search/scroll/copy, session resume, provider/model selection, tool diffs, permission prompts, plugin management, themes, and clear recoverable errors. Phase 6 extends this with the release polish surface (markdown, thinking blocks, custom themes/settings, session branches/export/share, expanded command and keybindings, login/trust/ACP interoperability) while preserving virtualization and safe text paths.
 - Long transcripts remain virtualized; streaming tokens, tool output, and permission prompts use the same event stream as headless mode. Untrusted text is always rendered through safe text paths.
-- R3-style skills, prompt templates, and themes are installable extension content. Skill names/descriptions load lazily and full instructions load only when selected. Nested `AGENTS.md` instructions follow the same trust boundaries as other project content.
+- Skills, prompt templates, and themes are installable extension content. Skill names/descriptions load lazily and full instructions load only when selected. Nested `AGENTS.md` instructions follow the same trust boundaries as other project content.
 - MCP and subagents are optional extensions only if they pass the same conformance, security, performance, and LOC gates; neither becomes core scope by default.
 - Headless commands support `ask`, `ask --json`, `resume`, `status --json`, and `doctor --json`, with stable stdout/stderr separation and exit codes.
 - An Agent Client Protocol server over stdio exposes the same core to editors and a future GUI. The TUI, CLI, and ACP server are thin adapters over one agent core, not separate implementations.
@@ -184,9 +184,9 @@
 
 - Release builds use measured Blood optimization settings, including thin LTO and optimization level 3 where supported. PGO, SIMD, allocation reuse, and other complex optimizations are accepted only when benchmarks and reference-equivalence tests show a material win.
 - Steady-state rendering, streaming, and tool-dispatch paths avoid hidden clones and unnecessary allocations through borrowing, buffer reuse, batched writes, virtualization, and lazy loading. Private test wrappers use `@budget` to prevent avoidable heap allocations or buffer copies.
-- A reproducible scorecard compares HarneSSS with R1, R3, and R2 on equivalent workloads and the same host. It reports cold/warm startup, first frame, input latency, idle RSS, binary size, tool overhead, search performance, session resume, allocations, copies, and variance. “Fastest” is claimed only for workloads actually won and independently reproduced.
+- A reproducible scorecard compares HarneSSS with external reference harnesses on equivalent workloads and the same host. It reports warm startup, file-scoped cold startup (and system-wide cold startup when root can write `/proc/sys/vm/drop_caches`), first frame, input latency, startup peak RSS, interactive idle RSS, binary size, tool overhead, search performance, session resume, allocations, copies, and variance. “Fastest” is claimed only for workloads actually won and independently reproduced.
 - Blood TLS/cryptography is either independently audited and explicitly approved or replaced by an audited implementation before release. Dependency pins, artifact verification, credential handling, plugin permissions, and project trust have completed security review.
-- CI runs the supported OS/architecture matrix, clean installer tests, extension conformance, release tests, binary-size checks, and benchmark regression gates.
+- CI defines the supported OS/architecture matrix, clean installer and bootstrap tests, extension conformance, release tests, binary-size checks, and benchmark regression gates; the release gate executes the complete workflow locally, while GitHub-hosted runner execution is recorded as an external operator step when unavailable from the release host.
 - Minimal documentation covers installation, profiles, Blood/classic backend choices, configuration, permissions, sessions, plugin authoring, conformance testing, benchmarking, security, and troubleshooting.
 - Core, TUI, configuration, session, extension, CLI, and ACP contracts are versioned and frozen for the release. The GUI-ready deliverable is a stable embeddable core/ACP boundary with no GUI implementation in this plan.
 
@@ -196,8 +196,8 @@
 - Security tests cover permission bypass, symlink/path traversal, malicious project configuration, hostile plugins, prompt injection, secret leakage, corrupt downloads, and replayed side effects.
 - Every optimized kernel has a scalar or otherwise independent reference test, including edge cases and randomized differential cases.
 - Benchmark tests interleave baseline and challenger, report variance, verify equivalent output, and reject regressions beyond the agreed budget.
-- Clean-room tests install only released artifacts, run `doctor`, execute a coding task, install/switch/remove a plugin, resume a session, and roll back an upgrade.
-- An external test client drives the frozen core through ACP without access to TUI internals, proving the GUI boundary is usable.
+- Clean-room tests install only released artifacts, run `doctor`, execute a coding task, install/switch/remove a plugin, resume a session, reject in-place catalog upgrades, roll back a failed config commit and a failed extension update, exercise every installer profile in fresh isolated rooms, and run the black-box ACP suite.
+- A standalone stdlib-only external client (`examples/acp_client.py`, exercised by `tests/external_acp_client.py`) drives the frozen core through both launcher and direct ACP paths without access to TUI internals, proving the GUI boundary is usable.
 
 ### Verification
 
@@ -206,3 +206,27 @@
 - Reproduce the complete user workflow from the clean installer on every supported platform: choose tools/plugins → run `doctor` → complete a TUI coding task → resume through headless mode → switch a backend without changing core code.
 - Inspect the saved release artifacts, config, lockfile, session log, documentation, LOC report (`tokei`), dependency list, and benchmark report for correctness and completeness.
 - Obtain explicit acceptance of the performance, security, correctness, and size gates. Only after that acceptance may a separate GUI phase be planned against the frozen core/API.
+
+## Phase 6 — Release polish, TUI parity, bootstrap, and Blood 0.0.23 refresh
+
+### End product
+
+- The TUI release polish surface is integrated behind the same core/event/session contracts: markdown rendering, streamed display-only `thinking` blocks, custom JSON themes and persisted `tui.json` settings, session new/resume/rename/fork/clone/tree/compact/export/share, scoped-model cycling and thinking levels, masked login/logout, two-step project trust confirmation, hotkey/help/session overlays, and the expanded safe-text keybinding matrix. Docs/contracts, configuration, sessions, and permissions describe the surface; the frozen v1 manifest covers all contract files.
+- The Blood 0.0.23 upgrade is applied and verified (dependencies, toolchain lock, rewrite passes, delegate fast-path fix, VM-cap adjustment, curated plugin rebuilds). The release gate measures the resulting binaries and records a transparent Phase 6 re-baseline: release LOC ceiling **60,000** code lines and `harness-runtime` ceiling **2,818,048** bytes; launcher/ACP caps remain 2 MiB.
+- The release bootstrap and deterministic release archive are pinned in `release.lock`; `bootstrap.sh` verifies the pinned SHA-256 with fixed host tools (no environment overrides), validates HTTPS/strict loopback URLs, rejects absolute/traversal/symlink/hardlink/special archive members, normalizes trailing-slash prefixes, stages and replaces with rollback on installer failure or interruption, and rejects loopback userinfo spoofing. `tests/bootstrap_integration.py` proves success, bad checksum/override, unsafe member categories, loopback userinfo rejection, trailing-slash prefix, idempotence, and content/mode-preserving prefix rollback.
+- Measurement covers interactive idle RSS and file-scoped cold startup (`bench/idle_rss.py`, `bench/cold_cache.py`), with system-wide cold execution performed when root can drop caches and otherwise recorded with the exact skip reason. The scorecard reports both alongside warm startup, startup RSS, binary sizes, tool overhead, session/tool benchmarks, allocations, copies, and variance.
+- The standalone ACP client (`examples/acp_client.py`) and expanded clean-room proof (all profiles in fresh rooms, plugin update/rollback, external client, upgrade-rejection boundary) close the editor/GUI-facing boundary without GUI code.
+
+### Tests
+
+- Full `blood check`, `blood lint`, debug/release suites, seeded/property/fuzz lanes, core reachability, and every backend/extension/content/installer/ACP/PTY integration.
+- `bench/cold_cache.py` verifies warm and file-scoped outputs byte-for-byte; `bench/run_startup.sh` verifies 30/30 startup outputs; `bench/idle_rss.py` verifies clean TUI `/quit` exits and bounded idle RSS.
+- `tests/bootstrap_integration.py` covers pinned download success, checksum mismatch with fixed-tool override, loopback userinfo rejection, absolute/parent-traversal/symlink/hardlink/special archive rejection, trailing-slash prefix normalization, clean-HOME install, idempotence, and content/mode-preserving installer-failure prefix rollback.
+- `tests/external_acp_client.py` drives both `harness acp` and `harness-acp acp` as a separate stdlib-only process; clean-room profiles each install, doctor, status, and complete a loopback fixture task.
+- The Phase 6 contract manifest verifies every frozen contract file, expanded TUI command/event surface, bootstrap presence, and CLI/status/ACP handshake; release inspection checks binaries, caps, archive pin, clean-room, samples, docs, toolchain, and scorecard.
+
+### Verification
+
+- Run the full 60-record Phase 6 gate (`bench/gates.sh evidence/phase6/gate` with `HARNESS_LOC_LIMIT=60000`, pinned tokei, earlier search baseline, and the reference manifest) and the full scorecard (`bench/scorecard.py --out evidence/phase6/scorecard`).
+- Run `evidence/phase6/release-acceptance/inspect-release.py`, recording `acceptance.json`/`inspection.json`/samples and the final release acceptance with explicit boundaries (Linux x86-64-v3 only; checksums not signatures; no external pentest/live TLS; system-wide cold cache requires root; GitHub-hosted CI run is an external operator step; GUI is out of scope).
+- Confirm PLAN.md, decisions, README, docs, contracts, evidence, and the release lock agree before GUI work is proposed.

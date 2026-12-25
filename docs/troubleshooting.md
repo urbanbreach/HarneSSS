@@ -32,7 +32,7 @@ Run `blood check`/`blood lint` and the focused suites in [conformance-testing.md
 | Installer doesn't apply unattended | Interactive confirmation requires `--yes`; EOF/decline fails closed. Apply only after reviewing `--dry-run`. |
 | `profile-denied` in plan | `minimal` rejects tool backends and plugins; web-search is `off` in every profile and only selectable in `custom` with `web-search=curl`. |
 | `network-denied` in plan | Catalog manifest/artifact used a URL or non-local path. Network bootstrap/download is not implemented; use local catalog paths. |
-| `tool ... missing` / version issue | Install required host tool (`rg` ≥14, `fd` ≥10.5.2, `jq`, `fzf`, `git` for classic backends) or choose native/minimal/blood-only. |
+| `tool ... missing` / version issue | Install required host tool (`rg` ≥14, `fd` ≥10.5.2 plus GNU `/usr/bin/stat` ≥9.12 for `find`, `jq`, `fzf`, `git` for classic backends) or choose native/minimal/blood-only. |
 | `harness-manager is unavailable` | Keep sibling `harness-manager` next to `harness` (and on a fixed path); check executable permissions. Manager-backed commands (install/doctor/extension/content/catalog/web-search/diff/config-defaulted capabilities) require it. |
 | Optional capability call returns `ERROR invalid or disabled tool call` or exit 3 | Missing/invalid installer config disables optional capabilities, or backend is `off`; run `harness install` and `doctor`. |
 | `doctor` reports plugin/manifest issues | Inspect `harness extension doctor --json`; tampered entries/manifests or invalid lock must be repaired by removing/reinstalling the extension; do not hand-edit lock.json. |
@@ -68,8 +68,11 @@ Run `blood check`/`blood lint` and the focused suites in [conformance-testing.md
 
 | Symptom | Likely cause / fix |
 |---|---|
-| `code-line ceiling exceeded` | LOC ceiling (release 46,000; gate `HARNESS_LOC_LIMIT=46000`) was exceeded; run `bench/loc.py --output /tmp/loc.json` and inspect per-file code counts. Do not delete safety tests to fit. |
-| Binary size cap failure | Check `harness`/`harness-acp` (≤2 MiB) or `harness-runtime` (≤2,162,688 B). Build with never/strip? No — run gate/reachability audit and record a measured decision; do not silently change ceilings. |
+| `code-line ceiling exceeded` | LOC ceiling (Phase 6 release 60,000; gate `HARNESS_LOC_LIMIT=60000`) was exceeded; run `bench/loc.py --output /tmp/loc.json` and inspect per-file code counts. Do not delete safety tests to fit. |
+| Binary size cap failure | Check `harness`/`harness-acp` (≤2 MiB) or `harness-runtime` (≤2,818,048 B). Build with never/strip? No — run gate/reachability audit and record a measured decision; do not silently change ceilings. |
+| `bootstrap: SHA-256 verification failed` | The downloaded archive does not match `release.lock`; check the URL/network/proxy or republish the pinned archive. Do not edit the digest to bypass verification. |
+| `bootstrap: refusing non-HTTPS/non-loopback URL` | Only HTTPS or exact loopback HTTP (`127.0.0.1`, `localhost`, `[::1]`) is accepted; use the pinned release URL or a local loopback test server. |
+| `bootstrap: release archive contains ...` | The archive failed member safety checks (absolute/parent traversal/symlink/special file) or is missing required entries; reject it and regenerate with `bench/release_bundle.sh`. |
 | `blood test --release` refuses tape/VM tests | Expected: Blood 0.0.23 release mode is native-only. Use `--skip-tag vm` (the gate does); run `@tag("vm")` tests in debug, seed, and fuzz lanes. |
 | `blood profile --lines` unavailable | Host has no `perf` and SIGPROF line sampling is unsupported; use `--alloc`, `--heap-live`, and `--asm` (P5.7 M-5). |
 | `fuzz` produced a `bt1_…` token | Re-run `blood test --replay '<token>'` on the same source; do not delete the failing case. |

@@ -15,9 +15,9 @@ Only equivalent non-network commands are timed comparatively: --version and
 --help against all references, with isolated HOME/XDG directories and
 interleaved randomized repetition order. HarneSSS `status --json` is timed
 solely as an absolute, non-comparative measurement over populated private
-installer/lock state: reference status workloads are not equivalent (R3's
-unauthenticated check exits 1 by design) and are validated in pre-flight but
-never timed. HarneSSS median/p95/RSS gates are enforced and written to gates.json.
+installer/lock state: reference status workloads are not equivalent and are
+validated in pre-flight but never timed. HarneSSS median/p95/RSS gates are
+enforced and written to gates.json.
 Fresh-HOME repetitions use the same
 repetition count as the main benchmark and measure fresh configuration state
 with a warm page cache (the page cache is never dropped); they are not cold
@@ -45,61 +45,51 @@ BENCH = os.path.join(ROOT, "isolated", "bench")
 WORK = os.path.join(BENCH, "work")
 RESULTS = os.path.abspath(os.environ.get("HARNES_RESULTS", os.path.join(PROJECT, "evidence", "startup")))
 
-TOOLS = {
-    "harness": {
-        "path": os.environ.get("HARNES_BIN", os.path.join(PROJECT, "harness")),
-        "version": ["--version"],
-        "help": ["--help"],
-        "status": ["status", "--json"],
-        "version_string": "0.1.0",
-    },
-    "R1": {
-        "path": os.path.join(ROOT, "bin", "R1", "R1"),
-        "version": ["--version"],
-        "help": ["--help"],
-        "status": ["status"],
-        "version_string": "0.0.21",
-    },
-    "R2": {
-        "path": os.path.join(ROOT, "bin", "R2"),
-        "version": ["--version"],
-        "help": ["--help"],
-        "status": ["default"],
-        "version_string": "0.7.0 (build ef8a70531bbd)",
-    },
-    "R3": {
-        "path": "/usr/bin/R3",
-        "version": ["--version"],
-        "help": ["--help"],
-        "status": ["auth", "check", "--provider", "anthropic", "--no-refresh"],
-        "version_string": "1.10.0",
-        "env": {"R3_SKIP_VERSION_CHECK": "1"},
-        "expected": {"status": 1},
-    },
-    "R4": {
-        "path": os.path.join(ROOT, "bin", "R4", "R4-x86_64-unknown-linux-musl"),
-        "version": ["--version"],
-        "help": ["--help"],
-        "status": None,
-        "version_string": "0.179.0",
-    },
-    "R5": {
-        "path": os.path.join(ROOT, "bin", "R5", "R5"),
-        "version": ["--version"],
-        "help": ["--help"],
-        "status": None,
-        "version_string": "2.6.7",
-    },
-    "R6": {
-        "path": os.path.join(ROOT, "bin", "R6", "R6"),
-        "version": ["--version"],
-        "help": ["--help"],
-        "status": None,
-        "version_string": "1.64.0",
-    },
+HARNESS_TOOL = {
+    "path": os.environ.get("HARNES_BIN", os.path.join(PROJECT, "harness")),
+    "version": ["--version"],
+    "help": ["--help"],
+    "status": ["status", "--json"],
+    "version_string": "0.1.0",
 }
 
-ALL = ["harness", "R1", "R2", "R3", "R4", "R5", "R6"]
+
+def load_reference_specs():
+    """Load external reference commands from a local JSON manifest.
+
+    The manifest defaults to `$HARNES_REF_ROOT/refs.json` (overridable with
+    `HARNES_REFS_JSON`) and contains a `refs` list of objects with `name`,
+    `path`, `version`, `help`, `version_string`, and optionally `status`,
+    `env`, and `expected`. Keeping the manifest outside the repository lets
+    each host pin its own locally installed reference binaries.
+    """
+    path = os.environ.get("HARNES_REFS_JSON", os.path.join(ROOT, "refs.json"))
+    if not os.path.exists(path):
+        return {}
+    with open(path, "r", encoding="utf-8") as handle:
+        data = json.load(handle)
+    specs = {}
+    for item in data.get("refs", []):
+        name = item["name"]
+        if not isinstance(name, str) or not name or name == "harness":
+            raise SystemExit("reference manifest names must be nonempty and not 'harness'")
+        if name in specs:
+            raise SystemExit(f"duplicate reference name in manifest: {name}")
+        specs[name] = {
+            "path": item["path"],
+            "version": item["version"],
+            "help": item["help"],
+            "status": item.get("status"),
+            "version_string": item.get("version_string", ""),
+            "env": item.get("env", {}),
+            "expected": item.get("expected", {}),
+        }
+    return specs
+
+
+TOOLS = {"harness": HARNESS_TOOL, **load_reference_specs()}
+ALL = ["harness"] + [name for name in TOOLS if name != "harness"]
+
 
 # Tripwire: force any env-proxy-respecting HTTP client to fail fast against a
 # dead local port. Commands still succeed identically -> no proxied network.
@@ -153,6 +143,37 @@ def tool_dirs(tool, fresh=False):
     for d in dirs.values():
         os.makedirs(d, exist_ok=True)
     return dirs
+
+
+def choose_cpu_pin():
+    """Choose one available CPU for measured child runs.
+
+    Pinning removes CPU migration/SMT/frequency-scale noise from sub-millisecond
+    startup measurements; every tool in the comparison runs under the same pin.
+    HARNES_CPU_PIN overrides the automatic lowest-available-CPU choice.
+    """
+    override = os.environ.get("HARNES_CPU_PIN", "").strip()
+    available = None
+    try:
+        available = sorted(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        available = None
+    if override:
+        try:
+            cpu = int(override)
+        except ValueError as error:
+            raise SystemExit(f"HARNES_CPU_PIN must be an integer: {override!r}") from error
+        if available is not None and cpu not in available:
+            raise SystemExit(f"HARNES_CPU_PIN={cpu} is not in the process affinity set")
+        if cpu < 0:
+            raise SystemExit(f"HARNES_CPU_PIN must be non-negative: {cpu}")
+        return cpu
+    if available:
+        return available[0]
+    return None
+
+
+PIN_CPU = choose_cpu_pin()
 
 
 def make_env(tool, fresh=False):
@@ -222,6 +243,8 @@ def run_once(tool, cmd_name, fresh=False, baseline=None):
     env = make_env(tool, fresh=fresh)
     capdir = tempfile.mkdtemp(prefix="harnes-capture-")
     env["HARNES_CAPTURE_DIR"] = capdir
+    if PIN_CPU is not None:
+        env["HARNES_CPU_PIN"] = str(PIN_CPU)
     cmd = [RUNNER, TOOLS[tool]["path"]] + args
     t0 = time.perf_counter_ns()
     try:
@@ -461,13 +484,15 @@ def main():
             "state": PAGE_CACHE_STATE,
             "detail": PAGE_CACHE_DETAIL,
         },
+        "cpu_pin": PIN_CPU,
+        "cpu_pin_method": "measured child runs are pinned to one available CPU via runner sched_setaffinity; the pin variable is removed from the child environment",
         "seeds": SEEDS,
         "metrics": {
-            "version": "comparative across all references; warm config (reused HOME/XDG); warm page cache",
-            "help": "comparative across all references; warm config (reused HOME/XDG); warm page cache",
-            "status_harness_absolute": "absolute HarneSSS-only measurement over populated private config/lock state; reference status workloads are not equivalent and are not timed",
+            "version": "comparative across all references; warm config (reused HOME/XDG); warm page cache; single-CPU pinned",
+            "help": "comparative across all references; warm config (reused HOME/XDG); warm page cache; single-CPU pinned",
+            "status_harness_absolute": "absolute HarneSSS-only measurement over populated private config/lock state; reference status workloads are not equivalent and are not timed; single-CPU pinned",
             "status_fixture": status_fixture,
-            "version_fresh_home": "fresh-config (new HOME/XDG per run) with warm page cache across all references; not a cold page-cache measurement",
+            "version_fresh_home": "fresh-config (new HOME/XDG per run) with warm page cache across all references; single-CPU pinned; not a cold page-cache measurement",
         },
         "tools": {
             name: {
@@ -535,9 +560,9 @@ def main():
                 f.write(json.dumps(r) + "\n")
 
     # HarneSSS status is timed only as an absolute measurement. Reference
-    # status workloads are not equivalent (R3's unauthenticated check exits 1
-    # by design), so they are validated in pre-flight but never timed, and R3's
-    # exit-1 is never treated as a successful equivalent command.
+    # status workloads are not equivalent, so they are validated in pre-flight
+    # but never timed, and non-zero status exits are never treated as successful
+    # equivalent commands.
     print("benchmarking harness status (absolute, non-comparative)...", flush=True)
     runs = bench_command("status", ["harness"], reps=reps, warmup=3, fresh=False,
                          seed=SEEDS["status_harness_absolute"], preflight=preflight)

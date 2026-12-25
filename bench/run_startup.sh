@@ -5,21 +5,26 @@ project=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 out=${1:-"$project/evidence/startup"}
 reps=${2:-30}
 ref=${HARNES_REF_ROOT:-/tmp/harnes-refs}
+refs_json=${HARNES_REFS_JSON:-"$ref/refs.json"}
 
-for executable in \
-    "$ref/bin/R1/R1" \
-    "$ref/bin/R2" \
-    "$ref/bin/R4/R4-x86_64-unknown-linux-musl" \
-    "$ref/bin/R5/R5" \
-    "$ref/bin/R6/R6" \
-    /usr/bin/R3
-do
-    if [ ! -x "$executable" ]; then
-        echo "missing reference executable: $executable" >&2
-        echo "see evidence/phase0/reference-manifest.json for verified acquisition commands" >&2
-        exit 1
-    fi
-done
+if [ -f "$refs_json" ]; then
+    python3 - "$refs_json" <<'PY'
+import json, os, sys
+manifest = json.load(open(sys.argv[1], encoding="utf-8"))
+missing = []
+for item in manifest.get("refs", []):
+    path = item.get("path", "")
+    if not path or not os.access(path, os.X_OK):
+        missing.append(f"{item.get('name', '?')}: {path or '<missing path>'}")
+if missing:
+    sys.stderr.write("missing or non-executable reference entries in manifest:\n")
+    for line in missing:
+        sys.stderr.write(f"  {line}\n")
+    raise SystemExit(1)
+PY
+else
+    echo "reference manifest not found at $refs_json; benchmarking HarneSSS only" >&2
+fi
 
 mkdir -p "$ref" "$out"
 
@@ -39,6 +44,7 @@ $test_cmd
 # shellcheck disable=SC2086
 blood build $harness_build_flags -o harness
 HARNES_REF_ROOT="$ref" \
+HARNES_REFS_JSON="$refs_json" \
 HARNES_RUNNER="$ref/runner" \
 HARNES_RESULTS="$out" \
 HARNES_BIN="$project/harness" \

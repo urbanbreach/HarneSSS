@@ -5,7 +5,7 @@ Every optional capability has a fixed backend set; the model can supply only doc
 | Capability | Backends | Requirements / behavior |
 |---|---|---|
 | `search` | `native`, `ripgrep`, `off` | Native uses the in-process search engine; `ripgrep` delegates to an exact-version-detected `rg` (≥ 14.0.0) with canonical output validation; `off` denies with the disabled/exit-3 error. `recommended` selects `ripgrep`; `blood-only`/`minimal` select `native`. |
-| `find` | `native`, `fd`, `off` | Native descriptor walker; `fd` delegates to `fd` (≥ 10.5.2) with option injection prevented; canonical sorted output. `recommended`/`native` profiles use native. |
+| `find` | `native`, `fd`, `off` | Native descriptor walker; `fd` delegates to `fd` (≥ 10.5.2) plus GNU `/usr/bin/stat` (≥ 9.12) with option injection prevented; canonical sorted output. `recommended`/`native` profiles use native. |
 | `json` | `native`, `jq`, `off` | Native conversion/filtering; `jq` adapter receives the exact validated snapshot on stdin. Output equality and JSON sweep conformance are checked. |
 | `pick` | `native`, `fzf`, `off` | Native in-process picker; `fzf` adapter receives the exact snapshot on stdin and validates canonical shape. |
 | `diff` | `native`, `git`, `off` | Native structured diff; `git` adapter delegates with validated argv and deadline. |
@@ -27,7 +27,7 @@ The optional-tool plugin schemas are advertised only when configuration and lock
 
 ## Measured defaults and comparison
 
-`recommended` uses `search=ripgrep` and native `find/json/pick/diff`; this is the measured end-to-end Linux x86-64 default (see `bench/README.md` and `evidence/phase5/p5-8-scorecard/` for absolute native/classic measurements). Search A/B gates compare current binaries to a supplied earlier baseline with a 1.05 median-ratio budget and identical output verification; classic/native conformance and modular tests cover both directions. Backend benchmarks are informational where the gate scope says so; no blanket “fastest” claim is made.
+`recommended` uses `search=ripgrep` and native `find/json/pick/diff`; this is the measured end-to-end Linux x86-64 default (see `bench/README.md` and `evidence/phase6/scorecard/` for absolute native/classic measurements). Search A/B gates compare current binaries to a supplied earlier baseline with a 1.05 median-ratio budget and identical output verification; classic/native conformance and modular tests cover both directions. Backend benchmarks are informational where the gate scope says so; no blanket “fastest” claim is made.
 
 ## Plugin-backed capabilities
 

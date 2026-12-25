@@ -356,6 +356,22 @@ class Tui:
             time.sleep(.01)
         raise AssertionError(f"missing {marker!r}; tail={bytes(self.out[-1000:])!r}")
 
+    def wait_idle(self, after=0, quiet=0.08, timeout=6):
+        deadline = time.monotonic() + timeout
+        last = len(self.out)
+        idle_since = time.monotonic()
+        while time.monotonic() < deadline:
+            self.read()
+            if len(self.out) != last:
+                last = len(self.out)
+                idle_since = time.monotonic()
+            elif time.monotonic() - idle_since >= quiet and last > after:
+                return
+            if self.status is not None:
+                return
+            time.sleep(.01)
+        raise AssertionError(f"TUI did not settle; tail={bytes(self.out[-1000:])!r}")
+
     def send(self, data):
         os.write(self.fd, data)
 
@@ -568,7 +584,7 @@ try:
     tui = Tui(tui_env)
     tui.wait(b"HarneSSS")
     mark = len(tui.out); tui.send(b"cap-web\r")
-    tui.wait(b"permission", mark); tui.send(b"y")
+    tui.wait(b"approval required", mark); tui.send(b"y")
     WEB_SERVER.wait_request(5)
     descendants = tui.descendants()
     commands = {pid: cmdline(pid) for pid in descendants}
@@ -621,13 +637,13 @@ try:
     check("capability token survives every delegated scrub layer",
           bool(token_env) and all(value == capability_token for value in token_env.values()), token_env)
     mark = len(tui.out); tui.send(b"\x1b")
-    tui.wait(b"cancelled", mark); tui.wait(b"ready |", mark)
+    tui.wait(b"cancelled", mark); tui.wait_idle(mark)
     deadline = time.monotonic() + 3
     while time.monotonic() < deadline and any(pid_running(pid) for pid in captured):
         time.sleep(.01)
     check("TUI Escape kills the complete capability process tree",
           not any(pid_running(pid) for pid in captured), [(pid, cmdline(pid)) for pid in captured if pid_running(pid)])
-    tui.send(b"\x03")
+    tui.send(b"\x03"); tui.send(b"\x03")
     check("TUI remains usable after capability cancellation", tui.exit() == 0)
     save("capability-cancellation.ansi", tui.out)
     tui.close(); tui = None
@@ -660,14 +676,14 @@ try:
           and len(next(iter(token_values))) == 32
           and all(c in "0123456789abcdef" for c in next(iter(token_values))), token_values)
     mark = len(tui.out); tui.send(b"\x1b")
-    tui.wait(b"cancelled", mark); tui.wait(b"ready |", mark)
+    tui.wait(b"cancelled", mark); tui.wait_idle(mark)
     deadline = time.monotonic() + 3
     while time.monotonic() < deadline and any(pid_running(pid) for pid in captured):
         time.sleep(.01)
     check("TUI Escape kills timed classic delegate process groups",
           not any(pid_running(pid) for pid in captured), [(pid, cmdline(pid)) for pid in captured if pid_running(pid)])
     CONTROLLED_PIDS.clear()
-    tui.send(b"\x03")
+    tui.send(b"\x03"); tui.send(b"\x03")
     check("TUI remains usable after classic delegate cancellation", tui.exit() == 0)
     save("capability-classic-cancellation.ansi", tui.out)
     tui.close(); tui = None
