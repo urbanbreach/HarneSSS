@@ -1,6 +1,7 @@
 namespace harness.provider
 
 pub const MAX_SSE_BYTES: u64 = 1024u64 * 1024u64
+pub const MAX_TURN_SSE_BYTES: u64 = 8u64 * 1024u64 * 1024u64
 pub const POLL_NS: u64 = 50_000_000u64
 
 @derive(Eq, Copy)
@@ -264,6 +265,7 @@ pub struct StreamState {
     active_index: u64
     next_index: u64
     input_delta: bool
+    total_read: u64
     have_tool: bool
     tool_index: u64
     stop: bool
@@ -288,6 +290,7 @@ pub fn StreamState.with_kind(kind: WireKind) -> StreamState {
         active_index: 0u64,
         next_index: 0u64,
         input_delta: false,
+        total_read: 0u64,
         have_tool: false,
         tool_index: 0u64,
         stop: false,
@@ -580,6 +583,44 @@ pub fn ProviderSession.abort(move session: ProviderSession) needs { std.sys.Proc
 pub fn ProviderSession.close(move session: ProviderSession) -> ClosedSession needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     match move session {
         .Live { child, state } => {
+            // Drain any trailing stdout after an early protocol stop under the
+            // same per-turn cap; close() would otherwise capture it unbounded.
+            let discarded = std.bytes.Bytes.new()
+            loop {
+                let timed_out = false
+                let count = try {
+                    child.read_stdout_within(mut discarded, POLL_NS)?
+                } catch {
+                    err => {
+                        if err.kind is std.sys.IoKind.TimedOut {
+                            timed_out = true
+                            0u64
+                        } else {
+                            child.abort()
+                            fail err
+                        }
+                    }
+                }
+                if timed_out {
+                    let exited = try {
+                        child.try_wait()?
+                    } catch {
+                        err => {
+                            child.abort()
+                            fail err
+                        }
+                    }
+                    if exited.is_some() { break }
+                    continue
+                }
+                if count == 0u64 { break }
+                state.total_read += count
+                if state.total_read > MAX_TURN_SSE_BYTES {
+                    child.abort()
+                    fail std.sys.io(std.sys.IoKind.Invalid, "provider response exceeded the per-turn byte bound")
+                }
+                discarded.clear()
+            }
             let output = child.close()?
             let finished = state.finish()?
             ClosedSession { status: output.status, stderr: output.stderr, timed_out: output.timed_out, tool: finished.tool, completed: finished.completed, reason: finished.reason }
@@ -624,6 +665,10 @@ priv fn live_next(move child: std.sys.IoChild, move state: StreamState) -> (Prov
                     if count == 0u64 {
                         state.stop = true
                         break (ProviderSession.Live { child, state }, .Eof)
+                    }
+                    state.total_read += count
+                    if state.total_read > MAX_TURN_SSE_BYTES {
+                        fail std.sys.io(std.sys.IoKind.Invalid, "provider response exceeded the per-turn byte bound")
                     }
                 }
             }
@@ -799,7 +844,7 @@ priv fn curl_command(config: ProviderConfig) -> std.sys.Command {
     for arg in ["-i", "PATH=/usr/local/bin:/usr/bin:/bin", "HOME=/nonexistent", "LANG=C.UTF-8", "TZ=UTC", "/usr/bin/curl", "--disable"] {
         args.push(arg.clone())
     }
-    for arg in ["--globoff", "--silent", "--show-error", "--no-buffer", "--noproxy", "127.0.0.1,localhost", "--request", "POST", "--header", "Content-Type: application/json"] {
+    for arg in ["--globoff", "--silent", "--show-error", "--no-buffer", "--noproxy", "127.0.0.1,localhost", "--max-redirs", "0", "--proto", "=https,http", "--request", "POST", "--header", "Content-Type: application/json"] {
         args.push(arg.clone())
     }
     if config.kind is .Anthropic {

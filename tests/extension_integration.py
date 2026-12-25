@@ -184,15 +184,15 @@ def guard_probe(exclusive):
 def active_mutation(action):
     extension_id = f"hang{action}"
     payload = f"active-{action}"
-    content = (Path(__file__).parent / "fixtures/hang_plugin.py").read_bytes()
+    marker = ROOT / f"{action} call marker"
+    release = ROOT / f"{action} release"
+    content = (Path(__file__).parent / "fixtures/hang_plugin.py").read_text()
+    content = content.replace('TEST_MARKER = ""', f'TEST_MARKER = "{marker}"').replace('TEST_RELEASE = ""', f'TEST_RELEASE = "{release}"').encode()
     entry, manifest, _ = fixture(extension_id, "1.0.0", content)
     ok(run("extension", "install", str(manifest), str(entry), "--json"))
     guard_path = CONFIG / "harness/extensions/guard.lock"
     assert stat.S_IMODE(guard_path.stat().st_mode) == 0o600
-    marker = ROOT / f"{action} call marker"
-    release = ROOT / f"{action} release"
-    call_env = dict(ENV, HARNESS_TEST_MARKER=str(marker), HARNESS_TEST_RELEASE=str(release))
-    call = start("extension", "call", extension_id, "echo", "echo", payload, "--json", env=call_env)
+    call = start("extension", "call", extension_id, "echo", "echo", payload, "--json")
     mutation = None
     try:
         wait_for_payload(marker, payload, call)
@@ -242,33 +242,34 @@ try:
     assert direct.returncode == 0 and json.loads(direct.stdout) == json.loads(empty.stdout)
     CHECKS.append("delegate failure and direct manager agree with empty discover")
 
-    # A real manager-spawned entry inherits the environment marker but not the
-    # manager's internal argv flag. Both core and manager must refuse re-entry.
-    for target in ("manager", "core"):
-        marker = ROOT / f"recursion-{target}-marker"
-        variable = "HARNESS_MANAGER" if target == "manager" else "HARNESS_CORE"
-        arguments = "catalog --json" if target == "manager" else "--version"
-        script = f"#!/bin/sh\nexec \"${{{variable}}}\" {arguments} 2>\"$HARNESS_RECURSION_MARKER\"\n".encode()
-        entry, manifest, _ = fixture(f"recursion-{target}", "1.0.0", script)
-        recursive_env = dict(
-            ENV,
-            HARNESS_MANAGER=BIN + "-manager",
-            HARNESS_CORE=BIN,
-            HARNESS_RECURSION_MARKER=str(marker),
-        )
-        ok(run("extension", "install", str(manifest), str(entry), "--json", env=recursive_env))
-        process = start("extension", "call", f"recursion-{target}", "echo", "echo", "x", "--json", env=recursive_env)
-        try:
-            stdout, stderr = process.communicate(timeout=10)
-        except subprocess.TimeoutExpired:
-            stop(process)
-            raise
-        finally:
-            stop(process)
-        assert process.returncode == 1, (target, process.returncode, stdout, stderr)
-        assert marker.read_text().count("recursive manager delegate refused") == 1, (target, marker.read_text())
-        ok(run("extension", "remove", f"recursion-{target}", "--json"))
-    CHECKS.append("manager-spawned entries cannot re-enter core or manager")
+    # A real manager-spawned non-web entry receives only the fixed minimal
+    # environment; inherited provider keys and HARNESS_* paths are scrubbed.
+    marker = ROOT / "extension-env-dump"
+    script = f"#!/bin/sh\nenv > \"{marker}\"\n".encode()
+    entry, manifest, _ = fixture("env-scrub", "1.0.0", script)
+    scrub_env = dict(
+        ENV,
+        HARNESS_MANAGER=BIN + "-manager",
+        HARNESS_CORE=BIN,
+        OPENAI_API_KEY="scrub-canary",
+        HARNESS_RECURSION_MARKER="should-not-leak",
+    )
+    ok(run("extension", "install", str(manifest), str(entry), "--json", env=scrub_env))
+    process = start("extension", "call", "env-scrub", "echo", "echo", "x", "--json", env=scrub_env)
+    try:
+        process.communicate(timeout=10)
+    except subprocess.TimeoutExpired:
+        stop(process)
+        raise
+    finally:
+        stop(process)
+    env_text = marker.read_text()
+    assert "OPENAI_API_KEY" not in env_text and "HARNESS_MANAGER=" not in env_text, env_text
+    assert "HARNESS_CORE" not in env_text and "HARNESS_RECURSION_MARKER" not in env_text, env_text
+    assert "PATH=/usr/bin:/bin" in env_text and "HOME=/nonexistent" in env_text, env_text
+    marker.unlink()
+    ok(run("extension", "remove", "env-scrub", "--json"))
+    CHECKS.append("non-web manager-spawned entries receive the scrubbed environment")
 
     entry_v1, manifest_v1, row_v1 = fixture("echo", "1.0.0", b"version-one")
     installed = ok(run("extension", "install", str(manifest_v1), str(entry_v1), "--json"))

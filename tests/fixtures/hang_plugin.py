@@ -8,6 +8,8 @@ import sys
 import time
 
 MAX_PAYLOAD = 64 * 1024 * 1024
+TEST_MARKER = ""
+TEST_RELEASE = ""
 
 
 def crc32c(data):
@@ -53,10 +55,10 @@ while True:
         send_json({"version": 1, "id": 0, "ok": True,
                    "payload": json.dumps(["echo"], separators=(",", ":")), "error": ""})
         continue
-    marker = os.environ.get("HARNESS_TEST_MARKER")
+    marker = TEST_MARKER or os.environ.get("HARNESS_TEST_MARKER", "")
     if marker:
         Path(marker).write_text(request["payload"])
-    release = os.environ.get("HARNESS_TEST_RELEASE")
+    release = TEST_RELEASE or os.environ.get("HARNESS_TEST_RELEASE", "")
     if release:
         deadline = time.monotonic() + 30
         while not Path(release).exists():
