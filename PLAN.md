@@ -129,7 +129,7 @@
   - **Classic:** established modern executables such as `rg`, `fd`, and `jq` behind the same Blood core and extension contract.
   - **Custom:** an independent Blood/classic choice for every capability and explicit plugin selection.
 - The installer detects existing tools, offers pinned official plugins, records defaults, and supports `--dry-run`, `--json`, `--yes`, `--profile`, `--set capability=backend`, and `--plugin id@version`.
-- A tiny bootstrap downloads, SHA-256-verifies, safely unpacks, atomically stages, and launches the pinned installer binary from `release.lock`, using fixed host `/usr/bin/curl` and `/usr/bin/sha256sum`; it supports an explicit loopback HTTPS/HTTP test URL, idempotence, and prefix rollback when installation fails. Checksums are pinned (not signatures; see docs/security.md).
+- A tiny bootstrap downloads, SHA-256-verifies, safely unpacks, stages, and launches the pinned installer binary from `release.lock`, using fixed host `/usr/bin/curl` and `/usr/bin/sha256sum` (no environment overrides); it supports an explicit strict loopback HTTPS/HTTP test URL, idempotence, and prefix rollback on failure or interruption (two renames; not atomic directory exchange). Checksums are pinned (not signatures; see docs/security.md).
 - `harness doctor` reports missing tools, version mismatches, permission problems, plugin health, and configuration errors without changing the system.
 
 ### Tests

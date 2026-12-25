@@ -7,7 +7,7 @@ HarneSSS targets **Linux x86-64-v3 (glibc)** only. macOS, Linux arm64, and Windo
 - **Blood `0.0.23`** and its matching precompiled std-store (the `blood` binary and `std-store/` directory must stay together). `workspace.blood` pins `toolchain: "0.0.23"`; `toolchain.lock` records the pinned `linux-x86_64` release archive digest verified by CI; `package.lock` pins all 10 source dependencies.
 - **Clang 16+** (`$BLOOD_CC` may point to a specific compiler) and the system C toolchain/libc required by Blood.
 - **Python 3** (integration tests, benchmark/evidence tooling).
--- Host tools for classic/conformance paths: `rg` (ripgrep ≥ 14), `fd` (≥ 10.5.2), GNU `/usr/bin/stat` (≥ 9.12 for `find` with `fd`), `jq`, `fzf`, `git`, `curl` (≥ 8), and `tokei` for LOC reports. The native core alone does not require `rg`, `fd`, `stat`, `jq`, `fzf`, or `git`.
+- Host tools for classic/conformance paths: `rg` (ripgrep ≥ 14), `fd` (≥ 10.5.2), GNU `/usr/bin/stat` (≥ 9.12 for `find` with `fd`), `jq`, `fzf`, `git`, `curl` (≥ 8), and `tokei` for LOC reports. The native core alone does not require `rg`, `fd`, `stat`, `jq`, `fzf`, or `git`.
 - Linux `x86-64-v3` CPU (AVX2/BMI2 etc.), as required by the Blood compiler/runtime.
 
 For CI and reproducible installs, use the pinned Blood release archive and verify `SHA256SUMS.txt` (the workflow in [ci.md](ci.md) does this). `package.lock` pins all 10 Blood source dependencies by URL, commit `f3fc22cb0beab5bef698feaf274a7d472deb61af` (tag `v0.0.23`), and `blake3:` hash; run `blood pkg why NAME` to inspect them.
@@ -45,9 +45,12 @@ Keep the binaries as siblings in one directory (for example the repository root 
 `release.lock` pins the deterministic release archive (`harness-0.1.0-linux-x86_64-v3.tar.gz`,
 built by `bench/release_bundle.sh` from the 14 binaries, `catalog/`, and `LICENSE`) by
 SHA-256 and names its HTTPS release URL. `bootstrap.sh` downloads that pinned archive
--(HTTPS or strict exact loopback HTTP with numeric port and no userinfo), verifies it with fixed `/usr/bin/sha256sum` (environment overrides are not honored), rejects
--absolute/parent-traversal/symlink/hardlink/special archive members, stages and replaces the release
--under the prefix with rollback on installer failure or interruption (two renames; not atomic directory exchange), and launches that release's `harness install` with forwarded arguments.
+(HTTPS or strict exact loopback HTTP with numeric port and no userinfo), verifies it with
+fixed `/usr/bin/sha256sum` (environment overrides are not honored), rejects
+absolute/parent-traversal/symlink/hardlink/special archive members, stages and replaces the
+release under the prefix with rollback on installer failure or interruption (two renames;
+not atomic directory exchange), and launches that release's `harness install` with
+forwarded arguments.
 The default prefix is `$XDG_DATA_HOME/harness`, falling back to
 `$HOME/.local/share/harness`; a failed installer restores any previous prefix.
 
