@@ -2,13 +2,13 @@
 
 HarneSSS is a local, single-user coding harness for **Linux x86-64-v3 only**. Its security model is fail-closed permission/trust checks, protected credential files, exact-byte artifact verification, and an explicit trust boundary for plugins. It is **not** a multi-tenant sandbox or a cloud service.
 
-The independent P5.9 security review, finding dispositions, audit logs, and final **SHIP-READY** verdict are recorded in [../evidence/phase5/p5-9-security-review/README.md](../evidence/phase5/p5-9-security-review/README.md) and its `reviews/` directory. Phase 6 keeps the same boundaries and adds the pinned release bootstrap and standalone ACP client; its evidence is indexed under [../evidence/phase6/](../evidence/phase6/).
+The independent P5.9 security review, finding dispositions, audit logs, and final **SHIP-READY** verdict are recorded in [../evidence/phase5/p5-9-security-review/README.md](../evidence/phase5/p5-9-security-review/README.md) and its `reviews/` directory. Phase 6 added the pinned release bootstrap and standalone ACP client; Phase 7 adds manual live-provider validation against Stencil DeepSeek and refreshes the release evidence. Current evidence is indexed under [../evidence/phase7/](../evidence/phase7/); Phase 6 remains historical under [../evidence/phase6/](../evidence/phase6/).
 
 ## Transport, TLS, and cryptography
 
 - Production HTTPS uses fixed host `/usr/bin/curl` with system libcurl/OpenSSL defaults. Curl is invoked through `/usr/bin/env -i` with fixed non-secret environment, argv arrays (no shell), `--disable`, `--globoff`, `--noproxy`, `--max-redirs 0`, `--proto =https,http`, timeouts, and no `--insecure`/`-k`. Redirects are refused; provider streams are bounded per event (1 MiB) and per turn (8 MiB, including bounded close drain after early stop).
 - **Blood TLS and cryptography are unaudited and not used for production transport or authentication.** No `std.crypto`, `std.tls`, `pkg/tls`, `pkg/bls`, `pkg/jwt`, `pkg/kzg`, `pkg/merkle`, or `pkg/secp256k1` reference exists in production code. Extension/content/catalog SHA-256 checks use the external audited `/usr/bin/sha256sum` over exact in-memory bytes (shared `core/tools/hash.blood`). `std.hash.crc32c` is used only for accident detection in frames/session/display, never authenticity/security.
-- **TLS verification is the host curl default.** No live external HTTPS endpoint is exercised by tests (loopback HTTP/fake providers only); a custom verifier is not implemented.
+- **TLS verification is the host curl default.** Automated tests and CI use loopback HTTP/fake providers only; a manual Phase 7 live run against Stencil Cloud (`https://cloud.stencil.so/v1`, DeepSeek) exercised the production host curl/OpenSSL path with a mode-0600 auth header file and isolated HOME/XDG (sanitized evidence under `../evidence/phase7/live-stencil/`). No custom verifier, CA pinning, or independent TLS audit is implemented, and other providers/endpoints were not live-tested.
 
 ## Artifact verification and network gating
 
@@ -35,8 +35,8 @@ The independent P5.9 security review, finding dispositions, audit logs, and fina
 - **Provider plaintext HTTP/URL validation (M-2):** fixed — provider `base_url` is HTTPS or exact loopback HTTP with no credentials/backslash/query/fragment. Loopback HTTP is still plaintext by design for local mocks.
 - **Provider stream bound (M-3/N-1):** fixed — 8 MiB per turn including early-stop trailing drain; failing closed aborts the child.
 - **Plugin environment/permissions (M-1):** fixed env scrub and web-search approval; declarative fs/process permissions remain an accepted trust boundary (no OS sandbox).
-- **No external pentest or live-provider/TLS verification**, Linux x86-64 only; non-Linux paths are source-inspected only. CRC32C/session integrity retains P5.5 non-cooperating-writer/TOCTOU residuals.
-- **Cold-page-cache and idle RSS:** Phase 6 measures interactive idle RSS and a clearly labeled file-scoped cold startup (`POSIX_FADV_DONTNEED` on release binaries). A true system-wide cold run requires root to write `/proc/sys/vm/drop_caches`; `bench/cold_cache.py` performs it automatically when permitted and otherwise records the exact skip reason. Fresh HOME is never labeled cold. See [benchmarking.md](benchmarking.md).
+- **No external pentest**, Linux x86-64 only; non-Linux paths are source-inspected only. One live OpenAI-compatible provider path (Stencil DeepSeek) was exercised manually in Phase 7; Anthropic live transport, other providers, and independent TLS verification were not. CRC32C/session integrity retains P5.5 non-cooperating-writer/TOCTOU residuals.
+- **Cold-page-cache and idle RSS:** Phase 6/7 measure interactive idle RSS and a clearly labeled file-scoped cold startup (`POSIX_FADV_DONTNEED` on release binaries). A true system-wide cold run requires root to write `/proc/sys/vm/drop_caches`; `bench/cold_cache.py` performs it automatically when permitted and otherwise records the exact skip reason. Fresh HOME is never labeled cold. See [benchmarking.md](benchmarking.md).
 
 ## Reporting
 

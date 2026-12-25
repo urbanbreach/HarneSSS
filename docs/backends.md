@@ -27,7 +27,7 @@ The optional-tool plugin schemas are advertised only when configuration and lock
 
 ## Measured defaults and comparison
 
-`recommended` uses `search=ripgrep` and native `find/json/pick/diff`; this is the measured end-to-end Linux x86-64 default (see `bench/README.md` and `evidence/phase6/scorecard/` for absolute native/classic measurements). Search A/B gates compare current binaries to a supplied earlier baseline with a 1.05 median-ratio budget and identical output verification; classic/native conformance and modular tests cover both directions. Backend benchmarks are informational where the gate scope says so; no blanket “fastest” claim is made.
+`recommended` uses `search=ripgrep` and native `find/json/pick/diff`; this is the measured end-to-end Linux x86-64 default (see `bench/README.md` and `evidence/phase7/scorecard/` for absolute native/classic measurements). Search A/B gates compare current binaries to a supplied earlier baseline with a 1.05 median-ratio budget and identical output verification; classic/native conformance and modular tests cover both directions. Backend benchmarks are informational where the gate scope says so; no blanket “fastest” claim is made.
 
 ## Plugin-backed capabilities
 

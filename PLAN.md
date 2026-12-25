@@ -227,8 +227,8 @@
 
 ### Verification
 
-- Run the full 60-record Phase 6 gate (`bench/gates.sh evidence/phase6/gate` with `HARNESS_LOC_LIMIT=60000`, pinned tokei, earlier search baseline, and the reference manifest) and the full scorecard (`bench/scorecard.py --out evidence/phase6/scorecard`).
-- Run `evidence/phase6/release-acceptance/inspect-release.py`, recording `acceptance.json`/`inspection.json`/samples and the final release acceptance with explicit boundaries (Linux x86-64-v3 only; checksums not signatures; no external pentest/live TLS; system-wide cold cache requires root; GitHub-hosted CI run is an external operator step; GUI is out of scope).
+- Historical Phase 6 record (superseded by Phase 7): run the full 60-record Phase 6 gate (`bench/gates.sh evidence/phase6/gate` with `HARNESS_LOC_LIMIT=60000`, pinned tokei, earlier search baseline, and the reference manifest) and the full scorecard (`bench/scorecard.py --out evidence/phase6/scorecard`).
+- Historical Phase 6 acceptance: run `evidence/phase6/release-acceptance/inspect-release.py`, recording `acceptance.json`/`inspection.json`/samples and the final release acceptance with explicit boundaries (Linux x86-64-v3 only; checksums not signatures; no external pentest/live TLS; system-wide cold cache requires root; GitHub-hosted CI run is an external operator step; GUI is out of scope).
 - Confirm PLAN.md, decisions, README, docs, contracts, evidence, and the release lock agree before GUI work is proposed.
 
 ## Phase 7 — Live provider validation and release refresh
