@@ -185,8 +185,8 @@ run diff-benchmark python3 bench/diff.py "$out/diff-benchmark.json" --harness ./
 run startup bench/run_startup.sh "$out/startup" 30
 run idle-rss python3 bench/idle_rss.py --harness ./harness --reps 30 --out "$out/idle-rss.json"
 run cold-cache python3 bench/cold_cache.py --harness ./harness --project "$project" --reps 30 --out "$out/cold-cache.json"
-run contract-freeze python3 evidence/phase6/contract-freeze/verify-contracts.py --output "$out/contract-freeze.json"
-run clean-room python3 evidence/phase6/clean-room/clean-room-proof.py --project "$project" --out "$out/clean-room"
+run contract-freeze python3 evidence/phase7/contract-freeze/verify-contracts.py --output "$out/contract-freeze.json"
+run clean-room python3 evidence/phase7/clean-room/clean-room-proof.py --project "$project" --out "$out/clean-room"
 cat > "$out/logs/gate-status.json" <<EOF
 {
   "check": {"command": ["blood", "check", "--all-errors"], "returncode": 0, "log": "$out/logs/check.log"},
@@ -247,8 +247,8 @@ cat > "$out/logs/gate-status.json" <<EOF
   "startup": {"returncode": 0, "log": "$out/logs/startup.log", "evidence": "$out/startup/gates.json"},
   "idle_rss": {"returncode": 0, "log": "$out/logs/idle-rss.log", "evidence": "$out/idle-rss.json"},
   "cold_cache": {"returncode": 0, "log": "$out/logs/cold-cache.log", "evidence": "$out/cold-cache.json"},
-  "contract_freeze": {"command": ["python3", "evidence/phase6/contract-freeze/verify-contracts.py", "--output", "$out/contract-freeze.json"], "returncode": 0, "log": "$out/logs/contract-freeze.log", "evidence": "$out/contract-freeze.json"},
-  "clean_room": {"command": ["python3", "evidence/phase6/clean-room/clean-room-proof.py", "--project", "$project", "--out", "$out/clean-room"], "returncode": 0, "log": "$out/logs/clean-room.log", "evidence": "$out/clean-room/clean-room.json"}
+  "contract_freeze": {"command": ["python3", "evidence/phase7/contract-freeze/verify-contracts.py", "--output", "$out/contract-freeze.json"], "returncode": 0, "log": "$out/logs/contract-freeze.log", "evidence": "$out/contract-freeze.json"},
+  "clean_room": {"command": ["python3", "evidence/phase7/clean-room/clean-room-proof.py", "--project", "$project", "--out", "$out/clean-room"], "returncode": 0, "log": "$out/logs/clean-room.log", "evidence": "$out/clean-room/clean-room.json"}
 }
 EOF
 printf 'ok: all gates passed; evidence in %s\n' "$out"

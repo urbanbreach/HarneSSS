@@ -1,6 +1,6 @@
 # Frozen contracts (release 0.1.0 / contract v1)
 
-This document freezes the public HarneSSS contracts after P5.10 and through the Phase 6 release gate. The machine-readable freeze manifest is `evidence/phase6/contract-freeze/contracts.sha256`; `verify-contracts.py` in the same directory verifies those hashes, version constants, and the key CLI/status/ACP handshake behavior. Any breaking change requires a contract version bump, migration notes, and an updated freeze record; additive changes that preserve documented behavior may land with regression tests.
+This document freezes the public HarneSSS contracts after P5.10 and through the Phase 7 release gate. The machine-readable freeze manifest is `evidence/phase7/contract-freeze/contracts.sha256`; `verify-contracts.py` in the same directory verifies those hashes, version constants, and the key CLI/status/ACP handshake behavior. Any breaking change requires a contract version bump, migration notes, and an updated freeze record; additive changes that preserve documented behavior may land with regression tests.
 
 | Contract | Version | Runtime version marker / source of truth |
 |---|---|---|
@@ -16,7 +16,7 @@ This document freezes the public HarneSSS contracts after P5.10 and through the 
 
 - One agent state machine drives CLI, TUI, and ACP. Messages have roles `system`, `user`, `assistant` (with optional tool call identity/name/arguments), and `tool`; events are `pending`, `thinking`, `text`, `permission`, `tool_result`, `done`, `error`, `cancelled` as projected by each surface. `thinking` is display-only streamed reasoning and never enters durable conversation messages.
 - Tools are `read_file`, `list_files`, `write_file`, `shell` plus installer-gated optional capabilities (`search`, `find`, `json`, `pick`, `diff`, `web_search`). Every action passes the single permission path; approval is explicit, idempotent, and handles uncertainty without replay. Model/malicious content cannot approve itself or expand capabilities.
-- Provider boundary supports `openai` and `anthropic` streaming adapters plus a deterministic fake provider. Wire requests use `POST` OpenAI `/chat/completions` or Anthropic `/messages` semantics via fixed host `/usr/bin/curl`; SSE events are bounded per event (1 MiB) and per turn (8 MiB, including early-stop close drain). Provider step: user prompt → streamed text/tool calls → ordered tool results → final response; turn limit is bounded (default 4, max 16).
+- Provider boundary supports `openai` and `anthropic` streaming adapters plus a deterministic fake provider. Wire requests use `POST` OpenAI `/chat/completions` or Anthropic `/messages` semantics via fixed host `/usr/bin/curl`; SSE events are bounded per event (1 MiB) and per turn (8 MiB, including early-stop close drain). OpenAI-compatible chunks with an empty `choices` array (usage-only stream metadata) are ignored; malformed JSON, truncated streams, and multiple tool calls remain rejected. Provider step: user prompt → streamed text/tool calls → ordered tool results → final response; turn limit is bounded (default 4, max 16).
 - The embeddable boundary is ACP; GUI clients must drive the core through ACP/CLI without TUI internals. No GUI code is part of this release.
 
 ## TUI contract v1
@@ -66,4 +66,4 @@ This document freezes the public HarneSSS contracts after P5.10 and through the 
 
 ## Compatibility policy
 
-Within contract v1 for release `0.1.0`: preserve documented fields, event names, exit classes, version markers, formats, file modes, and security decisions; additive fields/methods are allowed when old clients remain correct and tests cover them. Any removal/rename/semantic break or new required field requires a bumped contract/version marker, migration documentation, and an updated freeze manifest. The Phase 6 release gate re-verifies this freeze and the clean-room proof before acceptance.
+Within contract v1 for release `0.1.0`: preserve documented fields, event names, exit classes, version markers, formats, file modes, and security decisions; additive fields/methods are allowed when old clients remain correct and tests cover them. Any removal/rename/semantic break or new required field requires a bumped contract/version marker, migration documentation, and an updated freeze manifest. The Phase 7 release gate re-verifies this freeze and the clean-room proof before acceptance.

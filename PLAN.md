@@ -230,3 +230,30 @@
 - Run the full 60-record Phase 6 gate (`bench/gates.sh evidence/phase6/gate` with `HARNESS_LOC_LIMIT=60000`, pinned tokei, earlier search baseline, and the reference manifest) and the full scorecard (`bench/scorecard.py --out evidence/phase6/scorecard`).
 - Run `evidence/phase6/release-acceptance/inspect-release.py`, recording `acceptance.json`/`inspection.json`/samples and the final release acceptance with explicit boundaries (Linux x86-64-v3 only; checksums not signatures; no external pentest/live TLS; system-wide cold cache requires root; GitHub-hosted CI run is an external operator step; GUI is out of scope).
 - Confirm PLAN.md, decisions, README, docs, contracts, evidence, and the release lock agree before GUI work is proposed.
+
+## Phase 7 — Live provider validation and release refresh
+
+### End product
+
+- The OpenAI-compatible provider adapter is validated against a real model provider on this host through the production `/usr/bin/curl` transport path: Stencil Cloud (`https://cloud.stencil.so/v1`) with `deepseek/deepseek-v4.1-flash`. Validation covers headless `ask --json`, a real `read_file` tool round trip, headless session resume, TUI streaming, TUI write permission approval, TUI write completion, clean quit, and TUI resume with a live follow-up.
+- Live validation found and fixed OpenAI-compatible SSE usage-only chunks with an empty `choices` array (emitted after `finish_reason`); they are ignored as stream metadata while malformed JSON, truncated streams, and multiple tool calls remain rejected. A regression test covers the chunk shape, including `content`/`reasoning_content` nulls.
+- Key handling is verified end to end in isolated HOME/XDG/workspace: mode-0600 config/header files, no key in argv, no key in stdout/stderr, session logs, or TUI screen captures. Sanitized live evidence is stored under `evidence/phase7/live-stencil/`.
+- The release archive, contract freeze (Phase 7 manifest), clean-room proof, full gate, scorecard, release inspection, and acceptance evidence are refreshed for the fix. Phase 6 evidence remains historical.
+
+### Tests
+
+- `core/provider/provider_tests.blood` covers usage-only chunks after `finish_reason`, reasoning/text deltas, and rejection of malformed/incomplete/multi-tool streams.
+- Live manual matrix (not CI): simple `ask`, `read_file` tool call, headless resume, TUI read, TUI write permission/approval/completion, `/quit`, TUI resume, and a live follow-up prompt; all outputs and session artifacts scanned for key leakage.
+- Full Phase 7 gate (`bench/gates.sh evidence/phase7/gate`) reruns all 60 existing records, contract freeze, clean-room, bootstrap, installer, conformance/integration, startup, idle/cold, and release archive checks.
+- `evidence/phase7/release-acceptance/inspect-release.py` verifies gate evidence, binaries/archive, frozen manifest, clean-room, sample artifacts, live Stencil evidence presence/content, docs, and scorecard.
+
+### Verification
+
+- Run focused `blood test core/provider/provider_tests.blood`, then the full gate with `HARNESS_LOC_LIMIT=60000`, pinned tokei, earlier search baseline, and host reference manifest.
+- Run `bench/scorecard.py --out evidence/phase7/scorecard`, `inspect-release.py`, and the independent final review; record acceptance under `evidence/phase7/release-acceptance/`.
+- Confirm PLAN.md, decisions, README, docs, contracts, evidence, and release.lock agree before publication.
+
+### Boundaries
+
+- Only one live provider/model path was exercised; Anthropic live transport and other providers remain fixture-only. No external pentest/audit, publisher signing key, system-wide root cold-cache run, GitHub-hosted CI execution, or release publication is claimed here.
+- macOS/Windows/other architectures and GUI remain unclaimed/out of scope.
