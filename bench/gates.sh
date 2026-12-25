@@ -10,7 +10,8 @@ rm -f "$out/logs/gate-status.json" "$out/binary.json" "$out/loc.json" "$out/core
     "$out/json-conformance.json" "$out/json-modular.json" "$out/json-sweep.json" "$out/json-benchmark.json" \
     "$out/pick-conformance.json" "$out/pick-modular.json" "$out/pick-benchmark.json" \
     "$out/diff-conformance.json" "$out/diff-modular.json" "$out/diff-benchmark.json"
-rm -f "$out/startup/gates.json" "$out/startup/summary.json"
+rm -f "$out/startup/gates.json" "$out/startup/summary.json" "$out/contract-freeze.json"
+rm -rf "$out/clean-room"
 cd "$project"
 plugin_dir=$(mktemp -d "${TMPDIR:-/tmp}/harnes-gate-plugin.XXXXXX")
 trap 'rm -rf "$plugin_dir"' EXIT HUP INT TERM
@@ -166,6 +167,8 @@ run diff-conformance python3 tests/diff_conformance.py --harness ./harness --dif
 run diff-modular python3 tests/diff_modular.py ./harness ./harness-diff --output "$out/diff-modular.json"
 run diff-benchmark python3 bench/diff.py "$out/diff-benchmark.json" --harness ./harness --diff ./harness-diff --runs 30
 run startup bench/run_startup.sh "$out/startup" 30
+run contract-freeze python3 evidence/phase5/p5-11-contract-freeze/verify-contracts.py --output "$out/contract-freeze.json"
+run clean-room python3 evidence/phase5/p5-11-contract-freeze/clean-room-proof.py --project "$project" --out "$out/clean-room"
 cat > "$out/logs/gate-status.json" <<EOF
 {
   "check": {"command": ["blood", "check", "--all-errors"], "returncode": 0, "log": "$out/logs/check.log"},
@@ -220,7 +223,9 @@ cat > "$out/logs/gate-status.json" <<EOF
   "diff_conformance": {"returncode": 0, "log": "$out/logs/diff-conformance.log", "evidence": "$out/diff-conformance.json"},
   "diff_modular": {"returncode": 0, "log": "$out/logs/diff-modular.log", "evidence": "$out/diff-modular.json"},
   "diff_benchmark": {"returncode": 0, "log": "$out/logs/diff-benchmark.log", "evidence": "$out/diff-benchmark.json"},
-  "startup": {"returncode": 0, "log": "$out/logs/startup.log", "evidence": "$out/startup/gates.json"}
+  "startup": {"returncode": 0, "log": "$out/logs/startup.log", "evidence": "$out/startup/gates.json"},
+  "contract_freeze": {"command": ["python3", "evidence/phase5/p5-11-contract-freeze/verify-contracts.py", "--output", "$out/contract-freeze.json"], "returncode": 0, "log": "$out/logs/contract-freeze.log", "evidence": "$out/contract-freeze.json"},
+  "clean_room": {"command": ["python3", "evidence/phase5/p5-11-contract-freeze/clean-room-proof.py", "--project", "$project", "--out", "$out/clean-room"], "returncode": 0, "log": "$out/logs/clean-room.log", "evidence": "$out/clean-room/clean-room.json"}
 }
 EOF
 printf 'ok: all gates passed; evidence in %s\n' "$out"

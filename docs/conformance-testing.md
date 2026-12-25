@@ -38,7 +38,7 @@ TOKEI=$(command -v tokei) HARNESS_LOC_LIMIT=46000 \
   bash bench/gates.sh evidence/phase5/current
 ```
 
-`bench/gates.sh` records **53 sequential records** and fails on the first failure. It covers:
+`bench/gates.sh` records **55 sequential records** and fails on the first failure. It covers:
 
 - `blood check --all-errors`, `blood lint`, full debug `blood test --timeout 20`, release `blood test --release --timeout 20 --skip-tag vm`.
 - `blood build --lto thin --opt 3` for the five release binaries (`harness`, `harness-runtime`, `harness-manager`, `harness-acp`, `harness-native`) and helper/plugin binaries (`harness-find`, `harness-find-fd`, `harness-json`, `harness-json-jq`, `harness-pick`, `harness-pick-fzf`, `harness-diff`, `harness-web-search`, `harness-echo`).
@@ -46,8 +46,9 @@ TOKEI=$(command -v tokei) HARNESS_LOC_LIMIT=46000 \
 - Core reachability/marker audit (`tests/core_reachability.py`).
 - Integration/conformance: `ask_integration.sh`, `runtime_integration.py`, `harness_integration.py`, `capability_tools_integration.py`, `echo` plugin build, `extension_integration.py`, curated catalog `sha256sum -c` + `cmp`, `installer_integration.py` (clean temporary HOME/XDG matrix), `content_integration.py`, `content_runtime_integration.py`, `acp_integration.py`, web conformance/modular/benchmark, search/find/json/pick/diff conformance + modular + benchmarks, JSON sweep, sidecar integration.
 - Benchmark gates: `bench/search_ab.py` against the supplied baseline directory (150 runs, paired median ratio, 1.05 budget), `bench/run_startup.sh` startup gates (warm version/help/fresh-HOME/status 30 runs each with output verification, size/RSS caps), and per-backend search A/B comparisons. With an empty `HARNESS_SEARCH_BASELINE_DIR`, the A/B record reports `identical-binaries` without a timing comparison — supply a real earlier-release baseline for a true regression gate.
+- Contract/clean-room gates: `evidence/phase5/p5-11-contract-freeze/verify-contracts.py` verifies the frozen v1 contract hashes/version markers and CLI/status/ACP handshake; `clean-room-proof.py` copies only released binaries/helpers and catalog into a fresh room and runs install → doctor → loopback coding task → resume → plugin install/switch/remove → in-place upgrade rejection → failed config-commit rollback → external ACP client.
 
-Evidence logs/JSON are written under the supplied evidence directory; `logs/gate-status.json` records all 53 records.
+Evidence logs/JSON are written under the supplied evidence directory; `logs/gate-status.json` records all 55 records.
 
 ## Focused suites
 
@@ -65,4 +66,4 @@ New behavior needs focused tests; private allocation-sensitive wrappers use `@bu
 
 ## Clean installer and clean-room tests
 
-`tests/installer_integration.py` exercises every profile, backend choice, tool detection/missing tools, dry-run, unattended `--yes`, rollback after failure, tamper/hash rejection, permission-denied writes, spaces in paths, and clean temporary HOME/XDG state. The clean-room end-to-end proof (released artifacts only, doctor → coding task → plugin switch → resume → rollback, external ACP client) is tracked in P5.11; see [ci.md](ci.md) for how CI runs the current suites.
+`tests/installer_integration.py` exercises every profile, backend choice, tool detection/missing tools, dry-run, unattended `--yes`, rollback after failure, tamper/hash rejection, permission-denied writes, spaces in paths, and clean temporary HOME/XDG state. The P5.11 clean-room proof (`evidence/phase5/p5-11-contract-freeze/clean-room-proof.py`, wired as the `clean-room` gate record) copies only released binaries/helpers and catalog into a fresh room with no source tree/.git/.blood and drives install → doctor → coding task → resume → plugin install/switch/remove → in-place upgrade rejection → failed config-commit rollback → external ACP client (`tests/acp_integration.py`). See [contracts.md](contracts.md) and [ci.md](ci.md).

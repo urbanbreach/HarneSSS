@@ -52,6 +52,7 @@ Profiles, backend choices, provider configuration, permissions, sessions, plugin
 
 | Topic | Document |
 |---|---|
+| Frozen v1 contracts (core, TUI, config, session, extension, CLI, ACP) | [docs/contracts.md](docs/contracts.md) |
 | Installation, prerequisites, helper binaries, clean-HOME checks | [docs/installation.md](docs/installation.md) |
 | Installer profiles and selection semantics | [docs/profiles.md](docs/profiles.md) |
 | Blood-native vs classic backends and tool requirements | [docs/backends.md](docs/backends.md) |
@@ -72,6 +73,6 @@ Profiles, backend choices, provider configuration, permissions, sessions, plugin
 - **Checksums, not signatures.** Catalog artifacts are SHA-256 pinned; network bootstrap/downloads remain default-denied.
 - **Plugins are trusted user code, not a sandbox.** Installed extensions are hash-verified and environment-scrubbed, but `fs.read`/`fs.write`/`process` manifest permissions are declarative.
 - **Interactive idle RSS and cold-page-cache startup are not measured by the current scorecard.** The scorecard reports warm-page-cache startup, startup peak RSS, allocations, copies, and variance with its limitations recorded.
-- **Contracts are being frozen in P5.11.** Treat CLI/ACP/config/session/extension formats as release candidates until the contract-freeze record lands.
+- **Contracts are frozen for v1 (release 0.1.0).** See [docs/contracts.md](docs/contracts.md) and the verified freeze manifest under `evidence/phase5/p5-11-contract-freeze/`.
 
 See [LICENSE](LICENSE) for licensing.
