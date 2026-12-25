@@ -1,0 +1,80 @@
+# Troubleshooting
+
+Start with read-only diagnostics:
+
+```sh
+harness doctor --json
+harness status --json
+blood check --all-errors
+blood test --timeout 20
+```
+
+Run `blood check`/`blood lint` and the focused suites in [conformance-testing.md](conformance-testing.md) if a command fails. Never edit session logs, extension locks, or installer configs by hand to bypass a refusal; fix the underlying state or start with a clean temporary HOME/XDG to isolate it.
+
+## Installation and configuration
+
+| Symptom | Likely cause / fix |
+|---|---|
+| `HOME or absolute XDG_CONFIG_HOME is required` / denied state path | Set absolute `HOME` and/or `XDG_CONFIG_HOME`; sessions require `HOME` or absolute `XDG_STATE_HOME`. Relative paths are rejected. |
+| `user configuration must have mode 0600` | `chmod 600 "$XDG_CONFIG_HOME/harness/config.json"`; directories/files must be regular, not symlinks. |
+| `configuration symlinks are refused` / `.harness symlinks are refused` | Replace symlinked config/`.harness` with real files/directories. |
+| `unknown configuration key` | Only the documented keys are accepted. Project config permits `model`, `max_turns`, `timeout_ms` only; provider/base_url/api_key/theme/approval belong in user config or environment. |
+| `base_url must be an HTTPS URL or loopback HTTP URL without credentials` | Use `https://…` or exact `http://localhost`, `http://127.0.0.1`, or `http://[::1]`; remove userinfo, query, fragment, backslash, or control/whitespace bytes. |
+| `a valid model is required` / API key denied | Provide a single-line `model` and `api_key` (≤4096 bytes); environment values cannot be empty or contain newlines. |
+| `blood ...` fails with missing package provenance receipt | Run `blood pkg fetch` with the same store/XDG environment as the build, or use the CI-installed pinned Blood + store; verify `blood --version` is `0.0.19`. |
+| `harness: recursive manager delegate refused` / runtime/ACP delegate refused | A launcher/manager marker pair was forged or mis-set (`HARNESS_MANAGER_DELEGATING`, `HARNESS_*_DELEGATE_FLAG`, etc.). Unset internal markers; invoke the launcher normally. |
+
+## Installer and backends
+
+| Symptom | Likely cause / fix |
+|---|---|
+| `harness install` exits with usage/`ok:false` and no writes | Wrong profile/flag/name, unknown capability/backend, or invalid option combination (`--set`, `--plugin id@version`, `--catalog`). Run `--dry-run --json` and inspect `issues`/`items`. |
+| Installer doesn't apply unattended | Interactive confirmation requires `--yes`; EOF/decline fails closed. Apply only after reviewing `--dry-run`. |
+| `profile-denied` in plan | `minimal` rejects tool backends and plugins; web-search is `off` in every profile and only selectable in `custom` with `web-search=curl`. |
+| `network-denied` in plan | Catalog manifest/artifact used a URL or non-local path. Network bootstrap/download is not implemented; use local catalog paths. |
+| `tool ... missing` / version issue | Install required host tool (`rg` ≥14, `fd` ≥10.5.2, `jq`, `fzf`, `git` for classic backends) or choose native/minimal/blood-only. |
+| `harness-manager is unavailable` | Keep sibling `harness-manager` next to `harness` (and on a fixed path); check executable permissions. Manager-backed commands (install/doctor/extension/content/catalog/web-search/diff/config-defaulted capabilities) require it. |
+| Optional capability call returns `ERROR invalid or disabled tool call` or exit 3 | Missing/invalid installer config disables optional capabilities, or backend is `off`; run `harness install` and `doctor`. |
+| `doctor` reports plugin/manifest issues | Inspect `harness extension doctor --json`; tampered entries/manifests or invalid lock must be repaired by removing/reinstalling the extension; do not hand-edit lock.json. |
+| Backend switch seems ignored | With an installer config present, delegated calls use the recorded default unless `--backend` is explicitly supplied; run `hash -r`/check you're invoking the sibling `harness` and re-run `status --json`. |
+
+## Plugins, network, and trust
+
+| Symptom | Likely cause / fix |
+|---|---|
+| `project extensions require explicit trust` / `untrusted` | Re-run install with `--trust-project` (project plugins) or use a user-scoped install. Project content also requires `--project WORKSPACE --trust-project` and a matching trust grant. |
+| `extension SHA-256 mismatch` / `never match` | Entry bytes differ from manifest `sha256` or the external `sha256sum` check failed. Rebuild/reinstall exact bytes; ensure `/usr/bin/sha256sum` exists and the entry is readable. Do not edit the manifest hash to match corrupt bytes. |
+| `extension is disabled or untrusted` / `not installed` | `harness extension enable ID`, install/trust it, or check lock path/mode. Lock JSON is validated strictly. |
+| `extension network permission denied; pass --yes` | Network-declaring plugins and any `web-search` capability require explicit approval (`--yes` in CLI, approval in TUI/ACP). |
+| `web-search` disabled or denied | Every profile defaults web-search off. Use `custom --set web-search=curl`, set `HARNESS_WEB_SEARCH_BASE_URL` (HTTPS or loopback HTTP, no credentials/query/fragment), and a 0600 regular non-symlink `HARNESS_WEB_SEARCH_AUTH_FILE` with a single `Name: value` header line. Parent symlinks are refused. |
+| `invalid: invalid web-search timeout` | `HARNESS_WEB_SEARCH_TIMEOUT_MS` must be an integer 1..10000. Present invalid values fail closed (not silently omitted). |
+| `recursive manager delegate refused` from a plugin/path | Do not set `HARNESS_MANAGER_DELEGATING`/`HARNESS_*` markers manually; scrubbed plugin environments should not inherit them except the runtime's own manager marker. |
+| Plugin ignores PATH/HOME/env vars | All sidecars run with a fixed minimal environment (`PATH=/usr/bin:/bin`, `HOME=/nonexistent`, `LANG/LC_ALL=C.UTF-8`). Plugins cannot rely on inherited provider keys or custom env; web-search configuration/token/manager marker are the only allowed additions. |
+
+## Sessions, TUI, and ACP
+
+| Symptom | Likely cause / fix |
+|---|---|
+| `session name must contain 1..64 characters` / unsupported character | Use only `[A-Za-z0-9_-]`. |
+| `session open failed or session state does not match --resume` | The snapshot/log is corrupt, mismatched, or the session doesn't exist. Do not hand-edit; start a new session name or restore from a known-good copy. |
+| Interrupted turn asks about uncertain operation | Expected: HarneSSS reports uncertain operations and never replays them; re-run the action explicitly after reviewing. |
+| `--resume` rejected without `--session` | Pass both; `harness resume --session NAME PROMPT...` is the normalized shorthand. |
+| `permission pending` / TUI command rejected | Answer `y`/`n` for the pending permission first; `/clear` etc. do not bypass a pending decision. |
+| ACP client sees `-32601` | Method is outside the supported subset (`initialize`, `session/new`, `session/prompt`, `session/request_permission`, `session/cancel`, `session/load`). Check `initialize` capabilities for advertised scope. |
+| ACP stdout parse error | Ensure nothing writes to stdout except ACP JSON lines; use `harness acp`/`harness-acp acp` normally and inspect stderr for diagnostics. |
+| TUI appears garbled or colors wrong | Check `TERM`, terminal size, and `HARNESS_THEME`/user `theme`; use a UTF-8 locale. Static/WM mux terminal behavior has tested boundaries recorded in Phase 4 evidence. |
+
+## Build, gates, and tooling
+
+| Symptom | Likely cause / fix |
+|---|---|
+| `code-line ceiling exceeded` | LOC ceiling (release 46,000; gate `HARNESS_LOC_LIMIT=46000`) was exceeded; run `bench/loc.py --output /tmp/loc.json` and inspect per-file code counts. Do not delete safety tests to fit. |
+| Binary size cap failure | Check `harness`/`harness-acp` (≤2 MiB) or `harness-runtime` (≤2,162,688 B). Build with never/strip? No — run gate/reachability audit and record a measured decision; do not silently change ceilings. |
+| `blood test --release` refuses tape/VM tests | Expected: Blood 0.0.19 release mode is native-only. Use `--skip-tag vm` (the gate does); run `@tag("vm")` tests in debug, seed, and fuzz lanes. |
+| `blood profile --lines` unavailable | Host has no `perf` and SIGPROF line sampling is unsupported; use `--alloc`, `--heap-live`, and `--asm` (P5.7 M-5). |
+| `fuzz` produced a `bt1_…` token | Re-run `blood test --replay '<token>'` on the same source; do not delete the failing case. |
+| `bench/search_ab.py` says `identical-binaries` or missing baseline | Supply `HARNESS_SEARCH_BASELINE_DIR` containing `harness`, `harness-native`, `harness-manager` built from an earlier commit (not copies of current binaries); see [benchmarking.md](benchmarking.md). |
+| `catalog/SHA256SUMS` mismatch or `cmp` failure | Curated catalog artifacts were rebuilt/changed; restore exact pinned binaries/manifests (`harness-echo`, `harness-web-search`) or update hashes only through a reviewed integer/pin change. |
+| CI fails at pinned Blood archive/checksum | Check `BLOOD_VERSION`/archive URL/SHA256SUMS from the official release; do not bypass checksum verification. |
+
+If a diagnostic is not covered here, capture the exact command, exit code, stderr (with secrets removed), `harness doctor --json`/`status --json`, commit hash, and relevant gate log under `evidence/` before changing state.

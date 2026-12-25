@@ -1,0 +1,149 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gate:
+    name: gate (${{ matrix.name }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Linux x86-64-v3 is the only supported/tested target. macOS/arm64
+          # remain unclaimed until built and tested in their own jobs.
+          - name: linux-x86_64-v3
+            runner: ubuntu-24.04
+    env:
+      BLOOD_VERSION: 0.0.19
+      HARNESS_LOC_LIMIT: "46000"
+    steps:
+      - name: Checkout full history (baseline selection)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install pinned Blood 0.0.19 and host tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y clang curl ca-certificates ripgrep jq fzf fd-find python3 git
+          if ! command -v fd >/dev/null 2>&1; then
+            sudo ln -sf "$(command -v fdfind)" /usr/local/bin/fd
+          fi
+          if ! command -v tokei >/dev/null 2>&1; then
+            sudo apt-get install -y tokei || cargo install tokei --locked
+          fi
+
+          base="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}"
+          archive="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+          install_dir="$RUNNER_TEMP/blood-${BLOOD_VERSION}"
+          mkdir -p "$install_dir"
+          curl -fsSL "$base/$archive" -o "$install_dir/$archive"
+          curl -fsSL "$base/SHA256SUMS.txt" -o "$install_dir/SHA256SUMS.txt"
+          (
+            cd "$install_dir"
+            grep "  $archive\$" SHA256SUMS.txt > archive.sha256
+            sha256sum -c archive.sha256
+          )
+          tar -xzf "$install_dir/$archive" -C "$install_dir"
+          test -x "$install_dir/blood"
+          test -s "$install_dir/std-store/sysroot.k2"
+          echo "$install_dir" >> "$GITHUB_PATH"
+          export PATH="$install_dir:$PATH"
+          blood --version | grep -F "blood ${BLOOD_VERSION}"
+
+          # Populate the project store from package.lock once; keep the lock pinned.
+          blood pkg fetch
+          git diff --exit-code -- package.lock
+
+      - name: Build benchmark baseline from the base commit
+        run: |
+          set -euo pipefail
+          base="${{ github.event.pull_request.base.sha || github.event.before }}"
+          if [ -z "$base" ] || [ "$base" = "0000000000000000000000000000000000000000" ] || ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
+            base="$(git rev-parse HEAD^ 2>/dev/null || git rev-parse HEAD)"
+            echo "Using fallback baseline commit $base"
+          else
+            echo "Using base commit $base"
+          fi
+
+          baseline_bin="$RUNNER_TEMP/harnes-baseline-bin"
+          baseline_src="$RUNNER_TEMP/harnes-baseline-src"
+          rm -rf "$baseline_bin" "$baseline_src"
+          mkdir -p "$baseline_bin"
+          git worktree add --detach "$baseline_src" "$base"
+          (
+            cd "$baseline_src"
+            # The detached worktree has no .blood store; fetch the same locked
+            # dependencies into its own store so builds use the baseline source
+            # tree rather than the workspace checkout.
+            blood pkg fetch
+            blood build --lto thin --opt 3 harness.app.main -o "$baseline_bin/harness"
+            blood build --lto thin --opt 3 harness.native.main -o "$baseline_bin/harness-native"
+            blood build --lto thin --opt 3 harness.manager.main -o "$baseline_bin/harness-manager"
+          )
+          git worktree remove --force "$baseline_src"
+          test -x "$baseline_bin/harness" && test -x "$baseline_bin/harness-native" && test -x "$baseline_bin/harness-manager"
+          echo "HARNESS_SEARCH_BASELINE_DIR=$baseline_bin" >> "$GITHUB_ENV"
+
+      - name: Run full gate (release tests, extension conformance, clean installer, size, benchmark gates)
+        run: |
+          set -euo pipefail
+          TOKEI="$(command -v tokei)" bash bench/gates.sh evidence/ci
+
+      - name: Run extension conformance explicitly
+        run: |
+          set -euo pipefail
+          HARNESS_EVIDENCE_DIR=evidence/ci/extension-explicit \
+            HARNES_ECHO_PLUGIN="$PWD/harness-echo" \
+            python3 tests/extension_integration.py ./harness
+          python3 tests/web_search_conformance.py ./harness ./harness-manager ./harness-web-search \
+            --output evidence/ci/web-conformance-explicit.json
+
+      - name: Clean-HOME installer, doctor, and status smoke
+        run: |
+          set -euo pipefail
+          clean="$(mktemp -d)"
+          mkdir -p "$clean/home" "$clean/config" "$clean/state" "$clean/tmp"
+          run_clean() {
+            env -i PATH="$PATH" HOME="$clean/home" XDG_CONFIG_HOME="$clean/config" \
+              XDG_STATE_HOME="$clean/state" TMPDIR="$clean/tmp" LANG=C.UTF-8 "$@"
+          }
+          mkdir -p evidence/ci/clean-installer
+          run_clean ./harness install --dry-run --json --profile recommended > evidence/ci/clean-installer/plan-dry-run.json
+          run_clean ./harness install --yes --json --profile recommended > evidence/ci/clean-installer/plan-apply.json
+          run_clean ./harness doctor --json > evidence/ci/clean-installer/doctor.json
+          run_clean ./harness status --json > evidence/ci/clean-installer/status.json
+          python3 - <<'PY'
+          import json
+          root = "evidence/ci/clean-installer/"
+          plan = json.load(open(root + "plan-apply.json"))
+          doctor = json.load(open(root + "doctor.json"))
+          status = json.load(open(root + "status.json"))
+          assert plan["ok"] and plan["profile"] == "recommended", plan
+          assert doctor["ok"] and doctor["config_present"], doctor
+          assert status["installer"]["present"] and status["installer"]["profile"] == "recommended", status
+          assert status["installer"]["capabilities"]["search"] == "ripgrep", status
+          assert status["installer"]["capabilities"]["web-search"] == "off", status
+          print("clean installer, doctor, and status ok")
+          PY
+
+      - name: Upload CI evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-evidence
+          path: evidence/ci
+          if-no-files-found: error

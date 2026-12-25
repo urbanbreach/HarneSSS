@@ -1,0 +1,61 @@
+# Configuration
+
+HarneSSS follows XDG paths, requires absolute `HOME` or `XDG_CONFIG_HOME`, and refuses symlinked configuration or `.harness` directories. Unknown keys are rejected (fail closed).
+
+## User provider configuration
+
+File: `$XDG_CONFIG_HOME/harness/config.json` (fallback `$HOME/.config/harness/config.json`). It must be a regular, non-symlink file with **mode 0600**.
+
+Allowed keys: `provider` (`openai` or `anthropic`), `base_url`, `model`, `api_key`, `theme`, `max_turns`, `timeout_ms`.
+
+- Defaults: `provider=openai`, `base_url` defaults to `https://api.openai.com/v1` or `https://api.anthropic.com/v1`, `max_turns=4` (1..16), `timeout_ms=30000` (1..300000). A nonempty `model` and `api_key` (≤4096 bytes, single line) are required at provider load.
+- `base_url` ≤2048 bytes and validated as **HTTPS or exact loopback HTTP** (`localhost`, `::1`, `127.0.0.1`) with no userinfo, backslash, query, or fragment. Remote plaintext HTTP is rejected.
+- `theme` is TUI-only (`dark`/`light` per startup help); user config may set it, project config cannot.
+- The provider API key is written to `$XDG_CONFIG_HOME/harness/providers/<provider>.header` (mode 0600, directory 0700) as `Authorization: Bearer …` (OpenAI) or `x-api-key: …` (Anthropic). Curl receives `--header @<file>` and stdin body; the key itself is never passed in argv. Redaction uses the header value (`ProviderConfig.secrets`).
+
+## Project configuration
+
+File: `<workspace>/.harness/config.json` (optional). Only these keys are writable at project scope:
+
+- `model`
+- `max_turns` (may only *lower* the user/environment value)
+- `timeout_ms` (may only *lower* the user/environment value)
+
+`.harness` must be a real directory (symlinks refused). Project config cannot set provider, `base_url`, `api_key`, theme, approval, or unknown keys.
+
+## Environment overrides
+
+Environment is applied after user + project configuration:
+
+| Variable | Effect |
+|---|---|
+| `HARNESS_PROVIDER` | `openai` or `anthropic`; switching provider clears inherited base_url/model/api_key before applying the new provider's variables |
+| `HARNESS_OPENAI_BASE_URL`, `HARNESS_ANTHROPIC_BASE_URL` | Provider endpoint (same HTTPS/loopback validation) |
+| `HARNESS_OPENAI_API_KEY`, `HARNESS_ANTHROPIC_API_KEY` | API key (single line, nonempty) |
+| `HARNESS_OPENAI_MODEL`, `HARNESS_ANTHROPIC_MODEL` | Model name |
+| `HARNESS_MAX_TURNS` | Integer turn limit (1..16) |
+| `HARNESS_TIMEOUT_MS` | Provider timeout in ms (1..300000) |
+| `HARNESS_THEME` | Startup TUI theme (`dark`/`light`); also accepted in user config |
+| `HARNESS_GLYPHS` | TUI glyph mode environment knob (see `app/ui/run.blood`) |
+| `HARNESS_MANAGER`, `HARNESS_RUNTIME`, `HARNESS_ACP` | Trusted absolute launcher/delegate overrides used by the launcher; relative paths, invalid UTF-8, missing/non-executable files fail closed |
+| `HARNESS_WEB_SEARCH_BASE_URL`, `HARNESS_WEB_SEARCH_AUTH_FILE`, `HARNESS_WEB_SEARCH_TIMEOUT_MS` | Trusted web-search runtime configuration; only validated values cross into the scrubbed web-search sidecar |
+
+Internal `HARNESS_*_DELEGATING` markers prevent delegation recursion. Do not set them manually; launcher/manager/runtime refuse re-entry when markers are malformed or forged.
+
+## Installer, extension, content, and session state
+
+| Path | Purpose |
+|---|---|
+| `$XDG_CONFIG_HOME/harness/installer/config.json` (0600) | Installer profile, capability selections, plugin pins |
+| `$XDG_CONFIG_HOME/harness/extensions/lock.json` (0600) | Locked extensions (enabled/trusted + manifests), immutable version dirs under `extensions/<id>/<version>/` (entry 0700, manifest 0600) |
+| `$XDG_CONFIG_HOME/harness/extensions/guard.lock` | Stable flock guard for shared calls/exclusive mutations |
+| `$XDG_CONFIG_HOME/harness/content/lock.json`, `$XDG_CONFIG_HOME/harness/content/<id>/<version>/...` | Versioned skill/theme/prompt/agent content |
+| `$XDG_CONFIG_HOME/harness/trust.json` | Exact normalized workspace trust roots for project content/AGENTS injection |
+| `$XDG_CONFIG_HOME/harness/providers/<provider>.header` (0600) | Provider auth header file passed to curl |
+| `$XDG_STATE_HOME/harness/sessions/<name>/session.log`, `snapshot.bin` | Durable sessions (name `[A-Za-z0-9_-]{1,64}`) |
+
+Web-search auth files are administrator-provided, absolute, traversal-free, non-symlink regular files with mode 0600 (parents checked for symlinks). `HARNESS_WEB_SEARCH_BASE_URL` must be HTTPS or exact loopback HTTP and is validated both in the app/runtime gate and inside the sidecar.
+
+## Fake, offline, and fail-closed modes
+
+`--fake` injects a scripted provider with no network calls for deterministic testing/TUI/ACP flows. `--fake` still exercises the real agent, permission, session, and tool paths. Invalid configuration, unknown settings, missing HOME/XDG, weak file modes, or symlinked paths fail closed rather than silently falling back to defaults. See [troubleshooting.md](troubleshooting.md).
