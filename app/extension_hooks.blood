@@ -1,0 +1,177 @@
+namespace harness.app
+
+pub const EXTENSION_HOOK_TIMEOUT_NS: u64 = 2_000_000_000u64
+
+@derive(Eq)
+pub struct HookBinding {
+    pub extension: str
+    pub event: str
+    pub capability: str
+    pub operation: str
+}
+
+@derive(std.Json, Eq)
+pub struct HookDispatch {
+    pub decision: str
+    pub payload: str
+    pub message: str
+    pub applied: u64
+    pub denied_by: str
+    pub error: str
+    pub elapsed_ns: u64
+}
+
+priv fn hook_sort_compare(a: HookBinding, b: HookBinding) -> std.Ordering {
+    if a.extension != b.extension { return a.extension.cmp(b.extension) }
+    a.capability.cmp(b.capability)
+}
+
+priv fn hook_elapsed_since(started: u64) -> u64 {
+    if std.perf.now_ns() >= started { std.perf.now_ns() - started } else { 0u64 }
+}
+
+priv fn hook_spec_operation(spec: ExtensionHookSpec) -> str {
+    if spec.operation.is_empty() { harness.extension.hook_operation(spec.event.clone()) } else { spec.operation.clone() }
+}
+
+priv fn extension_hooks_for(entry: LockedExtension, event: str) -> Vec<HookBinding> {
+    let out = Vec.new<HookBinding>()
+    if !entry.enabled || !entry.trusted { return out }
+    let id = entry.manifest.id.clone()
+    if !entry.manifest.hooks.is_empty() {
+        for spec in entry.manifest.hooks.view_of() {
+            if spec.event == event {
+                out.push(HookBinding { extension: id.clone(), event: event.clone(), capability: spec.capability.clone(), operation: hook_spec_operation(spec.clone()) })
+            }
+        }
+        return out
+    }
+    if manifest_declares_capability(entry.manifest, "hooks") {
+        out.push(HookBinding { extension: id, event: event.clone(), capability: "hooks", operation: harness.extension.hook_operation(event.clone()) })
+    }
+    out
+}
+
+/// Deterministic declared hook bindings for one event across enabled, trusted
+/// extensions. Extensions without `hooks` declarations participate dynamically
+/// when they declare the `hooks` capability.
+pub fn hook_bindings_for(event: str) -> Vec<HookBinding> needs { std.sys.Env, std.sys.Fs } {
+    let out = Vec.new<HookBinding>()
+    if !harness.extension.hook_event_valid(event) { return out }
+    let loaded = load_lock_option()
+    let .Some(lock) = loaded else { return out }
+    for entry in lock.extensions.view_of() {
+        for binding in extension_hooks_for(entry.clone(), event.clone()).view_of() {
+            out.push(binding.clone())
+        }
+    }
+    out.sort_by(hook_sort_compare)
+    out
+}
+
+/// All declared hook rows for discovery/evidence output.
+pub fn hook_rows() -> Vec<HookBinding> needs { std.sys.Env, std.sys.Fs } {
+    let out = Vec.new<HookBinding>()
+    let loaded = load_lock_option()
+    let .Some(lock) = loaded else { return out }
+    for entry in lock.extensions.view_of() {
+        if !entry.enabled || !entry.trusted { continue }
+        if !entry.manifest.hooks.is_empty() {
+            for spec in entry.manifest.hooks.view_of() {
+                out.push(HookBinding { extension: entry.manifest.id.clone(), event: spec.event.clone(), capability: spec.capability.clone(), operation: hook_spec_operation(spec.clone()) })
+            }
+            continue
+        }
+        if manifest_declares_capability(entry.manifest, "hooks") {
+            out.push(HookBinding { extension: entry.manifest.id.clone(), event: "*", capability: "hooks", operation: "event" })
+        }
+    }
+    out.sort_by(hook_sort_compare)
+    out
+}
+
+pub fn encode_hook_rows(rows: Vec<HookBinding>) -> str {
+    let out = "["
+    for index in 0..rows.len() {
+        if index > 0u64 { out.push(",") }
+        let row = rows[index]
+        out.push("{\"extension\":${std.json.encode<str>(row.extension)},\"event\":${std.json.encode<str>(row.event)},\"capability\":${std.json.encode<str>(row.capability)},\"operation\":${std.json.encode<str>(row.operation)}}")
+    }
+    out.push("]")
+    out
+}
+
+priv fn hook_fail_closed(event: str, move message: str) -> harness.extension.HookDecision {
+    if harness.extension.hook_event_deniable(event) {
+        return harness.extension.HookDecision { action: "deny", payload: "", message }
+    }
+    harness.extension.HookDecision { action: "allow", payload: "", message: "" }
+}
+
+/// Run all hooks for one event in deterministic extension order. Modifications
+/// chain in order; a deny short-circuits. Transport/protocol errors fail closed
+/// for deniable pre-events and fail open (with `error` recorded) for
+/// observational events. Every resident is aborted before returning.
+pub fn dispatch_extension_hooks(event: str, payload: str, approved: bool, timeout_ns: u64) -> HookDispatch needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let started = std.perf.now_ns()
+    if !harness.extension.hook_event_valid(event) {
+        let elapsed = hook_elapsed_since(started)
+        return HookDispatch { decision: "deny", payload: "", message: "unknown extension hook event", applied: 0u64, denied_by: "", error: "unknown extension hook event", elapsed_ns: elapsed }
+    }
+    if timeout_ns == 0u64 || payload.len() > harness.extension.MAX_HOOK_PAYLOAD_BYTES {
+        let elapsed = hook_elapsed_since(started)
+        return HookDispatch { decision: if harness.extension.hook_event_deniable(event) { "deny" } else { "allow" }, payload: payload.clone(), message: "invalid extension hook timeout or payload", applied: 0u64, denied_by: "", error: "invalid extension hook timeout or payload", elapsed_ns: elapsed }
+    }
+    let bindings = hook_bindings_for(event)
+    let current_payload = payload.clone()
+    let applied = 0u64
+    for binding in bindings.view_of() {
+        let invocation = current_payload.clone()
+        let (resident_opt, open_error) = open_extension_resident(binding.extension.clone(), binding.capability.clone(), approved)
+        let .Some(resident) = resident_opt else {
+            let message = match open_error { .Some(value) => value.message, .None => "extension hook resident failed to open" }
+            let decision = hook_fail_closed(event, message.clone())
+            let elapsed = hook_elapsed_since(started)
+            let action = decision.action.clone()
+            return HookDispatch { decision: decision.action, payload: if action == "allow" { current_payload } else { "" }, message: decision.message, applied, denied_by: binding.extension.clone(), error: message, elapsed_ns: elapsed }
+        }
+        let outcome = Resident.call(move resident, binding.capability.clone(), binding.operation.clone(), invocation, timeout_ns)
+        let ResidentOutcome { resident, response, error } = move outcome
+        Resident.abort(move resident)
+        let decision = match move error {
+            .Some(failure) => hook_fail_closed(event, failure.message),
+            .None => match move response {
+                .Some(reply) => if reply.ok { harness.extension.parse_hook_decision_with_payload(event, current_payload.clone(), reply.payload) } else { hook_fail_closed(event, reply.error) },
+                .None => hook_fail_closed(event, "extension hook returned no response"),
+            },
+        }
+        if decision.action == "deny" {
+            let elapsed = hook_elapsed_since(started)
+            return HookDispatch { decision: "deny", payload: "", message: decision.message, applied, denied_by: binding.extension.clone(), error: "", elapsed_ns: elapsed }
+        }
+        if decision.action == "modify" {
+            current_payload = decision.payload
+            applied += 1u64
+            if applied >= harness.extension.MAX_HOOKS_PER_EVENT {
+                let elapsed = hook_elapsed_since(started)
+                let blocked = hook_fail_closed(event, "extension hook limit exceeded")
+                return HookDispatch { decision: blocked.action, payload: current_payload, message: blocked.message, applied, denied_by: binding.extension.clone(), error: "extension hook limit exceeded", elapsed_ns: elapsed }
+            }
+        }
+    }
+    let elapsed = hook_elapsed_since(started)
+    let final_decision = if applied > 0u64 { "modify" } else { "allow" }
+    HookDispatch { decision: final_decision, payload: current_payload, message: "", applied, denied_by: "", error: "", elapsed_ns: elapsed }
+}
+
+pub fn run_extension_hooks(event: str, payload: str, approved: bool) -> HookDispatch needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    dispatch_extension_hooks(event, payload, approved, EXTENSION_HOOK_TIMEOUT_NS)
+}
+
+/// Agent-loop adapter: returns one HookDecision JSON object for
+/// `Agent.next_with_hooks`. Dispatch is bounded and fail-closed for deniable
+/// pre-events; network-permission hooks require the caller's approval flag.
+pub fn extension_hook_decision(event: str, payload: str, approved: bool) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let outcome = dispatch_extension_hooks(event, payload, approved, EXTENSION_HOOK_TIMEOUT_NS)
+    std.json.encode(harness.extension.HookDecision { action: outcome.decision, payload: outcome.payload, message: outcome.message })
+}

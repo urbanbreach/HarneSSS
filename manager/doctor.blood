@@ -9,6 +9,8 @@ pub struct DoctorReport {
     pub notes: Vec<str>
     pub tools: Vec<ToolDetection>
     pub extension_issues: Vec<str>
+    pub package_issues: Vec<str>
+    pub release: ReleaseSummary
 }
 
 priv fn doctor_usage() -> u8 needs { std.sys.Stdio } {
@@ -16,14 +18,81 @@ priv fn doctor_usage() -> u8 needs { std.sys.Stdio } {
     2u8
 }
 
+priv fn doctor_health_line(label: str, issues: [str]) -> str {
+    if issues.is_empty() { "${label}: ok\n" } else { "${label}: issues found\n" }
+}
+
+priv fn doctor_add_findings(move found: Option<Vec<str>>, mut group: Vec<str>, mut issues: Vec<str>, prefix: str, failure: str) {
+    match move found {
+        .Some(items) => {
+            for issue in items.view_of() {
+                group.push(issue.clone())
+                issues.push("${prefix}: ${issue}")
+            }
+        },
+        .None => {
+            group.push(failure.clone())
+            issues.push("${prefix}: ${failure}")
+        },
+    }
+}
+
+priv fn doctor_entry_issue(prefix: str, manifest: harness.app.ExtensionManifest, expected_sha: str, mut issues: Vec<str>) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let entry_path: Option<str> = try harness.app.extension_entry_path(manifest)
+    let .Some(entry_path) = entry_path else {
+        issues.push("${prefix} entry path could not be resolved")
+        return false
+    }
+    if !file_mode_is(entry_path.clone(), 448u16) {
+        issues.push("${prefix} installed entry is not a regular 0700 file")
+        return true
+    }
+    let entry_bytes: Option<std.bytes.Bytes> = try read_verified(entry_path, expected_sha, MAX_ARTIFACT_BYTES)
+    if entry_bytes.is_none() {
+        issues.push("${prefix} installed entry failed exact-byte or permission verification")
+    }
+    true
+}
+
+priv fn doctor_manifest_issue(prefix: str, id: str, version: str, expected_sha: str, expected_manifest: harness.app.ExtensionManifest, verify_exact: bool, read_failure: str, mut issues: Vec<str>) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let manifest_path: Option<str> = try extension_manifest_install_path(id, version)
+    let .Some(manifest_path) = manifest_path else {
+        issues.push("${prefix} manifest path could not be resolved")
+        return false
+    }
+    if !file_mode_is(manifest_path.clone(), 384u16) {
+        issues.push("${prefix} installed manifest is not a regular 0600 file")
+        return false
+    }
+    let manifest_bytes: Option<std.bytes.Bytes> = if verify_exact {
+        try read_verified(manifest_path, expected_sha, harness.app.MAX_MANIFEST_BYTES)
+    } else {
+        try std.sys.Fs.read_regular_bounded_nofollow(manifest_path, harness.app.MAX_MANIFEST_BYTES)
+    }
+    let .Some(manifest_bytes) = manifest_bytes else {
+        issues.push("${prefix} ${read_failure}")
+        return false
+    }
+    let decoded: Option<harness.app.ExtensionManifest> = try harness.app.decode_manifest(manifest_bytes.view_of())
+    let .Some(decoded) = decoded else {
+        issues.push("${prefix} installed manifest is invalid")
+        return false
+    }
+    if std.json.encode(decoded) != std.json.encode(expected_manifest) {
+        issues.push("${prefix} installed manifest differs from the lock")
+    }
+    true
+}
+
 /// Build a health report from the recorded config, detected tools, and the
 /// real extension lock. Read-only: nothing here writes, repairs, or removes
 /// state. Condition problems are reported as issues; only unexpected inspection
 /// failures are converted into an issue by doctor_main.
-priv fn build_report(catalog: Catalog) -> DoctorReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
+priv fn build_report(catalog: Catalog) -> DoctorReport needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
     let issues = Vec.new<str>()
     let notes = Vec.new<str>()
     let extension_issues = Vec.new<str>()
+    let package_issues = Vec.new<str>()
     let config_path = installer_config_path()?
     let raw = read_optional(config_path, MAX_CONFIG_BYTES)?
     let config_present = raw.is_some()
@@ -61,11 +130,7 @@ priv fn build_report(catalog: Catalog) -> DoctorReport needs { std.sys.Env, std.
                 continue
             }
             if selection.capability == "web-search" && selection.backend != "off" {
-                let configured = false
-                if config.profile == "custom" && selection.backend == "curl" {
-                    configured = web_search_configuration_valid()
-                }
-                if !configured {
+                if !web_search_configuration_allows(config.profile, selection.backend) {
                     issues.push("config enables web-search '${selection.backend}' without the explicit Custom endpoint and 0600 auth configuration")
                     continue
                 }
@@ -108,6 +173,20 @@ priv fn build_report(catalog: Catalog) -> DoctorReport needs { std.sys.Env, std.
     // Aggregate the existing extension doctor rather than maintaining a
     // separate, inert artifact store. Also check that installer pins agree
     // with the lock, so a hand-edited or stale config is visible.
+    let mcp_config = load_mcp_config()
+    if mcp_config is .None {
+        issues.push("MCP config is malformed or has unsafe permissions")
+    } else {
+        let mcp_health = mcp_health_lines()
+        match mcp_health {
+            .Some(lines) => {
+                for line in lines.view_of() {
+                    notes.push("MCP ${line.clone()}")
+                }
+            },
+            .None => issues.push("MCP config health is unavailable"),
+        }
+    }
     let lock_path = harness.app.extension_lock_path()?
     if std.sys.Fs.exists(lock_path)? && !file_mode_is(lock_path, 384u16) {
         issues.push("extension lock must be a regular non-symlink file with mode 0600")
@@ -134,7 +213,7 @@ priv fn build_report(catalog: Catalog) -> DoctorReport needs { std.sys.Env, std.
                         inspect_locked.push(plugin.id.clone())
                         continue
                     }
-                    if !valid_name(plugin.id) || !valid_name(plugin.version) || !valid_hash(plugin.sha256) || !valid_hash(plugin.manifest_sha256) {
+                    if !valid_plugin_pin(plugin.id, plugin.version, plugin.sha256, plugin.manifest_sha256) {
                         issues.push("config contains an invalid plugin identity, version, or digest pin")
                         continue
                     }
@@ -148,41 +227,10 @@ priv fn build_report(catalog: Catalog) -> DoctorReport needs { std.sys.Env, std.
                         inspect_locked.push(plugin.id.clone())
                         continue
                     }
-                    let manifest_path: Option<str> = try extension_manifest_install_path(plugin.id, plugin.version)
-                    let .Some(manifest_path) = manifest_path else {
-                        issues.push("config plugin '${plugin.id}@${plugin.version}' manifest path could not be resolved")
-                        continue
-                    }
-                    if !file_mode_is(manifest_path, 384u16) {
-                        issues.push("config plugin '${plugin.id}@${plugin.version}' installed manifest is not a regular 0600 file")
-                        continue
-                    }
-                    let manifest_bytes: Option<std.bytes.Bytes> = try read_verified(manifest_path, plugin.manifest_sha256, harness.app.MAX_MANIFEST_BYTES)
-                    let .Some(manifest_bytes) = manifest_bytes else {
-                        issues.push("config plugin '${plugin.id}@${plugin.version}' installed manifest failed exact-byte or permission verification")
-                        continue
-                    }
-                    let decoded: Option<harness.app.ExtensionManifest> = try harness.app.decode_manifest(manifest_bytes.view_of())
-                    let .Some(decoded) = decoded else {
-                        issues.push("config plugin '${plugin.id}@${plugin.version}' installed manifest is invalid")
-                        continue
-                    }
-                    if std.json.encode(decoded) != std.json.encode(locked.manifest) {
-                        issues.push("config plugin '${plugin.id}@${plugin.version}' installed manifest differs from the lock")
-                    }
-                    let entry_path: Option<str> = try harness.app.extension_entry_path(locked.manifest)
-                    let .Some(entry_path) = entry_path else {
-                        issues.push("config plugin '${plugin.id}@${plugin.version}' entry path could not be resolved")
-                        continue
-                    }
-                    if !file_mode_is(entry_path, 448u16) {
-                        issues.push("config plugin '${plugin.id}@${plugin.version}' installed entry is not a regular 0700 file")
-                        continue
-                    }
-                    let entry_bytes: Option<std.bytes.Bytes> = try read_verified(entry_path, plugin.sha256, MAX_ARTIFACT_BYTES)
-                    if entry_bytes.is_none() {
-                        issues.push("config plugin '${plugin.id}@${plugin.version}' installed entry failed exact-byte or permission verification")
-                    }
+                    let prefix = "config plugin '${plugin.id}@${plugin.version}'"
+                    let manifest_ok = doctor_manifest_issue(prefix.clone(), plugin.id, plugin.version, plugin.manifest_sha256, locked.manifest, true, "installed manifest failed exact-byte or permission verification", mut issues)
+                    if !manifest_ok { continue }
+                    let _ = doctor_entry_issue(prefix, locked.manifest, plugin.sha256, mut issues)
                 }
             }
             // Avoid duplicating config-loop failures or claiming that a
@@ -192,72 +240,21 @@ priv fn build_report(catalog: Catalog) -> DoctorReport needs { std.sys.Env, std.
             // mode/schema/semantic checks plus an explicit provenance note.
             for locked in lock.extensions.view_of() {
                 let manifest = locked.manifest
-                let config_listed = for id in config_plugins.view_of() {
-                    if id == manifest.id { break true }
-                } else {
-                    false
-                }
-                let needs_lock_inspection = for id in inspect_locked.view_of() {
-                    if id == manifest.id { break true }
-                } else {
-                    false
-                }
+                let config_listed = config_plugins.contains(manifest.id.clone())
+                let needs_lock_inspection = inspect_locked.contains(manifest.id.clone())
                 if config_listed && !needs_lock_inspection { continue }
                 if !config_listed {
                     notes.push("locked plugin '${manifest.id}@${manifest.version}' has no verified installer manifest pin")
                 }
-                let entry_path: Option<str> = try harness.app.extension_entry_path(manifest)
-                let .Some(entry_path) = entry_path else {
-                    issues.push("locked plugin '${manifest.id}@${manifest.version}' entry path could not be resolved")
-                    continue
-                }
-                if !file_mode_is(entry_path, 448u16) {
-                    issues.push("locked plugin '${manifest.id}@${manifest.version}' installed entry is not a regular 0700 file")
-                } else {
-                    let entry_bytes: Option<std.bytes.Bytes> = try read_verified(entry_path, manifest.sha256, MAX_ARTIFACT_BYTES)
-                    if entry_bytes.is_none() {
-                        issues.push("locked plugin '${manifest.id}@${manifest.version}' installed entry failed exact-byte or permission verification")
-                    }
-                }
-                let manifest_path: Option<str> = try extension_manifest_install_path(manifest.id, manifest.version)
-                let .Some(manifest_path) = manifest_path else {
-                    issues.push("locked plugin '${manifest.id}@${manifest.version}' manifest path could not be resolved")
-                    continue
-                }
-                if !file_mode_is(manifest_path, 384u16) {
-                    issues.push("locked plugin '${manifest.id}@${manifest.version}' installed manifest is not a regular 0600 file")
-                    continue
-                }
-                let manifest_bytes: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded_nofollow(manifest_path, harness.app.MAX_MANIFEST_BYTES)
-                let .Some(manifest_bytes) = manifest_bytes else {
-                    issues.push("locked plugin '${manifest.id}@${manifest.version}' installed manifest is missing or unreadable")
-                    continue
-                }
-                let decoded: Option<harness.app.ExtensionManifest> = try harness.app.decode_manifest(manifest_bytes.view_of())
-                let .Some(decoded) = decoded else {
-                    issues.push("locked plugin '${manifest.id}@${manifest.version}' installed manifest is invalid")
-                    continue
-                }
-                if std.json.encode(decoded) != std.json.encode(manifest) {
-                    issues.push("locked plugin '${manifest.id}@${manifest.version}' installed manifest differs from the lock")
-                }
+                let prefix = "locked plugin '${manifest.id}@${manifest.version}'"
+                if !doctor_entry_issue(prefix.clone(), manifest, manifest.sha256, mut issues) { continue }
+                let _ = doctor_manifest_issue(prefix, manifest.id, manifest.version, manifest.sha256, manifest, false, "installed manifest is missing or unreadable", mut issues)
             }
         },
         .None => issues.push("extension lock is invalid"),
     }
     let extension_result: Option<Vec<str>> = try harness.app.doctor_extensions()
-    match move extension_result {
-        .Some(found) => {
-            for issue in found.view_of() {
-                extension_issues.push(issue.clone())
-                issues.push("extension: ${issue}")
-            }
-        },
-        .None => {
-            extension_issues.push("extension lock/plugin inspection failed")
-            issues.push("extension: extension lock/plugin inspection failed")
-        },
-    }
+    doctor_add_findings(move extension_result, mut extension_issues, mut issues, "extension", "extension lock/plugin inspection failed")
 
     // Content has an independent format and trust root. Aggregate its
     // read-only findings into the existing report rather than changing the
@@ -270,36 +267,27 @@ priv fn build_report(catalog: Catalog) -> DoctorReport needs { std.sys.Env, std.
         .None => issues.push("content: inspection failed"),
     }
 
+    let user_config = harness.app.user_config_snapshot()
+    if user_config.present && !user_config.valid {
+        issues.push("user config is malformed or has unsafe permissions")
+    }
+
+    // Package payloads, extensions, and config exist under the same private
+    // root; inspect them read-only and aggregate into the package_issues field
+    // while keeping the existing issues stream authoritative for ok/exit.
+    let found_packages: Option<Vec<str>> = try package_doctor_issues()
+    doctor_add_findings(move found_packages, mut package_issues, mut issues, "package", "package lock/installation inspection failed")
+
     let ok = issues.is_empty()
-    DoctorReport { ok, config_present, profile: config.profile.clone(), issues, notes, tools: detections, extension_issues }
+    let release = release_summary()
+    DoctorReport { ok, config_present, profile: config.profile.clone(), issues, notes, tools: detections, extension_issues, package_issues, release }
 }
 
-pub fn doctor_main(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc } {
-    let json = false
-    let catalog_path = ""
-    let index = 1u64
-    while index < args.len() {
-        let arg = args[index]
-        if arg == "--json" { json = true; index += 1u64; continue }
-        if arg == "--catalog" {
-            if index + 1u64 >= args.len() { return doctor_usage() }
-            catalog_path = args[index + 1u64].clone()
-            index += 2u64
-            continue
-        }
-        return doctor_usage()
-    }
-
-    let catalog = default_catalog()
-    if !catalog_path.is_empty() {
-        let loaded: Option<LoadedCatalog> = try load_catalog_file(catalog_path)
-        let .Some(loaded) = loaded else {
-            std.sys.Stdio.eprintln("harness doctor: failed to load a valid catalog")
-            return 1u8
-        }
-        let LoadedCatalog { catalog: loaded_catalog, dir: _ } = move loaded
-        catalog = loaded_catalog
-    }
+pub fn doctor_main(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Stdio, std.os.Libc } {
+    let parsed = parse_catalog_selector(args.view_of())
+    let .Some((json, catalog_path)) = parsed else { return doctor_usage() }
+    let resolved = resolve_catalog(catalog_path, "doctor")
+    let .Some(catalog) = resolved else { return 1u8 }
 
     let outcome: std.Result<DoctorReport, std.sys.IoError> = try {
         .Ok(build_report(catalog)?)
@@ -311,13 +299,13 @@ pub fn doctor_main(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sy
         .Err(err) => {
             let issues = Vec.new<str>()
             issues.push("inspection failed: ${err.kind.message()}")
-            DoctorReport { ok: false, config_present: false, profile: "", issues, notes: Vec.new<str>(), tools: Vec.new<ToolDetection>(), extension_issues: Vec.new<str>() }
+            DoctorReport { ok: false, config_present: false, profile: "", issues, notes: Vec.new<str>(), tools: Vec.new<ToolDetection>(), extension_issues: Vec.new<str>(), package_issues: Vec.new<str>(), release: empty_release_summary() }
         },
     }
     let code = if report.ok { 0u8 } else { 1u8 }
     if json {
-        let written: Option<()> = try std.sys.Stdio.write_out("${std.json.encode(report)}\n")
-        if written.is_none() { return 1u8 }
+        let written = diagnostics_write("${std.json.encode(report)}\n")
+        if written != 0u8 { return written }
         return code
     }
     let out = "doctor: "
@@ -330,14 +318,12 @@ pub fn doctor_main(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sy
             out.push("  tool ${tool.tool}: missing\n")
         }
     }
-    if report.extension_issues.is_empty() {
-        out.push("extension lock/plugin health: ok\n")
-    } else {
-        out.push("extension lock/plugin health: issues found\n")
-    }
+    out.push(doctor_health_line("extension lock/plugin health", report.extension_issues.view_of()))
+    out.push(doctor_health_line("package health", report.package_issues.view_of()))
+    out.push(release_display_line(report.release))
     for note in report.notes.view_of() { out.push("note: ${note}\n") }
-    let written: Option<()> = try std.sys.Stdio.write_out(out)
-    if written.is_none() { return 1u8 }
+    let written = diagnostics_write(out)
+    if written != 0u8 { return written }
     for issue in report.issues.view_of() { std.sys.Stdio.eprintln("issue: ${issue}") }
     code
 }

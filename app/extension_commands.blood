@@ -1,0 +1,447 @@
+namespace harness.app
+
+// Static extension command metadata is declared in API v2 manifests so slash
+// completion and discovery never spawn sidecars. Invocation remains a framed
+// `commands` capability call and uses the same shared extension permission
+// choke point as every other sidecar call (network-permission commands fail
+// closed without explicit approval).
+
+pub const MAX_EXTENSION_COMMAND_ROWS: u64 = 256u64
+pub const MAX_EXTENSION_COMMAND_BYTES: u64 = 262_144u64
+pub const MAX_EXTENSION_COMMAND_OUTPUT: u64 = 65_536u64
+pub const MAX_EXTENSION_SHORTCUT_ROWS: u64 = 256u64
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct ExtensionCommandRow {
+    pub extension: str,
+    pub name: str,
+    pub description: str,
+    pub argument_hint: str,
+    pub completions: Vec<str>
+}
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct ExtensionShortcutRow {
+    pub extension: str,
+    pub chord: str,
+    pub kind: str,
+    pub target: str,
+    pub active: bool,
+    pub conflict: str = ""
+}
+
+pub struct ExtensionManifestRows {
+    pub commands: Vec<ExtensionCommandRow>,
+    pub shortcuts: Vec<ExtensionShortcutRow>
+}
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+priv struct ExtensionCommandList {
+    commands: Vec<ExtensionCommandRow>,
+    shortcuts: Vec<ExtensionShortcutRow> = []
+}
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+priv struct ExtensionShortcutList {
+    shortcuts: Vec<ExtensionShortcutRow>
+}
+
+pub enum ExtensionCommandCall {
+    Unknown
+    Prompt { text: str }
+    Message { text: str }
+    Invalid
+    Unavailable
+}
+
+priv fn validate_shortcut_row(row: ExtensionShortcutRow) -> bool {
+    if !valid_name(row.extension) { return false }
+    if shortcut_chord_error(row.chord.clone()) is .Some(_) { return false }
+    if is_reserved_shortcut_chord(row.chord.clone()) { return false }
+    if row.kind != "command" && row.kind != "action" { return false }
+    if row.target.is_empty() || !valid_command_text(row.target.clone(), 64u64) { return false }
+    if row.kind == "command" {
+        if !valid_name(row.target) || is_reserved_command_name(row.target.clone()) { return false }
+    } else if !is_allowed_shortcut_action(row.target.clone()) {
+        return false
+    }
+    if !valid_command_text(row.conflict.clone(), 256u64) { return false }
+    if row.active {
+        if !row.conflict.is_empty() { return false }
+    } else {
+        if !row.conflict.starts_with("conflicts with ") { return false }
+        let other = row.conflict[15u64..].clone()
+        if !valid_name(other) || other == row.extension { return false }
+    }
+    true
+}
+
+priv fn validate_shortcut_rows(rows: [ExtensionShortcutRow]) -> bool {
+    if rows.len() > MAX_EXTENSION_SHORTCUT_ROWS { return false }
+    let active_chords = Vec.new<str>()
+    for index in 0..rows.len() {
+        let row = rows[index]
+        if !validate_shortcut_row(row) { return false }
+        for previous in 0..index {
+            let other = rows[previous]
+            if other.extension == row.extension && other.chord == row.chord { return false }
+        }
+        if row.active {
+            if active_chords.contains(row.chord.clone()) { return false }
+            active_chords.push(row.chord.clone())
+        }
+    }
+    true
+}
+
+priv fn validate_command_row(row: ExtensionCommandRow) -> bool {
+    if !valid_name(row.extension) || !valid_prompt_id(row.name) { return false }
+    if !valid_command_text(row.description, 4096u64) || !valid_command_text(row.argument_hint, 256u64) { return false }
+    if row.completions.len() > 64u64 { return false }
+    for index in 0..row.completions.len() {
+        let completion = row.completions[index]
+        if completion.is_empty() || !valid_command_text(completion, 256u64) { return false }
+        for previous in 0..index {
+            if row.completions[previous] == completion { return false }
+        }
+    }
+    true
+}
+
+/// Deterministically flatten enabled trusted manifests into slash command rows.
+/// Ordering is command name then extension id; the first row for a command name
+/// wins when two installed extensions declare the same name.
+pub fn extension_command_rows(lock: ExtensionLock) -> Vec<ExtensionCommandRow> {
+    let raw = Vec.new<ExtensionCommandRow>()
+    for entry in lock.extensions.view_of() {
+        if !entry.enabled || !entry.trusted { continue }
+        for spec in entry.manifest.commands.view_of() {
+            raw.push(ExtensionCommandRow {
+                extension: entry.manifest.id.clone(),
+                name: spec.name.clone(),
+                description: spec.description.clone(),
+                argument_hint: spec.argument_hint.clone(),
+                completions: spec.completions.clone(),
+            })
+        }
+    }
+    raw.sort_by(|a: ExtensionCommandRow, b: ExtensionCommandRow| -> Ordering {
+        if a.name != b.name { return a.name.cmp(b.name) }
+        a.extension.cmp(b.extension)
+    })
+    let out = Vec.new<ExtensionCommandRow>()
+    for row in move raw {
+        if out.len() >= MAX_EXTENSION_COMMAND_ROWS { break }
+        let duplicate = for existing in out.view_of() {
+            if existing.name == row.name { break true }
+        } else {
+            false
+        }
+        if !duplicate { out.push(move row) }
+    }
+    out
+}
+
+/// Deterministically flatten enabled trusted manifests into keyboard shortcut
+/// rows. Ordering is chord then extension id; the first active row for a chord
+/// wins and later rows carry an explicit conflict reason for reporting.
+pub fn extension_shortcut_rows(lock: ExtensionLock) -> Vec<ExtensionShortcutRow> {
+    let raw = Vec.new<ExtensionShortcutRow>()
+    for entry in lock.extensions.view_of() {
+        if !entry.enabled || !entry.trusted { continue }
+        for spec in entry.manifest.shortcuts.view_of() {
+            let is_command = !spec.command.is_empty()
+            let kind = if is_command { "command" } else { "action" }
+            let target = if is_command { spec.command.clone() } else { spec.action.clone() }
+            raw.push(ExtensionShortcutRow {
+                extension: entry.manifest.id.clone(),
+                chord: spec.chord.clone(),
+                kind,
+                target,
+                active: true,
+                conflict: "",
+            })
+        }
+    }
+    raw.sort_by(|a: ExtensionShortcutRow, b: ExtensionShortcutRow| -> Ordering {
+        if a.chord != b.chord { return a.chord.cmp(b.chord) }
+        if a.extension != b.extension { return a.extension.cmp(b.extension) }
+        if a.kind != b.kind { return a.kind.cmp(b.kind) }
+        a.target.cmp(b.target)
+    })
+    let out = Vec.new<ExtensionShortcutRow>()
+    for row in move raw {
+        if out.len() >= MAX_EXTENSION_SHORTCUT_ROWS { break }
+        let winner: Option<u64> = for index in 0..out.len() {
+            if out[index].active && out[index].chord == row.chord { break .Some(index) }
+        } else {
+            .None
+        }
+        if winner is .Some(index) {
+            row.active = false
+            row.conflict = "conflicts with ${out[index].extension}"
+            out.push(move row)
+        } else {
+            out.push(move row)
+        }
+    }
+    out
+}
+
+pub fn encode_extension_commands(rows: Vec<ExtensionCommandRow>) -> str {
+    encode_json_rows("commands", std.json.encode(rows))
+}
+
+pub fn encode_extension_manifest_rows(commands: Vec<ExtensionCommandRow>, shortcuts: Vec<ExtensionShortcutRow>) -> str {
+    encode_json_pair_field("commands", std.json.encode(commands), "shortcuts", std.json.encode(shortcuts))
+}
+
+pub fn encode_extension_shortcuts(rows: Vec<ExtensionShortcutRow>) -> str {
+    encode_json_rows("shortcuts", std.json.encode(rows))
+}
+
+priv fn decode_rows_text<T: std.Json>(body_bytes: [u8]) -> Option<T> {
+    if body_bytes.is_empty() { return .None }
+    let text_opt = utf8_text(body_bytes)
+    let .Some(text) = text_opt else { return .None }
+    if text.contains("\r") || text.contains("\n") { return .None }
+    let outcome: Option<T> = try std.json.decode<T>(text)
+    outcome
+}
+
+priv fn decode_newline_rows<T: std.Json>(bytes: [u8]) -> Option<T> {
+    if bytes.is_empty() || bytes.len() > MAX_EXTENSION_COMMAND_BYTES { return .None }
+    if bytes[bytes.len() - 1u64] != 10u8 { return .None }
+    decode_rows_text<T>(bytes[0..bytes.len() - 1u64])
+}
+
+priv fn manifest_rows_from_list(list: ExtensionCommandList) -> Option<ExtensionManifestRows> {
+    if list.commands.len() > MAX_EXTENSION_COMMAND_ROWS { return .None }
+    let commands = Vec.new<ExtensionCommandRow>()
+    for row in list.commands.view_of() {
+        if !validate_command_row(row.clone()) { return .None }
+        for existing in commands.view_of() {
+            if existing.name == row.name { return .None }
+        }
+        commands.push(row.clone())
+    }
+    if !validate_shortcut_rows(list.shortcuts.view_of()) { return .None }
+    .Some(ExtensionManifestRows { commands, shortcuts: list.shortcuts.clone() })
+}
+
+pub fn decode_extension_manifest_rows(bytes: [u8]) -> Option<ExtensionManifestRows> {
+    let decoded: Option<ExtensionCommandList> = decode_newline_rows<ExtensionCommandList>(bytes)
+    let .Some(list) = decoded else { return .None }
+    manifest_rows_from_list(list)
+}
+
+pub fn decode_extension_commands(bytes: [u8]) -> Option<Vec<ExtensionCommandRow>> {
+    let decoded = decode_extension_manifest_rows(bytes)
+    let .Some(bundle) = decoded else { return .None }
+    .Some(bundle.commands)
+}
+
+pub fn decode_extension_shortcuts(bytes: [u8]) -> Option<Vec<ExtensionShortcutRow>> {
+    let decoded: Option<ExtensionShortcutList> = decode_newline_rows<ExtensionShortcutList>(bytes)
+    let .Some(list) = decoded else { return .None }
+    if !validate_shortcut_rows(list.shortcuts.view_of()) { return .None }
+    .Some(list.shortcuts)
+}
+
+/// True when extension state exists or cannot be proven absent, so manager
+/// absence fails closed instead of silently hiding installed commands.
+priv fn extension_state_present() -> bool needs { std.sys.Env, std.sys.Fs } {
+    let home: Option<str> = try harness_config_root()
+    let .Some(home) = home else { return true }
+    let lock_opt: Option<bool> = try std.sys.Fs.exists(std.path.join(home, "extensions/lock.json"))
+    lock_opt ?? true
+}
+
+pub fn extension_manifest_rows_timeout(workspace: str, timeout_ns: u64) -> Option<ExtensionManifestRows> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
+    let captured = run_manager_timeout(["extension", "commands", "--rows"], MAX_EXTENSION_COMMAND_BYTES, timeout_ns, workspace)
+    match captured {
+        .Some(stdout) => decode_extension_manifest_rows(stdout.view_of()),
+        .None => {
+            if extension_state_present() {
+                .None
+            } else {
+                .Some(ExtensionManifestRows { commands: [], shortcuts: [] })
+            }
+        },
+    }
+}
+
+pub fn extension_commands_timeout(workspace: str, timeout_ns: u64) -> Option<Vec<ExtensionCommandRow>> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
+    match extension_manifest_rows_timeout(workspace, timeout_ns) {
+        .Some(bundle) => .Some(bundle.commands),
+        .None => .None,
+    }
+}
+
+pub fn extension_commands(workspace: str) -> Option<Vec<ExtensionCommandRow>> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
+    extension_commands_timeout(workspace, MANAGER_TIMEOUT_NS)
+}
+
+priv fn command_response_valid(payload: str) -> bool fails { std.json.Bad } {
+    if payload.is_empty() || payload.len() > harness.extension.MAX_MESSAGE_BYTES { return false }
+    let bytes = std.bytes.of_str(payload.trim())
+    let cursor = std.json.Cursor.new(bytes)
+    let kind: Option<std.json.Kind> = try cursor.kind()
+    let .Some(kind) = kind else { return false }
+    if kind != .Object || cursor.raw()?.len() != bytes.len() { return false }
+    let seen = Vec.new<str>()
+    let iter = cursor
+    loop {
+        let next = iter.next_field()?
+        let .Some(field) = next else { break }
+        let key = std.json.key_str(field.key_raw)?
+        if key != "action" && key != "text" { return false }
+        if str_list_contains(seen.view_of(), key.clone()) { return false }
+        seen.push(key)
+    }
+    seen.len() == 2u64
+}
+
+pub fn invoke_extension_command_timeout(workspace: str, move name: str, move arguments: str, timeout_ns: u64) -> ExtensionCommandCall needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    if arguments.len() > MAX_EXTENSION_COMMAND_OUTPUT { return .Invalid }
+    let list_opt = extension_commands_timeout(workspace, timeout_ns)
+    let .Some(rows) = list_opt else { return .Unavailable }
+    let found = for row in rows.view_of() {
+        if row.name == name { break true }
+    } else {
+        false
+    }
+    if !found { return .Unknown }
+    let input = std.bytes.of_str(arguments)
+    let captured = run_manager_with_input_timeout(["extension", "command-call", name.clone()], input.view_of(), MAX_EXTENSION_COMMAND_BYTES, timeout_ns, workspace)
+    let .Some(raw) = captured else { return .Unavailable }
+    if raw.is_empty() || raw[raw.len() - 1u64] != 10u8 { return .Invalid }
+    let payload_bytes = raw[0..raw.len() - 1u64]
+    let text_opt = utf8_text(payload_bytes)
+    let .Some(payload_text) = text_opt else { return .Invalid }
+    let valid_opt: Option<bool> = try command_response_valid(payload_text)
+    let valid = valid_opt ?? false
+    if !valid { return .Invalid }
+    let .Some(root) = json_value_parse(payload_text.trim()) else { return .Invalid }
+    let action_view = root.get_view("action") ?? return .Invalid
+    let text_view = root.get_view("text") ?? return .Invalid
+    let .Some(action) = action_view.as_str() else { return .Invalid }
+    let .Some(text) = text_view.as_str() else { return .Invalid }
+    if text.is_empty() || text.len() > MAX_EXTENSION_COMMAND_OUTPUT || text.contains("\0") { return .Invalid }
+    if action == "prompt" { return .Prompt { text } }
+    if action == "message" { return .Message { text } }
+    .Invalid
+}
+
+pub fn invoke_extension_command(workspace: str, move name: str, move arguments: str) -> ExtensionCommandCall needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    invoke_extension_command_timeout(workspace, move name, move arguments, MANAGER_TIMEOUT_NS)
+}
+
+test "extension command rows sort, deduplicate, and decode strictly" {
+    let spec_echo = ExtensionCommandSpec {
+        name: "echo",
+        description: "Echo an argument",
+        argument_hint: "[text]",
+        completions: ["alpha", "beta"],
+    }
+    let manifest_a = ExtensionManifest {
+        id: "alpha-ext",
+        version: "1.0.0",
+        api_version: 2u64,
+        entry_point: "bin/a",
+        capabilities: ["commands"],
+        permissions: [],
+        dependencies: [],
+        sha256: std.text.repeat("0", 64u64),
+        config_schema: std.json.Value.parse("{\"type\":\"object\",\"properties\":{}}") ?? .Null,
+        commands: [spec_echo],
+    }
+    let manifest_b = manifest_a.clone()
+    manifest_b.id = "zeta-ext"
+    let lock = ExtensionLock {
+        format_version: EXTENSION_FORMAT_VERSION,
+        extensions: [
+            LockedExtension { manifest: manifest_b, enabled: true, trusted: true },
+            LockedExtension { manifest: manifest_a, enabled: true, trusted: true },
+        ],
+    }
+    let rows = extension_command_rows(lock)
+    assert rows.len() == 1u64 && rows[0].extension == "alpha-ext" && rows[0].name == "echo"
+    let encoded = encode_extension_commands(rows)
+    let decoded = decode_extension_commands(std.bytes.of_str(encoded).view_of())
+    assert decoded is .Some(list) && list.len() == 1u64 && list[0].completions == ["alpha", "beta"]
+    let duplicate = "{\"commands\":[{\"extension\":\"a\",\"name\":\"x\",\"description\":\"\",\"argument_hint\":\"\",\"completions\":[]},{\"extension\":\"b\",\"name\":\"x\",\"description\":\"\",\"argument_hint\":\"\",\"completions\":[]}]}\n"
+    assert decode_extension_commands(std.bytes.of_str(duplicate).view_of()) is .None
+    let unknown = "{\"commands\":[{\"extension\":\"a\",\"name\":\"x\",\"description\":\"\",\"argument_hint\":\"\",\"completions\":[],\"extra\":1}]}\n"
+    assert decode_extension_commands(std.bytes.of_str(unknown).view_of()) is .None
+    assert command_response_valid("{\"action\":\"prompt\",\"text\":\"ok\"}")?
+    assert !(command_response_valid("{\"action\":\"prompt\",\"text\":\"ok\",\"extra\":1}")?)
+    assert !(command_response_valid("{\"action\":\"prompt\"}")?)
+}
+
+test "shortcut rows sort, report conflicts, and decode strictly" {
+    let manifest = ExtensionManifest {
+        id: "alpha-ext",
+        version: "1.0.0",
+        api_version: 2u64,
+        entry_point: "bin/a",
+        capabilities: ["commands"],
+        permissions: [],
+        dependencies: [],
+        sha256: std.text.repeat("0", 64u64),
+        config_schema: std.json.Value.parse("{\"type\":\"object\",\"properties\":{}}") ?? .Null,
+        commands: [ExtensionCommandSpec { name: "echo" }],
+        shortcuts: [
+            ExtensionShortcutSpec { chord: "ctrl+alt+r", action: "reload" },
+            ExtensionShortcutSpec { chord: "alt+e", command: "echo" },
+        ],
+    }
+    let other = manifest.clone()
+    other.id = "zeta-ext"
+    other.shortcuts = [ExtensionShortcutSpec { chord: "alt+e", command: "echo" }]
+    let disabled = manifest.clone()
+    disabled.id = "off-ext"
+    disabled.shortcuts = [ExtensionShortcutSpec { chord: "alt+x", command: "echo" }]
+    let lock = ExtensionLock {
+        format_version: EXTENSION_FORMAT_VERSION,
+        extensions: [
+            LockedExtension { manifest: other, enabled: true, trusted: true },
+            LockedExtension { manifest: disabled, enabled: false, trusted: true },
+            LockedExtension { manifest, enabled: true, trusted: true },
+        ],
+    }
+    let rows = extension_shortcut_rows(lock)
+    assert rows.len() == 3u64
+    assert rows[0].chord == "alt+e" && rows[0].extension == "alpha-ext" && rows[0].active && rows[0].conflict.is_empty()
+    assert rows[1].chord == "alt+e" && rows[1].extension == "zeta-ext" && !rows[1].active && rows[1].conflict == "conflicts with alpha-ext"
+    assert rows[2].chord == "ctrl+alt+r" && rows[2].kind == "action" && rows[2].target == "reload" && rows[2].active
+    assert rows[2].extension == "alpha-ext"
+
+    let encoded = encode_extension_shortcuts(rows)
+    let decoded = decode_extension_shortcuts(std.bytes.of_str(encoded).view_of())
+    let .Some(decoded_rows) = decoded else { assert false; return }
+    assert decoded_rows.len() == 3u64 && decoded_rows[1].conflict == "conflicts with alpha-ext"
+
+    let commands = extension_command_rows(lock)
+    assert commands.len() == 1u64
+    let bundle_encoded = encode_extension_manifest_rows(commands, rows)
+    let bundle_decoded = decode_extension_manifest_rows(std.bytes.of_str(bundle_encoded).view_of())
+    let .Some(bundle) = bundle_decoded else { assert false; return }
+    assert bundle.commands.len() == 1u64 && bundle.shortcuts.len() == 3u64
+    assert bundle.shortcuts[0].chord == "alt+e" && bundle.shortcuts[1].active == false
+
+    let duplicate = "{\"shortcuts\":[{\"extension\":\"a\",\"chord\":\"alt+e\",\"kind\":\"command\",\"target\":\"echo\",\"active\":true,\"conflict\":\"\"},{\"extension\":\"b\",\"chord\":\"alt+e\",\"kind\":\"command\",\"target\":\"echo\",\"active\":true,\"conflict\":\"\"}]}\n"
+    assert decode_extension_shortcuts(std.bytes.of_str(duplicate).view_of()) is .None
+    let reserved = "{\"shortcuts\":[{\"extension\":\"a\",\"chord\":\"ctrl+o\",\"kind\":\"command\",\"target\":\"echo\",\"active\":true,\"conflict\":\"\"}]}\n"
+    assert decode_extension_shortcuts(std.bytes.of_str(reserved).view_of()) is .None
+    let unknown = "{\"shortcuts\":[{\"extension\":\"a\",\"chord\":\"alt+e\",\"kind\":\"command\",\"target\":\"echo\",\"active\":true,\"conflict\":\"\",\"extra\":1}]}\n"
+    assert decode_extension_shortcuts(std.bytes.of_str(unknown).view_of()) is .None
+    let bad_conflict = "{\"shortcuts\":[{\"extension\":\"b\",\"chord\":\"alt+e\",\"kind\":\"command\",\"target\":\"echo\",\"active\":false,\"conflict\":\"other\"}]}\n"
+    assert decode_extension_shortcuts(std.bytes.of_str(bad_conflict).view_of()) is .None
+    let bad_reserved_target = "{\"shortcuts\":[{\"extension\":\"a\",\"chord\":\"alt+e\",\"kind\":\"command\",\"target\":\"help\",\"active\":true,\"conflict\":\"\"}]}\n"
+    assert decode_extension_shortcuts(std.bytes.of_str(bad_reserved_target).view_of()) is .None
+}

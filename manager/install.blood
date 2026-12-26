@@ -9,10 +9,13 @@ priv struct InstallOptions {
     catalog_path: str
     sets: Vec<InstallerSelection>
     plugins: Vec<InstallerPlugin>
+    explicit: bool
 }
 
+priv const INSTALL_USAGE: str = "usage: harness install [--dry-run] [--json] [--yes] [--profile minimal|recommended|full-parity|blood-only|classic|custom] [--set capability=backend] [--feature capability=backend] [--tool capability=backend] [--plugin id@version] [--catalog PATH] [--trust-project]"
+
 priv fn install_usage() -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("usage: harness install [--dry-run] [--json] [--yes] [--profile minimal|recommended|blood-only|classic|custom] [--set capability=backend] [--plugin id@version] [--catalog PATH] [--trust-project]")
+    std.sys.Stdio.eprintln(INSTALL_USAGE)
     2u8
 }
 
@@ -37,7 +40,7 @@ priv fn parse_plugin(text: str) -> Option<InstallerPlugin> {
 }
 
 priv fn parse_install_options(args: [str]) -> Option<InstallOptions> {
-    let options = InstallOptions { dry_run: false, json: false, yes: false, trust_project: false, profile: "recommended", catalog_path: "", sets: Vec.new<InstallerSelection>(), plugins: Vec.new<InstallerPlugin>() }
+    let options = InstallOptions { dry_run: false, json: false, yes: false, trust_project: false, profile: "recommended", catalog_path: "", sets: Vec.new<InstallerSelection>(), plugins: Vec.new<InstallerPlugin>(), explicit: false }
     let index = 1u64
     while index < args.len() {
         let arg = args[index]
@@ -50,22 +53,30 @@ priv fn parse_install_options(args: [str]) -> Option<InstallOptions> {
         if arg == "--profile" {
             if !valid_profile(value) { return .None }
             options.profile = value.clone()
+            options.explicit = true
         } else if arg == "--catalog" {
             options.catalog_path = value.clone()
-        } else if arg == "--set" {
+        } else if arg == "--set" || arg == "--feature" || arg == "--tool" {
             let parsed = parse_set(value)
             let .Some(selection) = parsed else { return .None }
             options.sets.push(selection)
+            options.explicit = true
         } else if arg == "--plugin" {
             let parsed = parse_plugin(value)
             let .Some(plugin) = parsed else { return .None }
             options.plugins.push(plugin)
+            options.explicit = true
         } else {
             return .None
         }
         index += 2u64
     }
     .Some(options)
+}
+
+priv fn answer_is_yes(text: str) -> bool {
+    let answer = std.text.ascii_lower_str(text.trim())
+    answer == "y" || answer == "yes"
 }
 
 /// Interactive confirmation on stdin. Returns false on EOF, decline, or any
@@ -78,15 +89,14 @@ priv fn confirm_apply() -> bool needs { std.sys.Stdio } {
     if count == 0u64 { return false }
     let text: Option<str> = try buffer.to_str()
     let .Some(text) = text else { return false }
-    let answer = std.text.ascii_lower_str(text.trim())
-    answer == "y" || answer == "yes"
+    answer_is_yes(text)
 }
 
 priv fn emit_plan(plan: InstallPlan, json: bool, dry_run: bool) -> u8 needs { std.sys.Stdio } {
     let code = if plan.ok { 0u8 } else { 1u8 }
     if json {
-        let written: Option<()> = try std.sys.Stdio.write_out("${std.json.encode(plan)}\n")
-        if written.is_none() { return 1u8 }
+        let written = diagnostics_write("${std.json.encode(plan)}\n")
+        if written != 0u8 { return written }
         return code
     }
     let out = "profile: ${plan.profile}${if dry_run { " (dry-run)" } else { "" }}\n"
@@ -101,8 +111,8 @@ priv fn emit_plan(plan: InstallPlan, json: bool, dry_run: bool) -> u8 needs { st
         out.push("  plugin ${plugin.id}@${plugin.version} [${plugin.status}] manifest_sha256=${plugin.manifest_sha256} manifest=${plugin.manifest} artifact=${plugin.artifact}\n")
     }
     for note in plan.notes.view_of() { out.push("note: ${note}\n") }
-    let written: Option<()> = try std.sys.Stdio.write_out(out)
-    if written.is_none() { return 1u8 }
+    let written = diagnostics_write(out)
+    if written != 0u8 { return written }
     for issue in plan.issues.view_of() { std.sys.Stdio.eprintln("issue: ${issue}") }
     code
 }
@@ -254,15 +264,10 @@ priv fn apply_plan(plan: InstallPlan, trust_project: bool) -> () needs { std.sys
         // Include the current attempt so a failure after a partial entry or
         // manifest write is cleaned up as well as earlier successful installs.
         installed.push(plugin.id.clone())
-        let outcome: Option<std.sys.IoError> = try {
+        try {
             let _ = harness.app.install_extension_bytes(manifest_bytes.view_of(), entry_bytes.view_of(), plugin.project, trust_project)?
-            .None
         } catch {
-            err => .Some(err),
-        }
-        match move outcome {
-            .None => (),
-            .Some(err) => fail rollback_error(err, installed.view_of(), lock_was_present),
+            err => fail rollback_error(err, installed.view_of(), lock_was_present),
         }
     }
 
@@ -276,18 +281,232 @@ priv fn apply_plan(plan: InstallPlan, trust_project: bool) -> () needs { std.sys
     if existing_config is .Some(current) {
         if std.bytes.eq(current.view_of(), new_bytes.view_of()) { return () }
     }
-    let outcome: Option<std.sys.IoError> = try {
+    try {
         std.sys.Fs.make_dir_all(std.path.parent(config_path) ?? ".")?
         write_private(config_path, new_bytes.view_of(), 384u32)?
-        .None
     } catch {
-        err => .Some(err),
+        err => fail rollback_error(err, installed.view_of(), lock_was_present),
     }
-    let .Some(err) = outcome else { return () }
-    fail rollback_error(err, installed.view_of(), lock_was_present)
 }
 
-pub fn install_main(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Stdio } {
+priv struct WizardInput {
+    pub buffer: std.bytes.Bytes
+}
+
+priv fn WizardInput.new() -> WizardInput {
+    WizardInput { buffer: std.bytes.Bytes.new() }
+}
+
+priv fn WizardInput.take_line(mut input: WizardInput) -> Option<str> needs { std.sys.Stdio } {
+    loop {
+        let view = input.buffer.view_of()
+        let found = std.bytes.find_byte(view, 0u64, view.len(), 10u8)
+        if found < view.len() {
+            let raw = view[0..found]
+            let trimmed = if raw.len() > 0u64 && raw[raw.len() - 1u64] == '\r' { raw[0..raw.len() - 1u64] } else { raw }
+            let .Some(line) = harness.app.utf8_text(trimmed) else { return .None }
+            if view.len() > found + 1u64 {
+                input.buffer = std.bytes.Bytes.from_vec(std.slice.to_vec(view[found + 1u64..]))
+            } else {
+                input.buffer.clear()
+            }
+            return .Some(line.trim().clone())
+        }
+        if input.buffer.len() >= 1024u64 { return .None }
+        let count: Option<u64> = try std.sys.Stdio.read_in(mut input.buffer)
+        let .Some(read) = count else { return .None }
+        if read == 0u64 {
+            if input.buffer.is_empty() { return .None }
+            let decoded: Option<str> = try input.buffer.to_str()
+            let .Some(line) = decoded else { return .None }
+            input.buffer.clear()
+            return .Some(line.trim().clone())
+        }
+    }
+}
+
+priv fn WizardInput.ask(mut input: WizardInput, prompt: str) -> Option<str> needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(prompt)
+    input.take_line()
+}
+
+priv fn parse_profile_choice(text: str) -> Option<str> {
+    let clean = text.trim()
+    if clean.is_empty() { return .Some("recommended") }
+    if valid_profile(clean) { return .Some(clean.clone()) }
+    if clean == "1" { return .Some("minimal") }
+    if clean == "2" { return .Some("recommended") }
+    if clean == "3" { return .Some("full-parity") }
+    if clean == "4" { return .Some("custom") }
+    .None
+}
+
+priv fn profile_purpose(profile: str) -> str {
+    if profile == "minimal" { return "native core only; smallest footprint, optional plugins rejected" }
+    if profile == "full-parity" { return "recommended measured backends plus all offered official optional plugins/features" }
+    if profile == "custom" { return "independent capability backends, tools, and plugins" }
+    if profile == "blood-only" { return "first-party Blood/native choices only" }
+    if profile == "classic" { return "established modern external tool adapters; web search remains gated" }
+    "measured recommended defaults (ripgrep search plus native find/json/pick/diff)"
+}
+
+priv fn interactive_options(move options: InstallOptions, catalog: Catalog) -> Option<InstallOptions> needs { std.sys.Stdio } {
+    let input = WizardInput.new()
+    std.sys.Stdio.eprintln("\u{1b}[2J\u{1b}[H")
+    std.sys.Stdio.eprintln("HarneSSS Installer")
+    std.sys.Stdio.eprintln("==================")
+    std.sys.Stdio.eprintln("HarneSSS is a small native coding harness.")
+    std.sys.Stdio.eprintln("Profiles: 1 minimal | 2 recommended | 3 full-parity | 4 custom")
+    let profile_opt = input.ask("Profile [2]: ")
+    let .Some(profile_text) = profile_opt else { return .None }
+    let profile = parse_profile_choice(profile_text)
+    let .Some(profile) = profile else {
+        std.sys.Stdio.eprintln("invalid profile selection")
+        return .None
+    }
+    options.profile = profile.clone()
+    std.sys.Stdio.eprintln("Purpose: ${profile_purpose(profile)}")
+    let selected_sets = Vec.new<InstallerSelection>()
+    for capability in catalog.capabilities.view_of() {
+        let choices = ""
+        for index in 0..capability.backends.len() {
+            if index > 0u64 { choices.push(" | ") }
+            let backend = capability.backends[index]
+            choices.push(backend.id.clone())
+            if backend.kind == "tool" && !backend.tool.is_empty() {
+                choices.push(" (${backend.tool} >= ${backend.min_version})")
+            }
+        }
+        let default_backend = profile_backend(profile, capability.id)
+        let prompt = "${capability.id} [${choices}] (default ${default_backend}): "
+        let choice_opt = input.ask(prompt)
+        let .Some(choice_text) = choice_opt else { return .None }
+        let clean = choice_text.trim()
+        let chosen = if clean.is_empty() { default_backend.clone() } else { clean.clone() }
+        let backend = find_backend(capability.backends.view_of(), chosen)
+        let .Some(backend) = backend else {
+            std.sys.Stdio.eprintln("invalid backend for ${capability.id}")
+            return .None
+        }
+        selected_sets.push(InstallerSelection { capability: capability.id.clone(), backend: backend.id.clone() })
+    }
+    options.sets = selected_sets.clone()
+    let selected_plugins = Vec.new<InstallerPlugin>()
+    for plugin in catalog.plugins.view_of() {
+        let prompt = "Install feature/plugin ${plugin.id}@${plugin.version} (optional extension)? [y/N]: "
+        let answer_opt = input.ask(prompt)
+        let .Some(answer) = answer_opt else { return .None }
+        if answer_is_yes(answer) {
+            selected_plugins.push(InstallerPlugin { id: plugin.id.clone(), version: plugin.version.clone(), sha256: plugin.sha256.clone(), manifest_sha256: plugin.manifest_sha256.clone() })
+        }
+    }
+    options.plugins = selected_plugins
+    let provider_answer_opt = input.ask("Provider setup after install (provider id or 'defer') [defer]: ")
+    let .Some(provider_answer) = provider_answer_opt else { return .None }
+    let provider_choice = provider_answer.trim().clone()
+    let provider_text = if provider_choice.is_empty() || provider_choice == "defer" { "deferred" } else { provider_choice.clone() }
+    let deps = ""
+    for selection in selected_sets.view_of() {
+        if !deps.is_empty() { deps.push(", ") }
+        deps.push("${selection.capability}=${selection.backend}")
+    }
+    std.sys.Stdio.eprintln("")
+    std.sys.Stdio.eprintln("Selection summary")
+    std.sys.Stdio.eprintln("  profile: ${profile} — ${profile_purpose(profile)}")
+    std.sys.Stdio.eprintln("  tools/backends: ${deps}")
+    std.sys.Stdio.eprintln("  plugins: selected=${options.plugins.len()}")
+    std.sys.Stdio.eprintln("  footprint: ~15 MiB core binaries + catalog; selected plugins add their pinned artifact sizes; optional helpers ship separately (Code Mode ~4.4 MiB when built)")
+    std.sys.Stdio.eprintln("  startup/RSS: ~0.3 ms --version startup, ~2.5 MiB version RSS, ~3.2 MiB status RSS, ~5.4 MiB idle TUI RSS; absent optional helpers add no startup cost")
+    std.sys.Stdio.eprintln("  dependencies: selected tool backends require detected tool/version minimums; plugin manifests are hash-pinned")
+    std.sys.Stdio.eprintln("  trust: plugins and tool backends are trusted user executables (no OS sandbox); project plugins require explicit trust")
+    std.sys.Stdio.eprintln("  provider setup: ${provider_text}${if provider_text == "deferred" { " (configure later with harness auth login PROVIDER MODEL)" } else { " (run harness auth login ${provider_text} MODEL after install)" }}")
+    options.explicit = true
+    .Some(options)
+}
+
+priv fn install_help_text() -> str {
+    "${INSTALL_USAGE}\n  harness install SOURCE [--json] [--project WORKSPACE --trust-project] [--manifest-sha256 HEX] [--tree-sha256 HEX] routes a package source to `harness package install`; installer flags take no source argument.\n"
+}
+
+priv fn install_help() -> u8 needs { std.sys.Stdio } {
+    diagnostics_write(install_help_text())
+}
+
+/// Classify top-level `install` arguments without parsing them: 0 means the
+/// installer wizard, 1 means a source-based package install, 2 means a mixed
+/// invocation that must fail closed rather than silently choosing one state.
+priv fn install_route_kind(args: [str]) -> u8 {
+    let positional = false
+    let package_only = false
+    let installer_only = false
+    let index = 1u64
+    while index < args.len() {
+        let arg = args[index]
+        if arg == "--dry-run" || arg == "--yes" {
+            installer_only = true
+            index += 1u64
+            continue
+        }
+        if arg == "--profile" || arg == "--set" || arg == "--feature" || arg == "--tool" || arg == "--plugin" {
+            installer_only = true
+            index += 2u64
+            continue
+        }
+        if arg == "--json" || arg == "--trust-project" {
+            index += 1u64
+            continue
+        }
+        if arg == "--project" || arg == "--manifest-sha256" || arg == "--tree-sha256" {
+            package_only = true
+            index += 2u64
+            continue
+        }
+        if arg.starts_with("--project=") || arg.starts_with("--manifest-sha256=") || arg.starts_with("--tree-sha256=") {
+            package_only = true
+            index += 1u64
+            continue
+        }
+        if arg == "--catalog" {
+            index += 2u64
+            continue
+        }
+        if arg.starts_with("--catalog=") {
+            index += 1u64
+            continue
+        }
+        if arg.starts_with("-") {
+            installer_only = true
+            index += 1u64
+            continue
+        }
+        positional = true
+        index += 1u64
+    }
+    if positional || package_only {
+        if installer_only { return 2u8 }
+        return 1u8
+    }
+    0u8
+}
+
+priv fn install_package_route(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.os.Libc, std.sys.Stdio } {
+    let forwarded = Vec.with_capacity<str>(args.len() + 2u64)
+    forwarded.push("package")
+    forwarded.push("install")
+    for index in 1u64..args.len() { forwarded.push(args[index].clone()) }
+    dispatch_package_command(forwarded)
+}
+
+pub fn install_main(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.os.Libc, std.sys.Process, std.sys.Stdio } {
+    for arg in args.view_of() {
+        if arg == "--help" || arg == "-h" { return install_help() }
+    }
+    let route = install_route_kind(args.view_of())
+    if route == 2u8 {
+        std.sys.Stdio.eprintln("harness install: package sources use harness package install; installer flags cannot be combined with a source")
+        return 2u8
+    }
+    if route == 1u8 { return install_package_route(args.view_of()) }
     let parsed = parse_install_options(args.view_of())
     let .Some(options) = parsed else { return install_usage() }
 
@@ -305,16 +524,21 @@ pub fn install_main(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.o
             std.sys.Stdio.eprintln("harness install: network catalog is default-denied; pass a local --catalog PATH")
             return 1u8
         }
-        let loaded: Option<LoadedCatalog> = try load_catalog_file(options.catalog_path)
-        let .Some(loaded) = loaded else {
-            std.sys.Stdio.eprintln("harness install: failed to load a valid catalog")
-            return 1u8
-        }
+        let loaded = load_catalog_named(options.catalog_path, "install")
+        let .Some(loaded) = loaded else { return 1u8 }
         let LoadedCatalog { catalog: loaded_catalog, dir } = move loaded
         catalog = loaded_catalog
         catalog_dir = dir
     }
 
+    if !options.explicit && !options.yes && !options.json && !options.dry_run && std.sys.Stdio.is_tty(0i32) && std.sys.Stdio.is_tty(2i32) {
+        let chosen = interactive_options(options, catalog)
+        let .Some(options_chosen) = chosen else {
+            std.sys.Stdio.eprintln("harness install: aborted")
+            return 1u8
+        }
+        options = options_chosen
+    }
     let lock: Option<harness.app.ExtensionLock> = try harness.app.load_lock()
     let .Some(lock) = lock else {
         std.sys.Stdio.eprintln("harness install: extension lock is invalid")
@@ -331,18 +555,23 @@ pub fn install_main(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.o
             return 1u8
         }
     }
-    let outcome: Option<std.sys.IoError> = try {
-        apply_plan(plan, options.trust_project)?
-        .None
+    let lock = try {
+        acquire_install_lock()?
     } catch {
-        err => .Some(err),
-    }
-    match move outcome {
-        .None => emit_plan(plan, options.json, false),
-        .Some(err) => {
-            let detail = if err.path.is_empty() { err.kind.message() } else { err.path.clone() }
-            std.sys.Stdio.eprintln("harness install: apply failed: ${detail}")
-            1u8
+        err => {
+            std.sys.Stdio.eprintln("harness install: installer lock is unavailable: ${err.kind.message()}")
+            return 1u8
         },
     }
+    defer release_install_lock(move lock)
+    try {
+        apply_plan(plan, options.trust_project)?
+    } catch {
+        err => {
+            let detail = if err.path.is_empty() { err.kind.message() } else { err.path.clone() }
+            std.sys.Stdio.eprintln("harness install: apply failed: ${detail}")
+            return 1u8
+        },
+    }
+    emit_plan(plan, options.json, false)
 }

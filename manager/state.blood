@@ -32,18 +32,11 @@ pub struct InstallerConfig {
 }
 
 pub fn config_home() -> str needs { std.sys.Env } fails { std.sys.IoError } {
-    match std.sys.Env.var("XDG_CONFIG_HOME") {
-        .Some(path) if path.starts_with("/") => return path,
-        _ => (),
-    }
-    match std.sys.Env.var("HOME") {
-        .Some(path) if path.starts_with("/") => std.path.join(path, ".config"),
-        _ => fail std.sys.io(std.sys.IoKind.Denied, "HOME or absolute XDG_CONFIG_HOME is required"),
-    }
+    harness.app.harness_config_root()?
 }
 
 pub fn installer_root() -> str needs { std.sys.Env } fails { std.sys.IoError } {
-    std.path.join(config_home()?, "harness/installer")
+    std.path.join(config_home()?, "installer")
 }
 
 pub fn installer_config_path() -> str needs { std.sys.Env } fails { std.sys.IoError } {
@@ -90,62 +83,13 @@ pub fn file_mode_is(path: str, expected: u16) -> bool needs { std.sys.Fs } {
 /// Private atomic write, mirroring the extension lock's hardened path: staged
 /// file, explicit fchmod, durable commit. Mode 384u32 is 0600, 448u32 is 0700.
 pub fn write_private(path: str, bytes: [u8], mode: u32) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
-    let staged = std.sys.AtomicFile.create(path, mode)?
-    let failure: Option<std.sys.IoError> = try {
-        staged.write_all(bytes)?
-        let _ = provide { std.os.Libc } {
-            harness.tools.fchmod_borrowed(staged.borrow_fd(), mode)?
-        }
-        .None
-    } catch {
-        std.sys.IoError { kind, path: error_path } => .Some(std.sys.io(kind, error_path)),
-        std.os.Errno { code } => .Some(std.sys.io_of(code, path)),
-    }
-    match move failure {
-        .Some(err) => {
-            std.sys.AtomicFile.abort(move staged)
-            fail err
-        },
-        .None => std.sys.AtomicFile.commit_durable(move staged, std.os.SyncMode.Stable)?,
-    }
+    harness.tools.atomic_private_write(path, bytes, mode, true)?
 }
 
-priv fn config_allow_fields(root: std.json.Cursor, allowed: [str]) -> () fails { std.sys.IoError, std.json.Bad } {
-    let iter = root
-    let seen = Vec.new<str>()
-    loop {
-        let next = iter.next_field()?
-        let .Some(field) = next else { break }
-        let key = std.json.key_str(field.key_raw)?
-        let known = for candidate in allowed {
-            if candidate == key { break true }
-        } else {
-            false
-        }
-        if !known { fail std.sys.io(std.sys.IoKind.Invalid, "unknown installer config key ${key}") }
-        for previous in seen.view_of() {
-            if previous == key { fail std.sys.io(std.sys.IoKind.Invalid, "duplicate installer config key ${key}") }
-        }
-        seen.push(key)
-    }
-}
-
-priv fn config_json_fields(root: std.json.Cursor) -> () fails { std.sys.IoError, std.json.Bad } {
-    config_allow_fields(root, ["format_version", "profile", "selections", "plugins"])?
-    let selection_items = root.field("selections")?
-    let selection_iter = selection_items
-    loop {
-        let next = selection_iter.next_elem()?
-        let .Some(selection) = next else { break }
-        config_allow_fields(selection, ["capability", "backend"])?
-    }
-    let plugin_items = root.field("plugins")?
-    let plugin_iter = plugin_items
-    loop {
-        let next = plugin_iter.next_elem()?
-        let .Some(plugin) = next else { break }
-        config_allow_fields(plugin, ["id", "version", "sha256", "manifest_sha256"])?
-    }
+priv fn config_json_fields(root: std.json.Cursor) fails { std.sys.IoError, std.json.Bad } {
+    store_allow_fields(root, ["format_version", "profile", "selections", "plugins"], "installer config")?
+    store_allow_array_fields(root, "selections", ["capability", "backend"], "installer config")?
+    store_allow_array_fields(root, "plugins", ["id", "version", "sha256", "manifest_sha256"], "installer config")?
 }
 
 pub fn decode_config(bytes: [u8]) -> InstallerConfig fails { std.sys.IoError, std.Malformed, std.json.Bad } {
@@ -155,26 +99,24 @@ pub fn decode_config(bytes: [u8]) -> InstallerConfig fails { std.sys.IoError, st
     config_json_fields(root)?
     let config = std.json.decode<InstallerConfig>(std.text.from_utf8_slice(bytes)?)?
     if config.format_version != INSTALLER_FORMAT_VERSION { fail std.sys.io(std.sys.IoKind.Invalid, "unsupported installer config version") }
-    if config.profile != "minimal" && config.profile != "recommended" && config.profile != "blood-only" && config.profile != "classic" && config.profile != "custom" {
-        fail std.sys.io(std.sys.IoKind.Invalid, "invalid installer profile")
-    }
-    for index in 0..config.selections.len() {
-        let selection = config.selections[index]
+    if !valid_profile(config.profile) { fail std.sys.io(std.sys.IoKind.Invalid, "invalid installer profile") }
+    let seen_capabilities = Set.new<str>()
+    for selection in config.selections.view_of() {
         if !valid_name(selection.capability) || !valid_name(selection.backend) { fail std.sys.io(std.sys.IoKind.Invalid, "invalid installer selection") }
-        for previous in 0..index {
-            if config.selections[previous].capability == selection.capability { fail std.sys.io(std.sys.IoKind.Invalid, "duplicate installer capability") }
-        }
+        if !seen_capabilities.insert(selection.capability.clone()) { fail std.sys.io(std.sys.IoKind.Invalid, "duplicate installer capability") }
     }
-    for index in 0..config.plugins.len() {
-        let plugin = config.plugins[index]
-        if !valid_name(plugin.id) || !valid_name(plugin.version) || !valid_hash(plugin.sha256) || !valid_hash(plugin.manifest_sha256) {
+    let seen_plugins = Set.new<str>()
+    for plugin in config.plugins.view_of() {
+        if !valid_plugin_pin(plugin.id, plugin.version, plugin.sha256, plugin.manifest_sha256) {
             fail std.sys.io(std.sys.IoKind.Invalid, "invalid installer plugin pin")
         }
-        for previous in 0..index {
-            if config.plugins[previous].id == plugin.id { fail std.sys.io(std.sys.IoKind.Invalid, "duplicate installer plugin") }
-        }
+        if !seen_plugins.insert(plugin.id.clone()) { fail std.sys.io(std.sys.IoKind.Invalid, "duplicate installer plugin") }
     }
     config
+}
+
+pub fn valid_plugin_pin(id: str, version: str, sha256: str, manifest_sha256: str) -> bool {
+    valid_name(id) && valid_name(version) && valid_hash(sha256) && valid_hash(manifest_sha256)
 }
 
 /// True when the config file exists, is a regular non-symlink file, and has
@@ -182,9 +124,5 @@ pub fn decode_config(bytes: [u8]) -> InstallerConfig fails { std.sys.IoError, st
 pub fn config_mode_ok() -> bool needs { std.sys.Env, std.sys.Fs } {
     let path: Option<str> = try installer_config_path()
     let .Some(path) = path else { return false }
-    let stat: Option<std.sys.Stat> = try std.sys.Fs.lstat(path)
-    let .Some(stat) = stat else { return false }
-    if stat.kind is std.sys.FileKind.Symlink { return false }
-    if !(stat.kind is std.sys.FileKind.File) { return false }
-    stat.mode & 511u16 == 384u16
+    file_mode_is(path, 384u16)
 }

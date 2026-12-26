@@ -1,0 +1,497 @@
+namespace harness.app
+
+pub const MAX_EXTENSION_MCP_SERVERS: u64 = 64u64
+pub const MAX_MCP_SESSION_BYTES: u64 = 512u64 * 1024u64
+pub const MCP_DEFAULT_TIMEOUT_MS: u64 = 30_000u64
+pub const MCP_MAX_TIMEOUT_MS: u64 = 120_000u64
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct McpSessionEntry {
+    pub source: str
+    pub declaration: str
+}
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+priv struct McpSessionFile {
+    pub format_version: u64
+    pub entries: Vec<McpSessionEntry>
+}
+
+@derive(Eq)
+pub struct McpSessionRow {
+    pub name: str
+    pub transport: str
+    pub enabled: bool
+    pub exposure: str
+    pub timeout_ms: u64
+    pub protocol_version: str
+    pub source: str
+    pub declaration: str = ""
+}
+
+priv fn mcp_text_clean(value: str, maximum: u64, allow_empty: bool) -> bool {
+    if value.len() > maximum || (!allow_empty && value.is_empty()) { return false }
+    for byte in std.bytes.of_str(value) {
+        if byte == 0u8 || byte == 10u8 || byte == 13u8 { return false }
+    }
+    true
+}
+
+priv fn mcp_env_key_valid(key: str) -> bool {
+    if key.is_empty() || key.len() > 128u64 { return false }
+    let first = key.byte(0u64)
+    let first_ok = (first >= 65u8 && first <= 90u8) || (first >= 97u8 && first <= 122u8) || first == 95u8
+    if !first_ok { return false }
+    for byte in std.bytes.of_str(key) {
+        let ok = (byte >= 65u8 && byte <= 90u8) || (byte >= 97u8 && byte <= 122u8) || (byte >= 48u8 && byte <= 57u8) || byte == 95u8
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn mcp_header_name_valid(name: str) -> bool {
+    if name.is_empty() || name.len() > 128u64 { return false }
+    for byte in std.bytes.of_str(name) {
+        let ok = (byte >= 65u8 && byte <= 90u8) || (byte >= 97u8 && byte <= 122u8) || (byte >= 48u8 && byte <= 57u8) || byte == 45u8 || byte == 95u8
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn mcp_url_valid(url: str) -> bool {
+    if !extension_http_url_valid(url.clone()) { return false }
+    mcp_text_clean(url.clone(), 2048u64, false)
+}
+
+priv fn mcp_string_map_valid(cursor: std.json.Cursor, maximum: u64, env_keys: bool, label: str) fails { std.sys.IoError, std.json.Bad } {
+    if cursor.kind()? != .Object { fail std.sys.io(std.sys.IoKind.Invalid, "MCP ${label} must be an object") }
+    let count = 0u64
+    let iter = cursor
+    loop {
+        let next = iter.next_field()?
+        let .Some(field) = next else { break }
+        let key = std.json.key_str(field.key_raw)?
+        let value = field.value.as_str()?
+        let key_ok = if env_keys { mcp_env_key_valid(key.clone()) } else { mcp_header_name_valid(key.clone()) }
+        if count >= maximum || !key_ok || !mcp_text_clean(value, 4096u64, true) {
+            fail std.sys.io(std.sys.IoKind.Invalid, "MCP ${label} entry is invalid")
+        }
+        count += 1u64
+    }
+}
+
+priv fn mcp_row_from_declaration(extension: str, payload: str) -> Option<McpSessionRow> {
+    if payload.len() > harness.extension.MAX_MESSAGE_BYTES { return .None }
+    let outcome: Option<McpSessionRow> = try {
+        let bytes = std.bytes.of_str(payload)
+        let root = json_object_cursor(bytes.view_of(), "MCP declaration must be an object")?
+        mcp_declaration_fields(root)?
+        let name_opt = root.opt_str("name")?
+        let .Some(name) = name_opt else { fail std.sys.io(std.sys.IoKind.Invalid, "MCP declaration requires name") }
+        if !valid_session_dir_name(name.clone()) { fail std.sys.io(std.sys.IoKind.Invalid, "MCP declaration name is invalid") }
+        let transport_opt = root.opt_str("transport")?
+        let .Some(transport) = transport_opt else { fail std.sys.io(std.sys.IoKind.Invalid, "MCP declaration requires transport") }
+        if transport != "stdio" && transport != "http" { fail std.sys.io(std.sys.IoKind.Invalid, "MCP declaration transport is invalid") }
+        if transport == "stdio" {
+            if root.opt_field("url")? is .Some(_) || root.opt_field("headers")? is .Some(_) { fail std.sys.io(std.sys.IoKind.Invalid, "stdio MCP declaration has http fields") }
+            let command_opt = root.opt_str("command")?
+            let .Some(command) = command_opt else { fail std.sys.io(std.sys.IoKind.Invalid, "stdio MCP declaration requires command") }
+            if !mcp_text_clean(command.clone(), 1024u64, false) { fail std.sys.io(std.sys.IoKind.Invalid, "MCP command is invalid") }
+            if root.opt_field("args")? is .Some(args) {
+                if args.kind()? != .Array { fail std.sys.io(std.sys.IoKind.Invalid, "MCP args must be an array") }
+                let count = 0u64
+                let iter = args
+                loop {
+                    let next = iter.next_elem()?
+                    let .Some(item) = next else { break }
+                    let value = item.as_str()?
+                    if count >= 64u64 || !mcp_text_clean(value, 2048u64, true) { fail std.sys.io(std.sys.IoKind.Invalid, "MCP args entry is invalid") }
+                    count += 1u64
+                }
+            }
+            if root.opt_field("env")? is .Some(env) {
+                mcp_string_map_valid(env, 32u64, true, "env")?
+            }
+        } else {
+            if root.opt_field("command")? is .Some(_) || root.opt_field("args")? is .Some(_) || root.opt_field("env")? is .Some(_) {
+                fail std.sys.io(std.sys.IoKind.Invalid, "http MCP declaration has stdio fields")
+            }
+            let url_opt = root.opt_str("url")?
+            let .Some(url) = url_opt else { fail std.sys.io(std.sys.IoKind.Invalid, "http MCP declaration requires url") }
+            if !mcp_url_valid(url.clone()) { fail std.sys.io(std.sys.IoKind.Invalid, "MCP url is invalid") }
+            if root.opt_field("headers")? is .Some(headers) {
+                mcp_string_map_valid(headers, 16u64, false, "headers")?
+            }
+        }
+        let enabled = (root.opt_bool("enabled")?) ?? true
+        let timeout_ms = (root.opt_u64("timeout_ms")?) ?? MCP_DEFAULT_TIMEOUT_MS
+        if timeout_ms == 0u64 || timeout_ms > MCP_MAX_TIMEOUT_MS { fail std.sys.io(std.sys.IoKind.Invalid, "MCP timeout is invalid") }
+        let protocol_version = (root.opt_str("protocol_version")?) ?? ""
+        if !protocol_version.is_empty() && !mcp_text_clean(protocol_version.clone(), 64u64, false) { fail std.sys.io(std.sys.IoKind.Invalid, "MCP protocol version is invalid") }
+        let exposure = (root.opt_str("exposure")?) ?? "direct"
+        if exposure != "direct" && exposure != "deferred" && exposure != "hidden" { fail std.sys.io(std.sys.IoKind.Invalid, "MCP exposure is invalid") }
+        McpSessionRow {
+            name,
+            transport,
+            enabled,
+            exposure,
+            timeout_ms,
+            protocol_version,
+            source: "extension:${extension}".clone(),
+            declaration: payload.clone(),
+        }
+    }
+    outcome
+}
+
+priv fn mcp_declaration_fields(root: std.json.Cursor) fails { std.sys.IoError, std.json.Bad } {
+    let allowed = ["name", "transport", "command", "args", "env", "url", "headers", "enabled", "timeout_ms", "protocol_version", "exposure"]
+    harness.tools.strict_fields_unique(root, allowed, "unknown MCP declaration field", "duplicate MCP declaration field")?
+}
+
+priv fn mcp_notification_name(payload: str) -> Option<str> {
+    if payload.len() > 4096u64 { return .None }
+    let outcome: Option<str> = try {
+        let trimmed = payload.trim().clone()
+        if trimmed.starts_with("\"") {
+            std.json.decode<str>(trimmed)?
+        } else {
+            let .Some(root) = json_value_parse(trimmed) else { fail std.sys.io(std.sys.IoKind.Invalid, "MCP unregister payload is invalid") }
+            if !root.is_object() { fail std.sys.io(std.sys.IoKind.Invalid, "MCP unregister payload is invalid") }
+            let .Some(name_view) = root.get_view("name") else { fail std.sys.io(std.sys.IoKind.Invalid, "MCP unregister payload requires name") }
+            let .Some(name) = name_view.as_str() else { fail std.sys.io(std.sys.IoKind.Invalid, "MCP unregister name must be a string") }
+            name.clone()
+        }
+    }
+    let .Some(name) = outcome else { return .None }
+    if !valid_session_dir_name(name.clone()) { return .None }
+    .Some(name)
+}
+
+/// Parse a JSON array cursor of MCP server declarations, rejecting duplicates.
+priv fn mcp_rows_from_cursor(extension: str, cursor: std.json.Cursor) -> Vec<McpSessionRow> fails { std.sys.IoError, std.json.Bad } {
+    let out = Vec.new<McpSessionRow>()
+    let iter = cursor
+    loop {
+        let next = iter.next_elem()?
+        let .Some(item) = next else { break }
+        if out.len() >= MAX_EXTENSION_MCP_SERVERS { fail std.sys.io(std.sys.IoKind.Invalid, "extension MCP limit exceeded") }
+        let raw_opt: Option<str> = try std.text.from_utf8_slice(item.raw()?)
+        let .Some(raw) = raw_opt else { fail std.sys.io(std.sys.IoKind.Invalid, "MCP declaration is invalid") }
+        let row_opt = mcp_row_from_declaration(extension.clone(), raw)
+        let .Some(row) = row_opt else { fail std.sys.io(std.sys.IoKind.Invalid, "MCP declaration is invalid") }
+        for existing in out.view_of() {
+            if existing.name == row.name { fail std.sys.io(std.sys.IoKind.Invalid, "duplicate extension MCP server") }
+        }
+        out.push(row)
+    }
+    out
+}
+
+/// Query one extension's `mcp` capability. The `servers` response is an array
+/// (or `{"servers":[...]}`) of declarations; v2 notifications
+/// `mcp.register` / `mcp.unregister` dynamically update the returned set.
+pub fn extension_mcp_declarations(extension: str, approved: bool) -> (Vec<McpSessionRow>, Option<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let (resident_opt, open_error) = open_extension_resident_error(extension.clone(), "mcp", approved, "extension MCP resident failed to open")
+    let .Some(resident) = resident_opt else {
+        return (Vec.new<McpSessionRow>(), open_error)
+    }
+    let outcome = Resident.call_capture(move resident, "mcp", "servers", "{}", 10_000_000_000u64)
+    let ResidentCaptureOutcome { resident, response, error, notifications } = move outcome
+    Resident.abort(move resident)
+    let (reply_opt, reply_error) = extension_reply_result(response, error, "extension MCP returned no response")
+    let .Some(reply) = reply_opt else {
+        return (Vec.new<McpSessionRow>(), reply_error)
+    }
+    let rows = Vec.new<McpSessionRow>()
+    let parsed_opt: Option<Vec<McpSessionRow>> = try {
+        let bytes = std.bytes.of_str(reply.payload.trim().clone())
+        let root = std.json.Cursor.new(bytes)
+        if root.kind()? == .Array {
+            mcp_rows_from_cursor(extension.clone(), root)?
+        } else if root.kind()? == .Object {
+            let servers_opt = root.get_field("servers")?
+            let .Some(servers) = servers_opt else { fail std.sys.io(std.sys.IoKind.Invalid, "MCP response requires servers") }
+            if servers.kind()? != .Array { fail std.sys.io(std.sys.IoKind.Invalid, "MCP servers must be an array") }
+            mcp_rows_from_cursor(extension.clone(), servers)?
+        } else {
+            fail std.sys.io(std.sys.IoKind.Invalid, "MCP response is invalid")
+        }
+    }
+    let .Some(initial_rows) = parsed_opt else {
+        return (Vec.new<McpSessionRow>(), .Some("extension MCP registration response is invalid"))
+    }
+    for row in initial_rows.view_of() { rows.push(row.clone()) }
+    for notification in notifications.view_of() {
+        if notification.topic == "mcp.register" {
+            let row_opt = mcp_row_from_declaration(extension.clone(), notification.payload.clone())
+            if row_opt is .Some(fresh) {
+                let replaced = false
+                for index in 0..rows.len() {
+                    if rows[index].name == fresh.name {
+                        rows[index] = fresh.clone()
+                        replaced = true
+                        break
+                    }
+                }
+                if !replaced && rows.len() < MAX_EXTENSION_MCP_SERVERS { rows.push(fresh) }
+            }
+        } else if notification.topic == "mcp.unregister" {
+            let name_opt = mcp_notification_name(notification.payload.clone())
+            if name_opt is .Some(name) {
+                let kept = Vec.new<McpSessionRow>()
+                let items = std.mem.take(mut rows)
+                for item in move items {
+                    if item.name != name { kept.push(move item) }
+                }
+                rows = kept
+            }
+        }
+    }
+    (rows, .None)
+}
+
+priv fn mcp_session_root() -> Option<str> needs { std.sys.Env } {
+    let state = match std.sys.Env.var("HARNESS_AGENT_DIR") {
+        .Some(path) if path.starts_with("/") && path.len() > 1u64 => std.path.join(path, "extension-mcp"),
+        _ => match std.sys.Env.var("XDG_STATE_HOME") {
+            .Some(path) if path.starts_with("/") => std.path.join(path, "harness/extension-mcp"),
+            _ => match std.sys.Env.var("HOME") {
+                .Some(path) if path.starts_with("/") => std.path.join(path, ".local/state/harness/extension-mcp"),
+                _ => return .None,
+            },
+        },
+    }
+    .Some(state)
+}
+
+priv fn mcp_session_path(session: str) -> Option<str> needs { std.sys.Env } {
+    if !valid_session_dir_name(session.clone()) { return .None }
+    let root = mcp_session_root() ?? return .None
+    .Some(std.path.join(root, "${session}.json"))
+}
+
+priv fn load_mcp_session_entries(session: str) -> Vec<McpSessionEntry> needs { std.sys.Env, std.sys.Fs } {
+    let path_opt = mcp_session_path(session)
+    let .Some(path) = path_opt else { return Vec.new<McpSessionEntry>() }
+    let bytes_opt = read_bounded_optional(path.clone(), MAX_MCP_SESSION_BYTES)
+    let .Some(bytes) = bytes_opt else { return Vec.new<McpSessionEntry>() }
+    let parsed: Option<McpSessionFile> = try {
+        let text_opt = utf8_text(bytes.view_of())
+        let .Some(text) = text_opt else { fail std.sys.io(std.sys.IoKind.Invalid, "MCP session state is not UTF-8") }
+        let file = std.json.decode<McpSessionFile>(text)?
+        if file.format_version != 1u64 || file.entries.len() > MAX_EXTENSION_MCP_SERVERS { fail std.sys.io(std.sys.IoKind.Invalid, "MCP session state is invalid") }
+        file
+    }
+    let .Some(file) = parsed else { return Vec.new<McpSessionEntry>() }
+    file.entries
+}
+
+priv fn save_mcp_session_entries(session: str, entries: Vec<McpSessionEntry>) -> bool needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let path_opt = mcp_session_path(session)
+    let .Some(path) = path_opt else { return false }
+    let parent = std.path.parent(path.clone()) ?? "."
+    let dir = parent
+    let payload = std.json.encode(McpSessionFile { format_version: 1u64, entries: entries.clone() })
+    let saved: Option<()> = try {
+        let dir_fd: std.os.DirFd = harness.session.ensure_session_dir(dir)?
+        harness.tools.close_dir(move dir_fd)
+        harness.tools.atomic_private_write(path, std.bytes.of_str(payload), 384u32, false)?
+    }
+    saved.is_some()
+}
+
+/// Refresh extension-sourced registrations for the current session and merge
+/// dynamic register/unregister notifications. File-configured servers are not
+/// written here; precedence is applied when producing rows.
+pub fn refresh_extension_mcp_session(session: str, approved: bool) -> Vec<McpSessionRow> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let existing = load_mcp_session_entries(session.clone())
+    let kept = Vec.new<McpSessionEntry>()
+    for entry in existing.view_of() {
+        let from_extension = entry.source.starts_with("extension:")
+        if !from_extension { kept.push(entry.clone()) }
+    }
+    let fresh_entries = Vec.new<McpSessionEntry>()
+    let loaded = load_lock_option()
+    let .Some(lock) = loaded else { save_mcp_session_entries(session, kept); return Vec.new<McpSessionRow>() }
+    for entry in lock.extensions.view_of() {
+        if !entry.enabled || !entry.trusted { continue }
+        if !manifest_declares_capability(entry.manifest, "mcp") { continue }
+        let (rows, error) = extension_mcp_declarations(entry.manifest.id.clone(), approved)
+        if error is .None {
+            for row in rows.view_of() {
+                if fresh_entries.len() >= MAX_EXTENSION_MCP_SERVERS { break }
+                fresh_entries.push(McpSessionEntry { source: row.source.clone(), declaration: mcp_declaration_json(row.clone()) })
+            }
+            continue
+        }
+        for old in existing.view_of() {
+            if old.source == "extension:${entry.manifest.id}" {
+                fresh_entries.push(old.clone())
+            }
+        }
+    }
+    let all = Vec.new<McpSessionEntry>()
+    for entry in kept.view_of() { all.push(entry.clone()) }
+    for entry in fresh_entries.view_of() { all.push(entry.clone()) }
+    let _ = save_mcp_session_entries(session, all.clone())
+    extension_rows_from_entries(all)
+}
+
+priv fn mcp_declaration_json(row: McpSessionRow) -> str {
+    if !row.declaration.is_empty() { return row.declaration.clone() }
+    "{\"name\":${std.json.encode<str>(row.name)},\"transport\":${std.json.encode<str>(row.transport)},\"enabled\":${json_bool_text(row.enabled)},\"timeout_ms\":${row.timeout_ms},\"protocol_version\":${std.json.encode<str>(row.protocol_version)},\"exposure\":${std.json.encode<str>(row.exposure)}}"
+}
+
+priv fn extension_rows_from_entries(entries: [McpSessionEntry]) -> Vec<McpSessionRow> {
+    let rows = Vec.new<McpSessionRow>()
+    for entry in entries {
+        if !entry.source.starts_with("extension:") { continue }
+        let extension = entry.source[10..].clone()
+        let parsed = mcp_row_from_declaration(extension, entry.declaration.clone())
+        if parsed is .Some(row) {
+            row.source = entry.source.clone()
+            rows.push(row)
+        }
+    }
+    rows.sort_by(|a: McpSessionRow, b: McpSessionRow| -> std.Ordering {
+        if a.name != b.name { return a.name.cmp(b.name) }
+        a.source.cmp(b.source)
+    })
+    rows
+}
+
+priv fn filter_extension_mcp_entries(existing: Vec<McpSessionEntry>, extension: str, server_name: str) -> (Vec<McpSessionEntry>, bool) {
+    let kept = Vec.new<McpSessionEntry>()
+    let removed = false
+    for entry in existing.view_of() {
+        if entry.source == "extension:${extension}" {
+            let old_opt = mcp_row_from_declaration(extension.clone(), entry.declaration.clone())
+            if old_opt is .Some(old) && old.name == server_name { removed = true; continue }
+        }
+        kept.push(entry.clone())
+    }
+    (kept, removed)
+}
+
+/// Register or replace one extension MCP declaration in the current session.
+pub fn register_extension_mcp_server(session: str, extension: str, declaration_json: str) -> bool needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    if !valid_session_dir_name(extension.clone()) { return false }
+    let parsed = mcp_row_from_declaration(extension.clone(), declaration_json.clone())
+    let .Some(row) = parsed else { return false }
+    let (kept, _) = filter_extension_mcp_entries(load_mcp_session_entries(session.clone()), extension.clone(), row.name.clone())
+    if kept.len() >= MAX_EXTENSION_MCP_SERVERS { return false }
+    kept.push(McpSessionEntry { source: "extension:${extension}", declaration: declaration_json.clone() })
+    save_mcp_session_entries(session, kept)
+}
+
+/// Unregister one server owned by an extension for the current session.
+pub fn unregister_extension_mcp_server(session: str, extension: str, server_name: str) -> bool needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    if !valid_session_dir_name(extension.clone()) || !valid_session_dir_name(server_name.clone()) { return false }
+    let (kept, removed) = filter_extension_mcp_entries(load_mcp_session_entries(session.clone()), extension.clone(), server_name.clone())
+    if !removed { return true }
+    save_mcp_session_entries(session, kept)
+}
+
+priv fn mcp_config_rows_from_bytes(bytes: [u8], source: str) -> Vec<McpSessionRow> {
+    let outcome: Option<Vec<McpSessionRow>> = try {
+        let root = json_object_cursor(bytes, "MCP config is invalid")?
+        let servers_opt = root.get_field("servers")?
+        let out = Vec.new<McpSessionRow>()
+        if servers_opt is .Some(servers) {
+            if servers.kind()? != .Array { fail std.sys.io(std.sys.IoKind.Invalid, "MCP servers must be an array") }
+            let iter = servers
+            loop {
+                let next = iter.next_elem()?
+                let .Some(item) = next else { break }
+                if item.kind()? != .Object || out.len() >= 32u64 { fail std.sys.io(std.sys.IoKind.Invalid, "MCP server entry is invalid") }
+                let name_opt = item.opt_str("name")?
+                let .Some(name) = name_opt else { fail std.sys.io(std.sys.IoKind.Invalid, "MCP server requires name") }
+                if !valid_session_dir_name(name.clone()) { fail std.sys.io(std.sys.IoKind.Invalid, "MCP server name is invalid") }
+                let transport = (item.opt_str("transport")?) ?? "stdio"
+                let enabled = (item.opt_bool("enabled")?) ?? true
+                let exposure = (item.opt_str("exposure")?) ?? "direct"
+                let timeout_ms = (item.opt_u64("timeout_ms")?) ?? MCP_DEFAULT_TIMEOUT_MS
+                let protocol_version = (item.opt_str("protocol_version")?) ?? ""
+                out.push(McpSessionRow { name, transport, enabled, exposure, timeout_ms, protocol_version, source: source.clone(), declaration: "" })
+            }
+        }
+        out
+    }
+    outcome ?? Vec.new<McpSessionRow>()
+}
+
+priv fn read_mcp_config_rows(path: str, source: str) -> Vec<McpSessionRow> needs { std.sys.Fs } {
+    let bytes_opt = read_bounded_optional(path.clone(), 512u64 * 1024u64)
+    let .Some(bytes) = bytes_opt else { return Vec.new<McpSessionRow>() }
+    mcp_config_rows_from_bytes(bytes.view_of(), source)
+}
+
+/// Merge file-configured MCP servers (project overrides user by name) with
+/// extension session registrations (file config always wins). Rows carry
+/// source attribution: file:user, file:project, extension:<id>.
+pub fn mcp_session_rows(workspace: str, session: str, approved: bool, refresh: bool) -> Vec<McpSessionRow> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    if refresh { let _ = refresh_extension_mcp_session(session.clone(), approved) }
+    let file_rows = Vec.new<McpSessionRow>()
+    let root_opt: Option<str> = try harness_config_root()
+    if root_opt is .Some(root) {
+        let user_path = std.path.join(root, "mcp.json")
+        for row in read_mcp_config_rows(user_path, "file:user").view_of() {
+            file_rows.push(row.clone())
+        }
+    }
+    if !workspace.is_empty() {
+        let project_path = std.path.join(std.path.join(workspace, ".harness"), "mcp.json")
+        for row in read_mcp_config_rows(project_path, "file:project").view_of() {
+            let replaced = false
+            for index in 0..file_rows.len() {
+                if file_rows[index].name == row.name {
+                    file_rows[index] = row.clone()
+                    replaced = true
+                    break
+                }
+            }
+            if !replaced { file_rows.push(row.clone()) }
+        }
+    }
+    let entries = load_mcp_session_entries(session)
+    let extension_rows = extension_rows_from_entries(entries)
+    let out = Vec.new<McpSessionRow>()
+    let names = Vec.new<str>()
+    for row in file_rows.view_of() {
+        names.push(row.name.clone())
+        out.push(row.clone())
+    }
+    for row in extension_rows.view_of() {
+        if names.contains(row.name.clone()) { continue }
+        names.push(row.name.clone())
+        out.push(row.clone())
+    }
+    out
+}
+
+pub fn encode_mcp_session_rows(rows: Vec<McpSessionRow>, include_source: bool) -> str {
+    let out = "{\"format_version\":1,\"servers\":["
+    for index in 0..rows.len() {
+        if index > 0u64 { out.push(",") }
+        let row = rows[index]
+        out.push("{\"name\":${std.json.encode<str>(row.name)},\"transport\":${std.json.encode<str>(row.transport)},\"enabled\":${json_bool_text(row.enabled)},\"exposure\":${std.json.encode<str>(row.exposure)},\"timeout_ms\":${row.timeout_ms},\"protocol_version\":${std.json.encode<str>(row.protocol_version)}")
+        if include_source { out.push(",\"source\":${std.json.encode<str>(row.source)}") }
+        out.push("}")
+    }
+    out.push("]}\n")
+    out
+}
+
+pub fn mcp_session_rows_text(rows: Vec<McpSessionRow>, include_source: bool) -> str {
+    let out = ""
+    for row in rows.view_of() {
+        let proto = if row.protocol_version.is_empty() { "default" } else { row.protocol_version.clone() }
+        out.push("${row.name}\t${row.transport}\t${if row.enabled { "1" } else { "0" }}\t${row.exposure}\t${std.text.show(row.timeout_ms)}\t${proto}")
+        if include_source { out.push("\t${row.source}") }
+        out.push("\n")
+    }
+    out
+}

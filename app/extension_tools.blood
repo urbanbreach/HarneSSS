@@ -1,0 +1,327 @@
+namespace harness.app
+
+pub const MAX_EXTENSION_TOOLS: u64 = 256u64
+pub const MAX_TOOL_SCHEMA_BYTES: u64 = 65_536u64
+pub const MAX_TOOL_RESULT_BYTES: u64 = 2u64 * 1024u64 * 1024u64
+pub const MAX_TOOL_ARGUMENTS_BYTES: u64 = 65_536u64
+pub const MAX_TOOL_IMAGE_BYTES: u64 = 1024u64 * 1024u64
+
+@derive(std.Json, Eq)
+pub struct ExtensionToolSpec {
+    pub extension: str
+    pub name: str
+    pub exposed_name: str
+    pub description: str
+    pub parameters: str
+    pub idempotent: bool
+}
+
+@derive(std.Json, Eq)
+pub struct ExtensionToolResult {
+    pub content: str
+    pub structured: str
+    pub images: Vec<harness.provider.ImageBlock>
+    pub is_error: bool
+}
+
+priv fn tool_sanitize_ident(raw: str, max_len: u64) -> str {
+    let bytes = std.bytes.Bytes.new()
+    for byte in std.bytes.of_str(raw) {
+        let keep = (byte >= 97u8 && byte <= 122u8) || (byte >= 65u8 && byte <= 90u8)
+            || (byte >= 48u8 && byte <= 57u8) || byte == 95u8 || byte == 45u8
+        bytes.push_byte(if keep { byte } else { 95u8 })
+    }
+    let text = bytes.to_str() ?? "tool"
+    if text.is_empty() { return "tool" }
+    if text.len() > max_len { text[0..max_len].clone() } else { text }
+}
+
+priv fn tool_allow_fields(cursor: std.json.Cursor, allowed: [str]) fails { std.json.Bad, std.sys.IoError } {
+    harness.tools.strict_fields_unique(cursor, allowed, "unknown extension tool field", "duplicate extension tool field")?
+}
+
+priv fn tool_parameters_valid(raw: str) -> bool {
+    if raw.len() == 0u64 || raw.len() > MAX_TOOL_SCHEMA_BYTES { return false }
+    let .Some(root) = json_value_parse(raw) else { return false }
+    if !root.is_object() { return false }
+    if root.get_view("type") is .Some(value) {
+        let .Some(kind) = value.as_str() else { return false }
+        if kind != "object" { return false }
+    }
+    if root.get_view("required") is .Some(value) {
+        if !value.is_array() { return false }
+    }
+    true
+}
+
+priv fn parse_tool_descriptors(extension: str, payload: str) -> Vec<ExtensionToolSpec> {
+    let out = Vec.new<ExtensionToolSpec>()
+    if payload.len() > harness.extension.MAX_MESSAGE_BYTES { return out }
+    let outcome: Option<Vec<ExtensionToolSpec>> = try {
+        let bytes = std.bytes.of_str(payload)
+        let root = std.json.Cursor.new(bytes)
+        if root.kind()? != .Array { fail std.sys.io(std.sys.IoKind.Invalid, "tool list must be an array") }
+        let iter = root
+        loop {
+            let next = iter.next_elem()?
+            let .Some(item) = next else { break }
+            if out.len() >= MAX_EXTENSION_TOOLS { fail std.sys.io(std.sys.IoKind.Invalid, "extension tool limit exceeded") }
+            if item.kind()? != .Object { fail std.sys.io(std.sys.IoKind.Invalid, "tool descriptor must be an object") }
+            tool_allow_fields(item, ["name", "description", "parameters", "idempotent", "annotations"])?
+            let name_opt = item.opt_str("name")?
+            let .Some(name) = name_opt else { fail std.sys.io(std.sys.IoKind.Invalid, "tool descriptor requires name") }
+            if name.is_empty() || name.len() > 128u64 || !tool_name_valid(name.clone()) {
+                fail std.sys.io(std.sys.IoKind.Invalid, "invalid extension tool name")
+            }
+            let description = (item.opt_str("description")?) ?? ""
+            if !harness.app.ui_safe_text(description.clone(), 4096u64) {
+                fail std.sys.io(std.sys.IoKind.Invalid, "invalid extension tool description")
+            }
+            let parameters = match item.opt_field("parameters")? {
+                .Some(field) => {
+                    if field.kind()? != .Object { fail std.sys.io(std.sys.IoKind.Invalid, "tool parameters must be an object") }
+                    let raw_opt = json_cursor_raw_text(field)
+                    let .Some(raw) = raw_opt else { fail std.sys.io(std.sys.IoKind.Invalid, "tool parameters are invalid") }
+                    raw
+                },
+                .None => "{}",
+            }
+            if !tool_parameters_valid(parameters.clone()) { fail std.sys.io(std.sys.IoKind.Invalid, "invalid extension tool schema") }
+            let mut_idempotent = (item.opt_bool("idempotent")?) ?? false
+            if item.opt_field("annotations")? is .Some(annotations) {
+                if annotations.kind()? != .Object { fail std.sys.io(std.sys.IoKind.Invalid, "tool annotations must be an object") }
+                tool_allow_fields(annotations, ["readOnlyHint", "idempotentHint"])?
+                let read_only = (annotations.opt_bool("readOnlyHint")?) ?? false
+                let idem = (annotations.opt_bool("idempotentHint")?) ?? false
+                if read_only || idem { mut_idempotent = true }
+            }
+            for existing in out.view_of() {
+                if existing.name == name { fail std.sys.io(std.sys.IoKind.Invalid, "duplicate extension tool name") }
+            }
+            let exposed = "ext__${tool_sanitize_ident(extension.clone(), 32u64)}__${tool_sanitize_ident(name.clone(), 48u64)}"
+            out.push(ExtensionToolSpec {
+                extension: extension.clone(),
+                name: name.clone(),
+                exposed_name: exposed,
+                description: description.clone(),
+                parameters: parameters.clone(),
+                idempotent: mut_idempotent,
+            })
+        }
+        out
+    }
+    outcome ?? Vec.new<ExtensionToolSpec>()
+}
+
+priv fn tool_name_valid(name: str) -> bool {
+    let count = 0u64
+    for scalar in name.chars() {
+        count += 1u64
+        let valid = (scalar >= 'a' && scalar <= 'z') || (scalar >= 'A' && scalar <= 'Z')
+            || (scalar >= '0' && scalar <= '9') || scalar == '_' || scalar == '-' || scalar == '.'
+        if !valid { return false }
+    }
+    count > 0u64
+}
+
+priv fn load_extension_tool_list(extension: str) -> Vec<ExtensionToolSpec> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let reply_opt = extension_try_call(extension.clone(), "tools", false, "list", "{}", 10_000_000_000u64)
+    let .Some(reply) = reply_opt else { return Vec.new<ExtensionToolSpec>() }
+    parse_tool_descriptors(extension, reply.payload.clone())
+}
+
+/// Enumerate model-callable tools from enabled, trusted API v2 extensions in
+/// deterministic lock order, assigning unique namespaced exposed names.
+pub fn list_extension_tools() -> Vec<ExtensionToolSpec> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let out = Vec.new<ExtensionToolSpec>()
+    let loaded = load_lock_option()
+    let .Some(lock) = loaded else { return out }
+    for entry in lock.extensions.view_of() {
+        if out.len() >= MAX_EXTENSION_TOOLS { break }
+        if !entry.enabled || !entry.trusted || entry.manifest.api_version != 2u64 { continue }
+        if !manifest_declares_capability(entry.manifest, "tools") { continue }
+        let tools = load_extension_tool_list(entry.manifest.id.clone())
+        for tool in tools.view_of() {
+            if out.len() >= MAX_EXTENSION_TOOLS { break }
+            let mut_spec = tool.clone()
+            let mut_exposed = tool.exposed_name.clone()
+            let used = for existing in out.view_of() {
+                if existing.exposed_name == mut_exposed { break true }
+            } else {
+                false
+            }
+            if used {
+                let mut_suffix = 2u64
+                loop {
+                    let candidate = "${tool.exposed_name}_${mut_suffix}"
+                    let taken = for existing in out.view_of() {
+                        if existing.exposed_name == candidate { break true }
+                    } else {
+                        false
+                    }
+                    if !taken { mut_exposed = candidate; break }
+                    mut_suffix += 1u64
+                }
+            }
+            mut_spec.exposed_name = mut_exposed
+            out.push(mut_spec)
+        }
+    }
+    out
+}
+
+pub fn extension_tool_spec_lookup(tools: [ExtensionToolSpec], exposed: str) -> Option<ExtensionToolSpec> {
+    for tool in tools {
+        if tool.exposed_name == exposed { return .Some(tool.clone()) }
+    }
+    .None
+}
+
+pub fn extension_tool_catalog_json(tools: [ExtensionToolSpec]) -> str {
+    let out = "["
+    for index in 0..tools.len() {
+        if index > 0u64 { out.push(",") }
+        let tool = tools[index]
+        out.push("{\"name\":${std.json.encode<str>(tool.exposed_name)},\"description\":${std.json.encode<str>(tool.description)},\"parameters\":${tool.parameters},\"idempotent\":${json_bool_text(tool.idempotent)}}")
+    }
+    out.push("]")
+    out
+}
+
+pub fn extension_tool_catalog() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let tools = list_extension_tools()
+    .Some(extension_tool_catalog_json(tools))
+}
+
+priv fn image_base64_valid(data: str) -> bool {
+    if data.is_empty() || data.len() > MAX_TOOL_IMAGE_BYTES || data.len() % 4u64 != 0u64 { return false }
+    let padding = 0u64
+    for index in 0..data.len() {
+        let byte = data.byte(index)
+        if byte >= 65u8 && byte <= 90u8 { continue }
+        if byte >= 97u8 && byte <= 122u8 { continue }
+        if byte >= 48u8 && byte <= 57u8 { continue }
+        if byte == 43u8 || byte == 47u8 { continue }
+        if byte == 61u8 {
+            if index < data.len() - 2u64 { return false }
+            padding += 1u64
+            if padding > 2u64 { return false }
+            continue
+        }
+        return false
+    }
+    true
+}
+
+priv fn image_mime_valid(mime: str) -> bool {
+    mime == "image/png" || mime == "image/jpeg" || mime == "image/gif" || mime == "image/webp"
+}
+
+priv fn parse_tool_result_inner(payload: str) -> Option<ExtensionToolResult> {
+    if payload.len() > MAX_TOOL_RESULT_BYTES { return .None }
+    try {
+        let bytes = std.bytes.of_str(payload)
+        let root = json_object_cursor(bytes.view_of(), "tool result must be one object")?
+        tool_allow_fields(root, ["content", "structuredContent", "isError"])?
+        let is_error = (root.opt_bool("isError")?) ?? false
+        let content = ""
+        let images = Vec.new<harness.provider.ImageBlock>()
+        if root.get_field("content")? is .Some(content_cursor) {
+            if content_cursor.kind()? == .Str {
+                let text = content_cursor.as_str()?.clone()
+                if !harness.app.ui_safe_text(text.clone(), MAX_TOOL_RESULT_BYTES) { fail std.sys.io(std.sys.IoKind.Invalid, "tool text result contains unsafe control characters") }
+                content = text
+            } else if content_cursor.kind()? == .Array {
+                let iter = content_cursor
+                loop {
+                    let next = iter.next_elem()?
+                    let .Some(item) = next else { break }
+                    if item.kind()? != .Object { fail std.sys.io(std.sys.IoKind.Invalid, "tool content block must be an object") }
+                    let kind_opt = item.opt_str("type")?
+                    let .Some(kind) = kind_opt else { fail std.sys.io(std.sys.IoKind.Invalid, "tool content block requires type") }
+                    if kind == "text" {
+                        tool_allow_fields(item, ["type", "text"])?
+                        let part_opt = item.opt_str("text")?
+                        let .Some(part) = part_opt else { fail std.sys.io(std.sys.IoKind.Invalid, "text tool block requires text") }
+                        if !harness.app.ui_safe_text(part.clone(), MAX_TOOL_RESULT_BYTES) { fail std.sys.io(std.sys.IoKind.Invalid, "tool text block contains unsafe characters") }
+                        if !content.is_empty() { content.push("\n") }
+                        content.push(part)
+                    } else if kind == "image" {
+                        tool_allow_fields(item, ["type", "data", "mimeType"])?
+                        let data_opt = item.opt_str("data")?
+                        let .Some(data) = data_opt else { fail std.sys.io(std.sys.IoKind.Invalid, "image tool block requires data") }
+                        let mime_opt = item.opt_str("mimeType")?
+                        let .Some(mime) = mime_opt else { fail std.sys.io(std.sys.IoKind.Invalid, "image tool block requires mimeType") }
+                        if !image_base64_valid(data.clone()) || !image_mime_valid(mime.clone()) {
+                            fail std.sys.io(std.sys.IoKind.Invalid, "invalid image tool block")
+                        }
+                        if images.len() >= 8u64 { fail std.sys.io(std.sys.IoKind.Invalid, "too many image tool blocks") }
+                        images.push(harness.provider.ImageBlock { kind: "image", data: data.clone(), mime_type: mime.clone() })
+                    } else {
+                        fail std.sys.io(std.sys.IoKind.Invalid, "unsupported tool content block type")
+                    }
+                }
+            } else {
+                fail std.sys.io(std.sys.IoKind.Invalid, "tool content must be text or array")
+            }
+        }
+        let structured = ""
+        if root.get_field("structuredContent")? is .Some(structured_cursor) {
+            let raw_opt = json_cursor_raw_text(structured_cursor)
+            let .Some(raw) = raw_opt else { fail std.sys.io(std.sys.IoKind.Invalid, "structuredContent is invalid") }
+            if raw.len() > MAX_TOOL_RESULT_BYTES { fail std.sys.io(std.sys.IoKind.Invalid, "structuredContent is oversized") }
+            if json_value_parse(raw).is_none() { fail std.sys.io(std.sys.IoKind.Invalid, "structuredContent is not JSON") }
+            structured = raw
+        }
+        if is_error {
+            if content.is_empty() { content = "ERROR extension tool failed" }
+            else if !content.starts_with("ERROR") { content = "ERROR ${content}" }
+        }
+        ExtensionToolResult { content, structured, images, is_error }
+    }
+}
+
+pub fn parse_extension_tool_result(payload: str) -> Option<ExtensionToolResult> {
+    parse_tool_result_inner(payload)
+}
+
+pub fn extension_tool_message(result: ExtensionToolResult, call_id: str, tool_name: str) -> harness.provider.Message {
+    let content = result.content.clone()
+    if content.is_empty() && !result.structured.is_empty() { content = result.structured.clone() }
+    else if !result.structured.is_empty() && !content.contains(result.structured.clone()) {
+        content = "${content}\n${result.structured}"
+    }
+    let message = harness.provider.Message.new_with_images(.ToolResult, move content, result.images.clone())
+    message.id = call_id.clone()
+    message.name = tool_name.clone()
+    message
+}
+
+priv fn tool_arguments_valid(arguments_json: str) -> bool {
+    if arguments_json.len() > MAX_TOOL_ARGUMENTS_BYTES { return false }
+    let .Some(root) = json_value_parse(arguments_json) else { return false }
+    root.is_object()
+}
+
+/// Call one extension tool through the shared extension permission/resident
+/// path. Returns either a structured/text/image result or a bounded error.
+pub fn call_extension_tool(extension: str, tool_name: str, arguments_json: str, approved: bool) -> (Option<ExtensionToolResult>, Option<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    if !tool_name_valid(tool_name.clone()) || !tool_arguments_valid(arguments_json.clone()) {
+        return (.None, .Some("invalid extension tool call"))
+    }
+    let (resident_opt, open_error) = open_extension_resident_error(extension.clone(), "tools", approved, "extension tool resident failed to open")
+    let .Some(resident) = resident_opt else { return (.None, open_error) }
+    let payload = "{\"name\":${std.json.encode<str>(tool_name.clone())},\"arguments\":${arguments_json}}"
+    let (reply_opt, reply_error) = extension_resident_call(move resident, "tools", "call", payload, 60_000_000_000u64, "extension tool returned no response")
+    let .Some(reply) = reply_opt else { return (.None, reply_error) }
+    let parsed = parse_tool_result_inner(reply.payload)
+    let .Some(result) = parsed else { return (.None, .Some("extension tool returned an invalid result")) }
+    (.Some(result), .None)
+}
+
+pub fn call_extension_tool_exposed(exposed: str, arguments_json: str, approved: bool) -> (Option<ExtensionToolResult>, Option<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let tools = list_extension_tools()
+    let found = extension_tool_spec_lookup(tools.view_of(), exposed.clone())
+    let .Some(tool) = found else { return (.None, .Some("extension tool is not installed or enabled")) }
+    call_extension_tool(tool.extension, tool.name, arguments_json, approved)
+}

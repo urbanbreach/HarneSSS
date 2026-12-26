@@ -3,10 +3,7 @@ namespace harness.app
 pub const NETWORK_PERMISSION_DENIED: str = "extension network permission denied; pass --yes"
 
 priv fn permissions_require_network(permissions: [str]) -> bool {
-    for permission in permissions {
-        if permission == "network" { return true }
-    }
-    false
+    str_list_contains(permissions, "network")
 }
 
 priv fn capability_is_web_search(capability: str) -> bool {
@@ -22,10 +19,6 @@ priv fn trusted_web_value(name: str, value: str) -> bool {
         return timeout > 0u64 && timeout <= 10_000u64
     }
     false
-}
-
-priv fn runtime_error(kind: harness.extension.ClientErrorKind, message: str) -> (Option<Resident>, Option<harness.extension.Response>, Option<harness.extension.ClientError>) {
-    (.None, .None, .Some(harness.extension.ClientError { kind, message: message.clone() }))
 }
 
 /// Read the entry from its open descriptor, mirroring the
@@ -61,92 +54,104 @@ pub fn call_extension(id: str, capability: str, operation: str, payload: str, ti
     call_extension_with_permission(id, capability, operation, payload, timeout_ns, false)
 }
 
-pub fn call_extension_with_permission(id: str, capability: str, operation: str, payload: str, timeout_ns: u64, approved: bool) -> (Option<Resident>, Option<harness.extension.Response>, Option<harness.extension.ClientError>) needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock } {
+priv fn runtime_resident_error(kind: harness.extension.ClientErrorKind, message: str) -> (Option<Resident>, Option<harness.extension.ClientError>) {
+    (.None, .Some(harness.extension.ClientError { kind, message: message.clone() }))
+}
+
+priv fn runtime_entry_transport_error(move fd: std.os.Fd, message: str) -> (Option<Resident>, Option<harness.extension.ClientError>) needs { std.sys.Fs } {
+    harness.tools.close_fd_safe(move fd)
+    runtime_resident_error(.Transport, message)
+}
+
+/// Normalize one extension reply/error pair into the shared fail-closed
+/// shape: transport error, missing reply, and sidecar error become an error
+/// string; success returns the response.
+pub fn extension_reply_result(move response: Option<harness.extension.Response>, move error: Option<harness.extension.ClientError>, move no_response: str) -> (Option<harness.extension.Response>, Option<str>) {
+    if error is .Some(failure) { return (.None, .Some(failure.message)) }
+    let .Some(reply) = response else { return (.None, .Some(no_response)) }
+    if !reply.ok { return (.None, .Some(reply.error)) }
+    (.Some(reply), .None)
+}
+
+pub fn open_extension_resident_error(id: str, capability: str, approved: bool, move fallback: str) -> (Option<Resident>, Option<str>) needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process } {
+    let (resident_opt, open_error) = open_extension_resident(id, capability, approved)
+    let .Some(resident) = resident_opt else {
+        let message = match open_error { .Some(value) => value.message, .None => fallback }
+        return (.None, .Some(message))
+    }
+    (.Some(resident), .None)
+}
+
+pub fn extension_resident_call(move resident: Resident, move capability: str, move operation: str, move payload: str, timeout_ns: u64, move no_response: str) -> (Option<harness.extension.Response>, Option<str>) needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let outcome = Resident.call(move resident, capability, operation, payload, timeout_ns)
+    let ResidentOutcome { resident, response, error } = move outcome
+    Resident.abort(move resident)
+    extension_reply_result(response, error, no_response)
+}
+
+/// Open, call, abort, and interpret one reply; any failure is `.None`.
+pub fn extension_try_call(extension: str, capability: str, approved: bool, operation: str, payload: str, timeout_ns: u64) -> Option<harness.extension.Response> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let (resident_opt, open_error) = open_extension_resident(extension, capability.clone(), approved)
+    let _ = open_error
+    let .Some(resident) = resident_opt else { return .None }
+    let (reply_opt, reply_error) = extension_resident_call(move resident, capability.clone(), operation.clone(), payload.clone(), timeout_ns, "")
+    let _ = reply_error
+    reply_opt
+}
+
+/// Prepare a verified, permission-checked resident without issuing a request.
+/// The returned resident holds the shared extension guard and verified entry
+/// descriptor until aborted or closed. Callers must still use Resident.call.
+pub fn open_extension_resident(id: str, capability: str, approved: bool) -> (Option<Resident>, Option<harness.extension.ClientError>) needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process } {
     let guard: Option<std.os.Fd> = try acquire_extension_guard(std.os.FlockMode.Shared)
     defer release_extension_guard_option(move guard)
-    if guard.is_none() { return runtime_error(.Remote, "extension guard is unavailable") }
-    let loaded: Option<ExtensionLock> = try load_lock()
-    let .Some(lock) = loaded else { return runtime_error(.Protocol, "extension lock is invalid") }
+    if guard.is_none() { return runtime_resident_error(.Remote, "extension guard is unavailable") }
+    let loaded = load_lock_option()
+    let .Some(lock) = loaded else { return runtime_resident_error(.Protocol, "extension lock is invalid") }
     let locked = locked_extension(lock, id)
-    let .Some(locked) = locked else { return runtime_error(.Remote, "extension is not installed") }
-    if !locked.enabled || !locked.trusted { return runtime_error(.Remote, "extension is disabled or untrusted") }
+    let .Some(locked) = locked else { return runtime_resident_error(.Remote, "extension is not installed") }
+    if !locked.enabled || !locked.trusted { return runtime_resident_error(.Remote, "extension is disabled or untrusted") }
     let manifest = locked.manifest
-    let permitted = false
-    for candidate in manifest.capabilities.view_of() {
-        if candidate == capability { permitted = true }
-    }
-    if !permitted { return runtime_error(.Remote, "extension capability is not provided") }
+    if !manifest_declares_capability(manifest, capability) { return runtime_resident_error(.Remote, "extension capability is not provided") }
     let network = permissions_require_network(manifest.permissions.view_of())
     let web_search = capability_is_web_search(capability)
-    // web-search is network-equivalent even if a malformed/legacy manifest
-    // omits the grant. Approval and scrubbing therefore never depend on it.
-    // This is deliberately before entry reads and Resident.new: denial cannot
-    // spawn a sidecar or any helper, and needs no payload-controlled decision.
-    if (network || web_search) && !approved { return runtime_error(.Remote, NETWORK_PERMISSION_DENIED) }
+    if (network || web_search) && !approved { return runtime_resident_error(.Remote, NETWORK_PERMISSION_DENIED) }
     let path: Option<str> = try extension_entry_path(manifest)
-    let .Some(path) = path else { return runtime_error(.Protocol, "extension entry path is invalid") }
-    if web_search && path.contains("=") { return runtime_error(.Remote, "invalid: extension entry path contains unsupported equals") }
-    // P5.4 stage 2: the entry is opened no-follow and read + SHA-256-verified
-    // FROM THE DESCRIPTOR, then exec'd as /proc/self/fd/N with the descriptor
-    // held by the Resident for its whole lifetime, so sidecar restarts re-exec
-    // the same verified inode instead of a path that can be swapped after the
-    // check. Off-Linux the manager extension entry exec fails closed (recorded
-    // P5.4 decision): the verification cannot be bound to the exec there.
-    if !std.os.linux() { return runtime_error(.Transport, "extension entry is missing or unreadable") }
-    // F1: this site genuinely reads the entry for SHA-256, so it deliberately
-    // keeps the O_RDONLY helper rather than the preflight-only O_PATH helper.
+    let .Some(path) = path else { return runtime_resident_error(.Protocol, "extension entry path is invalid") }
+    if web_search && path.contains("=") { return runtime_resident_error(.Remote, "invalid: extension entry path contains unsupported equals") }
+    if !std.os.linux() { return runtime_resident_error(.Transport, "extension entry is missing or unreadable") }
     let opened = harness.tools.open_nofollow(path)
-    let .Some(entry_fd) = opened else { return runtime_error(.Transport, "extension entry is missing or unreadable") }
+    let .Some(entry_fd) = opened else { return runtime_resident_error(.Transport, "extension entry is missing or unreadable") }
     let bytes = read_entry_fd(entry_fd, MAX_ENTRY_BYTES)
-    let .Some(bytes) = bytes else {
-        harness.tools.close_fd_safe(move entry_fd)
-        return runtime_error(.Transport, "extension entry is missing or unreadable")
-    }
+    let .Some(bytes) = bytes else { return runtime_entry_transport_error(move entry_fd, "extension entry is missing or unreadable") }
     let digest: Option<str> = try extension_sha256(bytes.view_of())
-    let .Some(actual_sha256) = digest else {
-        harness.tools.close_fd_safe(move entry_fd)
-        return runtime_error(.Transport, "extension SHA-256 check failed")
-    }
-    if actual_sha256 != manifest.sha256 {
-        harness.tools.close_fd_safe(move entry_fd)
-        return runtime_error(.Transport, "extension SHA-256 mismatch")
-    }
+    let .Some(actual_sha256) = digest else { return runtime_entry_transport_error(move entry_fd, "extension SHA-256 check failed") }
+    if actual_sha256 != manifest.sha256 { return runtime_entry_transport_error(move entry_fd, "extension SHA-256 mismatch") }
     let entry_name = harness.tools.exec_fd_name(entry_fd)
-    let .Some(entry_name) = entry_name else {
-        harness.tools.close_fd_safe(move entry_fd)
-        return runtime_error(.Transport, "extension entry is missing or unreadable")
-    }
+    let .Some(entry_name) = entry_name else { return runtime_entry_transport_error(move entry_fd, "extension entry is missing or unreadable") }
     let held_entry: Option<std.os.Fd> = .Some(entry_fd)
     defer harness.tools.close_fd_option(move held_entry)
-    // Every sidecar gets a fixed minimal environment. Only validated web-search
-    // configuration, a validated capability token, and the manager-delegation
-    // marker ever cross the scrub boundary; provider keys and HARNESS_* paths
-    // are not inherited by non-web plugins.
     let program = "/usr/bin/env"
-    let args = Vec.new<str>()
-    for arg in ["-i", "PATH=/usr/bin:/bin", "HOME=/nonexistent", "LANG=C.UTF-8", "LC_ALL=C.UTF-8"] {
-        args.push(arg.clone())
-    }
+    let args = extension_sandbox_env_args()
     if web_search {
         let capability_token: Option<str> = match std.sys.Env.var(harness.tools.CAPABILITY_TOKEN_ENV) {
             .Some(value) => {
                 if !harness.tools.valid_capability_token(value) {
-                    return runtime_error(.Protocol, "capability token is invalid")
+                    return runtime_resident_error(.Protocol, "capability token is invalid")
                 }
                 .Some(value)
             },
             .None => .None,
         }
-        // The auth file is a path; its contents are read only by the sidecar.
         for name in ["HARNESS_WEB_SEARCH_BASE_URL", "HARNESS_WEB_SEARCH_AUTH_FILE", "HARNESS_WEB_SEARCH_TIMEOUT_MS"] {
             match std.sys.Env.var(name) {
                 .Some(value) => {
                     if trusted_web_value(name, value) {
                         args.push("${name}=${value}")
                     } else if name == "HARNESS_WEB_SEARCH_TIMEOUT_MS" {
-                        return runtime_error(.Protocol, "invalid: invalid web-search timeout")
+                        return runtime_resident_error(.Protocol, "invalid: invalid web-search timeout")
                     } else {
-                        return runtime_error(.Remote, "denied: invalid web-search configuration")
+                        return runtime_resident_error(.Remote, "denied: invalid web-search configuration")
                     }
                 },
                 .None => (),
@@ -160,22 +165,22 @@ pub fn call_extension_with_permission(id: str, capability: str, operation: str, 
     if std.sys.Env.var("HARNESS_MANAGER_DELEGATING") == .Some("1") {
         args.push("HARNESS_MANAGER_DELEGATING=1")
     }
-    // The /usr/bin/env hop receives the verified descriptor name, never the
-    // entry pathname, so the scrubbed child execs the same verified inode.
     args.push(entry_name.clone())
-    // Disarm and check the entry descriptor first: the guard defer declared
-    // at the top of this function is still armed here, so every exit path
-    // releases exactly what it holds.
     let transferred_entry = std.mem.replace<Option<std.os.Fd>>(mut held_entry, .None)
-    let .Some(entry) = transferred_entry else { return runtime_error(.Transport, "extension entry is missing or unreadable") }
+    let .Some(entry) = transferred_entry else { return runtime_resident_error(.Transport, "extension entry is missing or unreadable") }
     let transferred = std.mem.replace<Option<std.os.Fd>>(mut guard, .None)
-    let resident = match move transferred {
-        .Some(guard_fd) => Resident.new(program, args, 10u64, .Some(move guard_fd), .Some(move entry)),
+    match move transferred {
+        .Some(guard_fd) => (.Some(Resident.new(program, args, 10u64, .Some(move guard_fd), .Some(move entry))), .None),
         .None => {
             harness.tools.close_fd_safe(move entry)
-            return runtime_error(.Remote, "extension guard is unavailable")
+            runtime_resident_error(.Remote, "extension guard is unavailable")
         },
     }
+}
+
+pub fn call_extension_with_permission(id: str, capability: str, operation: str, payload: str, timeout_ns: u64, approved: bool) -> (Option<Resident>, Option<harness.extension.Response>, Option<harness.extension.ClientError>) needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock } {
+    let (resident_opt, open_error) = open_extension_resident(id, capability.clone(), approved)
+    let .Some(resident) = resident_opt else { return (.None, .None, open_error) }
     let outcome = Resident.call(move resident, capability.clone(), operation.clone(), payload.clone(), timeout_ns)
     let ResidentOutcome { resident, response, error } = move outcome
     (.Some(resident), response, error)

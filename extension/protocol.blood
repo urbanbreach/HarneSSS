@@ -1,9 +1,18 @@
 namespace harness.extension
 
+/// Baseline wire version and the v1 compatibility protocol. Requests without
+/// v2 negotiation stay byte-compatible with existing sidecars.
 pub const API_VERSION: u64 = 1u64
+/// Framed bidirectional protocol version. Negotiated through the hello
+/// response `protocol` field so v1 sidecars never see v2 control frames.
+pub const PROTOCOL_V2: u64 = 2u64
 pub const MAX_MESSAGE_BYTES: u64 = 1024u64 * 1024u64
 pub const MAX_TOKEN_BYTES: u64 = 64u64
 pub const MAX_CAPABILITIES: u64 = 64u64
+pub const MAX_STREAM_CHUNKS: u64 = 4096u64
+pub const MAX_CALLBACKS_PER_CALL: u64 = 64u64
+pub const MAX_NOTIFICATIONS: u64 = 64u64
+pub const MAX_CONTROL_BYTES: u64 = 65_536u64
 
 @derive(std.Json, Eq)
 pub struct Request {
@@ -14,6 +23,8 @@ pub struct Request {
     pub payload: str
 }
 
+/// Responses keep the v1 field set and add an optional protocol marker. A
+/// v1-only sidecar omits `protocol`, so decoding defaults it to 1.
 @derive(std.Json, Eq)
 pub struct Response {
     pub version: u64
@@ -21,6 +32,71 @@ pub struct Response {
     pub ok: bool
     pub payload: str
     pub error: str
+    pub protocol: u64 = 1u64
+}
+
+/// Sidecar -> host notification. Fire-and-forget: no response is sent.
+@derive(std.Json, Eq)
+pub struct Notification {
+    pub version: u64
+    pub kind: str = "notification"
+    pub id: u64
+    pub topic: str
+    pub payload: str
+}
+
+/// Sidecar -> host callback request. The host answers with CallbackResponse
+/// carrying the same id while the originating call is still in flight.
+@derive(std.Json, Eq)
+pub struct CallbackRequest {
+    pub version: u64
+    pub kind: str = "callback"
+    pub id: u64
+    pub capability: str
+    pub operation: str
+    pub payload: str
+}
+
+/// Host -> sidecar answer to a callback request.
+@derive(std.Json, Eq)
+pub struct CallbackResponse {
+    pub version: u64
+    pub kind: str = "callback_response"
+    pub id: u64
+    pub ok: bool
+    pub payload: str
+    pub error: str
+}
+
+/// Sidecar -> host streaming response chunk for an in-flight request id.
+@derive(std.Json, Eq)
+pub struct StreamChunk {
+    pub version: u64
+    pub kind: str = "stream"
+    pub id: u64
+    pub seq: u64
+    pub payload: str
+    pub final: bool
+    pub error: str = ""
+}
+
+/// Host -> sidecar cancellation for an in-flight request id.
+@derive(std.Json, Eq)
+pub struct Cancel {
+    pub version: u64
+    pub kind: str = "cancel"
+    pub id: u64
+}
+
+@derive(Eq)
+pub enum WireMessage {
+    Request(Request)
+    Response(Response)
+    Callback(CallbackRequest)
+    CallbackResponse(CallbackResponse)
+    Notification(Notification)
+    Stream(StreamChunk)
+    Cancel(Cancel)
 }
 
 priv fn valid_token(text: str) -> bool {
@@ -32,6 +108,10 @@ priv fn valid_token(text: str) -> bool {
     true
 }
 
+pub fn valid_protocol_version(version: u64) -> bool {
+    version == API_VERSION || version == PROTOCOL_V2
+}
+
 priv fn validate_object(bytes: [u8]) fails { std.sys.IoError, std.json.Bad } {
     let root = std.json.Cursor.new(bytes)
     if root.kind()? != .Object || root.raw()?.len() != bytes.len() {
@@ -40,7 +120,7 @@ priv fn validate_object(bytes: [u8]) fails { std.sys.IoError, std.json.Bad } {
 }
 
 priv fn validate_request(request: Request) fails { std.sys.IoError } {
-    if request.version != API_VERSION || request.payload.len() > MAX_MESSAGE_BYTES || !valid_token(request.operation) {
+    if !valid_protocol_version(request.version) || request.payload.len() > MAX_MESSAGE_BYTES || !valid_token(request.operation) {
         fail std.sys.io(std.sys.IoKind.Invalid, "invalid extension request version, operation, or payload")
     }
     if request.operation == "hello" {
@@ -53,7 +133,7 @@ priv fn validate_request(request: Request) fails { std.sys.IoError } {
 }
 
 priv fn validate_response(response: Response) fails { std.sys.IoError } {
-    if response.version != API_VERSION || response.payload.len() > MAX_MESSAGE_BYTES || response.error.len() > 4096u64 {
+    if !valid_protocol_version(response.version) || !valid_protocol_version(response.protocol) || response.payload.len() > MAX_MESSAGE_BYTES || response.error.len() > 4096u64 {
         fail std.sys.io(std.sys.IoKind.Invalid, "invalid extension response version or size")
     }
     if response.ok {
@@ -63,9 +143,56 @@ priv fn validate_response(response: Response) fails { std.sys.IoError } {
     }
 }
 
+priv fn validate_notification(message: Notification) fails { std.sys.IoError } {
+    if message.version != PROTOCOL_V2 || !valid_token(message.topic) || message.payload.len() > MAX_MESSAGE_BYTES {
+        fail std.sys.io(std.sys.IoKind.Invalid, "invalid extension notification")
+    }
+}
+
+priv fn validate_callback(message: CallbackRequest) fails { std.sys.IoError } {
+    if message.version != PROTOCOL_V2 || message.id == 0u64 || !valid_token(message.capability) || !valid_token(message.operation) || message.payload.len() > MAX_MESSAGE_BYTES {
+        fail std.sys.io(std.sys.IoKind.Invalid, "invalid extension callback request")
+    }
+}
+
+priv fn validate_callback_response(message: CallbackResponse) fails { std.sys.IoError } {
+    if message.version != PROTOCOL_V2 || message.id == 0u64 || message.payload.len() > MAX_MESSAGE_BYTES || message.error.len() > 4096u64 {
+        fail std.sys.io(std.sys.IoKind.Invalid, "invalid extension callback response")
+    }
+    if message.ok {
+        if !message.error.is_empty() { fail std.sys.io(std.sys.IoKind.Invalid, "successful callback response has an error") }
+    } else if !message.payload.is_empty() || message.error.is_empty() {
+        fail std.sys.io(std.sys.IoKind.Invalid, "invalid extension callback error response")
+    }
+}
+
+priv fn validate_stream(message: StreamChunk) fails { std.sys.IoError } {
+    if message.version != PROTOCOL_V2 || message.id == 0u64 || message.payload.len() > MAX_MESSAGE_BYTES || message.error.len() > 4096u64 {
+        fail std.sys.io(std.sys.IoKind.Invalid, "invalid extension stream frame")
+    }
+    if message.seq >= MAX_STREAM_CHUNKS { fail std.sys.io(std.sys.IoKind.Invalid, "extension stream chunk limit exceeded") }
+    if message.error.is_empty() {
+        if message.final && message.payload.len() > MAX_MESSAGE_BYTES { fail std.sys.io(std.sys.IoKind.Invalid, "extension stream final payload is oversized") }
+    } else if !message.payload.is_empty() || !message.final {
+        fail std.sys.io(std.sys.IoKind.Invalid, "invalid extension stream error frame")
+    }
+}
+
+priv fn validate_cancel(message: Cancel) fails { std.sys.IoError } {
+    if message.version != PROTOCOL_V2 || message.id == 0u64 {
+        fail std.sys.io(std.sys.IoKind.Invalid, "invalid extension cancel frame")
+    }
+}
+
 pub fn encode_request(request: Request) -> Vec<u8> fails { std.sys.IoError } {
     validate_request(request)?
     std.bytes.of_str(std.json.encode(request))
+}
+
+pub fn encode_request_version(request: Request, version: u64) -> Vec<u8> fails { std.sys.IoError } {
+    let copy = request.clone()
+    copy.version = version
+    encode_request(copy)?
 }
 
 pub fn decode_request(bytes: [u8]) -> Request fails { std.sys.IoError, std.Malformed, std.json.Bad } {
@@ -82,12 +209,134 @@ pub fn encode_response(response: Response) -> Vec<u8> fails { std.sys.IoError } 
 }
 
 pub fn decode_response(bytes: [u8], expected_id: u64) -> Response fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    decode_response_for(bytes, expected_id, API_VERSION)?
+}
+
+pub fn decode_response_for(bytes: [u8], expected_id: u64, expected_version: u64) -> Response fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     if bytes.len() > MAX_MESSAGE_BYTES + 4096u64 { fail std.sys.io(std.sys.IoKind.Invalid, "extension response is oversized") }
     validate_object(bytes)?
     let response = std.json.decode<Response>(std.text.from_utf8_slice(bytes)?)?
     validate_response(response)?
+    if response.version != expected_version { fail std.sys.io(std.sys.IoKind.Invalid, "extension response version does not match") }
     if response.id != expected_id { fail std.sys.io(std.sys.IoKind.Invalid, "extension response ID does not match") }
     response
+}
+
+pub fn encode_notification(message: Notification) -> Vec<u8> fails { std.sys.IoError } {
+    validate_notification(message)?
+    std.bytes.of_str(std.json.encode(message))
+}
+
+pub fn decode_notification(bytes: [u8]) -> Notification fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    if bytes.len() > MAX_MESSAGE_BYTES + 4096u64 { fail std.sys.io(std.sys.IoKind.Invalid, "extension notification is oversized") }
+    validate_object(bytes)?
+    let message = std.json.decode<Notification>(std.text.from_utf8_slice(bytes)?)?
+    validate_notification(message)?
+    message
+}
+
+pub fn encode_callback_request(message: CallbackRequest) -> Vec<u8> fails { std.sys.IoError } {
+    validate_callback(message)?
+    std.bytes.of_str(std.json.encode(message))
+}
+
+pub fn decode_callback_request(bytes: [u8]) -> CallbackRequest fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    if bytes.len() > MAX_MESSAGE_BYTES + 4096u64 { fail std.sys.io(std.sys.IoKind.Invalid, "extension callback is oversized") }
+    validate_object(bytes)?
+    let message = std.json.decode<CallbackRequest>(std.text.from_utf8_slice(bytes)?)?
+    validate_callback(message)?
+    message
+}
+
+pub fn encode_callback_response(message: CallbackResponse) -> Vec<u8> fails { std.sys.IoError } {
+    validate_callback_response(message)?
+    std.bytes.of_str(std.json.encode(message))
+}
+
+pub fn decode_callback_response(bytes: [u8], expected_id: u64) -> CallbackResponse fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    if bytes.len() > MAX_MESSAGE_BYTES + 4096u64 { fail std.sys.io(std.sys.IoKind.Invalid, "extension callback response is oversized") }
+    validate_object(bytes)?
+    let message = std.json.decode<CallbackResponse>(std.text.from_utf8_slice(bytes)?)?
+    validate_callback_response(message)?
+    if message.id != expected_id { fail std.sys.io(std.sys.IoKind.Invalid, "extension callback response ID does not match") }
+    message
+}
+
+pub fn encode_stream(message: StreamChunk) -> Vec<u8> fails { std.sys.IoError } {
+    validate_stream(message)?
+    std.bytes.of_str(std.json.encode(message))
+}
+
+pub fn decode_stream(bytes: [u8]) -> StreamChunk fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    if bytes.len() > MAX_MESSAGE_BYTES + 4096u64 { fail std.sys.io(std.sys.IoKind.Invalid, "extension stream frame is oversized") }
+    validate_object(bytes)?
+    let message = std.json.decode<StreamChunk>(std.text.from_utf8_slice(bytes)?)?
+    validate_stream(message)?
+    message
+}
+
+pub fn encode_cancel(message: Cancel) -> Vec<u8> fails { std.sys.IoError } {
+    validate_cancel(message)?
+    std.bytes.of_str(std.json.encode(message))
+}
+
+pub fn decode_cancel(bytes: [u8]) -> Cancel fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    if bytes.len() > MAX_CONTROL_BYTES { fail std.sys.io(std.sys.IoKind.Invalid, "extension cancel frame is oversized") }
+    validate_object(bytes)?
+    let message = std.json.decode<Cancel>(std.text.from_utf8_slice(bytes)?)?
+    validate_cancel(message)?
+    message
+}
+
+/// Classifies one JSON message object without requiring a typed decode first.
+/// Messages without `kind` stay on the v1 request/response shapes.
+pub fn wire_kind(bytes: [u8]) -> Option<str> fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let parsed: Option<std.json.Value> = try std.json.Value.parse(std.text.from_utf8_slice(bytes)?)
+    let .Some(root) = parsed else { return .None }
+    if !root.is_object() { return .None }
+    let kind_view = root.get_view("kind")
+    if kind_view is .Some(kind_value) {
+        let .Some(kind) = kind_value.as_str() else { fail std.sys.io(std.sys.IoKind.Invalid, "extension message kind must be a string") }
+        return .Some(kind.clone())
+    }
+    if root.get_view("ok") is .Some(_) { return .Some("response") }
+    .Some("request")
+}
+
+pub fn decode_wire_message(bytes: [u8]) -> WireMessage fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    if bytes.len() > MAX_MESSAGE_BYTES + 4096u64 { fail std.sys.io(std.sys.IoKind.Invalid, "extension message is oversized") }
+    let kind_opt = wire_kind(bytes)?
+    let .Some(kind) = kind_opt else {
+        fail std.sys.io(std.sys.IoKind.Invalid, "extension message kind is missing")
+    }
+    if kind == "request" { return .Request(decode_request(bytes)?) }
+    if kind == "response" {
+        let response = std.json.decode<Response>(std.text.from_utf8_slice(bytes)?)?
+        validate_response(response)?
+        return .Response(response)
+    }
+    if kind == "callback" { return .Callback(decode_callback_request(bytes)?) }
+    if kind == "callback_response" {
+        let response = std.json.decode<CallbackResponse>(std.text.from_utf8_slice(bytes)?)?
+        validate_callback_response(response)?
+        return .CallbackResponse(response)
+    }
+    if kind == "notification" { return .Notification(decode_notification(bytes)?) }
+    if kind == "stream" { return .Stream(decode_stream(bytes)?) }
+    if kind == "cancel" { return .Cancel(decode_cancel(bytes)?) }
+    fail std.sys.io(std.sys.IoKind.Invalid, "unknown extension message kind")
+}
+
+pub fn encode_wire_message(message: WireMessage) -> Vec<u8> fails { std.sys.IoError } {
+    match message {
+        .Request(value) => encode_request(value)?,
+        .Response(value) => encode_response(value)?,
+        .Callback(value) => encode_callback_request(value)?,
+        .CallbackResponse(value) => encode_callback_response(value)?,
+        .Notification(value) => encode_notification(value)?,
+        .Stream(value) => encode_stream(value)?,
+        .Cancel(value) => encode_cancel(value)?,
+    }
 }
 
 pub fn encode_capabilities(capabilities: [str]) -> str fails { std.sys.IoError } {
@@ -125,9 +374,27 @@ pub fn hello_request() -> Request {
 }
 
 pub fn hello_response(capabilities: [str]) -> Response fails { std.sys.IoError } {
-    Response { version: API_VERSION, id: 0u64, ok: true, payload: encode_capabilities(capabilities)?, error: "" }
+    Response { version: API_VERSION, id: 0u64, ok: true, payload: encode_capabilities(capabilities)?, error: "", protocol: API_VERSION }
+}
+
+/// Hello response that advertises v2 control-frame support while staying
+/// decodable by v1 clients (unknown fields are ignored).
+pub fn hello_response_v2(capabilities: [str]) -> Response fails { std.sys.IoError } {
+    Response { version: API_VERSION, id: 0u64, ok: true, payload: encode_capabilities(capabilities)?, error: "", protocol: PROTOCOL_V2 }
 }
 
 pub fn error_response(id: u64, move message: str) -> Response {
-    Response { version: API_VERSION, id, ok: false, payload: "", error: message }
+    Response { version: API_VERSION, id, ok: false, payload: "", error: message, protocol: API_VERSION }
+}
+
+pub fn error_response_v2(id: u64, move message: str) -> Response {
+    Response { version: PROTOCOL_V2, id, ok: false, payload: "", error: message, protocol: PROTOCOL_V2 }
+}
+
+pub fn ok_response(id: u64, move payload: str) -> Response {
+    Response { version: API_VERSION, id, ok: true, payload, error: "", protocol: API_VERSION }
+}
+
+pub fn ok_response_v2(id: u64, move payload: str) -> Response {
+    Response { version: PROTOCOL_V2, id, ok: true, payload, error: "", protocol: PROTOCOL_V2 }
 }

@@ -1,0 +1,153 @@
+namespace harness.jsoncontract
+
+pub struct ProcessCaptureConfig {
+    pub max_raw_bytes: u64
+    pub bound_message: str
+    pub stdin_closed_message: str
+    pub deadline_message: str
+    pub inconsistent_message: str
+}
+
+pub struct ProcessCaptureOutput {
+    pub status: std.sys.Exit
+    pub stdout: std.bytes.Bytes
+    pub stderr: std.bytes.Bytes
+}
+
+priv struct ProcessCapture {
+    child: std.sys.IoChild
+    stdout: std.bytes.Bytes
+    stderr: std.bytes.Bytes
+    stdout_eof: bool
+    stderr_eof: bool
+    deadline: u64
+    config: ProcessCaptureConfig
+}
+
+priv fn capture_check_deadline(deadline: u64, message: str) fails { std.sys.IoError } {
+    if std.perf.now_ns() >= deadline {
+        fail std.sys.io(std.sys.IoKind.TimedOut, message)
+    }
+}
+
+priv fn ProcessCapture.abort(move capture: ProcessCapture) needs { std.sys.Process } {
+    capture.child.abort()
+}
+
+priv fn ProcessCapture.drain(mut capture: ProcessCapture) -> () fails { std.sys.IoError } {
+    if !capture.stdout_eof {
+        let read: Option<u64> = try {
+            .Some(capture.child.read_stdout_within(mut capture.stdout, 0u64)?)
+        } catch {
+            err => if err.kind is std.sys.IoKind.TimedOut { .None } else { fail err },
+        }
+        match read {
+            .Some(count) => if count == 0u64 { capture.stdout_eof = true },
+            .None => (),
+        }
+    }
+    if !capture.stderr_eof {
+        let read: Option<u64> = try {
+            .Some(capture.child.read_stderr_within(mut capture.stderr, 0u64)?)
+        } catch {
+            err => if err.kind is std.sys.IoKind.TimedOut { .None } else { fail err },
+        }
+        match read {
+            .Some(count) => if count == 0u64 { capture.stderr_eof = true },
+            .None => (),
+        }
+    }
+    if capture.stdout.len() > capture.config.max_raw_bytes || capture.stderr.len() > capture.config.max_raw_bytes {
+        fail std.sys.io(std.sys.IoKind.Invalid, capture.config.bound_message)
+    }
+}
+
+priv fn ProcessCapture.write_input(mut capture: ProcessCapture, bytes: [u8]) -> () needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let offset = 0u64
+    while offset < bytes.len() {
+        capture_check_deadline(capture.deadline, capture.config.deadline_message)?
+        let end = std.num.min<u64>(offset + 4096u64, bytes.len())
+        let written: Option<u64> = try {
+            .Some(capture.child.write_some(bytes[offset..end])?)
+        } catch {
+            err => if err.kind is std.sys.IoKind.WouldBlock { .None } else { fail err },
+        }
+        match written {
+            .Some(count) => {
+                if count == 0u64 { fail std.sys.io(std.sys.IoKind.BrokenPipe, capture.config.stdin_closed_message) }
+                offset += count
+            },
+            .None => (),
+        }
+        capture.drain()?
+        if written.is_none() { std.time.sleep(std.time.millis(1)) }
+    }
+    capture.child.close_stdin()
+}
+
+priv fn ProcessCapture.wait_ready(mut capture: ProcessCapture) -> std.sys.Exit needs { std.sys.Clock } fails { std.sys.IoError } {
+    loop {
+        capture.drain()?
+        let exited = capture.child.try_wait()?
+        if capture.stdout_eof && capture.stderr_eof {
+            if exited is .Some(status) { return status }
+            // Pipe EOF can become visible just before waitpid makes the exit
+            // reapable. Keep polling under the same total deadline.
+        }
+        capture_check_deadline(capture.deadline, capture.config.deadline_message)?
+        std.time.sleep(std.time.millis(1))
+    }
+}
+
+/// Run one delegate with an immutable stdin snapshot and independently bounded raw streams.
+/// Nonblocking writes drain both outputs, so a child that writes before reading cannot deadlock
+/// its parent. Every error path kills and reaps the child's process group before returning.
+pub fn capture_process(command: std.sys.Command, bytes: [u8], deadline: u64, move process_config: ProcessCaptureConfig) -> ProcessCaptureOutput needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions.piped())?
+    let capture = ProcessCapture {
+        child,
+        stdout: std.bytes.Bytes.new(),
+        stderr: std.bytes.Bytes.new(),
+        stdout_eof: false,
+        stderr_eof: false,
+        deadline,
+        config: process_config,
+    }
+    let ready: std.Result<std.sys.Exit, std.sys.IoError> = try {
+        let input: std.Result<(), std.sys.IoError> = try {
+            .Ok(capture.write_input(bytes)?)
+        } catch {
+            err => .Err(err),
+        }
+        match move input {
+            .Ok(_) => (),
+            .Err(err) => {
+                if err.kind is std.sys.IoKind.BrokenPipe {
+                    // The child may have exited before consuming stdin. Reap
+                    // its real status instead of racing BrokenPipe against it.
+                    capture.child.close_stdin()
+                } else {
+                    fail err
+                }
+            },
+        }
+        .Ok(capture.wait_ready()?)
+    } catch {
+        err => .Err(err),
+    }
+    let status = match move ready {
+        .Ok(status) => status,
+        .Err(err) => {
+            capture.abort()
+            fail err
+        },
+    }
+    let ProcessCapture { child, stdout, stderr, config, .. } = move capture
+    let close_status = child.close_exit()?
+    // Blood caches the first try_wait status for close_exit. Keep the polled
+    // status authoritative and fail closed if that runtime contract changes.
+    if close_status != status {
+        fail std.sys.io(std.sys.IoKind.Invalid, config.inconsistent_message)
+    }
+    ProcessCaptureOutput { status, stdout, stderr }
+}

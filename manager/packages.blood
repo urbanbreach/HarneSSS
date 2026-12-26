@@ -1,0 +1,2436 @@
+namespace harness.manager
+
+// Manager-owned, immutable package store. Packages bundle extension pins,
+// skills, prompts, themes, and provider/model data with exact hashes and
+// strict manifests. All writes are atomic and guarded; reads fail closed on
+// symlinks, symlink parents, unsafe modes, and unknown or duplicate keys.
+
+pub const PACKAGE_FORMAT_VERSION: u64 = 1u64
+pub const PACKAGE_API_VERSION: u64 = 1u64
+pub const PACKAGE_CATALOG_FORMAT_VERSION: u64 = 1u64
+pub const MAX_PACKAGE_MANIFEST_BYTES: u64 = 131_072u64
+pub const MAX_PACKAGE_LOCK_BYTES: u64 = 1024u64 * 1024u64
+pub const MAX_PACKAGE_CATALOG_BYTES: u64 = 262_144u64
+pub const MAX_PACKAGE_RESOURCE_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+pub const MAX_PACKAGE_FILES: u64 = 512u64
+pub const MAX_PACKAGE_ENTRIES: u64 = 128u64
+pub const MAX_PACKAGE_DEPENDENCIES: u64 = 64u64
+pub const MAX_PACKAGE_EXTENSIONS: u64 = 64u64
+pub const MAX_PACKAGE_RESOURCES: u64 = 64u64
+pub const MAX_PACKAGE_RESOURCE_FILES: u64 = 256u64
+pub const MAX_PACKAGE_GIT_TREE_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+pub const MAX_PACKAGE_GIT_ENTRIES: u64 = 4096u64
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct PackageDependencyPin {
+    pub id: str
+    pub version: str
+    pub tree_sha256: str
+}
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct PackageExtensionPin {
+    pub id: str
+    pub version: str
+    pub manifest: str
+    pub manifest_sha256: str
+    pub artifact: str
+    pub sha256: str
+    pub project: bool = false
+}
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct PackageResourceFile {
+    pub source: str
+    pub target: str
+    pub sha256: str
+}
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct PackageResource {
+    pub kind: str
+    pub id: str
+    pub files: Vec<PackageResourceFile>
+}
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct PackageManifest {
+    pub format_version: u64
+    pub id: str
+    pub version: str
+    pub api_version: u64
+    pub description: str = ""
+    pub dependencies: Vec<PackageDependencyPin> = []
+    pub extensions: Vec<PackageExtensionPin> = []
+    pub resources: Vec<PackageResource> = []
+    pub config_schema: Option<std.json.Value> = .None
+}
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct PackageCatalogEntry {
+    pub id: str
+    pub version: str
+    pub source: str
+    pub manifest_sha256: str
+    pub tree_sha256: str
+}
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct PackageCatalog {
+    pub format_version: u64
+    pub packages: Vec<PackageCatalogEntry>
+}
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct PackageExtensionLockPin {
+    pub id: str
+    pub version: str
+    pub manifest_sha256: str
+    pub sha256: str
+    pub project: bool
+    pub preexisting: bool = false
+}
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct PackageInstalledFile {
+    pub kind: str
+    pub id: str
+    pub target: str
+    pub sha256: str
+}
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct LockedPackage {
+    pub id: str
+    pub version: str
+    pub api_version: u64
+    pub manifest_sha256: str
+    pub tree_sha256: str
+    pub source_kind: str
+    pub source_origin: str
+    pub git_commit: str
+    pub scope: str
+    pub workspace: str
+    pub trusted: bool
+    pub dependencies: Vec<PackageDependencyPin>
+    pub extensions: Vec<PackageExtensionLockPin>
+    pub resources: Vec<PackageInstalledFile>
+}
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct PackageLock {
+    pub format_version: u64
+    pub packages: Vec<LockedPackage>
+}
+
+priv struct PackageGitEntry {
+    path: str
+    oid: str
+}
+
+priv struct PackageSource {
+    kind: str
+    root: str
+    manifest_rel: str
+    git_repo: str
+    git_commit: str
+    origin: str
+    git_entries: Vec<PackageGitEntry>
+    catalog_manifest_sha256: str
+    catalog_tree_sha256: str
+}
+
+priv struct PreparedExtension {
+    pin: PackageExtensionPin
+    manifest_bytes: Vec<u8>
+    artifact_bytes: Vec<u8>
+}
+
+priv struct PreparedResourceFile {
+    pin: PackageResourceFile
+    bytes: Vec<u8>
+}
+
+priv struct PreparedResource {
+    manifest: PackageResource
+    files: Vec<PreparedResourceFile>
+}
+
+priv struct PreparedPackage {
+    source: PackageSource
+    manifest: PackageManifest
+    manifest_bytes: Vec<u8>
+    manifest_sha256: str
+    tree_sha256: str
+    extensions: Vec<PreparedExtension>
+    resources: Vec<PreparedResource>
+}
+
+priv struct PackageScope {
+    scope: str
+    workspace: str
+    project: bool
+}
+
+priv struct PackageApplyResult {
+    lock: PackageLock
+    package_row: LockedPackage
+}
+
+priv enum PackageMutation {
+    Install
+    Update
+}
+
+priv struct PackageExtensionBackup {
+    id: str
+    existed: bool
+    manifest_bytes: Vec<u8>
+    entry_bytes: Vec<u8>
+    enabled: bool
+}
+
+/// Reject relative paths that could escape a package root or a store target.
+pub fn valid_package_path(path: str) -> bool {
+    if path.is_empty() || path.len() > 256u64 || path.starts_with("/") || path.contains("\\") || path.contains("\0") { return false }
+    for byte in std.bytes.of_str(path) {
+        if byte < 0x20u8 || byte == 0x7fu8 { return false }
+    }
+    for component in std.text.split(path, "/") {
+        if component.is_empty() || component == "." || component == ".." { return false }
+    }
+    true
+}
+
+pub fn valid_package_git_oid(oid: str) -> bool {
+    if oid.len() != 40u64 { return false }
+    for scalar in oid.chars() {
+        if !((scalar >= '0' && scalar <= '9') || (scalar >= 'a' && scalar <= 'f')) { return false }
+    }
+    true
+}
+
+/// Field-name allowlist with duplicate-key rejection, matching the content and
+/// catalog decoders. Unknown keys fail closed before any typed decode.
+priv fn package_allow_fields(root: std.json.Cursor, allowed: [str]) fails { std.sys.IoError, std.json.Bad } { store_allow_fields(root, allowed, "package")? }
+
+priv fn package_object_array(array: std.json.Cursor, allowed: [str], array_message: str, item_message: str) fails { std.sys.IoError, std.json.Bad } {
+    if array.kind()? != .Array { fail std.sys.io(std.sys.IoKind.Invalid, array_message) }
+    let iter = array
+    loop {
+        let next = iter.next_elem()?
+        let .Some(item) = next else { break }
+        if item.kind()? != .Object { fail std.sys.io(std.sys.IoKind.Invalid, item_message) }
+        package_allow_fields(item, allowed)?
+    }
+}
+
+priv fn package_optional_object_array(root: std.json.Cursor, key: str, allowed: [str], array_message: str, item_message: str) fails { std.sys.IoError, std.json.Bad } {
+    let opt = root.opt_field(key)?
+    if opt is .Some(array) { package_object_array(array, allowed, array_message, item_message)? }
+}
+
+priv fn package_required_object_array(root: std.json.Cursor, key: str, allowed: [str], missing_message: str, array_message: str, item_message: str) fails { std.sys.IoError, std.json.Bad } {
+    let opt = root.opt_field(key)?
+    let .Some(array) = opt else { fail std.sys.io(std.sys.IoKind.Invalid, missing_message) }
+    package_object_array(array, allowed, array_message, item_message)?
+}
+
+priv fn package_manifest_shape(root: std.json.Cursor) fails { std.sys.IoError, std.json.Bad } {
+    package_allow_fields(root, ["format_version", "id", "version", "api_version", "description", "dependencies", "extensions", "resources", "config_schema"])?
+    package_optional_object_array(root, "dependencies", ["id", "version", "tree_sha256"], "package dependencies must be an array", "package dependency must be an object")?
+    package_optional_object_array(root, "extensions", ["id", "version", "manifest", "manifest_sha256", "artifact", "sha256", "project"], "package extensions must be an array", "package extension must be an object")?
+    let res_opt = root.opt_field("resources")?
+    if res_opt is .Some(resources) {
+        if resources.kind()? != .Array { fail std.sys.io(std.sys.IoKind.Invalid, "package resources must be an array") }
+        let iter = resources
+        loop {
+            let next = iter.next_elem()?
+            let .Some(item) = next else { break }
+            if item.kind()? != .Object { fail std.sys.io(std.sys.IoKind.Invalid, "package resource must be an object") }
+            package_allow_fields(item, ["kind", "id", "files"])?
+            package_required_object_array(item, "files", ["source", "target", "sha256"], "package resource requires files", "package resource files must be an array", "package resource file must be an object")?
+        }
+    }
+    let schema_opt = root.opt_field("config_schema")?
+    if schema_opt is .Some(schema) {
+        if schema.kind()? != .Object { fail std.sys.io(std.sys.IoKind.Invalid, "package config_schema must be an object") }
+    }
+}
+
+priv fn package_clean_description(text: str) -> bool {
+    if text.len() > 4096u64 { return false }
+    for scalar in text.chars() {
+        if scalar < 0x20u32 || scalar == 0x7fu32 || scalar == 0x2028u32 || scalar == 0x2029u32 { return false }
+    }
+    true
+}
+
+priv fn package_valid_resource_kind(kind: str) -> bool {
+    kind == "skill" || kind == "prompt" || kind == "theme" || kind == "provider" || kind == "model"
+}
+
+priv fn package_extension_target(kind: str, id: str, target: str) -> bool {
+    if kind == "skill" {
+        let prefix = "skills/${id}/"
+        if !target.starts_with(prefix.clone()) { return false }
+        return target.len() > prefix.len()
+    }
+    if kind == "prompt" { return target == "prompts/${id}.md" }
+    if kind == "theme" { return target == "themes/${id}.json" }
+    if kind == "provider" { return target == "providers/${id}.json" }
+    if kind == "model" { return target == "models/${id}.json" }
+    false
+}
+
+pub fn validate_package_manifest(move manifest: PackageManifest) -> PackageManifest fails { std.sys.IoError } {
+    if manifest.format_version != PACKAGE_FORMAT_VERSION || manifest.api_version != PACKAGE_API_VERSION {
+        fail std.sys.io(std.sys.IoKind.Invalid, "unsupported package format or API version")
+    }
+    if !valid_name(manifest.id) || !valid_name(manifest.version) || manifest.id.contains("..") || manifest.version.contains("..") {
+        fail std.sys.io(std.sys.IoKind.Invalid, "invalid package id or version")
+    }
+    if !package_clean_description(manifest.description) {
+        fail std.sys.io(std.sys.IoKind.Invalid, "invalid package description")
+    }
+    if manifest.dependencies.len() > MAX_PACKAGE_DEPENDENCIES { fail std.sys.io(std.sys.IoKind.Invalid, "too many package dependencies") }
+    for index in 0..manifest.dependencies.len() {
+        let dep = manifest.dependencies[index]
+        if !valid_name(dep.id) || !valid_name(dep.version) || !valid_hash(dep.tree_sha256) || dep.id == manifest.id {
+            fail std.sys.io(std.sys.IoKind.Invalid, "invalid package dependency")
+        }
+        for previous in 0..index {
+            if manifest.dependencies[previous].id == dep.id { fail std.sys.io(std.sys.IoKind.Invalid, "duplicate package dependency") }
+        }
+    }
+    if manifest.extensions.len() > MAX_PACKAGE_EXTENSIONS { fail std.sys.io(std.sys.IoKind.Invalid, "too many package extensions") }
+    for index in 0..manifest.extensions.len() {
+        let ext = manifest.extensions[index]
+        if !valid_name(ext.id) || !valid_name(ext.version) || !valid_hash(ext.manifest_sha256) || !valid_hash(ext.sha256) {
+            fail std.sys.io(std.sys.IoKind.Invalid, "invalid package extension pin")
+        }
+        if !valid_package_path(ext.manifest) || !valid_package_path(ext.artifact) {
+            fail std.sys.io(std.sys.IoKind.Invalid, "invalid package extension path")
+        }
+        for previous in 0..index {
+            if manifest.extensions[previous].id == ext.id { fail std.sys.io(std.sys.IoKind.Invalid, "duplicate package extension id") }
+        }
+    }
+    if manifest.resources.len() > MAX_PACKAGE_RESOURCES { fail std.sys.io(std.sys.IoKind.Invalid, "too many package resources") }
+    let all_targets = Vec.new<str>()
+    let total_files = 0u64
+    for index in 0..manifest.resources.len() {
+        let resource = manifest.resources[index]
+        if !package_valid_resource_kind(resource.kind) {
+            fail std.sys.io(std.sys.IoKind.Invalid, "invalid package resource kind")
+        }
+        if !valid_name(resource.id) {
+            fail std.sys.io(std.sys.IoKind.Invalid, "invalid package resource id")
+        }
+        for previous in 0..index {
+            let other = manifest.resources[previous]
+            if other.kind == resource.kind && other.id == resource.id {
+                fail std.sys.io(std.sys.IoKind.Invalid, "duplicate package resource")
+            }
+        }
+        if resource.files.is_empty() || resource.files.len() > MAX_PACKAGE_RESOURCE_FILES {
+            fail std.sys.io(std.sys.IoKind.Invalid, "invalid package resource file count")
+        }
+        total_files += resource.files.len()
+        if total_files > MAX_PACKAGE_FILES { fail std.sys.io(std.sys.IoKind.Invalid, "too many package resource files") }
+        if resource.kind != "skill" && resource.files.len() != 1u64 {
+            fail std.sys.io(std.sys.IoKind.Invalid, "non-skill package resource must declare one file")
+        }
+        let skill_entry = false
+        for findex in 0..resource.files.len() {
+            let file = resource.files[findex]
+            if !valid_package_path(file.source) || !valid_package_path(file.target) || !valid_hash(file.sha256) {
+                fail std.sys.io(std.sys.IoKind.Invalid, "invalid package resource file")
+            }
+            if !package_extension_target(resource.kind, resource.id, file.target) {
+                fail std.sys.io(std.sys.IoKind.Invalid, "package resource target is outside its kind directory")
+            }
+            if resource.kind == "skill" && file.target == "skills/${resource.id}/SKILL.md" {
+                if skill_entry { fail std.sys.io(std.sys.IoKind.Invalid, "duplicate package skill entry") }
+                skill_entry = true
+            }
+            for previous in all_targets.view_of() {
+                if previous == file.target { fail std.sys.io(std.sys.IoKind.Invalid, "duplicate package resource target") }
+            }
+            all_targets.push(file.target.clone())
+        }
+        if resource.kind == "skill" && !skill_entry {
+            fail std.sys.io(std.sys.IoKind.Invalid, "package skill requires SKILL.md")
+        }
+    }
+    let schema_text = package_manifest_schema_text(manifest)
+    if package_parse_config_spec(schema_text).is_none() { fail std.sys.io(std.sys.IoKind.Invalid, "invalid package config schema") }
+    manifest
+}
+
+pub fn decode_package_manifest(bytes: [u8]) -> PackageManifest fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let root = store_json_object_root(bytes, MAX_PACKAGE_MANIFEST_BYTES, "package manifest", "package manifest")?
+    package_manifest_shape(root)?
+    let text = std.text.from_utf8_slice(bytes)?
+    validate_package_manifest(std.json.decode<PackageManifest>(text)?)?
+}
+
+priv fn package_decode_manifest_strict(bytes: [u8]) -> PackageManifest fails { std.sys.IoError } {
+    try {
+        decode_package_manifest(bytes)?
+    } catch {
+        std.sys.IoError { kind, path } => fail std.sys.io(kind, path),
+        std.Malformed { .. } => fail std.sys.io(std.sys.IoKind.Invalid, "package manifest is not UTF-8"),
+        std.json.Bad { .. } => fail std.sys.io(std.sys.IoKind.Invalid, "package manifest JSON is invalid"),
+    }
+}
+
+priv fn package_decode_catalog_strict(bytes: [u8]) -> PackageCatalog fails { std.sys.IoError } {
+    try {
+        decode_package_catalog(bytes)?
+    } catch {
+        std.sys.IoError { kind, path } => fail std.sys.io(kind, path),
+        std.Malformed { .. } => fail std.sys.io(std.sys.IoKind.Invalid, "package catalog is not UTF-8"),
+        std.json.Bad { .. } => fail std.sys.io(std.sys.IoKind.Invalid, "package catalog JSON is invalid"),
+    }
+}
+
+priv fn package_decode_lock_strict(bytes: [u8]) -> PackageLock fails { std.sys.IoError } {
+    try {
+        decode_package_lock(bytes)?
+    } catch {
+        std.sys.IoError { kind, path } => fail std.sys.io(kind, path),
+        std.Malformed { .. } => fail std.sys.io(std.sys.IoKind.Invalid, "package lock is not UTF-8"),
+        std.json.Bad { .. } => fail std.sys.io(std.sys.IoKind.Invalid, "package lock JSON is invalid"),
+    }
+}
+
+priv fn package_catalog_shape(root: std.json.Cursor) fails { std.sys.IoError, std.json.Bad } {
+    package_allow_fields(root, ["format_version", "packages"])?
+    package_required_object_array(root, "packages", ["id", "version", "source", "manifest_sha256", "tree_sha256"], "package catalog requires packages", "package catalog packages must be an array", "package catalog entry must be an object")?
+}
+
+pub fn decode_package_catalog(bytes: [u8]) -> PackageCatalog fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let root = store_json_object_root(bytes, MAX_PACKAGE_CATALOG_BYTES, "package catalog", "package catalog")?
+    package_catalog_shape(root)?
+    let catalog = std.json.decode<PackageCatalog>(std.text.from_utf8_slice(bytes)?)?
+    if catalog.format_version != PACKAGE_CATALOG_FORMAT_VERSION { fail std.sys.io(std.sys.IoKind.Invalid, "unsupported package catalog version") }
+    if catalog.packages.len() > MAX_PACKAGE_ENTRIES { fail std.sys.io(std.sys.IoKind.Invalid, "too many package catalog entries") }
+    for index in 0..catalog.packages.len() {
+        let entry = catalog.packages[index]
+        if !valid_name(entry.id) || !valid_name(entry.version) || !valid_hash(entry.manifest_sha256) || !valid_hash(entry.tree_sha256) {
+            fail std.sys.io(std.sys.IoKind.Invalid, "invalid package catalog pin")
+        }
+        if entry.source.is_empty() || entry.source.len() > 4096u64 || !package_clean_description(entry.source) {
+            fail std.sys.io(std.sys.IoKind.Invalid, "invalid package catalog source")
+        }
+        if !entry.source.starts_with("git+file://") {
+            if is_network_location(entry.source) || entry.source.starts_with("git+") {
+                fail std.sys.io(std.sys.IoKind.Denied, "package catalog source must be a local path or git+file:// location")
+            }
+            if !entry.source.starts_with("/") && !valid_package_path(entry.source) {
+                fail std.sys.io(std.sys.IoKind.Invalid, "invalid package catalog local source")
+            }
+        }
+        for previous in 0..index {
+            let other = catalog.packages[previous]
+            if other.id == entry.id && other.version == entry.version {
+                fail std.sys.io(std.sys.IoKind.Invalid, "duplicate package catalog pin")
+            }
+        }
+    }
+    catalog
+}
+
+priv fn package_lock_shape(root: std.json.Cursor) fails { std.sys.IoError, std.json.Bad } {
+    package_allow_fields(root, ["format_version", "packages"])?
+    let packages_opt = root.opt_field("packages")?
+    let .Some(packages) = packages_opt else { fail std.sys.io(std.sys.IoKind.Invalid, "package lock requires packages") }
+    if packages.kind()? != .Array { fail std.sys.io(std.sys.IoKind.Invalid, "package lock packages must be an array") }
+    let iter = packages
+    loop {
+        let next = iter.next_elem()?
+        let .Some(item) = next else { break }
+        if item.kind()? != .Object { fail std.sys.io(std.sys.IoKind.Invalid, "package lock row must be an object") }
+        package_allow_fields(item, ["id", "version", "api_version", "manifest_sha256", "tree_sha256", "source_kind", "source_origin", "git_commit", "scope", "workspace", "trusted", "dependencies", "extensions", "resources"])?
+        package_required_object_array(item, "dependencies", ["id", "version", "tree_sha256"], "package lock row requires dependencies", "package lock dependencies must be an array", "package lock dependency must be an object")?
+        package_required_object_array(item, "extensions", ["id", "version", "manifest_sha256", "sha256", "project", "preexisting"], "package lock row requires extensions", "package lock extensions must be an array", "package lock extension must be an object")?
+        package_required_object_array(item, "resources", ["kind", "id", "target", "sha256"], "package lock row requires resources", "package lock resources must be an array", "package lock resource must be an object")?
+    }
+}
+
+pub fn empty_package_lock() -> PackageLock {
+    PackageLock { format_version: PACKAGE_FORMAT_VERSION, packages: [] }
+}
+
+pub fn decode_package_lock(bytes: [u8]) -> PackageLock fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let root = store_json_object_root(bytes, MAX_PACKAGE_LOCK_BYTES, "package lock", "package lock")?
+    package_lock_shape(root)?
+    let lock = std.json.decode<PackageLock>(std.text.from_utf8_slice(bytes)?)?
+    if lock.format_version != PACKAGE_FORMAT_VERSION { fail std.sys.io(std.sys.IoKind.Invalid, "unsupported package lock version") }
+    if lock.packages.len() > MAX_PACKAGE_ENTRIES { fail std.sys.io(std.sys.IoKind.Invalid, "too many locked packages") }
+    for index in 0..lock.packages.len() {
+        let row = lock.packages[index]
+        if !valid_name(row.id) || !valid_name(row.version) || row.api_version != PACKAGE_API_VERSION {
+            fail std.sys.io(std.sys.IoKind.Invalid, "invalid package lock identity")
+        }
+        if !valid_hash(row.manifest_sha256) || !valid_hash(row.tree_sha256) {
+            fail std.sys.io(std.sys.IoKind.Invalid, "invalid package lock pin")
+        }
+        if row.source_kind != "local" && row.source_kind != "git" && row.source_kind != "catalog" {
+            fail std.sys.io(std.sys.IoKind.Invalid, "invalid package lock source kind")
+        }
+        if row.source_origin.is_empty() || row.source_origin.len() > 4096u64 || !package_clean_description(row.source_origin) {
+            fail std.sys.io(std.sys.IoKind.Invalid, "invalid package lock source origin")
+        }
+        if row.source_kind == "git" || !row.git_commit.is_empty() {
+            if !valid_package_git_oid(row.git_commit) { fail std.sys.io(std.sys.IoKind.Invalid, "invalid package lock git commit") }
+        }
+        if row.scope != "user" && row.scope != "project" { fail std.sys.io(std.sys.IoKind.Invalid, "invalid package scope") }
+        if row.scope == "user" && !row.workspace.is_empty() { fail std.sys.io(std.sys.IoKind.Invalid, "user package must not name a workspace") }
+        if row.scope == "project" {
+            if row.workspace.is_empty() || row.workspace.len() > 4096u64 || !row.workspace.starts_with("/") || row.workspace.contains("\0") {
+                fail std.sys.io(std.sys.IoKind.Invalid, "project package requires an absolute workspace")
+            }
+            if row.workspace != std.path.normalize(row.workspace) { fail std.sys.io(std.sys.IoKind.Invalid, "project package workspace must be normalized") }
+        }
+        for previous in 0..index {
+            if lock.packages[previous].id == row.id { fail std.sys.io(std.sys.IoKind.Invalid, "duplicate locked package") }
+        }
+        for dindex in 0..row.dependencies.len() {
+            let dep = row.dependencies[dindex]
+            if !valid_name(dep.id) || !valid_name(dep.version) || !valid_hash(dep.tree_sha256) || dep.id == row.id {
+                fail std.sys.io(std.sys.IoKind.Invalid, "invalid locked package dependency")
+            }
+            for previous in 0..dindex {
+                if row.dependencies[previous].id == dep.id { fail std.sys.io(std.sys.IoKind.Invalid, "duplicate locked package dependency") }
+            }
+        }
+        for eindex in 0..row.extensions.len() {
+            let ext = row.extensions[eindex]
+            if !valid_name(ext.id) || !valid_name(ext.version) || !valid_hash(ext.manifest_sha256) || !valid_hash(ext.sha256) {
+                fail std.sys.io(std.sys.IoKind.Invalid, "invalid locked package extension")
+            }
+            for previous in 0..eindex {
+                if row.extensions[previous].id == ext.id { fail std.sys.io(std.sys.IoKind.Invalid, "duplicate locked package extension") }
+            }
+        }
+        for rindex in 0..row.resources.len() {
+            let res = row.resources[rindex]
+            if !valid_name(res.id) || !valid_package_path(res.target) || !valid_hash(res.sha256) { fail std.sys.io(std.sys.IoKind.Invalid, "invalid locked package resource") }
+            if !package_valid_resource_kind(res.kind) {
+                fail std.sys.io(std.sys.IoKind.Invalid, "invalid locked package resource kind")
+            }
+            if !package_extension_target(res.kind, res.id, res.target) { fail std.sys.io(std.sys.IoKind.Invalid, "invalid locked package resource target") }
+            for previous in 0..rindex {
+                if row.resources[previous].target == res.target { fail std.sys.io(std.sys.IoKind.Invalid, "duplicate locked package resource target") }
+            }
+        }
+    }
+    lock
+}
+
+priv fn package_manifest_schema_text(manifest: PackageManifest) -> str {
+    match manifest.config_schema {
+        .Some(value) => std.json.encode(value),
+        .None => "{\"type\":\"object\",\"properties\":{}}",
+    }
+}
+
+// ---- Package config schema and values ------------------------------------
+
+// ---- Paths, private store state, and guard -------------------------------
+
+pub fn package_root() -> str needs { std.sys.Env } fails { std.sys.IoError } {
+    std.path.join(config_home()?, "packages")
+}
+
+pub fn package_lock_path() -> str needs { std.sys.Env } fails { std.sys.IoError } {
+    std.path.join(package_root()?, "lock.json")
+}
+
+pub fn package_guard_path() -> str needs { std.sys.Env } fails { std.sys.IoError } {
+    std.path.join(package_root()?, "guard.lock")
+}
+
+pub fn package_config_root() -> str needs { std.sys.Env } fails { std.sys.IoError } {
+    std.path.join(config_home()?, "package-config")
+}
+
+pub fn package_staging_root() -> str needs { std.sys.Env } fails { std.sys.IoError } {
+    std.path.join(config_home()?, "package-staging")
+}
+
+priv fn package_absolute(path: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.FsSys } fails { std.sys.IoError } {
+    if path.is_empty() || path.len() > 4096u64 || path.contains("\0") {
+        fail std.sys.io(std.sys.IoKind.Invalid, "package path is invalid")
+    }
+    for byte in std.bytes.of_str(path) {
+        if byte < 0x20u8 || byte == 0x7fu8 { fail std.sys.io(std.sys.IoKind.Invalid, "package path contains control characters") }
+    }
+    let joined = if std.path.is_abs(path) {
+        path.clone()
+    } else {
+        std.path.join(std.sys.cwd() ?? ".", path.clone())
+    }
+    let normalized = std.path.normalize(joined)
+    if !normalized.starts_with("/") || normalized.len() > 4096u64 {
+        fail std.sys.io(std.sys.IoKind.Invalid, "package path must resolve to an absolute path")
+    }
+    normalized
+}
+
+priv fn package_components(path: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    for part in std.text.split(path, "/") {
+        if !part.is_empty() { out.push(part.clone()) }
+    }
+    out
+}
+
+priv fn package_leaf(path: str) -> str {
+    let normalized = std.path.normalize(path)
+    let parts = std.text.split(normalized, "/")
+    let leaf = ""
+    for part in parts.view_of() {
+        if !part.is_empty() { leaf = part.clone() }
+    }
+    leaf
+}
+
+/// Walk every existing component of an absolute package path without following
+/// symlinks. Intermediate components must be directories.
+priv fn package_walk_check(path: str, allow_missing: bool) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let normalized = std.path.normalize(path)
+    if !normalized.starts_with("/") { fail std.sys.io(std.sys.IoKind.Invalid, "package path must be absolute") }
+    let comps = package_components(normalized)
+    if comps.is_empty() { fail std.sys.io(std.sys.IoKind.Invalid, "package path must not be the filesystem root") }
+    let current = ""
+    for index in 0..comps.len() {
+        let part = comps[index]
+        current = if current.is_empty() { "/${part}" } else { "${current}/${part}" }
+        let st_opt = store_lstat_optional(current)?
+        let .Some(st) = st_opt else {
+            if allow_missing { return .None }
+            fail std.sys.io(std.sys.IoKind.NotFound, current)
+        }
+        if st.kind is std.sys.FileKind.Symlink {
+            fail std.sys.io(std.sys.IoKind.Denied, "package path contains a symlink: ${current}")
+        }
+        if index + 1u64 < comps.len() && !(st.kind is std.sys.FileKind.Dir) {
+            fail std.sys.io(std.sys.IoKind.Invalid, "package path contains a non-directory parent: ${current}")
+        }
+        if index + 1u64 == comps.len() { return .Some(st) }
+    }
+    .None
+}
+
+priv fn package_lstat_optional(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { std.sys.IoError } { store_lstat_optional(path)? }
+
+priv fn package_source_mode_safe(mode: u16) -> bool {
+    (mode & 18u16) == 0u16 && (mode & 3584u16) == 0u16
+}
+
+/// Shared bounded regular-file snapshot: no symlinks or symlink parents, no
+/// pathname replacement during the read, and either the source mode policy or
+/// exact private mode 0600.
+priv fn package_read_snapshot(path: str, limit: u64, allow_missing: bool, private: bool, label: str, mode_message: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let before_opt = package_walk_check(path, allow_missing)?
+    let .Some(before) = before_opt else { return .None }
+    if !(before.kind is std.sys.FileKind.File) {
+        fail std.sys.io(std.sys.IoKind.Invalid, "${label} is not a regular non-symlink file")
+    }
+    let before_mode_ok = if private { (before.mode & 4095u16) == 384u16 } else { package_source_mode_safe(before.mode) }
+    if !before_mode_ok {
+        fail std.sys.io(std.sys.IoKind.Denied, mode_message)
+    }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, limit)?
+    let after_opt = package_walk_check(path, false)?
+    let .Some(after) = after_opt else { fail std.sys.io(std.sys.IoKind.Invalid, "${label} changed during reading") }
+    let after_mode_ok = if private { (after.mode & 4095u16) == 384u16 } else { package_source_mode_safe(after.mode) }
+    if !(after.kind is std.sys.FileKind.File) || !after_mode_ok {
+        fail std.sys.io(std.sys.IoKind.Invalid, "${label} changed during reading")
+    }
+    if std.sys.Stat.file_id(before) != std.sys.Stat.file_id(after) {
+        fail std.sys.io(std.sys.IoKind.Invalid, "${label} changed during reading")
+    }
+    .Some(bytes.into_vec())
+}
+
+/// Read a source input as a bounded regular-file snapshot: no symlinks or
+/// symlink parents, no group/other-writable or special-mode bits, and no
+/// pathname replacement during the read.
+priv fn package_read_source_file(path: str, limit: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = package_read_snapshot(path, limit, false, false, "package source input", "package source input mode is group/other writable or special")?
+    let .Some(bytes) = bytes else { fail std.sys.io(std.sys.IoKind.NotFound, path) }
+    bytes
+}
+
+/// Read a private package-store file (lock, manifest copy, config, payload).
+/// Missing files answer .None; existing files must be regular non-symlink mode
+/// 0600 beneath symlink-free parents.
+priv fn package_read_private_file(path: str, limit: u64) -> Option<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    package_read_snapshot(path, limit, true, true, "package state file", "package state file must have mode 0600")?
+}
+
+pub fn package_ensure_private_dir(path: str) -> () needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    if path.is_empty() { fail std.sys.io(std.sys.IoKind.Invalid, "package directory path is empty") }
+    let outcome: Option<std.sys.IoError> = try {
+        let fd = harness.session.ensure_session_dir(path)?
+        defer harness.tools.close_dir(move fd)
+        harness.tools.fchmod_borrowed(fd.borrow(), 448u32)?
+        .None
+    } catch {
+        std.sys.IoError { kind, path: error_path } => .Some(std.sys.io(kind, error_path)),
+        std.os.Errno { code } => .Some(std.sys.io_of(code, path)),
+    }
+    match move outcome {
+        .Some(err) => fail err,
+        .None => (),
+    }
+}
+
+pub fn acquire_package_guard(mode: std.os.FlockMode) -> std.os.Fd needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let root = package_root()?
+    package_ensure_private_dir(root.clone())?
+    let path = package_guard_path()?
+    let existing = package_lstat_optional(path.clone())?
+    if existing is .Some(stat) {
+        if stat.kind is std.sys.FileKind.Symlink || !(stat.kind is std.sys.FileKind.File) {
+            fail std.sys.io(std.sys.IoKind.Invalid, "package guard is not a regular non-symlink file")
+        }
+        if (stat.mode & 4095u16) != 384u16 {
+            fail std.sys.io(std.sys.IoKind.Denied, "package guard must have mode 0600")
+        }
+    }
+    let fd = std.sys.Fs.open(path.clone(), std.sys.OpenHow.ReadWriteCreateNoFollow)?
+    store_lock_guard(move fd, mode, path)?
+}
+
+pub fn release_package_guard(move fd: std.os.Fd) needs { std.sys.Fs } {
+    harness.tools.close_fd_safe(move fd)
+}
+
+pub fn load_package_lock() -> PackageLock needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let bytes = package_read_private_file(package_lock_path()?, MAX_PACKAGE_LOCK_BYTES)?
+    let .Some(bytes) = bytes else { return empty_package_lock() }
+    package_decode_lock_strict(bytes.view_of())?
+}
+
+priv fn save_package_lock(move lock: PackageLock) -> PackageLock needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let encoded = std.bytes.of_str(std.json.encode(lock))
+    let validated: Option<PackageLock> = try decode_package_lock(encoded.view_of())
+    if validated.is_none() { fail std.sys.io(std.sys.IoKind.Invalid, "refusing to write an invalid package lock") }
+    package_ensure_private_dir(package_root()?)?
+    write_private(package_lock_path()?, encoded.view_of(), 384u32)?
+    lock
+}
+
+priv fn package_index(lock: PackageLock, id: str) -> Option<u64> {
+    for index in 0..lock.packages.len() {
+        if lock.packages[index].id == id { return .Some(index) }
+    }
+    .None
+}
+
+pub fn locked_package(lock: PackageLock, id: str) -> Option<LockedPackage> {
+    let index = package_index(lock, id)
+    let .Some(index) = index else { return .None }
+    .Some(lock.packages[index].clone())
+}
+
+priv fn package_normalize_workspace(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let normalized = normalize_content_workspace(path)?
+    let st_opt = package_walk_check(normalized.clone(), false)?
+    let .Some(st) = st_opt else { fail std.sys.io(std.sys.IoKind.NotFound, normalized) }
+    if !(st.kind is std.sys.FileKind.Dir) {
+        fail std.sys.io(std.sys.IoKind.Invalid, "package workspace must be a non-symlink directory")
+    }
+    if !package_source_mode_safe(st.mode) {
+        fail std.sys.io(std.sys.IoKind.Denied, "package workspace has an unsafe mode")
+    }
+    normalized
+}
+
+priv fn package_directory_for(scope: str, workspace: str, id: str) -> str needs { std.sys.Env } fails { std.sys.IoError } {
+    if !valid_name(id) { fail std.sys.io(std.sys.IoKind.Invalid, "invalid package id") }
+    if scope == "project" {
+        let normalized = normalize_content_workspace(workspace)?
+        std.path.join(std.path.join(std.path.join(normalized, ".harness"), "packages"), id)
+    } else {
+        std.path.join(package_root()?, id)
+    }
+}
+
+priv fn package_dir_for_row(row: LockedPackage) -> str needs { std.sys.Env } fails { std.sys.IoError } {
+    if !valid_name(row.id) { fail std.sys.io(std.sys.IoKind.Invalid, "invalid package id") }
+    if row.scope != "user" && row.scope != "project" { fail std.sys.io(std.sys.IoKind.Invalid, "invalid package scope") }
+    package_directory_for(row.scope, row.workspace, row.id)?
+}
+
+priv fn package_staging_for(scope: str, workspace: str) -> str needs { std.sys.Env } fails { std.sys.IoError } {
+    if scope == "project" {
+        let normalized = normalize_content_workspace(workspace)?
+        std.path.join(std.path.join(normalized, ".harness"), "package-staging")
+    } else {
+        package_staging_root()?
+    }
+}
+
+priv fn package_remove_dir_if_exists(path: str, label: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st_opt = package_lstat_optional(path)?
+    let .Some(st) = st_opt else { return () }
+    if st.kind is std.sys.FileKind.Symlink || !(st.kind is std.sys.FileKind.Dir) {
+        fail std.sys.io(std.sys.IoKind.Invalid, "${label} is not a non-symlink directory")
+    }
+    std.sys.Fs.remove_tree(path)?
+}
+
+// ---- Git and local source snapshots --------------------------------------
+
+priv fn package_git_command(args: [str]) -> std.sys.Command {
+    let command = harness.process.command("/usr/bin/git", args)
+    let environment = Vec.new<str>()
+    environment.push("PATH=/usr/local/bin:/usr/bin:/bin")
+    environment.push("LANG=C.UTF-8")
+    environment.push("LC_ALL=C.UTF-8")
+    environment.push("GIT_CONFIG_NOSYSTEM=1")
+    environment.push("GIT_CONFIG_GLOBAL=/dev/null")
+    environment.push("GIT_CONFIG_SYSTEM=/dev/null")
+    environment.push("GIT_OPTIONAL_LOCKS=0")
+    environment.push("HOME=/nonexistent")
+    command.env = .Some(environment)
+    std.sys.timeout(mut command, 30_000_000_000u64)
+    command
+}
+
+priv fn package_run_git(args: [str], limit: u64) -> std.sys.BytesOutput needs { std.sys.Process } fails { std.sys.IoError } {
+    let command = package_git_command(args)
+    let output_opt: Option<std.sys.BytesOutput> = try std.sys.run_bytes(command, limit)
+    let .Some(output) = output_opt else { fail std.sys.io(std.sys.IoKind.Denied, "git is unavailable") }
+    if output.spawn.is_some() || output.truncated || output.timed_out {
+        fail std.sys.io(std.sys.IoKind.Invalid, "git failed or produced oversized output")
+    }
+    let ok = match output.status {
+        std.sys.Exit.Code { code } => code == 0u8,
+        _ => false,
+    }
+    if !ok { fail std.sys.io(std.sys.IoKind.Invalid, "git command failed") }
+    output
+}
+
+priv fn package_git_args(repo: str, subcommand: str, tail: [str]) -> Vec<str> {
+    let args = Vec.new<str>()
+    args.push("--no-optional-locks")
+    args.push("-C")
+    args.push(repo.clone())
+    args.push(subcommand.clone())
+    for arg in tail { args.push(arg.clone()) }
+    args
+}
+
+priv fn package_git_ref_valid(ref: str) -> bool {
+    if ref.is_empty() || ref.len() > 128u64 || ref.starts_with("-") || ref == "." || ref.contains("..") { return false }
+    for scalar in ref.chars() {
+        let valid = (scalar >= 'a' && scalar <= 'z') || (scalar >= 'A' && scalar <= 'Z')
+            || (scalar >= '0' && scalar <= '9') || scalar == '.' || scalar == '_' || scalar == '/' || scalar == '-'
+        if !valid { return false }
+    }
+    true
+}
+
+priv fn package_resolve_git_commit(repo: str, ref: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    if !package_git_ref_valid(ref) { fail std.sys.io(std.sys.IoKind.Invalid, "invalid package git ref") }
+    let args = package_git_args(repo.clone(), "rev-parse", ["--verify", "--quiet", "${ref}^{commit}"])
+    let output = package_run_git(args.view_of(), 4096u64)?
+    let decoded = harness.app.decode_utf8_option(output.stdout.view_of())
+    let .Some(text) = decoded else { fail std.sys.io(std.sys.IoKind.Invalid, "git commit id is not UTF-8") }
+    let commit = text.trim().clone()
+    if !valid_package_git_oid(commit) { fail std.sys.io(std.sys.IoKind.Invalid, "package git ref did not resolve to a commit") }
+    commit
+}
+
+priv fn package_git_tree(repo: str, commit: str) -> Vec<PackageGitEntry> needs { std.sys.Process } fails { std.sys.IoError } {
+    let args = package_git_args(repo.clone(), "ls-tree", ["-r", "-z", commit.clone(), "--"])
+    let output = package_run_git(args.view_of(), MAX_PACKAGE_GIT_TREE_BYTES)?
+    let decoded = harness.app.decode_utf8_option(output.stdout.view_of())
+    let .Some(text) = decoded else { fail std.sys.io(std.sys.IoKind.Invalid, "package git tree path is not UTF-8") }
+    let entries = Vec.new<PackageGitEntry>()
+    for record in std.text.split(text, "\0") {
+        if record.is_empty() { continue }
+        if entries.len() >= MAX_PACKAGE_GIT_ENTRIES { fail std.sys.io(std.sys.IoKind.Invalid, "package git tree has too many entries") }
+        let tab_opt: Option<u64> = try record.find("\t")
+        let .Some(tab) = tab_opt else { fail std.sys.io(std.sys.IoKind.Invalid, "malformed git tree entry") }
+        let left = record[0..tab].clone()
+        let path = record[tab + 1u64..].clone()
+        let fields = std.text.split(left, " ")
+        if fields.len() != 3u64 { fail std.sys.io(std.sys.IoKind.Invalid, "malformed git tree entry") }
+        let mode = fields[0].clone()
+        let kind = fields[1].clone()
+        let oid = fields[2].clone()
+        if kind != "blob" || (mode != "100644" && mode != "100755") {
+            fail std.sys.io(std.sys.IoKind.Denied, "package git source contains a symlink, submodule, or unsupported entry")
+        }
+        if !valid_package_path(path.clone()) { fail std.sys.io(std.sys.IoKind.Invalid, "package git source contains an unsafe path") }
+        if !valid_package_git_oid(oid.clone()) { fail std.sys.io(std.sys.IoKind.Invalid, "package git source contains an invalid object id") }
+        let duplicate = false
+        for existing in entries.view_of() {
+            if existing.path == path { duplicate = true; break }
+        }
+        if duplicate { fail std.sys.io(std.sys.IoKind.Invalid, "package git tree contains a duplicate path") }
+        entries.push(PackageGitEntry { path, oid })
+    }
+    entries
+}
+
+priv fn package_git_find(entries: [PackageGitEntry], path: str) -> Option<str> {
+    for entry in entries {
+        if entry.path == path { return .Some(entry.oid.clone()) }
+    }
+    .None
+}
+
+priv fn package_git_read_blob(repo: str, oid: str, limit: u64) -> Vec<u8> needs { std.sys.Process } fails { std.sys.IoError } {
+    if !valid_package_git_oid(oid.clone()) { fail std.sys.io(std.sys.IoKind.Invalid, "invalid package git object id") }
+    let args = package_git_args(repo.clone(), "cat-file", ["blob", oid.clone()])
+    let output = package_run_git(args.view_of(), limit)?
+    if output.stdout.len() > limit { fail std.sys.io(std.sys.IoKind.Invalid, "package git input is oversized") }
+    output.stdout
+}
+
+priv fn package_read_source(source: PackageSource, path: str, limit: u64) -> Vec<u8> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if !valid_package_path(path.clone()) { fail std.sys.io(std.sys.IoKind.Invalid, "invalid package source path") }
+    if source.kind == "local" {
+        return package_read_source_file(std.path.join(source.root.clone(), path.clone()), limit)?
+    }
+    if source.kind != "git" { fail std.sys.io(std.sys.IoKind.Invalid, "unknown package source kind") }
+    let oid_opt = package_git_find(source.git_entries.view_of(), path.clone())
+    let .Some(oid) = oid_opt else { fail std.sys.io(std.sys.IoKind.NotFound, "package source file is missing: ${path}") }
+    package_git_read_blob(source.git_repo.clone(), oid, limit)?
+}
+
+priv fn package_source(kind: str, root: str, manifest_rel: str, git_repo: str, git_commit: str, origin: str, git_entries: Vec<PackageGitEntry>) -> PackageSource {
+    PackageSource { kind: kind.clone(), root: root.clone(), manifest_rel: manifest_rel.clone(), git_repo: git_repo.clone(), git_commit: git_commit.clone(), origin: origin.clone(), git_entries: git_entries.clone(), catalog_manifest_sha256: "", catalog_tree_sha256: "" }
+}
+
+priv fn package_resolve_source(source_spec: str) -> PackageSource needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process } fails { std.sys.IoError } {
+    if source_spec.is_empty() || source_spec.len() > 4096u64 || source_spec.contains("\0") {
+        fail std.sys.io(std.sys.IoKind.Invalid, "package source is invalid")
+    }
+    for byte in std.bytes.of_str(source_spec) {
+        if byte < 0x20u8 || byte == 0x7fu8 { fail std.sys.io(std.sys.IoKind.Invalid, "package source contains control characters") }
+    }
+    let git_entries = Vec.new<PackageGitEntry>()
+    if source_spec.starts_with("git+file://") {
+        let rest = source_spec[11u64..].clone()
+        let at_opt: Option<u64> = try rest.rfind("@")
+        let repo_text = ""
+        let ref = "HEAD"
+        match at_opt {
+            .Some(at) => {
+                if at > 0u64 && at + 1u64 < rest.len() {
+                    repo_text = rest[0..at].clone()
+                    ref = rest[at + 1u64..].clone()
+                } else {
+                    fail std.sys.io(std.sys.IoKind.Invalid, "invalid git+file:// package source")
+                }
+            },
+            .None => { repo_text = rest.clone() },
+        }
+        if !repo_text.starts_with("/") {
+            fail std.sys.io(std.sys.IoKind.Invalid, "git+file:// package source requires an absolute local repository")
+        }
+        let repo = package_absolute(repo_text)?
+        let st_opt = package_walk_check(repo.clone(), false)?
+        let .Some(st) = st_opt else { fail std.sys.io(std.sys.IoKind.NotFound, repo.clone()) }
+        if !(st.kind is std.sys.FileKind.Dir) {
+            fail std.sys.io(std.sys.IoKind.Invalid, "package git repository is not a directory")
+        }
+        if !package_source_mode_safe(st.mode) {
+            fail std.sys.io(std.sys.IoKind.Denied, "package git repository has an unsafe mode")
+        }
+        let commit = package_resolve_git_commit(repo.clone(), ref)?
+        let entries = package_git_tree(repo.clone(), commit.clone())?
+        return package_source("git", "", "harness-package.json", repo.clone(), commit, repo, entries)
+    }
+    if source_spec.starts_with("git+") || is_network_location(source_spec) {
+        fail std.sys.io(std.sys.IoKind.Denied, "network package sources are default-denied; use a local path, git+file://, or a verified local catalog")
+    }
+    let absolute = package_absolute(source_spec)?
+    let st_opt = package_walk_check(absolute.clone(), false)?
+    let .Some(st) = st_opt else { fail std.sys.io(std.sys.IoKind.NotFound, absolute.clone()) }
+    if st.kind is std.sys.FileKind.Dir {
+        if !package_source_mode_safe(st.mode) {
+            fail std.sys.io(std.sys.IoKind.Denied, "package source directory has an unsafe mode")
+        }
+        return package_source("local", absolute.clone(), "harness-package.json", "", "", absolute, git_entries)
+    }
+    if st.kind is std.sys.FileKind.File {
+        if !package_source_mode_safe(st.mode) {
+            fail std.sys.io(std.sys.IoKind.Denied, "package manifest has an unsafe mode")
+        }
+        let parent_opt = store_parent_or_none(absolute.clone())
+        let .Some(parent) = parent_opt else { fail std.sys.io(std.sys.IoKind.Invalid, "package manifest has no parent") }
+        let parent_st_opt = package_walk_check(parent.clone(), false)?
+        let .Some(parent_st) = parent_st_opt else { fail std.sys.io(std.sys.IoKind.NotFound, parent.clone()) }
+        if !(parent_st.kind is std.sys.FileKind.Dir) || !package_source_mode_safe(parent_st.mode) {
+            fail std.sys.io(std.sys.IoKind.Invalid, "package source directory is invalid")
+        }
+        let leaf = package_leaf(absolute.clone())
+        if !valid_package_path(leaf.clone()) { fail std.sys.io(std.sys.IoKind.Invalid, "invalid package manifest name") }
+        return package_source("local", parent.clone(), leaf, "", "", parent, git_entries)
+    }
+    fail std.sys.io(std.sys.IoKind.Invalid, "package source is not a directory or manifest file")
+}
+
+// ---- Prepared source snapshots -------------------------------------------
+
+priv fn package_text_utf8(bytes: [u8], label: str) -> str fails { std.sys.IoError } {
+    let decoded = harness.app.decode_utf8_option(bytes)
+    let .Some(text) = decoded else { fail std.sys.io(std.sys.IoKind.Invalid, "${label} must be UTF-8") }
+    for scalar in text.chars() {
+        if scalar == 0u32 { fail std.sys.io(std.sys.IoKind.Invalid, "${label} contains NUL") }
+    }
+    text
+}
+
+priv fn package_validate_provider_model_bytes(bytes: [u8], label: str) -> () fails { std.sys.IoError } {
+    if bytes.len() > MAX_PACKAGE_RESOURCE_BYTES { fail std.sys.io(std.sys.IoKind.Invalid, "${label} is oversized") }
+    let text = package_text_utf8(bytes, label)?
+    let lower = std.text.ascii_lower_str(text.clone())
+    for marker in ["\"apikey\"", "\"api_key\"", "\"api-key\"", "\"token\"", "\"secret\"", "\"password\"", "\"credential\""] {
+        if lower.contains(marker) {
+            fail std.sys.io(std.sys.IoKind.Denied, "package provider/model data must not embed credentials or secrets")
+        }
+    }
+    let outcome: Option<()> = try {
+        let root = std.json.Cursor.new(bytes)
+        if root.kind()? != .Object || root.raw()?.len() != bytes.len() {
+            fail std.sys.io(std.sys.IoKind.Invalid, "${label} must be one JSON object")
+        }
+        package_allow_fields(root, ["providers", "models"])?
+        let providers_opt = root.opt_field("providers")?
+        if providers_opt is .Some(providers) {
+            if providers.kind()? != .Object { fail std.sys.io(std.sys.IoKind.Invalid, "${label} providers must be an object") }
+            let piter = providers
+            loop {
+                let next = piter.next_field()?
+                let .Some(field) = next else { break }
+                let provider = std.json.key_str(field.key_raw)?
+                if provider.is_empty() || provider.len() > 64u64 {
+                    fail std.sys.io(std.sys.IoKind.Invalid, "${label} provider id is invalid")
+                }
+                for scalar in provider.chars() {
+                    let valid = (scalar >= 'a' && scalar <= 'z') || (scalar >= 'A' && scalar <= 'Z')
+                        || (scalar >= '0' && scalar <= '9') || scalar == '_' || scalar == '-' || scalar == '.'
+                    if !valid { fail std.sys.io(std.sys.IoKind.Invalid, "${label} provider id is invalid") }
+                }
+                if field.value.kind()? != .Object { fail std.sys.io(std.sys.IoKind.Invalid, "${label} provider entry must be an object") }
+            }
+        }
+        let models_opt = root.opt_field("models")?
+        if models_opt is .Some(models) {
+            if models.kind()? != .Array { fail std.sys.io(std.sys.IoKind.Invalid, "${label} models must be an array") }
+        }
+        .Some(())
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.json.Bad { .. } => .None,
+    }
+    if outcome.is_none() { fail std.sys.io(std.sys.IoKind.Invalid, "${label} is not valid provider/model JSON") }
+}
+
+priv fn package_validate_resource_bytes(resource: PackageResource, file: PackageResourceFile, bytes: [u8]) fails { std.sys.IoError } {
+    if bytes.len() > MAX_PACKAGE_RESOURCE_BYTES { fail std.sys.io(std.sys.IoKind.Invalid, "package resource file is oversized") }
+    if resource.kind == "skill" {
+        if file.target == "skills/${resource.id}/SKILL.md" {
+            if bytes.len() > MAX_SKILL_FILE_BYTES { fail std.sys.io(std.sys.IoKind.Invalid, "package SKILL.md is oversized") }
+            let text = package_text_utf8(bytes, "package SKILL.md")?
+            let parsed = harness.app.parse_skill_template(text.clone())
+            let .Some(template) = parsed else { fail std.sys.io(std.sys.IoKind.Invalid, "package SKILL.md frontmatter is invalid") }
+            if template.name != resource.id { fail std.sys.io(std.sys.IoKind.Invalid, "package skill name does not match its id") }
+        }
+        return ()
+    }
+    if resource.kind == "prompt" {
+        if bytes.len() > MAX_CONTENT_BODY_BYTES { fail std.sys.io(std.sys.IoKind.Invalid, "package prompt is oversized") }
+        if !harness.app.valid_prompt_id(resource.id.clone()) { fail std.sys.io(std.sys.IoKind.Invalid, "invalid package prompt id") }
+        let text = package_text_utf8(bytes, "package prompt")?
+        let parsed = harness.app.parse_prompt_template(text.clone())
+        if parsed.is_none() { fail std.sys.io(std.sys.IoKind.Invalid, "package prompt frontmatter is invalid") }
+        return ()
+    }
+    if resource.kind == "theme" {
+        if bytes.len() > harness.app.ui.MAX_THEME_BYTES { fail std.sys.io(std.sys.IoKind.Invalid, "package theme is oversized") }
+        let text = package_text_utf8(bytes, "package theme")?
+        match harness.app.ui.decode_theme(text.clone()) {
+            .Ok(_) => (),
+            .Err(_) => fail std.sys.io(std.sys.IoKind.Invalid, "package theme JSON is invalid"),
+        }
+        return ()
+    }
+    if resource.kind == "provider" || resource.kind == "model" {
+        package_validate_provider_model_bytes(bytes, "package provider/model data")?
+        return ()
+    }
+    fail std.sys.io(std.sys.IoKind.Invalid, "unknown package resource kind")
+}
+
+priv fn package_compute_tree_sha(manifest_sha256: str, manifest: PackageManifest) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let lines = Vec.new<str>()
+    lines.push("manifest ${manifest_sha256}")
+    for dep in manifest.dependencies.view_of() {
+        lines.push("dependency ${dep.id}@${dep.version} ${dep.tree_sha256}")
+    }
+    for ext in manifest.extensions.view_of() {
+        let project = if ext.project { "project" } else { "user" }
+        lines.push("extension ${ext.id}@${ext.version} ${ext.manifest_sha256} ${ext.sha256} ${project}")
+    }
+    for resource in manifest.resources.view_of() {
+        for file in resource.files.view_of() {
+            lines.push("resource ${resource.kind} ${resource.id} ${file.target} ${file.sha256}")
+        }
+    }
+    lines.sort()
+    let text = ""
+    for line in lines.view_of() {
+        text.push(line.clone())
+        text.push("\n")
+    }
+    let encoded = std.bytes.of_str(text)
+    sha256_bytes(encoded.view_of())?
+}
+
+priv fn package_prepare(source: PackageSource, expected_manifest_sha: str, expected_tree_sha: str) -> PreparedPackage needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let manifest_bytes = package_read_source(source, source.manifest_rel.clone(), MAX_PACKAGE_MANIFEST_BYTES)?
+    let manifest_sha256 = sha256_bytes(manifest_bytes.view_of())?
+    if !expected_manifest_sha.is_empty() && manifest_sha256 != expected_manifest_sha {
+        fail std.sys.io(std.sys.IoKind.Invalid, "package manifest SHA-256 does not match its catalog pin")
+    }
+    let manifest = package_decode_manifest_strict(manifest_bytes.view_of())?
+    let extensions = Vec.new<PreparedExtension>()
+    for pin in manifest.extensions.view_of() {
+        let manifest_part = package_read_source(source, pin.manifest.clone(), harness.app.MAX_MANIFEST_BYTES)?
+        if sha256_bytes(manifest_part.view_of())? != pin.manifest_sha256 {
+            fail std.sys.io(std.sys.IoKind.Invalid, "package extension manifest SHA-256 mismatch")
+        }
+        let decoded_ext: Option<harness.app.ExtensionManifest> = try harness.app.decode_manifest(manifest_part.view_of())
+        let .Some(ext_manifest) = decoded_ext else { fail std.sys.io(std.sys.IoKind.Invalid, "package extension manifest is invalid") }
+        if ext_manifest.id != pin.id || ext_manifest.version != pin.version || ext_manifest.sha256 != pin.sha256 {
+            fail std.sys.io(std.sys.IoKind.Invalid, "package extension manifest identity or pin mismatch")
+        }
+        let artifact = package_read_source(source, pin.artifact.clone(), harness.app.MAX_ENTRY_BYTES)?
+        if sha256_bytes(artifact.view_of())? != pin.sha256 {
+            fail std.sys.io(std.sys.IoKind.Invalid, "package extension artifact SHA-256 mismatch")
+        }
+        extensions.push(PreparedExtension { pin: pin.clone(), manifest_bytes: manifest_part, artifact_bytes: artifact })
+    }
+    let resources = Vec.new<PreparedResource>()
+    for resource in manifest.resources.view_of() {
+        let files = Vec.new<PreparedResourceFile>()
+        for file in resource.files.view_of() {
+            let bytes = package_read_source(source, file.source.clone(), MAX_PACKAGE_RESOURCE_BYTES)?
+            if sha256_bytes(bytes.view_of())? != file.sha256 {
+                fail std.sys.io(std.sys.IoKind.Invalid, "package resource SHA-256 mismatch")
+            }
+            package_validate_resource_bytes(resource.clone(), file.clone(), bytes.view_of())?
+            files.push(PreparedResourceFile { pin: file.clone(), bytes })
+        }
+        resources.push(PreparedResource { manifest: resource.clone(), files })
+    }
+    let tree_sha256 = package_compute_tree_sha(manifest_sha256.clone(), manifest.clone())?
+    if !expected_tree_sha.is_empty() && tree_sha256 != expected_tree_sha {
+        fail std.sys.io(std.sys.IoKind.Invalid, "package tree SHA-256 does not match its catalog pin")
+    }
+    PreparedPackage { source: source.clone(), manifest, manifest_bytes, manifest_sha256, tree_sha256, extensions, resources }
+}
+
+priv fn package_catalog_entry(catalog: PackageCatalog, id: str, version: str) -> Option<PackageCatalogEntry> {
+    if !valid_name(id.clone()) { return .None }
+    let found = Vec.new<PackageCatalogEntry>()
+    for entry in catalog.packages.view_of() {
+        if entry.id == id && (version.is_empty() || entry.version == version) {
+            found.push(entry.clone())
+        }
+    }
+    if found.len() == 1u64 { return .Some(found[0].clone()) }
+    .None
+}
+
+priv struct PackageAutoCatalog {
+    path: str
+    catalog: PackageCatalog
+}
+
+priv fn package_scope_copy(scope: PackageScope) -> PackageScope {
+    PackageScope { scope: scope.scope.clone(), workspace: scope.workspace.clone(), project: scope.project }
+}
+
+priv fn package_path_exists(path: str) -> bool needs { std.sys.Fs } {
+    store_lstat_or_none(path).is_some()
+}
+
+priv fn package_auto_catalog_paths(project_workspace: str, explicit_catalog: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.FsSys } {
+    let out = Vec.new<str>()
+    if !explicit_catalog.is_empty() && !is_network_location(explicit_catalog) {
+        let explicit_abs: Option<str> = try { .Some(package_absolute(explicit_catalog)?) } catch { std.sys.IoError { .. } => .None }
+        if explicit_abs is .Some(path) && package_path_exists(path) {
+            if !out.contains(path.clone()) { out.push(path) }
+        }
+    }
+    match std.sys.Env.var("HARNESS_PACKAGE_CATALOG") {
+        .Some(value) if value.starts_with("/") => {
+            if package_path_exists(value.clone()) && !out.contains(value.clone()) { out.push(value) }
+        },
+        _ => (),
+    }
+    let root_opt: Option<str> = try harness.app.harness_config_root()
+    if root_opt is .Some(root) {
+        let user_path = std.path.join(root, "package-catalog.json")
+        if package_path_exists(user_path.clone()) && !out.contains(user_path.clone()) { out.push(user_path) }
+    }
+    let workspace = if project_workspace.is_empty() {
+        std.sys.cwd() ?? "."
+    } else {
+        let resolved: Option<str> = try {
+            .Some(package_absolute(project_workspace)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        resolved ?? project_workspace.clone()
+    }
+    if workspace.starts_with("/") && workspace.len() > 1u64 {
+        let workspace_path = std.path.join(std.path.join(workspace, ".harness"), "package-catalog.json")
+        if package_path_exists(workspace_path.clone()) && !out.contains(workspace_path.clone()) { out.push(workspace_path) }
+    }
+    out
+}
+
+priv fn package_load_auto_catalogs(project_workspace: str, explicit_catalog: str) -> Vec<PackageAutoCatalog> needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process } fails { std.sys.IoError } {
+    let out = Vec.new<PackageAutoCatalog>()
+    let paths = package_auto_catalog_paths(project_workspace, explicit_catalog)
+    for path in paths.view_of() {
+        let absolute = package_absolute(path.clone())?
+        let bytes = package_read_source_file(absolute.clone(), MAX_PACKAGE_CATALOG_BYTES)?
+        let catalog = package_decode_catalog_strict(bytes.view_of())?
+        out.push(PackageAutoCatalog { path: absolute, catalog })
+    }
+    out
+}
+
+priv fn package_version_newer(candidate: str, current: str) -> bool {
+    let a = std.text.split(candidate, ".")
+    let b = std.text.split(current, ".")
+    let length = std.num.max<u64>(a.len(), b.len())
+    for index in 0..length {
+        let av = if index < a.len() { std.num.parse_u64(a[index].clone()) ?? 0u64 } else { 0u64 }
+        let bv = if index < b.len() { std.num.parse_u64(b[index].clone()) ?? 0u64 } else { 0u64 }
+        if av != bv { return av > bv }
+    }
+    candidate > current
+}
+
+priv fn package_find_catalog_entry(catalogs: [PackageAutoCatalog], id: str, version: str, tree_sha256: str) -> Option<(str, PackageCatalogEntry)> {
+    if !valid_name(id.clone()) { return .None }
+    let best_path = ""
+    let best_version = ""
+    let best_tree = ""
+    let has_best = false
+    for catalog in catalogs {
+        for entry in catalog.catalog.packages.view_of() {
+            if entry.id != id { continue }
+            if !version.is_empty() && entry.version != version { continue }
+            if !tree_sha256.is_empty() && entry.tree_sha256 != tree_sha256 { continue }
+            if !has_best {
+                best_path = catalog.path.clone()
+                best_version = entry.version.clone()
+                best_tree = entry.tree_sha256.clone()
+                has_best = true
+                continue
+            }
+            if version.is_empty() {
+                if package_version_newer(entry.version.clone(), best_version.clone()) {
+                    best_path = catalog.path.clone()
+                    best_version = entry.version.clone()
+                    best_tree = entry.tree_sha256.clone()
+                } else if entry.version == best_version && entry.tree_sha256 != best_tree {
+                    return .None
+                }
+            } else if entry.tree_sha256 != best_tree {
+                return .None
+            }
+        }
+    }
+    if !has_best { return .None }
+    for catalog in catalogs {
+        for entry in catalog.catalog.packages.view_of() {
+            if entry.id == id && entry.version == best_version && entry.tree_sha256 == best_tree && catalog.path == best_path {
+                return .Some((catalog.path.clone(), entry.clone()))
+            }
+        }
+    }
+    .None
+}
+
+priv fn package_prepare_from_catalogs(catalogs: [PackageAutoCatalog], id: str, version: str, tree_sha256: str) -> Option<PreparedPackage> needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process } fails { std.sys.IoError } {
+    let found = package_find_catalog_entry(catalogs, id.clone(), version.clone(), tree_sha256.clone())
+    let .Some((catalog_path, entry)) = found else { return .None }
+    let prepared = package_prepare_catalog(catalog_path, id.clone(), entry.version.clone())?
+    if prepared.manifest.id != id { fail std.sys.io(std.sys.IoKind.Invalid, "package catalog entry id mismatch") }
+    if !tree_sha256.is_empty() && prepared.tree_sha256 != tree_sha256 {
+        fail std.sys.io(std.sys.IoKind.Invalid, "package catalog entry tree pin mismatch")
+    }
+    .Some(prepared)
+}
+
+priv fn package_auto_prepare(id: str, version: str, project_workspace: str, explicit_catalog: str) -> Option<PreparedPackage> needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process } fails { std.sys.IoError } {
+    let catalogs = package_load_auto_catalogs(project_workspace, explicit_catalog)?
+    package_prepare_from_catalogs(catalogs.view_of(), id, version, "")?
+}
+
+priv fn package_fetch_dependencies_recursive(manifest: PackageManifest, scope: PackageScope, trust_project: bool, catalogs: [PackageAutoCatalog], stack: [str], mut installed: Vec<str>) -> () needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
+    for dep in manifest.dependencies.view_of() {
+        for ancestor in stack {
+            if ancestor == dep.id { fail std.sys.io(std.sys.IoKind.Invalid, "package dependency cycle detected at ${dep.id}") }
+        }
+        let lock = load_package_lock()?
+        let existing = locked_package(lock, dep.id.clone())
+        let mutation: PackageMutation = .Install
+        if existing is .Some(row) {
+            if row.version == dep.version && row.tree_sha256 == dep.tree_sha256 { continue }
+            mutation = .Update
+        }
+        let prepared_opt = package_prepare_from_catalogs(catalogs, dep.id.clone(), dep.version.clone(), dep.tree_sha256.clone())?
+        let .Some(prepared) = prepared_opt else {
+            fail std.sys.io(std.sys.IoKind.NotFound, "package dependency ${dep.id}@${dep.version} is not in any configured package catalog")
+        }
+        let next_stack = Vec.new<str>()
+        for ancestor in stack { next_stack.push(ancestor.clone()) }
+        next_stack.push(dep.id.clone())
+        let child_manifest = prepared.manifest.clone()
+        package_fetch_dependencies_recursive(child_manifest, package_scope_copy(scope), trust_project, catalogs, next_stack, mut installed)?
+        let was_install = mutation is .Install
+        let result = package_install_or_update(move prepared, mutation, package_scope_copy(scope), trust_project)?
+        let _ = result
+        if was_install { installed.push(dep.id.clone()) }
+    }
+}
+
+/// Fetch missing dependencies for a prepared package from configured catalogs
+/// before installing the package itself. Newly installed dependencies are
+/// rolled back if a later dependency fails.
+pub fn package_fetch_catalog_dependencies(manifest: PackageManifest, scope: PackageScope, trust_project: bool, project_workspace: str, explicit_catalog: str) -> () needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
+    if manifest.dependencies.is_empty() { return () }
+    let catalogs = package_load_auto_catalogs(project_workspace, explicit_catalog)?
+    let stack = [manifest.id.clone()]
+    let installed = Vec.new<str>()
+    let outcome: Option<()> = try {
+        package_fetch_dependencies_recursive(manifest, scope, trust_project, catalogs.view_of(), stack, mut installed)?
+        .Some(())
+    } catch {
+        std.sys.IoError { kind, path } => {
+            let index = installed.len()
+            while index > 0u64 {
+                index -= 1u64
+                let removed: Option<()> = try {
+                    let _ = remove_package(installed[index].clone())?
+                    .Some(())
+                } catch {
+                    std.sys.IoError { .. } => .None,
+                }
+                let _ = removed
+            }
+            fail std.sys.io(kind, path)
+        },
+    }
+    let _ = outcome
+}
+
+priv fn package_prepare_catalog(catalog_path: str, id: str, version: str) -> PreparedPackage needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process } fails { std.sys.IoError } {
+    if is_network_location(catalog_path) { fail std.sys.io(std.sys.IoKind.Denied, "network package catalog is default-denied") }
+    let absolute = package_absolute(catalog_path)?
+    let bytes = package_read_source_file(absolute.clone(), MAX_PACKAGE_CATALOG_BYTES)?
+    let catalog = package_decode_catalog_strict(bytes.view_of())?
+    let entry_opt = package_catalog_entry(catalog, id.clone(), version.clone())
+    let .Some(entry) = entry_opt else {
+        fail std.sys.io(std.sys.IoKind.NotFound, "package catalog has no unique entry for the requested id/version")
+    }
+    let catalog_dir = std.path.parent(absolute.clone()) ?? "."
+    let source_spec = if entry.source.starts_with("git+file://") || entry.source.starts_with("/") {
+        entry.source.clone()
+    } else {
+        std.path.join(catalog_dir, entry.source.clone())
+    }
+    let mut_source = package_resolve_source(source_spec)?
+    mut_source.catalog_manifest_sha256 = entry.manifest_sha256.clone()
+    mut_source.catalog_tree_sha256 = entry.tree_sha256.clone()
+    let prepared = package_prepare(mut_source, entry.manifest_sha256.clone(), entry.tree_sha256.clone())?
+    prepared
+}
+
+// ---- Extension planning, staging, and rollback ---------------------------
+
+priv struct PackageExtensionPlan {
+    pins: Vec<PackageExtensionLockPin>
+    install_indices: Vec<u64>
+    remove_ids: Vec<str>
+    backups: Vec<PackageExtensionBackup>
+}
+
+priv fn package_extension_used_by_other(lock: PackageLock, extension_id: str, owner_id: str) -> bool {
+    for row in lock.packages.view_of() {
+        if row.id == owner_id { continue }
+        for ext in row.extensions.view_of() {
+            if ext.id == extension_id { return true }
+        }
+    }
+    false
+}
+
+priv fn package_capture_extension_backup(extension_lock: harness.app.ExtensionLock, id: str) -> PackageExtensionBackup needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
+    let entry_opt = harness.app.locked_extension(extension_lock, id.clone())
+    let .Some(entry) = entry_opt else {
+        return PackageExtensionBackup { id: id.clone(), existed: false, manifest_bytes: [], entry_bytes: [], enabled: true }
+    }
+    let manifest_path = harness.app.extension_manifest_path(entry.manifest.id.clone(), entry.manifest.version.clone())?
+    let entry_path = harness.app.extension_entry_path(entry.manifest.clone())?
+    let manifest_bytes = package_read_source_file(manifest_path, harness.app.MAX_MANIFEST_BYTES)?
+    let entry_bytes = package_read_source_file(entry_path, harness.app.MAX_ENTRY_BYTES)?
+    PackageExtensionBackup { id: id.clone(), existed: true, manifest_bytes, entry_bytes, enabled: entry.enabled }
+}
+
+priv fn package_restore_extension_backup(backup: PackageExtensionBackup) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
+    if backup.existed {
+        let outcome: Option<()> = try {
+            let _ = harness.app.install_extension_bytes(backup.manifest_bytes.view_of(), backup.entry_bytes.view_of(), false, true)?
+            let _ = harness.app.set_extension_enabled(backup.id.clone(), backup.enabled)?
+            .Some(())
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        return outcome.is_some()
+    }
+    let outcome: Option<()> = try {
+        let _ = harness.app.remove_extension(backup.id.clone())?
+        .Some(())
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => .Some(()),
+        std.sys.IoError { .. } => .None,
+    }
+    outcome.is_some()
+}
+
+priv fn package_restore_extension_backups(backups: [PackageExtensionBackup]) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
+    let complete = true
+    let index = backups.len()
+    while index > 0u64 {
+        index -= 1u64
+        if !package_restore_extension_backup(backups[index].clone()) { complete = false }
+    }
+    complete
+}
+
+priv fn package_build_extension_plan(prepared: PreparedPackage, old_row: Option<LockedPackage>, lock: PackageLock, scope_project: bool) -> PackageExtensionPlan needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
+    let extension_lock = harness.app.load_lock()?
+    let pins = Vec.new<PackageExtensionLockPin>()
+    let install_indices = Vec.new<u64>()
+    let remove_ids = Vec.new<str>()
+    let new_ids = Vec.new<str>()
+    let backup_ids = Vec.new<str>()
+    for index in 0..prepared.extensions.len() {
+        let ext = prepared.extensions[index]
+        let pin = ext.pin.clone()
+        let old_pin_opt: Option<PackageExtensionLockPin> = match old_row {
+            .Some(row) => {
+                let found: Option<PackageExtensionLockPin> = for current in row.extensions.view_of() {
+                    if current.id == pin.id { break .Some(current.clone()) }
+                } else { .None }
+                found
+            },
+            .None => .None,
+        }
+        let existing_entry = harness.app.locked_extension(extension_lock, pin.id.clone())
+        let preexisting = false
+        match old_pin_opt {
+            .Some(old_pin) => {
+                if old_pin.preexisting {
+                    if old_pin.version == pin.version && old_pin.manifest_sha256 == pin.manifest_sha256 && old_pin.sha256 == pin.sha256 {
+                        preexisting = true
+                    } else {
+                        fail std.sys.io(std.sys.IoKind.Exists, "cannot replace an extension installed outside this package")
+                    }
+                }
+            },
+            .None => {
+                if existing_entry is .Some(entry) {
+                    if entry.manifest.version != pin.version || entry.manifest.sha256 != pin.sha256 {
+                        fail std.sys.io(std.sys.IoKind.Exists, "packaged extension ${pin.id} is already installed with a different pin")
+                    }
+                    let manifest_path = harness.app.extension_manifest_path(entry.manifest.id.clone(), entry.manifest.version.clone())?
+                    let stored_manifest = package_read_source_file(manifest_path, harness.app.MAX_MANIFEST_BYTES)?
+                    if sha256_bytes(stored_manifest.view_of())? != pin.manifest_sha256 {
+                        fail std.sys.io(std.sys.IoKind.Exists, "packaged extension ${pin.id} is already installed with different manifest bytes")
+                    }
+                    preexisting = true
+                }
+            },
+        }
+        let effective_project = scope_project || pin.project
+        pins.push(PackageExtensionLockPin {
+            id: pin.id.clone(),
+            version: pin.version.clone(),
+            manifest_sha256: pin.manifest_sha256.clone(),
+            sha256: pin.sha256.clone(),
+            project: effective_project,
+            preexisting,
+        })
+        if !preexisting { install_indices.push(index) }
+        if !new_ids.contains(pin.id.clone()) { new_ids.push(pin.id.clone()) }
+        if !backup_ids.contains(pin.id.clone()) { backup_ids.push(pin.id.clone()) }
+    }
+    match old_row {
+        .Some(row) => {
+            for old_ext in row.extensions.view_of() {
+                if !new_ids.contains(old_ext.id.clone()) && !old_ext.preexisting
+                    && !package_extension_used_by_other(lock, old_ext.id.clone(), row.id.clone()) {
+                    remove_ids.push(old_ext.id.clone())
+                    if !backup_ids.contains(old_ext.id.clone()) { backup_ids.push(old_ext.id.clone()) }
+                }
+            }
+        },
+        .None => (),
+    }
+    let backups = Vec.new<PackageExtensionBackup>()
+    for id in backup_ids.view_of() {
+        backups.push(package_capture_extension_backup(extension_lock, id.clone())?)
+    }
+    PackageExtensionPlan { pins, install_indices, remove_ids, backups }
+}
+
+priv fn package_remove_extension_if_present(id: str) -> () needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let outcome: Option<std.sys.IoError> = try {
+        let _ = harness.app.remove_extension(id.clone())?
+        .None
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => .None,
+        err => .Some(err),
+    }
+    match move outcome {
+        .Some(err) => fail err,
+        .None => (),
+    }
+}
+
+priv fn package_apply_extension_plan(plan: PackageExtensionPlan, prepared: PreparedPackage, scope_project: bool, trust_project: bool) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
+    for index in plan.install_indices.view_of() {
+        let ext = prepared.extensions[index]
+        let effective_project = scope_project || ext.pin.project
+        let _ = harness.app.install_extension_bytes(ext.manifest_bytes.view_of(), ext.artifact_bytes.view_of(), effective_project, trust_project)?
+    }
+    for id in plan.remove_ids.view_of() {
+        package_remove_extension_if_present(id.clone())?
+    }
+}
+
+priv fn package_write_stage(prepared: PreparedPackage, stage: str) -> () needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    package_ensure_private_dir(stage.clone())?
+    let manifest_path = std.path.join(stage.clone(), "harness-package.json")
+    write_private(manifest_path, prepared.manifest_bytes.view_of(), 384u32)?
+    for resource in prepared.resources.view_of() {
+        for file in resource.files.view_of() {
+            let target = std.path.join(stage.clone(), file.pin.target.clone())
+            let parent_opt = store_parent_or_none(target.clone())
+            let .Some(parent) = parent_opt else { fail std.sys.io(std.sys.IoKind.Invalid, "package resource target has no parent") }
+            package_ensure_private_dir(parent)?
+            write_private(target, file.bytes.view_of(), 384u32)?
+        }
+    }
+}
+
+priv fn package_try_remove_dir(path: str, label: str) -> bool needs { std.sys.Fs } {
+    let outcome: Option<()> = try {
+        package_remove_dir_if_exists(path.clone(), label)?
+        .Some(())
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    outcome.is_some()
+}
+
+priv fn package_try_rename(from: str, to: str) -> bool needs { std.sys.Fs } {
+    let outcome: Option<()> = try {
+        std.sys.Fs.rename(from.clone(), to.clone())?
+        .Some(())
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    outcome.is_some()
+}
+
+priv fn package_config_file_path(id: str) -> str needs { std.sys.Env } fails { std.sys.IoError } {
+    std.path.join(package_config_root()?, "${id}.json")
+}
+
+priv fn package_private_file_stat_ok(stat: std.sys.Stat) -> bool {
+    !(stat.kind is std.sys.FileKind.Symlink) && stat.kind is std.sys.FileKind.File && (stat.mode & 4095u16) == 384u16
+}
+
+priv fn package_config_value_for(pairs: [harness.tools.ConfigPair], key: str) -> Option<harness.tools.ConfigValue> {
+    let found: Option<harness.tools.ConfigValue> = for pair in pairs {
+        if pair.key == key { break .Some(pair.value.clone()) }
+    } else { .None }
+    found
+}
+
+priv fn package_load_config_pairs(id: str) -> Option<Vec<harness.tools.ConfigPair>> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
+    let path = package_config_file_path(id.clone())?
+    let bytes_opt = package_read_private_file(path, 65_536u64)?
+    let .Some(bytes) = bytes_opt else { return .Some(Vec.new<harness.tools.ConfigPair>()) }
+    let parsed: Option<Vec<harness.tools.ConfigPair>> = try {
+        .Some(harness.tools.config_parse_pairs_bytes(bytes.view_of(), "package config")?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.json.Bad { .. } => .None,
+    }
+    parsed
+}
+
+priv fn package_validate_existing_config_for_manifest(id: str, manifest: PackageManifest) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
+    let path_opt = package_config_file_path(id)?
+    let exists_opt = package_lstat_optional(path_opt.clone())?
+    if exists_opt is .None { return () }
+    let pairs_opt = package_load_config_pairs(id)?
+    let .Some(pairs) = pairs_opt else { fail std.sys.io(std.sys.IoKind.Invalid, "package config is corrupt or has unsafe permissions") }
+    let schema_text = package_manifest_schema_text(manifest)
+    let spec_opt = package_parse_config_spec(schema_text)
+    let .Some(spec) = spec_opt else { fail std.sys.io(std.sys.IoKind.Invalid, "package config schema is invalid") }
+    let valid: Option<()> = try harness.tools.config_validate_pairs(spec.clone(), pairs, false)
+    if valid.is_none() { fail std.sys.io(std.sys.IoKind.Invalid, "stored package config does not match the updated config schema; reset it first") }
+}
+
+priv fn package_validate_installed_row(row: LockedPackage) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
+    let directory = package_dir_for_row(row.clone())?
+    let st_opt = package_walk_check(directory.clone(), false)?
+    let .Some(st) = st_opt else { fail std.sys.io(std.sys.IoKind.Invalid, "installed package directory is missing") }
+    if !(st.kind is std.sys.FileKind.Dir) { fail std.sys.io(std.sys.IoKind.Invalid, "installed package path is not a directory") }
+    let manifest_copy = package_read_private_file(std.path.join(directory.clone(), "harness-package.json"), MAX_PACKAGE_MANIFEST_BYTES)?
+    let .Some(manifest_bytes) = manifest_copy else { fail std.sys.io(std.sys.IoKind.Invalid, "installed package manifest copy is missing") }
+    if sha256_bytes(manifest_bytes.view_of())? != row.manifest_sha256 {
+        fail std.sys.io(std.sys.IoKind.Invalid, "installed package manifest copy hash mismatch")
+    }
+    for resource in row.resources.view_of() {
+        let path = std.path.join(directory.clone(), resource.target.clone())
+        let bytes = package_read_private_file(path, MAX_PACKAGE_RESOURCE_BYTES)?
+        let .Some(bytes) = bytes else { fail std.sys.io(std.sys.IoKind.Invalid, "installed package file is missing: ${resource.target}") }
+        if sha256_bytes(bytes.view_of())? != resource.sha256 {
+            fail std.sys.io(std.sys.IoKind.Invalid, "installed package file hash mismatch: ${resource.target}")
+        }
+    }
+}
+
+priv fn package_resolve_dependencies(manifest: PackageManifest, lock: PackageLock, owner_id: str) -> () fails { std.sys.IoError } {
+    for dep in manifest.dependencies.view_of() {
+        let found = false
+        for row in lock.packages.view_of() {
+            if row.id == dep.id && row.id != owner_id {
+                found = true
+                if row.version != dep.version || row.tree_sha256 != dep.tree_sha256 {
+                    fail std.sys.io(std.sys.IoKind.Invalid, "package dependency ${dep.id}@${dep.version} is installed with a different pin")
+                }
+            }
+        }
+        if !found {
+            fail std.sys.io(std.sys.IoKind.NotFound, "package dependency ${dep.id}@${dep.version} is not installed")
+        }
+    }
+}
+
+priv fn package_check_reverse_dependencies(lock: PackageLock, id: str, new_version: str, new_tree: str) -> () fails { std.sys.IoError } {
+    for row in lock.packages.view_of() {
+        if row.id == id { continue }
+        for dep in row.dependencies.view_of() {
+            if dep.id != id { continue }
+            if !new_version.is_empty() && dep.version == new_version && dep.tree_sha256 == new_tree { continue }
+            if new_version.is_empty() {
+                fail std.sys.io(std.sys.IoKind.Exists, "package ${row.id} depends on package ${id}; remove the dependent first")
+            }
+            fail std.sys.io(std.sys.IoKind.Exists, "package ${row.id} depends on package ${id}@${dep.version}; update or remove it first")
+        }
+    }
+}
+
+priv fn package_try_trust(workspace: str, add: bool) -> bool needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let outcome: Option<()> = try {
+        let _ = mutate_content_trust(workspace.clone(), add)?
+        .Some(())
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    outcome.is_some()
+}
+
+priv fn package_rollback_apply(destination: str, backup: str, stage: str, had_old: bool, moved_old: bool, swapped: bool, trust_added: bool, workspace: str, backups: [PackageExtensionBackup]) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
+    let complete = true
+    if swapped {
+        if !package_try_remove_dir(destination.clone(), "package destination") { complete = false }
+    }
+    if moved_old {
+        if swapped || had_old {
+            if !package_try_rename(backup.clone(), destination.clone()) { complete = false }
+        }
+    }
+    if !package_restore_extension_backups(backups) { complete = false }
+    if trust_added {
+        if !package_try_trust(workspace.clone(), false) { complete = false }
+    }
+    if !package_try_remove_dir(stage.clone(), "package stage") { complete = false }
+    complete
+}
+
+priv fn package_fail_stage(stage: str, move err: std.sys.IoError) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let _ = package_try_remove_dir(stage, "package stage")
+    fail err
+}
+
+priv fn package_install_or_update(move prepared: PreparedPackage, mutation: PackageMutation, scope: PackageScope, trust_project: bool) -> PackageApplyResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
+    if scope.project && !trust_project { fail std.sys.io(std.sys.IoKind.Denied, "project packages require --trust-project") }
+    for ext in prepared.manifest.extensions.view_of() {
+        if ext.project && !scope.project {
+            fail std.sys.io(std.sys.IoKind.Denied, "project extension pin requires project package scope and --trust-project")
+        }
+    }
+    let guard = acquire_package_guard(std.os.FlockMode.Exclusive)?
+    defer release_package_guard(move guard)
+    let lock = load_package_lock()?
+    let existing_index = package_index(lock, prepared.manifest.id.clone())
+    let old_row_opt: Option<LockedPackage> = match existing_index {
+        .Some(index) => .Some(lock.packages[index].clone()),
+        .None => .None,
+    }
+    match mutation {
+        .Install => {
+            match old_row_opt {
+                .Some(row) => {
+                    if row.scope != scope.scope || row.workspace != scope.workspace {
+                        fail std.sys.io(std.sys.IoKind.Exists, "package is already installed in a different scope")
+                    }
+                    if row.manifest_sha256 == prepared.manifest_sha256 && row.tree_sha256 == prepared.tree_sha256 {
+                        package_validate_installed_row(row.clone())?
+                        return PackageApplyResult { lock, package_row: row.clone() }
+                    }
+                    fail std.sys.io(std.sys.IoKind.Exists, "package is already installed; use harness package update")
+                },
+                .None => (),
+            }
+        },
+        .Update => {
+            match old_row_opt {
+                .Some(row) => {
+                    if row.scope != scope.scope || row.workspace != scope.workspace {
+                        fail std.sys.io(std.sys.IoKind.Invalid, "package scope does not match the installed package")
+                    }
+                    if row.manifest_sha256 == prepared.manifest_sha256 && row.tree_sha256 == prepared.tree_sha256 {
+                        package_validate_installed_row(row.clone())?
+                        return PackageApplyResult { lock, package_row: row.clone() }
+                    }
+                    package_check_reverse_dependencies(lock, row.id.clone(), prepared.manifest.version.clone(), prepared.tree_sha256.clone())?
+                    package_validate_existing_config_for_manifest(row.id.clone(), prepared.manifest.clone())?
+                },
+                .None => fail std.sys.io(std.sys.IoKind.NotFound, "package is not installed"),
+            }
+        },
+    }
+    package_resolve_dependencies(prepared.manifest.clone(), lock, prepared.manifest.id.clone())?
+    let plan = package_build_extension_plan(prepared, old_row_opt.clone(), lock, scope.project)?
+    let staging_root = package_staging_for(scope.scope.clone(), scope.workspace.clone())?
+    package_ensure_private_dir(staging_root.clone())?
+    let id = prepared.manifest.id.clone()
+    let stage = std.path.join(staging_root.clone(), "${id}.stage")
+    let backup = std.path.join(staging_root.clone(), "${id}.backup")
+    package_remove_dir_if_exists(stage.clone(), "package staging path")?
+    let backup_opt = package_lstat_optional(backup.clone())?
+    if backup_opt is .Some(_) {
+        fail std.sys.io(std.sys.IoKind.Invalid, "stale package backup exists; remove it before retrying")
+    }
+    let stage_outcome: Option<std.sys.IoError> = try {
+        package_write_stage(prepared, stage.clone())?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    match move stage_outcome {
+        .Some(err) => package_fail_stage(stage.clone(), move err)?,
+        .None => (),
+    }
+    let destination = package_directory_for(scope.scope.clone(), scope.workspace.clone(), prepared.manifest.id.clone())?
+    let destination_parent_opt = store_parent_or_none(destination.clone())
+    let .Some(destination_parent) = destination_parent_opt else {
+        let _ = package_try_remove_dir(stage.clone(), "package stage")
+        fail std.sys.io(std.sys.IoKind.Invalid, "package destination has no parent directory")
+    }
+    let parent_outcome: Option<std.sys.IoError> = try {
+        package_ensure_private_dir(destination_parent)?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    match move parent_outcome {
+        .Some(err) => package_fail_stage(stage.clone(), move err)?,
+        .None => (),
+    }
+    let destination_opt = package_lstat_optional(destination.clone())?
+    let had_old = destination_opt is .Some(_)
+    if destination_opt is .Some(stat) {
+        if stat.kind is std.sys.FileKind.Symlink || !(stat.kind is std.sys.FileKind.Dir) {
+            let _ = package_try_remove_dir(stage.clone(), "package stage")
+            fail std.sys.io(std.sys.IoKind.Invalid, "package destination is not a non-symlink directory")
+        }
+    }
+    let ext_outcome: Option<std.sys.IoError> = try {
+        package_apply_extension_plan(plan, prepared, scope.project, trust_project)?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    match move ext_outcome {
+        .Some(err) => {
+            let _ = package_try_remove_dir(stage.clone(), "package stage")
+            let restored = package_restore_extension_backups(plan.backups.view_of())
+            if !restored { fail std.sys.io(std.sys.IoKind.Invalid, "package extension apply failed and rollback was incomplete") }
+            fail err
+        },
+        .None => (),
+    }
+    let moved_old = false
+    let swapped = false
+    let trust_added = false
+    let payload_outcome: Option<std.sys.IoError> = try {
+        if had_old {
+            std.sys.Fs.rename(destination.clone(), backup.clone())?
+            moved_old = true
+        }
+        std.sys.Fs.rename(stage.clone(), destination.clone())?
+        swapped = true
+        if scope.project {
+            let trust = load_content_trust()?
+            if !store_trust_contains(trust, scope.workspace.clone()) {
+                let _ = mutate_content_trust(scope.workspace.clone(), true)?
+                trust_added = true
+            }
+        }
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    match move payload_outcome {
+        .Some(err) => {
+            let complete = package_rollback_apply(destination.clone(), backup.clone(), stage.clone(), had_old, moved_old, swapped, trust_added, scope.workspace.clone(), plan.backups.view_of())
+            if !complete { fail std.sys.io(std.sys.IoKind.Invalid, "package apply failed and rollback was incomplete") }
+            fail err
+        },
+        .None => (),
+    }
+    let resources = Vec.new<PackageInstalledFile>()
+    for resource in prepared.resources.view_of() {
+        for file in resource.files.view_of() {
+            resources.push(PackageInstalledFile {
+                kind: resource.manifest.kind.clone(),
+                id: resource.manifest.id.clone(),
+                target: file.pin.target.clone(),
+                sha256: file.pin.sha256.clone(),
+            })
+        }
+    }
+    let source_kind = if !prepared.source.catalog_manifest_sha256.is_empty() { "catalog" } else { prepared.source.kind.clone() }
+    let new_row = LockedPackage {
+        id: prepared.manifest.id.clone(),
+        version: prepared.manifest.version.clone(),
+        api_version: prepared.manifest.api_version,
+        manifest_sha256: prepared.manifest_sha256.clone(),
+        tree_sha256: prepared.tree_sha256.clone(),
+        source_kind,
+        source_origin: prepared.source.origin.clone(),
+        git_commit: prepared.source.git_commit.clone(),
+        scope: scope.scope.clone(),
+        workspace: scope.workspace.clone(),
+        trusted: true,
+        dependencies: prepared.manifest.dependencies.clone(),
+        extensions: plan.pins.clone(),
+        resources,
+    }
+    let packages = Vec.new<LockedPackage>()
+    for row in lock.packages.view_of() {
+        if row.id != new_row.id { packages.push(row.clone()) }
+    }
+    packages.push(new_row.clone())
+    let new_lock = PackageLock { format_version: PACKAGE_FORMAT_VERSION, packages }
+    let save_outcome: Option<std.sys.IoError> = try {
+        let _ = save_package_lock(new_lock.clone())?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    match move save_outcome {
+        .Some(err) => {
+            let complete = package_rollback_apply(destination.clone(), backup.clone(), stage.clone(), had_old, moved_old, swapped, trust_added, scope.workspace.clone(), plan.backups.view_of())
+            if !complete { fail std.sys.io(std.sys.IoKind.Invalid, "package lock commit failed and rollback was incomplete") }
+            fail err
+        },
+        .None => (),
+    }
+    if moved_old { let _ = package_try_remove_dir(backup.clone(), "package backup") }
+    let _ = package_try_remove_dir(stage.clone(), "package stage")
+    PackageApplyResult { lock: new_lock, package_row: new_row }
+}
+
+pub fn remove_package(id: str) -> PackageLock needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
+    if !valid_name(id.clone()) { fail std.sys.io(std.sys.IoKind.Invalid, "invalid package id") }
+    let guard = acquire_package_guard(std.os.FlockMode.Exclusive)?
+    defer release_package_guard(move guard)
+    let lock = load_package_lock()?
+    let index_opt = package_index(lock, id.clone())
+    let .Some(index) = index_opt else { fail std.sys.io(std.sys.IoKind.NotFound, "package is not installed") }
+    let row = lock.packages[index].clone()
+    package_check_reverse_dependencies(lock, row.id.clone(), "", "")?
+    let destination = package_dir_for_row(row.clone())?
+    let destination_opt = package_lstat_optional(destination.clone())?
+    let has_payload = destination_opt is .Some(_)
+    if destination_opt is .Some(stat) {
+        if stat.kind is std.sys.FileKind.Symlink || !(stat.kind is std.sys.FileKind.Dir) {
+            fail std.sys.io(std.sys.IoKind.Invalid, "installed package path is not a non-symlink directory")
+        }
+    }
+    let config_path = package_config_file_path(row.id.clone())?
+    let config_stat = package_lstat_optional(config_path.clone())?
+    if config_stat is .Some(stat) {
+        if !package_private_file_stat_ok(stat) {
+            fail std.sys.io(std.sys.IoKind.Denied, "package config is not a regular non-symlink mode-0600 file")
+        }
+    }
+    let staging_root = package_staging_for(row.scope.clone(), row.workspace.clone())?
+    package_ensure_private_dir(staging_root.clone())?
+    let backup = std.path.join(staging_root.clone(), "${row.id}.removed")
+    package_remove_dir_if_exists(backup.clone(), "package staging path")?
+    let extension_lock = harness.app.load_lock()?
+    let remove_ids = Vec.new<str>()
+    for ext in row.extensions.view_of() {
+        if !ext.preexisting && !package_extension_used_by_other(lock, ext.id.clone(), row.id.clone()) {
+            if !remove_ids.contains(ext.id.clone()) { remove_ids.push(ext.id.clone()) }
+        }
+    }
+    let backups = Vec.new<PackageExtensionBackup>()
+    for ext_id in remove_ids.view_of() {
+        backups.push(package_capture_extension_backup(extension_lock, ext_id.clone())?)
+    }
+    let moved_payload = false
+    if has_payload {
+        let moved: Option<std.sys.IoError> = try {
+            std.sys.Fs.rename(destination.clone(), backup.clone())?
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        match move moved {
+            .Some(err) => fail err,
+            .None => moved_payload = true,
+        }
+    }
+    let ext_outcome: Option<std.sys.IoError> = try {
+        for ext_id in remove_ids.view_of() {
+            package_remove_extension_if_present(ext_id.clone())?
+        }
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    match move ext_outcome {
+        .Some(err) => {
+            let restored = package_restore_extension_backups(backups.view_of())
+            let payload_restored = if moved_payload { package_try_rename(backup.clone(), destination.clone()) } else { true }
+            if !restored || !payload_restored {
+                fail std.sys.io(std.sys.IoKind.Invalid, "package removal failed and rollback was incomplete")
+            }
+            fail err
+        },
+        .None => (),
+    }
+    let packages = Vec.new<LockedPackage>()
+    for row_index in 0..lock.packages.len() {
+        if row_index != index { packages.push(lock.packages[row_index].clone()) }
+    }
+    let new_lock = PackageLock { format_version: PACKAGE_FORMAT_VERSION, packages }
+    let save_outcome: Option<std.sys.IoError> = try {
+        let _ = save_package_lock(new_lock.clone())?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    match move save_outcome {
+        .Some(err) => {
+            let restored = package_restore_extension_backups(backups.view_of())
+            let payload_restored = if moved_payload { package_try_rename(backup.clone(), destination.clone()) } else { true }
+            if !restored || !payload_restored {
+                fail std.sys.io(std.sys.IoKind.Invalid, "package removal lock commit failed and rollback was incomplete")
+            }
+            fail err
+        },
+        .None => (),
+    }
+    if moved_payload { let _ = package_try_remove_dir(backup.clone(), "package backup") }
+    if config_stat is .Some(_) { harness.tools.remove_quiet(config_path.clone()) }
+    new_lock
+}
+
+// ---- Package config CLI --------------------------------------------------
+
+priv fn package_installed_manifest(row: LockedPackage) -> PackageManifest needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
+    let directory = package_dir_for_row(row.clone())?
+    let path = std.path.join(directory, "harness-package.json")
+    let bytes_opt = package_read_private_file(path, MAX_PACKAGE_MANIFEST_BYTES)?
+    let .Some(bytes) = bytes_opt else { fail std.sys.io(std.sys.IoKind.Invalid, "installed package manifest copy is missing") }
+    if sha256_bytes(bytes.view_of())? != row.manifest_sha256 {
+        fail std.sys.io(std.sys.IoKind.Invalid, "installed package manifest copy hash mismatch")
+    }
+    let manifest = package_decode_manifest_strict(bytes.view_of())?
+    if manifest.id != row.id || manifest.version != row.version {
+        fail std.sys.io(std.sys.IoKind.Invalid, "installed package manifest identity mismatch")
+    }
+    manifest
+}
+
+priv fn package_write_output(text: str) -> u8 needs { std.sys.Stdio } {
+    harness.app.cli_write(text)
+}
+
+priv fn package_parse_config_spec(schema_text: str) -> Option<harness.tools.ConfigSpec> {
+    let schema_valid: Option<()> = try harness.app.validate_config_schema_text(schema_text.clone())
+    if schema_valid.is_none() { return .None }
+    try harness.tools.config_parse_schema_text(schema_text, "package config")
+}
+
+priv fn package_config_error(message: str, code: u8) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("harness package config: ${message}")
+    code
+}
+
+priv fn package_config_command(args: [str], start: u64) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc, std.sys.Stdio } fails { std.sys.IoError } {
+    if args.len() <= start { return package_usage() }
+    let id = args[start].clone()
+    if !valid_name(id.clone()) { return package_config_error("invalid package id", 2u8) }
+    let json_output = false
+    let reset = false
+    let show_schema = false
+    let assignments = Vec.new<str>()
+    let index = start + 1u64
+    while index < args.len() {
+        let arg = args[index].clone()
+        if arg == "--json" { json_output = true }
+        else if arg == "--reset" { reset = true }
+        else if arg == "--schema" { show_schema = true }
+        else if arg.contains("=") && !arg.starts_with("-") { assignments.push(arg.clone()) }
+        else { return package_config_error("invalid argument ${arg}", 2u8) }
+        index += 1u64
+    }
+    if show_schema && (assignments.len() > 0u64 || reset) {
+        return package_config_error("--schema takes no assignments or --reset", 2u8)
+    }
+    if reset && (assignments.len() > 0u64 || json_output || show_schema) {
+        return package_config_error("--reset takes no other options", 2u8)
+    }
+    let guard = acquire_package_guard(std.os.FlockMode.Exclusive)?
+    defer release_package_guard(move guard)
+    let lock = load_package_lock()?
+    let row_opt = locked_package(lock, id.clone())
+    let .Some(row) = row_opt else { return package_config_error("package is not installed", 1u8) }
+    let manifest_opt: Option<PackageManifest> = try {
+        .Some(package_installed_manifest(row)?)
+    } catch {
+        std.sys.IoError { kind, path } => {
+            let detail = if path.is_empty() { kind.message() } else { path.clone() }
+            std.sys.Stdio.eprintln("harness package config: ${detail}")
+            .None
+        },
+    }
+    let .Some(manifest) = manifest_opt else { return 1u8 }
+    let schema_text = package_manifest_schema_text(manifest)
+    let spec_opt = package_parse_config_spec(schema_text.clone())
+    let .Some(spec) = spec_opt else { return package_config_error("package config schema is invalid", 1u8) }
+    if reset {
+        let path = package_config_file_path(id.clone())?
+        let st_opt = package_lstat_optional(path.clone())?
+        if st_opt is .Some(stat) {
+            if !package_private_file_stat_ok(stat) {
+                return package_config_error("stored config has unsafe permissions or type", 1u8)
+            }
+            let removed: Option<()> = try {
+                let _ = std.sys.Fs.remove(path.clone())?
+                .Some(())
+            } catch {
+                std.sys.IoError { .. } => .None,
+            }
+            if removed.is_none() { return package_config_error("reset failed", 1u8) }
+        }
+        return package_write_output("reset ${id}\n")
+    }
+    let loaded_opt = package_load_config_pairs(id.clone())?
+    let .Some(loaded) = loaded_opt else {
+        return package_config_error("stored config is corrupt or has unsafe permissions", 1u8)
+    }
+    let pairs = Vec.new<harness.tools.ConfigPair>()
+    for existing in loaded.view_of() { pairs.push(existing.clone()) }
+    for assignment in assignments.view_of() {
+        let eq_opt: Option<u64> = try assignment.find("=")
+        let .Some(eq) = eq_opt else { return package_config_error("assignment must be KEY=VALUE", 2u8) }
+        let key = assignment[0..eq].clone()
+        let raw_value = assignment[eq + 1u64..].clone()
+        let prop_opt = harness.tools.config_find_prop(spec.props.view_of(), key.clone())
+        let .Some(prop) = prop_opt else { return package_config_error("unknown key ${key}", 2u8) }
+        let parsed: Option<harness.tools.ConfigValue> = if prop.kind == 0u8 {
+            if !harness.tools.config_printable(raw_value.clone()) { .None } else { .Some(.Str { value: raw_value.clone() }) }
+        } else if prop.kind == 1u8 {
+            let num_opt: Option<i64> = try { .Some(std.num.parse_i64(raw_value.trim())?) } catch {
+                std.Malformed { .. } => .None,
+                std.Overflow { .. } => .None,
+            }
+            match num_opt {
+                .Some(number) => .Some(.Int { value: number }),
+                .None => .None,
+            }
+        } else {
+            if raw_value == "true" { .Some(.Bool { value: true }) }
+            else if raw_value == "false" { .Some(.Bool { value: false }) }
+            else { .None }
+        }
+        let .Some(value) = parsed else { return package_config_error("invalid value for ${key}", 2u8) }
+        let matched: Option<()> = try {
+            harness.tools.config_value_matches_prop(prop.clone(), value.clone())?
+            .Some(())
+        } catch {
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("harness package config: value rejected: ${path}")
+                .None
+            },
+        }
+        if matched.is_none() { return 2u8 }
+        let replaced = false
+        for pair_index in 0..pairs.len() {
+            if pairs[pair_index].key == key {
+                pairs[pair_index].value = value.clone()
+                replaced = true
+                break
+            }
+        }
+        if !replaced { pairs.push(harness.tools.ConfigPair { key, value }) }
+    }
+    let require_complete = assignments.len() > 0u64
+    let valid: Option<()> = try {
+        harness.tools.config_validate_pairs(spec.clone(), pairs.clone(), require_complete)?
+        .Some(())
+    } catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("harness package config: ${path}")
+            .None
+        },
+    }
+    if valid.is_none() { return 1u8 }
+    if assignments.len() > 0u64 {
+        let config_path = package_config_file_path(id.clone())?
+        let existing = package_lstat_optional(config_path.clone())?
+        if existing is .Some(stat) {
+            if !package_private_file_stat_ok(stat) {
+                return package_config_error("stored config has unsafe permissions or type", 1u8)
+            }
+        }
+        package_ensure_private_dir(package_config_root()?)?
+        write_private(config_path, std.bytes.of_str(harness.tools.config_pairs_json(pairs.clone(), false)).view_of(), 384u32)?
+    }
+    let out = ""
+    if show_schema {
+        if json_output {
+            out.push(schema_text.clone())
+            out.push("\n")
+        } else {
+            for prop in spec.props.view_of() {
+                let required = if spec.required.contains(prop.name.clone()) { " required" } else { "" }
+                out.push("${prop.name} ${harness.tools.config_constraints(prop.clone())}${required}\n")
+            }
+        }
+    } else if json_output {
+        out.push("{\"id\":${std.json.encode<str>(id.clone())},\"values\":${harness.tools.config_pairs_json(pairs.clone(), false)},\"fields\":[")
+        let first = true
+        for prop in spec.props.view_of() {
+            if !first { out.push(",") }
+            first = false
+            let value_opt = package_config_value_for(pairs.view_of(), prop.name.clone())
+            let configured = value_opt is .Some(_)
+            let rendered = match value_opt {
+                .Some(value) => harness.tools.config_value_text(harness.tools.config_value_masked(prop.name.clone(), value)),
+                .None => "",
+            }
+            let field_type = if prop.kind == 0u8 { "string" } else if prop.kind == 1u8 { "integer" } else { "boolean" }
+            let required = spec.required.contains(prop.name.clone())
+            out.push("{\"key\":${std.json.encode<str>(prop.name.clone())},\"type\":${std.json.encode<str>(field_type.clone())},\"value\":${std.json.encode<str>(rendered)},\"configured\":${if configured { "true" } else { "false" }},\"required\":${if required { "true" } else { "false" }},\"constraints\":${std.json.encode<str>(harness.tools.config_constraints(prop.clone()))},\"description\":${std.json.encode<str>(prop.description.clone())}}")
+        }
+        out.push("]}\n")
+    } else {
+        for prop in spec.props.view_of() {
+            let value_opt = package_config_value_for(pairs.view_of(), prop.name.clone())
+            let rendered = match value_opt {
+                .Some(value) => harness.tools.config_value_text(harness.tools.config_value_masked(prop.name.clone(), value)),
+                .None => "(unset)",
+            }
+            let required = if spec.required.contains(prop.name.clone()) { " required" } else { "" }
+            out.push("${prop.name}=${rendered} (${harness.tools.config_constraints(prop.clone())}${required})\n")
+        }
+    }
+    package_write_output(out)
+}
+
+// ---- Package CLI ---------------------------------------------------------
+
+priv struct PackageCliOptions {
+    json: bool
+    trust_project: bool
+    project_workspace: str
+    catalog_path: str
+    version: str
+    manifest_sha256: str
+    tree_sha256: str
+    positionals: Vec<str>
+}
+
+priv fn package_usage() -> u8 needs { std.sys.Stdio } {
+    harness.app.cli_usage("usage: harness package install SOURCE [--json] [--project WORKSPACE --trust-project] [--manifest-sha256 HEX] [--tree-sha256 HEX] | install --catalog PATH ID[@VERSION] [--json]; package remove|uninstall ID [--json]; package list [--json]; package update ID SOURCE [--json] [--project WORKSPACE --trust-project] | update ID --catalog PATH [--version VERSION] [--json]; package config ID [KEY=VALUE ...] [--json] [--reset] [--schema]")
+}
+
+priv fn package_parse_cli(args: [str], start: u64) -> Option<PackageCliOptions> {
+    let options = PackageCliOptions {
+        json: false,
+        trust_project: false,
+        project_workspace: "",
+        catalog_path: "",
+        version: "",
+        manifest_sha256: "",
+        tree_sha256: "",
+        positionals: Vec.new<str>(),
+    }
+    let index = start
+    while index < args.len() {
+        let arg = args[index]
+        if arg == "--json" { options.json = true; index += 1u64; continue }
+        if arg == "--trust-project" { options.trust_project = true; index += 1u64; continue }
+        if arg == "--project" || arg == "--catalog" || arg == "--version" || arg == "--manifest-sha256" || arg == "--tree-sha256" {
+            if index + 1u64 >= args.len() || args[index + 1u64].starts_with("-") || args[index + 1u64].is_empty() { return .None }
+            let value = args[index + 1u64]
+            if arg == "--project" { options.project_workspace = value.clone() }
+            else if arg == "--catalog" { options.catalog_path = value.clone() }
+            else if arg == "--version" { options.version = value.clone() }
+            else if arg == "--manifest-sha256" {
+                if !valid_hash(value.clone()) { return .None }
+                options.manifest_sha256 = value.clone()
+            } else {
+                if !valid_hash(value.clone()) { return .None }
+                options.tree_sha256 = value.clone()
+            }
+            index += 2u64
+            continue
+        }
+        if arg.starts_with("-") { return .None }
+        options.positionals.push(arg.clone())
+        index += 1u64
+    }
+    .Some(options)
+}
+
+priv fn package_cli_error(err: std.sys.IoError) -> u8 needs { std.sys.Stdio } {
+    let detail = if err.path.is_empty() { err.kind.message() } else { "${err.path} (${err.kind.message()})" }
+    std.sys.Stdio.eprintln("harness package: ${detail}")
+    1u8
+}
+
+priv fn package_scope_from_options(options: PackageCliOptions) -> Option<PackageScope> needs { std.sys.Env, std.sys.Fs } {
+    if options.project_workspace.is_empty() {
+        if options.trust_project { return .None }
+        return .Some(PackageScope { scope: "user", workspace: "", project: false })
+    }
+    if !options.trust_project { return .None }
+    let workspace_opt: Option<str> = try { .Some(package_normalize_workspace(options.project_workspace.clone())?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(workspace) = workspace_opt else { return .None }
+    .Some(PackageScope { scope: "project", workspace, project: true })
+}
+
+priv fn package_cli_emit_lock(lock: PackageLock, json: bool, line: str) -> u8 needs { std.sys.Stdio } {
+    let text = if json { "${std.json.encode(lock)}\n" } else { "${line}\n" }
+    package_write_output(text)
+}
+
+priv fn package_parse_catalog_spec(spec: str, version_override: str) -> Option<(str, str)> {
+    let id = spec.clone()
+    let version = version_override.clone()
+    let at_opt: Option<u64> = try spec.find("@")
+    if at_opt is .Some(at) {
+        if at == 0u64 || at + 1u64 >= spec.len() || !version_override.is_empty() { return .None }
+        id = spec[0..at].clone()
+        version = spec[at + 1u64..].clone()
+    }
+    if !valid_name(id.clone()) || (!version.is_empty() && !valid_name(version.clone())) { return .None }
+    .Some((id, version))
+}
+
+priv fn package_dispatch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.os.Libc, std.sys.Stdio } fails { std.sys.IoError } {
+    if args.len() < 2u64 { return package_usage() }
+    let operation = args[1]
+        if operation == "install" {
+            let parsed = package_parse_cli(args.view_of(), 2u64)
+            let .Some(options) = parsed else { return package_usage() }
+            let scope_opt = package_scope_from_options(options.clone())
+            let .Some(scope) = scope_opt else { return package_usage() }
+            if !options.catalog_path.is_empty() {
+                if options.positionals.len() != 1u64 || !options.manifest_sha256.is_empty() || !options.tree_sha256.is_empty() {
+                    return package_usage()
+                }
+                let spec_opt = package_parse_catalog_spec(options.positionals[0].clone(), options.version.clone())
+                let .Some((id, version)) = spec_opt else { return package_usage() }
+                let prepared = package_prepare_catalog(options.catalog_path.clone(), id, version)?
+                package_fetch_catalog_dependencies(prepared.manifest.clone(), package_scope_copy(scope), options.trust_project, options.project_workspace.clone(), options.catalog_path.clone())?
+                let result = package_install_or_update(prepared, .Install, scope, options.trust_project)?
+                let line = "installed ${result.package_row.id}@${result.package_row.version}"
+                package_cli_emit_lock(result.lock, options.json, line)
+            } else {
+                if options.positionals.len() != 1u64 { return package_usage() }
+                let positional = options.positionals[0].clone()
+                let workspace_hint = options.project_workspace.clone()
+                let looks_local = positional.starts_with("git+") || positional.contains("/") || positional == "." || positional == ".." || package_path_exists(positional.clone())
+                let auto_opt: Option<PreparedPackage> = .None
+                if !looks_local && options.manifest_sha256.is_empty() && options.tree_sha256.is_empty() {
+                    let spec_opt = package_parse_catalog_spec(positional.clone(), options.version.clone())
+                    if spec_opt is .Some(spec) {
+                        let (id, version) = spec
+                        auto_opt = package_auto_prepare(id, version, workspace_hint.clone(), "")?
+                    }
+                }
+                let prepared = match auto_opt {
+                    .Some(value) => value,
+                    .None => {
+                        if !options.version.is_empty() { return package_usage() }
+                        let source = package_resolve_source(positional)?
+                        package_prepare(source, options.manifest_sha256.clone(), options.tree_sha256.clone())?
+                    },
+                }
+                package_fetch_catalog_dependencies(prepared.manifest.clone(), package_scope_copy(scope), options.trust_project, workspace_hint, "")?
+                let result = package_install_or_update(prepared, .Install, scope, options.trust_project)?
+                let line = "installed ${result.package_row.id}@${result.package_row.version}"
+                package_cli_emit_lock(result.lock, options.json, line)
+            }
+        } else if operation == "update" {
+            let parsed = package_parse_cli(args.view_of(), 2u64)
+            let .Some(options) = parsed else { return package_usage() }
+            let target_id = ""
+            if !options.catalog_path.is_empty() {
+                if options.positionals.len() != 1u64 || !options.manifest_sha256.is_empty() || !options.tree_sha256.is_empty() {
+                    return package_usage()
+                }
+                target_id = options.positionals[0].clone()
+            } else {
+                if options.positionals.len() < 1u64 || options.positionals.len() > 2u64 { return package_usage() }
+                if options.positionals.len() == 2u64 && !options.version.is_empty() { return package_usage() }
+                target_id = options.positionals[0].clone()
+            }
+            if !valid_name(target_id.clone()) { return package_usage() }
+            let installed_lock = load_package_lock()?
+            let existing_opt = locked_package(installed_lock, target_id.clone())
+            let .Some(existing) = existing_opt else {
+                std.sys.Stdio.eprintln("harness package: package is not installed")
+                return 1u8
+            }
+            let scope = if existing.scope == "project" {
+                if !options.project_workspace.is_empty() {
+                    let requested = package_normalize_workspace(options.project_workspace.clone())?
+                    if requested != existing.workspace { std.sys.Stdio.eprintln("harness package: project scope does not match the installed package"); return 1u8 }
+                }
+                PackageScope { scope: "project", workspace: existing.workspace.clone(), project: true }
+            } else {
+                if !options.project_workspace.is_empty() || options.trust_project { return package_usage() }
+                PackageScope { scope: "user", workspace: "", project: false }
+            }
+            let update_catalog = options.catalog_path.clone()
+            let prepared = if !options.catalog_path.is_empty() {
+                let spec_opt = package_parse_catalog_spec(target_id.clone(), options.version.clone())
+                let .Some((id, version)) = spec_opt else { return package_usage() }
+                package_prepare_catalog(options.catalog_path.clone(), id, version)?
+            } else if options.positionals.len() == 2u64 {
+                let source = package_resolve_source(options.positionals[1].clone())?
+                package_prepare(source, options.manifest_sha256.clone(), options.tree_sha256.clone())?
+            } else {
+                let auto_opt = package_auto_prepare(target_id.clone(), options.version.clone(), options.project_workspace.clone(), "")?
+                let .Some(value) = auto_opt else {
+                    std.sys.Stdio.eprintln("harness package: package is not in any configured catalog")
+                    return 1u8
+                }
+                value
+            }
+            if prepared.manifest.id != target_id {
+                std.sys.Stdio.eprintln("harness package: manifest id does not match update target")
+                return 1u8
+            }
+            package_fetch_catalog_dependencies(prepared.manifest.clone(), package_scope_copy(scope), scope.project, options.project_workspace.clone(), update_catalog)?
+            let trust = if scope.project { true } else { false }
+            let result = package_install_or_update(prepared, .Update, scope, trust)?
+            let line = "updated ${result.package_row.id}@${result.package_row.version}"
+            package_cli_emit_lock(result.lock, options.json, line)
+        } else if operation == "remove" || operation == "uninstall" {
+            let json = false
+            let index = 2u64
+            let id = ""
+            while index < args.len() {
+                let arg = args[index]
+                if arg == "--json" && !json { json = true }
+                else if arg.starts_with("-") { return package_usage() }
+                else if id.is_empty() { id = arg.clone() }
+                else { return package_usage() }
+                index += 1u64
+            }
+            if id.is_empty() { return package_usage() }
+            let lock = remove_package(id.clone())?
+            package_cli_emit_lock(lock, json, "removed ${id}")
+        } else if operation == "list" {
+            let json = false
+            if args.len() == 3u64 && args[2] == "--json" { json = true }
+            else if args.len() != 2u64 { return package_usage() }
+            let lock = load_package_lock()?
+            if json { return store_write_stdout("${std.json.encode(lock)}\n")? }
+            let out = ""
+            for row in lock.packages.view_of() {
+                let scope = if row.scope == "project" { "project:${row.workspace}" } else { "user" }
+                out.push("${row.id}@${row.version} scope=${scope} trusted=${row.trusted} extensions=${row.extensions.len()} resources=${row.resources.len()}\n")
+            }
+            store_write_stdout(out)?
+        } else if operation == "config" {
+            package_config_command(args.view_of(), 2u64)?
+        } else {
+            package_usage()
+        }
+}
+
+pub fn package_main(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.os.Libc, std.sys.Stdio } {
+    let outcome: std.Result<u8, std.sys.IoError> = try {
+        .Ok(package_dispatch(args)?)
+    } catch {
+        err => .Err(err),
+    }
+    match move outcome {
+        .Ok(code) => code,
+        .Err(err) => package_cli_error(err),
+    }
+}

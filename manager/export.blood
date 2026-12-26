@@ -1,0 +1,339 @@
+namespace harness.manager
+
+// Headless session export: decodes the durable framed session through the same
+// SessionStore reader used by resume, then emits Markdown, JSONL, or HTML.
+
+priv fn export_usage() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: harness export --session NAME|PATH [--format md|jsonl|html] [--output FILE] [--theme NAME]")
+    2u8
+}
+
+priv fn export_escape_html(text: str) -> str {
+    let out = ""
+    for scalar in text.chars() {
+        if scalar == '&' {
+            out.push("&amp;")
+        } else if scalar == '<' {
+            out.push("&lt;")
+        } else if scalar == '>' {
+            out.push("&gt;")
+        } else if scalar == '"' {
+            out.push("&quot;")
+        } else {
+            std.text.push_scalar(mut out, scalar)
+        }
+    }
+    out
+}
+
+priv fn export_role(role: harness.provider.MessageRole) -> str {
+    match role {
+        .System => "system",
+        .User => "user",
+        .Assistant => "assistant",
+        .AssistantTool => "tool_call",
+        .ToolResult => "tool_result",
+    }
+}
+
+priv fn export_markdown(state: harness.session.AgentState, label: str) -> str {
+    let out = "# HarneSSS session export\n\n"
+    out.push("- session: ${label}\n")
+    if !state.cwd.is_empty() { out.push("- workspace: ${state.cwd}\n") }
+    if !state.model.is_empty() { out.push("- model: ${state.model}\n") }
+    if !state.thinking.is_empty() { out.push("- thinking: ${state.thinking}\n") }
+    out.push("\n")
+    for message in state.messages.view_of() {
+        let role = export_role(message.role)
+        out.push("## ${role}\n\n")
+        if message.role is .AssistantTool && !message.name.is_empty() {
+            out.push("Tool: `${message.name}`\n\n")
+        }
+        if message.role is .ToolResult && !message.id.is_empty() {
+            out.push("Call: `${message.id}`\n\n")
+        }
+        out.push(message.content)
+        if !message.content.ends_with("\n") { out.push("\n") }
+        out.push("\n")
+    }
+    out
+}
+
+priv fn export_jsonl(state: harness.session.AgentState, label: str) -> str {
+    let out = "{\"type\":\"session\",\"version\":1,\"id\":${std.json.encode<str>(label)},\"cwd\":${std.json.encode<str>(state.cwd)},\"model\":${std.json.encode<str>(state.model)},\"thinking\":${std.json.encode<str>(state.thinking)}}\n"
+    for message in state.messages.view_of() {
+        out.push("{\"type\":\"message\",\"role\":${std.json.encode<str>(export_role(message.role))},\"message\":${std.json.encode<harness.provider.Message>(message.clone())}}\n")
+    }
+    out.push("{\"type\":\"state\",\"turn\":${std.text.show(state.turn)},\"provider_turn\":${std.text.show(state.provider_turn)},\"max_turns\":${std.text.show(state.max_turns)},\"status\":${std.json.encode<harness.session.StoredAgentStatus>(state.status)},\"context_summary\":${std.json.encode<str>(state.context_summary)},\"summary_upto\":${std.text.show(state.summary_upto)},\"pending\":${std.json.encode<Vec<harness.session.Operation>>(state.pending.clone())},\"uncertain\":${std.json.encode<Vec<harness.session.Operation>>(state.uncertain.clone())}}\n")
+    out
+}
+
+priv fn export_css_color(color: tui.Color, fallback: str) -> str {
+    let raw = tui.Color.raw(color)
+    if (raw >> 24) != 3u32 { return fallback.clone() }
+    let rgb = ((raw >> 16) & 255u32) << 16u32 | ((raw >> 8) & 255u32) << 8u32 | (raw & 255u32)
+    let digits = "0123456789abcdef"
+    let out = "#"
+    for shift in [20u32, 16u32, 12u32, 8u32, 4u32, 0u32] {
+        let nibble = (rgb >> shift) & 15u32
+        out.push(digits[nibble.to_u64()..nibble.to_u64() + 1u64].clone())
+    }
+    out
+}
+
+priv fn export_html(state: harness.session.AgentState, label: str, palette: harness.app.ui.Palette) -> str {
+    let bg = export_css_color(palette.selected_bg, "#0f1216")
+    let fg = export_css_color(palette.text, "#f4f7fb")
+    let border = export_css_color(palette.border, "#333a44")
+    let card = export_css_color(palette.user_message_bg, "#181d24")
+    let muted = export_css_color(palette.muted, "#9aa6b8")
+    let out = "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><title>HarneSSS session</title><style>body{font-family:system-ui,sans-serif;max-width:56rem;margin:2rem auto;padding:0 1rem;background:${bg};color:${fg}}article{border:1px solid ${border};border-radius:.4rem;padding:.75rem 1rem;margin:.75rem 0;background:${card}}h2{font-size:.8rem;text-transform:uppercase;color:${muted};margin:0 0 .4rem}pre{white-space:pre-wrap;word-break:break-word;margin:0;font-family:ui-monospace,monospace}header{color:${muted}}</style></head><body>\n"
+    out.push("<header><h1>HarneSSS session</h1><p>")
+    out.push(export_escape_html(label))
+    if !state.model.is_empty() {
+        out.push(" &middot; ")
+        out.push(export_escape_html(state.model))
+    }
+    out.push("</p></header>\n")
+    for message in state.messages.view_of() {
+        out.push("<article><h2>")
+        out.push(export_escape_html(export_role(message.role)))
+        out.push("</h2><pre>")
+        out.push(export_escape_html(message.content))
+        out.push("</pre></article>\n")
+    }
+    out.push("</body></html>\n")
+    out
+}
+
+priv fn export_write_output(path: str, text: str) -> bool needs { std.sys.Fs, std.os.Libc } {
+    harness.tools.atomic_private_write_quiet(path, std.bytes.of_str(text), 384u32, false, false)
+}
+
+priv fn export_render_session(session: str, format: str, theme_name: str, prefix: str) -> Option<(str, str)> needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Process, std.os.Libc } {
+    let .Some(paths) = harness.app.resolve_session_paths(session.clone(), .None) else {
+        std.sys.Stdio.eprintln("${prefix}: invalid session name or path")
+        return .None
+    }
+    let opened: Option<(harness.app.SessionStore, Option<harness.session.AgentState>)> = try harness.app.SessionStore.open(paths.log, paths.snapshot, Vec.new<str>())
+    let .Some((store, state_opt)) = opened else {
+        std.sys.Stdio.eprintln("${prefix}: session is missing, corrupt, or unreadable")
+        return .None
+    }
+    let .Some(state) = state_opt else {
+        std.sys.Stdio.eprintln("${prefix}: session has no resumable state")
+        return .None
+    }
+    let workspace = std.sys.cwd() ?? "."
+    let palette_opt = harness.app.ui.load_theme(workspace, theme_name)
+    let .Some(palette) = palette_opt else {
+        std.sys.Stdio.eprintln("${prefix}: unknown or invalid theme")
+        return .None
+    }
+    let label = std.path.parent(paths.log) ?? session.clone()
+    let _ = store.log_bytes_read
+    let log_path = paths.log.clone()
+    if format == "jsonl" { return .Some((export_jsonl(state, session), log_path)) }
+    if format == "html" { return .Some((export_html(state, label, palette), log_path)) }
+    .Some((export_markdown(state, session), log_path))
+}
+
+priv fn share_usage() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: harness share --session NAME|PATH [--format md|jsonl|html] [--output FILE | --destination URL] [--theme NAME] [--yes] [--json]")
+    2u8
+}
+
+priv fn share_redact(move text: str, secrets: [str]) -> str {
+    let out = text
+    for secret in secrets {
+        if secret.len() >= 8u64 { out = out.replace(secret.clone(), "[REDACTED]") }
+    }
+    out
+}
+
+priv fn share_contains_secret_marker(text: str) -> bool {
+    if text.contains("-----BEGIN ") && text.contains("PRIVATE KEY-----") { return true }
+    if text.contains("Authorization: Bearer ") { return true }
+    if text.contains("x-api-key: ") || text.contains("api-key: ") { return true }
+    false
+}
+
+priv fn share_known_secrets(workspace: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
+    let out = Vec.new<str>()
+    let loaded: Option<harness.provider.ProviderConfig> = try {
+        .Some(harness.app.load_provider(workspace)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if loaded is .Some(config) {
+        let values: Vec<str> = harness.provider.ProviderConfig.secrets(config) ?? Vec.new<str>()
+        for secret in values {
+            if secret.len() >= 8u64 { out.push(secret.clone()) }
+        }
+    }
+    out
+}
+
+priv struct ExportOptions {
+    session: str
+    format: str
+    output: str
+    destination: str
+    theme: str
+    approved: bool
+    json: bool
+}
+
+priv fn parse_export_options(args: [str], share: bool) -> Option<ExportOptions> {
+    if args.len() < 2u64 { return .None }
+    let opts = ExportOptions { session: "", format: "md", output: "", destination: "", theme: "dark", approved: false, json: false }
+    let index = 1u64
+    while index < args.len() {
+        let flag = args[index]
+        index += 1u64
+        if share && flag == "--yes" { opts.approved = true; continue }
+        if share && flag == "--json" { opts.json = true; continue }
+        if index >= args.len() { return .None }
+        let value = args[index]
+        if flag == "--session" {
+            opts.session = value.clone()
+        } else if flag == "--format" {
+            opts.format = value.clone()
+        } else if flag == "--output" {
+            opts.output = value.clone()
+        } else if share && flag == "--destination" {
+            opts.destination = value.clone()
+        } else if flag == "--theme" {
+            opts.theme = value.clone()
+        } else {
+            return .None
+        }
+        index += 1u64
+    }
+    .Some(opts)
+}
+
+pub fn share_main(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Process, std.os.Libc } {
+    let parsed = parse_export_options(args, true)
+    let .Some(opts) = parsed else { return share_usage() }
+    let session = opts.session.clone()
+    let format = opts.format.clone()
+    let output = opts.output.clone()
+    let destination = opts.destination.clone()
+    let theme_name = opts.theme.clone()
+    let approved = opts.approved
+    let json_output = opts.json
+    if session.is_empty() { return share_usage() }
+    if format != "md" && format != "jsonl" && format != "html" { return share_usage() }
+    if output.is_empty() && destination.is_empty() { output = "harness-share.md" }
+    if !output.is_empty() && !destination.is_empty() { return share_usage() }
+    if !destination.is_empty() {
+        if !harness.webcontract.valid_url(destination, true) {
+            std.sys.Stdio.eprintln("share: invalid destination URL")
+            return 1u8
+        }
+        if !approved {
+            std.sys.Stdio.eprintln("share: network upload requires --yes")
+            return 3u8
+        }
+    }
+    let rendered_opt = export_render_session(session.clone(), format.clone(), theme_name, "share")
+    let .Some((rendered, log_path)) = rendered_opt else { return 1u8 }
+    let workspace = std.sys.cwd() ?? "."
+    let secrets = share_known_secrets(workspace)
+    let redacted = share_redact(rendered, secrets.view_of())
+    if redacted.len() > 2_097_152u64 {
+        std.sys.Stdio.eprintln("share: bundle exceeds 2 MiB")
+        return 1u8
+    }
+    if share_contains_secret_marker(redacted) {
+        std.sys.Stdio.eprintln("share: refused; bundle contains secret material")
+        return 1u8
+    }
+    if output.is_empty() {
+        let dir = std.path.parent(log_path.clone()) ?? "."
+        let payload_path = std.path.join(dir, ".harness-share-upload.tmp")
+        if !export_write_output(payload_path.clone(), redacted.clone()) {
+            std.sys.Stdio.eprintln("share: upload staging failed")
+            return 1u8
+        }
+        defer harness.tools.remove_quiet(payload_path)
+        let header_path = std.path.join(dir, ".harness-share-auth.tmp")
+        let has_auth = false
+        let auth_token = std.sys.Env.var("HARNESS_SHARE_TOKEN") ?? ""
+        if !auth_token.is_empty() {
+            if auth_token.len() > 4096u64 || auth_token.contains("\n") || auth_token.contains("\r") || auth_token.contains("\0") {
+                std.sys.Stdio.eprintln("share: invalid share token")
+                return 1u8
+            }
+            if !export_write_output(header_path.clone(), "Authorization: Bearer ${auth_token}\n") {
+                std.sys.Stdio.eprintln("share: upload auth staging failed")
+                return 1u8
+            }
+            has_auth = true
+        }
+        defer harness.tools.remove_quiet(header_path)
+        let mime = if format == "html" { "text/html" } else if format == "jsonl" { "application/x-ndjson" } else { "text/markdown" }
+        let args = Vec.new<str>()
+        args.push("-i")
+        for arg in ["PATH=/usr/bin:/bin", "HOME=/nonexistent", "LANG=C.UTF-8", "LC_ALL=C.UTF-8", "/usr/bin/curl", "--disable", "--globoff", "--silent", "--show-error", "--fail", "--noproxy", "127.0.0.1,localhost,::1", "--max-redirs", "0", "--proto", "=https,http", "--max-time", "30", "--max-filesize", "65536", "--request", "PUT", "--header", "Content-Type: ${mime}", "--data-binary", "@${payload_path}"] {
+            args.push(arg.clone())
+        }
+        if has_auth {
+            args.push("--header")
+            args.push("@${header_path}")
+        }
+        args.push("--url")
+        args.push(destination.clone())
+        let cmd = harness.process.command("/usr/bin/env", args.view_of())
+        std.sys.timeout(mut cmd, 35_000_000_000u64)
+        let result: Option<std.sys.BytesOutput> = try std.sys.run_bytes(cmd, 65_536u64)
+        let .Some(output_result) = result else {
+            std.sys.Stdio.eprintln("share: upload failed (spawn)")
+            return 1u8
+        }
+        if output_result.truncated || output_result.timed_out || !(output_result.status is std.sys.Exit.Code { code: 0u8 }) {
+            let detail = harness.app.utf8_text(output_result.stderr.view_of())
+            std.sys.Stdio.eprintln("share: upload failed (${detail ?? ""})")
+            return 1u8
+        }
+        if json_output {
+            let _ = export_write_stdout("{\"ok\":true,\"destination\":${std.json.encode<str>(destination)},\"bytes\":${std.text.show(redacted.len())},\"format\":${std.json.encode<str>(format)}}\n")
+            return 0u8
+        }
+        let _ = export_write_stdout("shared to ${destination} (${redacted.len()} bytes)\n")
+        return 0u8
+    }
+    if !export_write_output(output.clone(), redacted.clone()) {
+        std.sys.Stdio.eprintln("share: output write failed")
+        return 1u8
+    }
+    if json_output {
+        let _ = export_write_stdout("{\"ok\":true,\"output\":${std.json.encode<str>(output)},\"bytes\":${std.text.show(redacted.len())},\"format\":${std.json.encode<str>(format)}}\n")
+        return 0u8
+    }
+    let _ = export_write_stdout("share bundle written to ${output} (${redacted.len()} bytes)\n")
+    0u8
+}
+
+priv fn export_write_stdout(text: str) -> bool needs { std.sys.Stdio } {
+    diagnostics_write(text) == 0u8
+}
+
+pub fn export_main(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Process, std.os.Libc } {
+    let parsed = parse_export_options(args, false)
+    let .Some(opts) = parsed else { return export_usage() }
+    let session = opts.session.clone()
+    let format = opts.format.clone()
+    let output = opts.output.clone()
+    let theme_name = opts.theme.clone()
+    if session.is_empty() || output.is_empty() { return export_usage() }
+    if format != "md" && format != "jsonl" && format != "html" { return export_usage() }
+    let rendered_opt = export_render_session(session.clone(), format.clone(), theme_name, "export")
+    let .Some((rendered, _log_path)) = rendered_opt else { return 1u8 }
+    if !export_write_output(output.clone(), rendered) {
+        std.sys.Stdio.eprintln("export: output write failed")
+        return 1u8
+    }
+    0u8
+}

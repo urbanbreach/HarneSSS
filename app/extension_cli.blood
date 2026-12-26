@@ -1,8 +1,7 @@
 namespace harness.app
 
 priv fn extension_usage() -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("usage: harness extension discover|install|update|enable|disable|remove|call|doctor [--json] [ARGS]")
-    2u8
+    cli_usage("usage: harness extension discover|commands|shortcuts|install|update|enable|disable|remove|call|doctor|config|config-rows|config-cycle [--json] [ARGS]")
 }
 
 priv fn extension_error(path: str) -> u8 needs { std.sys.Stdio } {
@@ -11,16 +10,26 @@ priv fn extension_error(path: str) -> u8 needs { std.sys.Stdio } {
 }
 
 priv fn extension_output(text: str) -> u8 needs { std.sys.Stdio } {
-    try {
-        std.sys.Stdio.write_out(text)?
-        0u8
-    } catch {
-        std.sys.IoError { .. } => 1u8,
-    }
+    cli_write(text)
 }
 
 priv fn extension_payload_size_valid(size: u64) -> bool {
     size <= harness.extension.MAX_MESSAGE_BYTES
+}
+
+priv fn extension_stdin_bounded(limit: u64) -> Option<Vec<u8>> needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.new()
+    loop {
+        let count: Option<u64> = try {
+            .Some(std.sys.Stdio.read_in(mut out)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let .Some(read) = count else { return .None }
+        if read == 0u64 { break }
+        if out.len() > limit { return .None }
+    }
+    .Some(out.into_vec())
 }
 
 priv fn extension_remote_code(capability: str, message: str) -> u8 {
@@ -77,9 +86,474 @@ priv fn install_flags(args: [str], start: u64) -> Option<(bool, bool, bool)> {
     .Some((json, project, trust))
 }
 
-pub fn extension_main(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+priv fn extension_perm_code(message: str) -> u8 {
+    if message == NETWORK_PERMISSION_DENIED || message == PROVIDER_LOGIN_NEEDS_APPROVAL || message.contains("permission denied") { return 3u8 }
+    1u8
+}
+
+priv fn extension_hooks_cmd(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, std.sys.Stdio } {
+    if args.len() >= 4u64 && args[2] == "dispatch" {
+        if args.len() < 6u64 || args.len() > 8u64 { return extension_usage() }
+        let event = args[3].clone()
+        let payload = args[4].clone()
+        let approved = false
+        let json = false
+        for index in 5u64..args.len() {
+            if args[index] == "--yes" && !approved { approved = true }
+            else if args[index] == "--json" && !json { json = true }
+            else { return extension_usage() }
+        }
+        let outcome = run_extension_hooks(event, payload, approved)
+        if json { return extension_output("${std.json.encode(outcome)}\n") }
+        return extension_output("${outcome.decision}\n")
+    }
+    if args.len() > 3u64 { return extension_usage() }
+    let json = args.len() == 3u64 && args[2] == "--json"
+    if args.len() == 3u64 && !json && args[2] != "--rows" { return extension_usage() }
+    let rows = hook_rows()
+    if json {
+        let out = encode_hook_rows(rows)
+        out.push("\n")
+        return extension_output(out)
+    }
+    let out = ""
+    for row in rows.view_of() {
+        out.push("${row.extension}\t${row.event}\t${row.capability}\t${row.operation}\n")
+    }
+    extension_output(out)
+}
+
+priv fn extension_tools_cmd(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, std.sys.Stdio } {
+    if args.len() >= 2u64 && args[1] == "tool" {
+        if args.len() < 4u64 || args.len() > 6u64 { return extension_usage() }
+        let approved = false
+        let json = false
+        for index in 4u64..args.len() {
+            if args[index] == "--yes" && !approved { approved = true }
+            else if args[index] == "--json" && !json { json = true }
+            else { return extension_usage() }
+        }
+        if !approved {
+            std.sys.Stdio.eprintln("ERROR permission denied; pass --yes")
+            return 3u8
+        }
+        let (result_opt, error_opt) = call_extension_tool_exposed(args[2].clone(), args[3].clone(), approved)
+        let .Some(result) = result_opt else {
+            let message = error_opt ?? "extension tool failed"
+            std.sys.Stdio.eprintln(message)
+            return extension_perm_code(message)
+        }
+        if json {
+            let written = extension_output("${std.json.encode(result)}\n")
+            if result.is_error { return 1u8 }
+            return written
+        }
+        let text = if result.content.is_empty() && !result.structured.is_empty() { result.structured.clone() } else { result.content.clone() }
+        let out = "${text}\n"
+        let written = extension_output(out)
+        if result.is_error { return 1u8 }
+        written
+    }
+    if args.len() > 3u64 || (args.len() == 3u64 && args[2] != "--json") { return extension_usage() }
+    let json = args.len() == 3u64 && args[2] == "--json"
+    let tools = list_extension_tools()
+    if json { return extension_output("${extension_tool_catalog_json(tools)}\n") }
+    let out = ""
+    for tool in tools.view_of() {
+        out.push("${tool.exposed_name}\t${tool.description}\n")
+    }
+    extension_output(out)
+}
+
+priv fn extension_provider_cmd(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, std.sys.Stdio } {
+    if args.len() < 3u64 { return extension_usage() }
+    let action = args[2]
+    if action == "list" {
+        if args.len() > 4u64 { return extension_usage() }
+        let json = args.len() == 4u64 && args[3] == "--json"
+        if args.len() == 4u64 && !json && args[3] != "--yes" { return extension_usage() }
+        let approved = args.len() == 4u64 && args[3] == "--yes"
+        let registry = extension_provider_registry(approved)
+        if json { return extension_output(encode_provider_rows(registry.providers, registry.models)) }
+        let out = ""
+        for row in registry.providers.view_of() {
+            out.push("${row.extension}\t${row.id}\t${row.api}\t${row.model_count}\t${row.virtual_count}\n")
+        }
+        return extension_output(out)
+    }
+    if action == "auth" {
+        if args.len() < 5u64 || args.len() > 7u64 { return extension_usage() }
+        let approved = false
+        let json = false
+        for index in 5u64..args.len() {
+            if args[index] == "--yes" && !approved { approved = true }
+            else if args[index] == "--json" && !json { json = true }
+            else { return extension_usage() }
+        }
+        let (auth_opt, error_opt) = extension_provider_auth(args[3].clone(), args[4].clone(), approved)
+        let .Some(auth) = auth_opt else {
+            let message = error_opt ?? "extension provider auth failed"
+            std.sys.Stdio.eprintln(message)
+            return extension_perm_code(message)
+        }
+        if json { return extension_output("${std.json.encode(auth)}\n") }
+        let out = "${auth.provider}\t${auth.methods.len()}\t${auth.login_mode}\n"
+        extension_output(out)
+    }
+    if action == "login" {
+        if args.len() < 7u64 || args.len() > 9u64 { return extension_usage() }
+        let approved = false
+        let json = false
+        for index in 7u64..args.len() {
+            if args[index] == "--yes" && !approved { approved = true }
+            else if args[index] == "--json" && !json { json = true }
+            else { return extension_usage() }
+        }
+        if !approved {
+            std.sys.Stdio.eprintln(PROVIDER_LOGIN_NEEDS_APPROVAL)
+            return 3u8
+        }
+        let (login_opt, error_opt) = extension_provider_login(args[3].clone(), args[4].clone(), args[5].clone(), args[6].clone(), true)
+        let .Some(login) = login_opt else {
+            let message = error_opt ?? "extension provider login failed"
+            std.sys.Stdio.eprintln(message)
+            return extension_perm_code(message)
+        }
+        if json { return extension_output("${std.json.encode(login)}\n") }
+        let out = "${login.status}\n"
+        extension_output(out)
+    }
+    if action == "stream" {
+        if args.len() < 7u64 || args.len() > 9u64 { return extension_usage() }
+        let approved = false
+        let json = false
+        for index in 7u64..args.len() {
+            if args[index] == "--yes" && !approved { approved = true }
+            else if args[index] == "--json" && !json { json = true }
+            else { return extension_usage() }
+        }
+        if !approved {
+            std.sys.Stdio.eprintln("extension provider stream requires explicit approval; pass --yes")
+            return 3u8
+        }
+        let request_payload = args[6].clone()
+        if request_payload == "-" {
+            let input = std.bytes.Bytes.with_capacity(4096u64)
+            let failed = false
+            loop {
+                let read = try {
+                    std.sys.Stdio.read_in(mut input)?
+                } catch {
+                    std.sys.IoError { .. } => 0u64,
+                }
+                if read == 0u64 { break }
+                if input.len() > harness.extension.MAX_MESSAGE_BYTES { failed = true; break }
+            }
+            if failed { return 2u8 }
+            let decoded: Option<str> = try { .Some(input.to_str()?) } catch { std.Malformed { .. } => .None }
+            request_payload = decoded ?? ""
+            if request_payload.is_empty() { return 2u8 }
+        }
+        let (stream_opt, error_opt) = extension_provider_stream(args[3].clone(), args[4].clone(), args[5].clone(), request_payload, true)
+        let .Some(stream) = stream_opt else {
+            let message = error_opt ?? "extension provider stream failed"
+            std.sys.Stdio.eprintln(message)
+            return extension_perm_code(message)
+        }
+        if json { return extension_output("${std.json.encode(stream)}\n") }
+        return extension_output(stream.payload)
+    }
+    extension_usage()
+}
+
+priv fn extension_mcp_cmd(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock, std.os.Libc, std.sys.Stdio } {
+    if args.len() < 2u64 { return extension_usage() }
+    let action = args[1]
+    if action == "mcp-rows" {
+        let session = match std.sys.Env.var("HARNESS_SESSION_NAME") {
+            .Some(value) if !value.is_empty() => value,
+            _ => "default",
+        }
+        let workspace = std.sys.cwd() ?? "/"
+        let json = false
+        let legacy = false
+        let refresh = true
+        let approved = false
+        let index = 2u64
+        while index < args.len() {
+            if args[index] == "--session" || args[index] == "--workspace" {
+                index += 1u64
+                if index >= args.len() { return extension_usage() }
+                if args[index - 1u64] == "--session" { session = args[index].clone() } else { workspace = args[index].clone() }
+                index += 1u64
+            } else if args[index] == "--json" { json = true; index += 1u64 }
+            else if args[index] == "--legacy" { legacy = true; index += 1u64 }
+            else if args[index] == "--no-refresh" { refresh = false; index += 1u64 }
+            else if args[index] == "--yes" { approved = true; index += 1u64 }
+            else { return extension_usage() }
+        }
+        if !workspace.starts_with("/") { return extension_usage() }
+        let rows = mcp_session_rows(workspace, session, approved, refresh)
+        if json { return extension_output(encode_mcp_session_rows(rows, true)) }
+        return extension_output(mcp_session_rows_text(rows, !legacy))
+    }
+    if action == "mcp-register" {
+        if args.len() < 3u64 || args.len() > 6u64 { return extension_usage() }
+        let extension = args[2].clone()
+        let session = match std.sys.Env.var("HARNESS_SESSION_NAME") {
+            .Some(value) if !value.is_empty() => value,
+            _ => "default",
+        }
+        let declaration = ""
+        let index = 3u64
+        let resolved_session = session
+        while index < args.len() {
+            if args[index] == "--session" && index + 1u64 < args.len() {
+                resolved_session = args[index + 1u64].clone()
+                index += 2u64
+            } else if declaration.is_empty() && !args[index].starts_with("--") {
+                declaration = args[index].clone()
+                index += 1u64
+            } else {
+                return extension_usage()
+            }
+        }
+        let text = if !declaration.is_empty() {
+            declaration.clone()
+        } else {
+            let raw_opt = extension_stdin_bounded(harness.extension.MAX_MESSAGE_BYTES)
+            let .Some(raw) = raw_opt else { return extension_error("extension MCP declaration is oversized") }
+            let text_opt: Option<str> = try std.text.from_utf8_slice(raw.view_of())
+            let .Some(text) = text_opt else { return extension_error("extension MCP declaration is not UTF-8") }
+            text.clone()
+        }
+        if !register_extension_mcp_server(resolved_session, extension, text) { return extension_error("extension MCP registration failed") }
+        return extension_output("registered\n")
+    }
+    if action == "mcp-unregister" {
+        if args.len() < 4u64 { return extension_usage() }
+        let session = match std.sys.Env.var("HARNESS_SESSION_NAME") {
+            .Some(value) if !value.is_empty() => value,
+            _ => "default",
+        }
+        let resolved_session = session
+        let index = 4u64
+        while index < args.len() {
+            if args[index] == "--session" && index + 1u64 < args.len() {
+                resolved_session = args[index + 1u64].clone()
+                index += 2u64
+            } else {
+                return extension_usage()
+            }
+        }
+        if !unregister_extension_mcp_server(resolved_session, args[2].clone(), args[3].clone()) { return extension_error("extension MCP unregister failed") }
+        return extension_output("unregistered\n")
+    }
+    extension_usage()
+}
+
+priv fn extension_ui_cmd(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, std.sys.Stdio } {
+    if args.len() < 3u64 { return extension_usage() }
+    let action = args[2]
+    if action == "descriptors" {
+        if args.len() > 4u64 { return extension_usage() }
+        let json = args.len() == 4u64 && args[3] == "--json"
+        let rows = args.len() == 4u64 && args[3] == "--rows"
+        if args.len() == 4u64 && !json && !rows { return extension_usage() }
+        let lock = try {
+            load_lock()?
+        } catch {
+            std.sys.IoError { path, .. } => return extension_error(path),
+        }
+        let renderers = ui_renderer_rows(lock)
+        if json { return extension_output(encode_ui_renderer_rows(renderers)) }
+        return extension_output(ui_renderer_rows_text(renderers))
+    }
+    if action == "validate" {
+        if args.len() < 4u64 || args.len() > 5u64 { return extension_usage() }
+        let json = args.len() == 5u64 && args[4] == "--json"
+        if args.len() == 5u64 && !json { return extension_usage() }
+        let bytes_opt: Option<Vec<u8>> = if args[3] == "-" {
+            extension_stdin_bounded(MAX_UI_TOTAL_BYTES)
+        } else {
+            let read: Option<std.bytes.Bytes> = try {
+                .Some(std.sys.Fs.read_regular_bounded_nofollow(args[3].clone(), MAX_UI_TOTAL_BYTES)?)
+            } catch {
+                std.sys.IoError { .. } => .None,
+            }
+            let .Some(value) = read else { return extension_error("extension UI document is missing, unreadable, or oversized") }
+            .Some(std.bytes.Bytes.into_vec(move value))
+        }
+        let .Some(bytes) = bytes_opt else { return extension_error("extension UI document is missing or oversized") }
+        let parsed = validate_ui_document(bytes.view_of())
+        let .Some(document) = parsed else { return extension_error("extension UI document is invalid") }
+        if json { return extension_output("${encode_ui_document(document)}\n") }
+        let frame = ui_layout(document, 80u64, 24u64)
+        let out = ""
+        for line in frame.lines.view_of() { out.push("${line.text}\n") }
+        extension_output(out)
+    }
+    if action == "render" {
+        if args.len() < 5u64 || args.len() > 7u64 { return extension_usage() }
+        let approved = false
+        let json = false
+        for index in 5u64..args.len() {
+            if args[index] == "--yes" && !approved { approved = true }
+            else if args[index] == "--json" && !json { json = true }
+            else { return extension_usage() }
+        }
+        let (doc_opt, error_opt) = render_extension_ui(args[3].clone(), args[4].clone(), approved)
+        let .Some(document) = doc_opt else {
+            let message = error_opt ?? "extension UI render failed"
+            std.sys.Stdio.eprintln(message)
+            return extension_perm_code(message)
+        }
+        if json { return extension_output("${encode_ui_document(document)}\n") }
+        let frame = ui_layout(document, 80u64, 24u64)
+        let out = ""
+        for line in frame.lines.view_of() { out.push("${line.text}\n") }
+        extension_output(out)
+    }
+    extension_usage()
+}
+
+pub fn extension_main(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
     if args.len() < 2u64 { return extension_usage() }
     let operation = args[1]
+    if operation == "hooks" {
+        return extension_hooks_cmd(args)
+    }
+    if operation == "tools" || operation == "tool" {
+        return extension_tools_cmd(args)
+    }
+    if operation == "provider" {
+        return extension_provider_cmd(args)
+    }
+    if operation == "mcp-rows" || operation == "mcp-register" || operation == "mcp-unregister" {
+        return extension_mcp_cmd(args)
+    }
+    if operation == "ui" {
+        return extension_ui_cmd(args)
+    }
+    if operation == "config" {
+        return extension_config_main(args)
+    }
+    if operation == "config-rows" {
+        if args.len() != 2u64 { return extension_usage() }
+        let rows_opt = extension_config_rows_text()
+        let .Some(rows) = rows_opt else { return extension_error("extension config rows unavailable") }
+        return extension_output(rows)
+    }
+    if operation == "config-cycle" {
+        if args.len() != 4u64 { return extension_usage() }
+        let next_opt = cycle_extension_config_field(args[2].clone(), args[3].clone())
+        let .Some(value) = next_opt else { return extension_error("extension config cycle failed") }
+        return extension_output("${value}\n")
+    }
+    if operation == "command-call" {
+        if args.len() != 3u64 { return extension_usage() }
+        let .Some(raw) = extension_stdin_bounded(MAX_EXTENSION_COMMAND_OUTPUT) else {
+            std.sys.Stdio.eprintln("extension command arguments are invalid or oversized")
+            return 2u8
+        }
+        let arguments_opt: Option<str> = try std.text.from_utf8_slice(raw)
+        let .Some(arguments) = arguments_opt else {
+            std.sys.Stdio.eprintln("extension command arguments are not UTF-8")
+            return 2u8
+        }
+        if arguments.contains("\0") {
+            std.sys.Stdio.eprintln("extension command arguments contain NUL")
+            return 2u8
+        }
+        let lock = try {
+            load_lock()?
+        } catch {
+            std.sys.IoError { path, .. } => return extension_error(path),
+        }
+        let rows = extension_command_rows(lock)
+        let found_extension = ""
+        for row in rows.view_of() {
+            if row.name == args[2] {
+                found_extension = row.extension.clone()
+                break
+            }
+        }
+        if found_extension.is_empty() {
+            std.sys.Stdio.eprintln("unknown extension command")
+            return 1u8
+        }
+        let payload = "{\"name\":${std.json.encode<str>(args[2])},\"arguments\":${std.json.encode<str>(arguments)}}"
+        let (resident, response, error) = call_extension_with_permission(found_extension, "commands", "call", payload, 30_000_000_000u64, false)
+        match move resident {
+            .Some(resident) => Resident.abort(move resident),
+            .None => (),
+        }
+        if error is .Some { value } {
+            std.sys.Stdio.eprintln(value.message)
+            return extension_remote_code("commands", value.message)
+        }
+        let .Some(response) = response else {
+            std.sys.Stdio.eprintln("extension response is missing")
+            return 1u8
+        }
+        if !response.ok {
+            std.sys.Stdio.eprintln(response.error)
+            return extension_remote_code("commands", response.error)
+        }
+        let out = response.payload.clone()
+        out.push("\n")
+        return extension_output(out)
+    }
+    if operation == "commands" {
+        if args.len() > 3u64 || (args.len() == 3u64 && args[2] != "--rows" && args[2] != "--json") { return extension_usage() }
+        let lock = try {
+            load_lock()?
+        } catch {
+            std.sys.IoError { path, .. } => return extension_error(path),
+        }
+        let rows = extension_command_rows(lock)
+        let shortcut_rows = extension_shortcut_rows(lock)
+        if args.len() == 3u64 {
+            return extension_output(encode_extension_manifest_rows(rows, shortcut_rows))
+        }
+        let out = ""
+        for row in rows.view_of() {
+            out.push("/${row.name}")
+            let hint = row.argument_hint.trim()
+            if !hint.is_empty() {
+                out.push(" ")
+                out.push(hint)
+            }
+            out.push(" (${row.extension})")
+            if !row.description.trim().is_empty() {
+                out.push(" - ")
+                out.push(row.description.trim())
+            }
+            out.push("\n")
+        }
+        return extension_output(out)
+    }
+    if operation == "shortcuts" {
+        if args.len() > 3u64 || (args.len() == 3u64 && args[2] != "--rows" && args[2] != "--json") { return extension_usage() }
+        let lock = try {
+            load_lock()?
+        } catch {
+            std.sys.IoError { path, .. } => return extension_error(path),
+        }
+        let rows = extension_shortcut_rows(lock)
+        if args.len() == 3u64 {
+            return extension_output(encode_extension_shortcuts(rows))
+        }
+        let out = ""
+        for row in rows.view_of() {
+            out.push("${row.chord}\t${row.extension}\t${row.kind}:${row.target}")
+            if !row.active {
+                out.push("\tconflict: ${row.conflict}")
+            }
+            out.push("\n")
+        }
+        return extension_output(out)
+    }
     if operation == "discover" || operation == "list" {
         // Additive bounded rows for the runtime /plugins consumer; the
         // existing plain and --json forms are unchanged.

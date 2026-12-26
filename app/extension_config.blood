@@ -1,0 +1,376 @@
+namespace harness.app
+
+pub struct ConfigFieldView {
+    pub plugin_id: str
+    pub key: str
+    pub field_type: str
+    pub value: str
+    pub configured: bool
+    pub required: bool
+    pub constraints: str
+    pub description: str
+    pub valid: bool
+}
+
+pub fn validate_config_schema_text(text: str) fails { std.sys.IoError } {
+    harness.tools.config_validate_schema_text(text, "extension config")?
+}
+
+pub fn validate_config_schema_value(schema: std.json.Value) fails { std.sys.IoError } {
+    validate_config_schema_text(std.json.encode(schema))?
+}
+
+priv fn cfg_store_path(id: str) -> Option<str> needs { std.sys.Env } {
+    if !harness.tools.config_valid_key(id.clone()) { return .None }
+    let home_opt: Option<str> = try harness_config_root()
+    match home_opt {
+        .Some(home) => .Some(std.path.join(home, "extension-config/${id}.json")),
+        .None => .None,
+    }
+}
+
+priv fn cfg_load_pairs(id: str) -> Option<Vec<harness.tools.ConfigPair>> needs { std.sys.Env, std.sys.Fs } {
+    let path_opt = cfg_store_path(id.clone())
+    let .Some(path) = path_opt else { return .None }
+    let dir = std.path.parent(path) ?? "."
+    let dir_stat_opt: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(dir)?)
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => return .Some(Vec.new<harness.tools.ConfigPair>()),
+        std.sys.IoError { .. } => return .None,
+    }
+    let .Some(dir_stat) = dir_stat_opt else { return .Some(Vec.new<harness.tools.ConfigPair>()) }
+    if dir_stat.kind is std.sys.FileKind.Symlink || !(dir_stat.kind is std.sys.FileKind.Dir) {
+        return .None
+    }
+    let stat_opt: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(path)?)
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => return .Some(Vec.new<harness.tools.ConfigPair>()),
+        std.sys.IoError { .. } => return .None,
+    }
+    let .Some(stat) = stat_opt else { return .Some(Vec.new<harness.tools.ConfigPair>()) }
+    if stat.kind is std.sys.FileKind.Symlink || !(stat.kind is std.sys.FileKind.File) || (stat.mode & 511u16) != 384u16 {
+        return .None
+    }
+    let bytes_opt = read_bounded_optional(path.clone(), 65_536u64)
+    let .Some(bytes) = bytes_opt else { return .None }
+    try harness.tools.config_parse_pairs_bytes(bytes.view_of(), "extension config")
+}
+
+priv fn cfg_save_pairs(id: str, pairs: Vec<harness.tools.ConfigPair>) -> bool needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let path_opt = cfg_store_path(id.clone())
+    let .Some(path) = path_opt else { return false }
+    let payload = harness.tools.config_pairs_json(pairs, false)
+    let saved: Option<()> = try {
+        let dir = std.path.parent(path) ?? "."
+        let dir_fd = harness.session.ensure_session_dir(dir)?
+        defer harness.tools.close_dir(move dir_fd)
+        harness.tools.fchmod_borrowed(dir_fd.borrow(), 448u32)?
+        harness.tools.atomic_private_write(path, std.bytes.of_str(payload), 384u32, false)?
+    }
+    saved.is_some()
+}
+
+priv fn cfg_parse_schema(manifest: ExtensionManifest) -> Option<harness.tools.ConfigSpec> {
+    try harness.tools.config_parse_schema_text(std.json.encode(manifest.config_schema), "extension config")
+}
+
+priv fn cfg_schema_for_extension(id: str) -> Option<harness.tools.ConfigSpec> needs { std.sys.Env, std.sys.Fs } {
+    let entry_opt = locked_extension_loaded(id)
+    let .Some(entry) = entry_opt else { return .None }
+    cfg_parse_schema(entry.manifest)
+}
+
+priv fn cfg_pair_value(pairs: [harness.tools.ConfigPair], key: str) -> Option<harness.tools.ConfigValue> {
+    for pair in pairs {
+        if pair.key == key { return .Some(pair.value.clone()) }
+    }
+    .None
+}
+
+priv fn cfg_masked_text(key: str, value_opt: Option<harness.tools.ConfigValue>, unset: str) -> str {
+    match value_opt {
+        .Some(value) => harness.tools.config_value_text(harness.tools.config_value_masked(key, value)),
+        .None => unset,
+    }
+}
+
+priv fn cfg_prop_field_type(prop: harness.tools.ConfigProp) -> str {
+    if prop.kind == 0u8 { "string" } else if prop.kind == 1u8 { "integer" } else { "boolean" }
+}
+
+priv fn cfg_upsert_pair(mut pairs: Vec<harness.tools.ConfigPair>, move key: str, move value: harness.tools.ConfigValue) {
+    for idx in 0..pairs.len() {
+        if pairs[idx].key == key {
+            pairs[idx].value = value.clone()
+            return ()
+        }
+    }
+    pairs.push(harness.tools.ConfigPair { key, value })
+}
+
+priv fn cfg_write_output(text: str) -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(text)?
+        0u8
+    } catch {
+        std.sys.IoError { .. } => 1u8,
+    }
+}
+
+pub fn extension_config_main(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+    // args: ["extension", "config", ID, options/assignments]
+    if args.len() < 3u64 { std.sys.Stdio.eprintln("usage: harness extension config ID [KEY=VALUE ...] [--json] [--reset] [--schema]"); return 2u8 }
+    let id = args[2].clone()
+    if !harness.tools.config_valid_key(id.clone()) {
+        std.sys.Stdio.eprintln("extension config: invalid extension id")
+        return 2u8
+    }
+    let json_output = false
+    let reset = false
+    let show_schema = false
+    let assignments = Vec.new<str>()
+    let index = 3u64
+    while index < args.len() {
+        let arg = args[index].clone()
+        if arg == "--json" {
+            json_output = true
+        } else if arg == "--reset" {
+            reset = true
+        } else if arg == "--schema" {
+            show_schema = true
+        } else if arg.contains("=") && !arg.starts_with("-") {
+            assignments.push(arg.clone())
+        } else {
+            std.sys.Stdio.eprintln("extension config: invalid argument ${arg}")
+            return 2u8
+        }
+        index += 1u64
+    }
+    let entry_opt = locked_extension_loaded(id.clone())
+    let .Some(entry) = entry_opt else {
+        std.sys.Stdio.eprintln("extension config: extension is not installed")
+        return 1u8
+    }
+    let manifest = entry.manifest
+    let schema_text = std.json.encode(manifest.config_schema)
+    let schema_parsed: Option<harness.tools.ConfigSpec> = try {
+        validate_config_schema_text(schema_text.clone())?
+        .Some(harness.tools.config_parse_schema_text(schema_text.clone(), "extension config")?)
+    } catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("extension config: ${path}")
+            .None
+        },
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(spec) = schema_parsed else { return 1u8 }
+    if show_schema && (assignments.len() > 0u64 || reset) {
+        std.sys.Stdio.eprintln("extension config: --schema takes no assignments or --reset")
+        return 2u8
+    }
+    if reset {
+        if assignments.len() > 0u64 || json_output || show_schema {
+            std.sys.Stdio.eprintln("extension config: --reset takes no other options")
+            return 2u8
+        }
+        let path_opt = cfg_store_path(id.clone())
+        let .Some(path) = path_opt else { return 1u8 }
+        let removed: Option<()> = try {
+            let _ = std.sys.Fs.remove(path)?
+            .Some(())
+        } catch {
+            std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => .Some(()),
+            std.sys.IoError { .. } => .None,
+        }
+        if removed is .None {
+            std.sys.Stdio.eprintln("extension config: reset failed")
+            return 1u8
+        }
+        return cfg_write_output("reset ${id}\n")
+    }
+    let loaded_opt = cfg_load_pairs(id.clone())
+    let .Some(pairs) = loaded_opt else {
+        std.sys.Stdio.eprintln("extension config: stored config is missing, corrupt, or has unsafe permissions")
+        return 1u8
+    }
+    for assignment in assignments.view_of() {
+        let eq_opt: Option<u64> = try assignment.find("=")
+        let .Some(eq) = eq_opt else {
+            std.sys.Stdio.eprintln("extension config: assignment must be KEY=VALUE")
+            return 2u8
+        }
+        let key = assignment[0..eq].clone()
+        let raw_value = assignment[eq + 1u64..].clone()
+        let prop_opt = harness.tools.config_find_prop(spec.props.view_of(), key.clone())
+        let .Some(prop) = prop_opt else {
+            std.sys.Stdio.eprintln("extension config: unknown key ${key}")
+            return 2u8
+        }
+        let parsed: Option<harness.tools.ConfigValue> = if prop.kind == 0u8 {
+            .Some(.Str { value: raw_value.clone() })
+        } else if prop.kind == 1u8 {
+            let num_opt: Option<i64> = try std.num.parse_i64(raw_value.trim())
+            match num_opt {
+                .Some(number) => .Some(.Int { value: number }),
+                .None => .None,
+            }
+        } else {
+            if raw_value == "true" { .Some(.Bool { value: true }) }
+            else if raw_value == "false" { .Some(.Bool { value: false }) }
+            else { .None }
+        }
+        let .Some(value) = parsed else {
+            std.sys.Stdio.eprintln("extension config: invalid value for ${key}")
+            return 2u8
+        }
+        let validated: Option<()> = try {
+            harness.tools.config_value_matches_prop(prop, value.clone())?
+            .Some(())
+        } catch {
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("extension config: value rejected: ${path}")
+                .None
+            },
+        }
+        if validated is .None { return 2u8 }
+        cfg_upsert_pair(mut pairs, key, value)
+    }
+    let require_complete = assignments.len() > 0u64
+    let valid: Option<()> = try {
+        harness.tools.config_validate_pairs(spec.clone(), pairs.clone(), require_complete)?
+        .Some(())
+    } catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("extension config: ${path}")
+            .None
+        },
+    }
+    if valid is .None { return 1u8 }
+    if assignments.len() > 0u64 {
+        if !cfg_save_pairs(id.clone(), pairs.clone()) {
+            std.sys.Stdio.eprintln("extension config: save failed")
+            return 1u8
+        }
+    }
+    let out = ""
+    if show_schema {
+        if json_output {
+            out.push("${schema_text}\n")
+        } else {
+            for prop in spec.props.view_of() {
+                let req = if spec.required.contains(prop.name.clone()) { " required" } else { "" }
+                out.push("${prop.name} ${harness.tools.config_constraints(prop.clone())}${req}\n")
+            }
+        }
+    } else if json_output {
+        out.push("{\"id\":${std.json.encode(id.clone())},\"values\":${harness.tools.config_pairs_json(pairs.clone(), false)},\"fields\":[")
+        let first = true
+        for prop in spec.props.view_of() {
+            if !first { out.push(",") }
+            first = false
+            let value_opt = cfg_pair_value(pairs.view_of(), prop.name.clone())
+            let configured = value_opt is .Some(_)
+            let rendered = cfg_masked_text(prop.name.clone(), value_opt, "")
+            let field_type = cfg_prop_field_type(prop.clone())
+            let req = spec.required.contains(prop.name.clone())
+            out.push("{\"key\":${std.json.encode(prop.name.clone())},\"type\":${std.json.encode(field_type.clone())},\"value\":${std.json.encode(rendered)},\"configured\":${json_bool_text(configured)},\"required\":${json_bool_text(req)},\"constraints\":${std.json.encode(harness.tools.config_constraints(prop.clone()))},\"description\":${std.json.encode(prop.description.clone())}}")
+        }
+        out.push("]}\n")
+    } else {
+        for prop in spec.props.view_of() {
+            let value_opt = cfg_pair_value(pairs.view_of(), prop.name.clone())
+            let rendered = cfg_masked_text(prop.name.clone(), value_opt, "(unset)")
+            let req = if spec.required.contains(prop.name.clone()) { " required" } else { "" }
+            out.push("${prop.name}=${rendered} (${harness.tools.config_constraints(prop.clone())}${req})\n")
+        }
+    }
+    cfg_write_output(out)
+}
+
+pub fn extension_config_fields() -> Vec<ConfigFieldView> needs { std.sys.Env, std.sys.Fs } {
+    let out = Vec.new<ConfigFieldView>()
+    let lock_opt = load_lock_option()
+    let .Some(lock) = lock_opt else { return out }
+    for entry in lock.extensions.view_of() {
+        let id = entry.manifest.id.clone()
+        let schema_opt = cfg_parse_schema(entry.manifest)
+        let .Some(spec) = schema_opt else {
+            out.push(ConfigFieldView { plugin_id: id, key: "<schema>", field_type: "invalid", value: "invalid schema", configured: false, required: false, constraints: "fix the plugin manifest", description: "", valid: false })
+            continue
+        }
+        let loaded_opt = cfg_load_pairs(id.clone())
+        let .Some(pairs) = loaded_opt else {
+            out.push(ConfigFieldView { plugin_id: id, key: "<config>", field_type: "invalid", value: "invalid config", configured: false, required: false, constraints: "stored config is corrupt or unsafe", description: "", valid: false })
+            continue
+        }
+        let valid_pairs: Option<()> = try harness.tools.config_validate_pairs(spec.clone(), pairs.clone(), false)
+        if valid_pairs is .None {
+            out.push(ConfigFieldView { plugin_id: id, key: "<config>", field_type: "invalid", value: "invalid config", configured: false, required: false, constraints: "stored config fails schema validation", description: "", valid: false })
+            continue
+        }
+        for prop in spec.props.view_of() {
+            let value_opt = cfg_pair_value(pairs.view_of(), prop.name.clone())
+            let configured = value_opt is .Some(_)
+            let value = cfg_masked_text(prop.name.clone(), value_opt, "")
+            let field_type = cfg_prop_field_type(prop.clone())
+            let required = spec.required.contains(prop.name.clone())
+            out.push(ConfigFieldView { plugin_id: id.clone(), key: prop.name.clone(), field_type, value, configured, required, constraints: harness.tools.config_constraints(prop.clone()), description: prop.description.clone(), valid: true })
+        }
+    }
+    out
+}
+
+pub fn extension_config_rows_text() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let fields = extension_config_fields()
+    let out = ""
+    let count = 0u64
+    let truncated = false
+    for field in fields.view_of() {
+        if count >= 128u64 { truncated = true; break }
+        let key = if field.valid { field.key.clone() } else { "invalid" }
+        let configured = if field.configured { "1" } else { "0" }
+        let required = if field.required { "1" } else { "0" }
+        let line = "${field.plugin_id}\t${key}\t${field.field_type}\t${field.value}\t${configured}\t${required}\t${field.constraints}\t${field.description}\n"
+        if out.len() + line.len() > 65_536u64 { truncated = true; break }
+        out.push(line)
+        count += 1u64
+    }
+    if truncated { out.push("truncated\n") }
+    .Some(out)
+}
+
+/// Cycle a boolean or enum config field from the settings UI and save it
+/// atomically. Strings and unbounded integers are edited via the CLI.
+pub fn cycle_extension_config_field(plugin_id: str, key: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let schema_opt = cfg_schema_for_extension(plugin_id.clone())
+    let .Some(spec) = schema_opt else { return .None }
+    let prop_opt = harness.tools.config_find_prop(spec.props.view_of(), key.clone())
+    let .Some(prop) = prop_opt else { return .None }
+    if prop.kind != 2u8 && prop.enum_values.is_empty() { return .None }
+    let loaded_opt = cfg_load_pairs(plugin_id.clone())
+    let .Some(pairs) = loaded_opt else { return .None }
+    let current_opt = cfg_pair_value(pairs.view_of(), key.clone())
+    let next_value: harness.tools.ConfigValue = if !prop.enum_values.is_empty() {
+        let index: Option<u64> = for pos in 0..prop.enum_values.len() {
+            if harness.tools.config_value_eq(prop.enum_values[pos].clone(), current_opt ?? .Bool { value: false }) { break Option.Some(pos) }
+        } else { Option.None }
+        if index is .Some(pos) {
+            prop.enum_values[(pos + 1u64) % prop.enum_values.len()].clone()
+        } else {
+            prop.enum_values[0u64].clone()
+        }
+    } else {
+        let current_bool = match current_opt {
+            .Some(.Bool { value: flag }) => flag,
+            _ => false,
+        }
+        harness.tools.ConfigValue.Bool { value: !current_bool }
+    }
+    cfg_upsert_pair(mut pairs, key.clone(), next_value.clone())
+    let valid: Option<()> = try harness.tools.config_validate_pairs(spec, pairs.clone(), true)
+    if valid is .None { return .None }
+    if !cfg_save_pairs(plugin_id, pairs) { return .None }
+    .Some(harness.tools.config_value_text(harness.tools.config_value_masked(key, next_value)))
+}

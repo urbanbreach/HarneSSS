@@ -35,15 +35,7 @@ pub struct InstallPlan {
 }
 
 pub fn valid_profile(profile: str) -> bool {
-    profile == "minimal" || profile == "recommended" || profile == "blood-only" || profile == "classic" || profile == "custom"
-}
-
-priv fn web_config_text(value: str) -> bool {
-    if value.is_empty() || value.len() > 4096u64 { return false }
-    for byte in std.bytes.of_str(value) {
-        if byte < 32u8 || byte == 127u8 { return false }
-    }
-    true
+    profile == "minimal" || profile == "recommended" || profile == "full-parity" || profile == "blood-only" || profile == "classic" || profile == "custom"
 }
 
 /// Return true only for the explicit web-search gate: a runtime-valid base URL
@@ -56,12 +48,14 @@ pub fn web_search_configuration_valid() -> bool needs { std.sys.Env, std.sys.Fs 
     if !harness.webcontract.valid_url(base, true) { return false }
     let auth: Option<str> = std.sys.Env.var("HARNESS_WEB_SEARCH_AUTH_FILE")
     let .Some(auth) = auth else { return false }
-    if !auth.starts_with("/") || !web_config_text(auth) { return false }
-    let stat: Option<std.sys.Stat> = try std.sys.Fs.lstat(auth)
-    let .Some(stat) = stat else { return false }
-    if stat.kind is std.sys.FileKind.Symlink { return false }
-    if !(stat.kind is std.sys.FileKind.File) { return false }
-    stat.mode & 511u16 == 384u16
+    if !auth.starts_with("/") || !store_clean_text(auth, 4096u64) { return false }
+    file_mode_is(auth, 384u16)
+}
+
+/// Only explicit Custom curl selection with a valid base URL and 0600 auth
+/// metadata may enable web-search; every other profile/backend stays off.
+pub fn web_search_configuration_allows(profile: str, backend: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    profile == "custom" && backend == "curl" && web_search_configuration_valid()
 }
 
 /// Map a profile and capability to a backend id. Every profile defaults
@@ -70,6 +64,10 @@ pub fn web_search_configuration_valid() -> bool needs { std.sys.Env, std.sys.Fs 
 /// the established modern executables; minimal/blood-only/custom default native.
 priv fn profile_backend(profile: str, capability: str) -> str {
     if capability == "web-search" { return "off" }
+    if capability == "codemode" || capability == "mcp" {
+        if profile == "minimal" || profile == "classic" { return "off" }
+        return "native"
+    }
     if profile == "classic" {
         if capability == "search" { return "ripgrep" }
         if capability == "find" { return "fd" }
@@ -78,7 +76,7 @@ priv fn profile_backend(profile: str, capability: str) -> str {
         if capability == "diff" { return "git" }
         return "native"
     }
-    if profile == "recommended" && capability == "search" {
+    if (profile == "recommended" || profile == "full-parity") && capability == "search" {
         return "ripgrep"
     }
     "native"
@@ -95,6 +93,12 @@ priv fn plugin_result(id: str, version: str, sha256: str, manifest_sha256: str, 
         manifest: manifest.clone(),
         artifact: artifact.clone(),
     }
+}
+
+priv fn reject_plugin(mut ok: bool, mut issues: Vec<str>, mut plugins: Vec<PlanPlugin>, status: str, issue: str, manifest: str, artifact: str, found: CatalogPlugin) {
+    ok = false
+    issues.push(issue.clone())
+    plugins.push(plugin_result(found.id, found.version, found.sha256, found.manifest_sha256, found.project, status, manifest, artifact))
 }
 
 /// Compute the installation plan: resolve each capability's selected backend
@@ -128,11 +132,7 @@ pub fn compute_plan(catalog: Catalog, profile: str, sets: Vec<InstallerSelection
             continue
         }
         if capability.id == "web-search" && selected != "off" {
-            let configured = false
-            if profile == "custom" && selected == "curl" {
-                configured = web_search_configuration_valid()
-            }
-            if !configured {
+            if !web_search_configuration_allows(profile, selected) {
                 ok = false
                 issues.push("web-search backend '${selected}' requires an explicit Custom selection, a valid base URL, and a regular 0600 auth file")
                 items.push(PlanItem { capability: capability.id.clone(), backend: backend.id.clone(), kind: backend.kind.clone(), tool: backend.tool.clone(), required_version: backend.min_version.clone(), detected_version: "", present: false, status: "gated" })
@@ -207,25 +207,22 @@ pub fn compute_plan(catalog: Catalog, profile: str, sets: Vec<InstallerSelection
         items.push(PlanItem { capability: capability.id.clone(), backend: backend.id.clone(), kind: "tool", tool: backend.tool.clone(), required_version: backend.min_version.clone(), detected_version: detected_version.clone(), present, status: status.clone() })
     }
     // A typo in --set must never be silently ignored.
-    for index in 0..sets.len() {
-        let set = sets[index]
+    let seen_sets = Set.new<str>()
+    for set in sets.view_of() {
         if find_capability(catalog.capabilities.view_of(), set.capability).is_none() {
             ok = false
             issues.push("unknown capability '${set.capability}' in --set")
         }
-        for previous in 0..index {
-            if sets[previous].capability == set.capability {
-                ok = false
-                issues.push("duplicate --set capability '${set.capability}'")
-            }
+        if !seen_sets.insert(set.capability.clone()) {
+            ok = false
+            issues.push("duplicate --set capability '${set.capability}'")
         }
     }
-    for index in 0..plugin_pins.len() {
-        for previous in 0..index {
-            if plugin_pins[previous].id == plugin_pins[index].id {
-                ok = false
-                issues.push("duplicate plugin selection '${plugin_pins[index].id}'")
-            }
+    let seen_plugin_pins = Set.new<str>()
+    for plugin in plugin_pins.view_of() {
+        if !seen_plugin_pins.insert(plugin.id.clone()) {
+            ok = false
+            issues.push("duplicate plugin selection '${plugin.id}'")
         }
     }
     for plugin in plugin_pins.view_of() {
@@ -243,110 +240,78 @@ pub fn compute_plan(catalog: Catalog, profile: str, sets: Vec<InstallerSelection
             continue
         }
         if found.project && !trust_project {
-            ok = false
-            issues.push("plugin '${found.id}@${found.version}' is a project plugin and requires explicit trust (--trust-project)")
-            plugins.push(plugin_result(found.id, found.version, found.sha256, found.manifest_sha256, true, "untrusted", "", ""))
+            reject_plugin(mut ok, mut issues, mut plugins, "untrusted", "plugin '${found.id}@${found.version}' is a project plugin and requires explicit trust (--trust-project)", "", "", found)
             continue
         }
         let manifest_path: Option<str> = try resolve_artifact(catalog_dir, found.manifest)
         let .Some(manifest_path) = manifest_path else {
-            ok = false
-            issues.push("plugin '${found.id}@${found.version}' manifest is not a local verified path (network is default-denied)")
-            plugins.push(plugin_result(found.id, found.version, found.sha256, found.manifest_sha256, found.project, "network-denied", "", ""))
+            reject_plugin(mut ok, mut issues, mut plugins, "network-denied", "plugin '${found.id}@${found.version}' manifest is not a local verified path (network is default-denied)", "", "", found)
             continue
         }
         let artifact_path: Option<str> = try resolve_artifact(catalog_dir, found.artifact)
         let .Some(artifact_path) = artifact_path else {
-            ok = false
-            issues.push("plugin '${found.id}@${found.version}' artifact is not a local verified path (network is default-denied)")
-            plugins.push(plugin_result(found.id, found.version, found.sha256, found.manifest_sha256, found.project, "network-denied", "", ""))
+            reject_plugin(mut ok, mut issues, mut plugins, "network-denied", "plugin '${found.id}@${found.version}' artifact is not a local verified path (network is default-denied)", manifest_path, "", found)
             continue
         }
         let verified: Option<std.bytes.Bytes> = try read_verified(artifact_path, found.sha256, MAX_ARTIFACT_BYTES)
         if verified.is_none() {
-            ok = false
-            issues.push("plugin '${found.id}@${found.version}' artifact failed exact-byte SHA-256 or permission verification")
-            plugins.push(plugin_result(found.id, found.version, found.sha256, found.manifest_sha256, found.project, "hash-mismatch", manifest_path, artifact_path))
+            reject_plugin(mut ok, mut issues, mut plugins, "hash-mismatch", "plugin '${found.id}@${found.version}' artifact failed exact-byte SHA-256 or permission verification", manifest_path, artifact_path, found)
             continue
         }
         let manifest_bytes: Option<std.bytes.Bytes> = try read_verified(manifest_path, found.manifest_sha256, harness.app.MAX_MANIFEST_BYTES)
         let .Some(manifest_bytes) = manifest_bytes else {
-            ok = false
-            issues.push("plugin '${found.id}@${found.version}' manifest failed exact-byte SHA-256 or permission verification")
-            plugins.push(plugin_result(found.id, found.version, found.sha256, found.manifest_sha256, found.project, "manifest-hash-mismatch", manifest_path, artifact_path))
+            reject_plugin(mut ok, mut issues, mut plugins, "manifest-hash-mismatch", "plugin '${found.id}@${found.version}' manifest failed exact-byte SHA-256 or permission verification", manifest_path, artifact_path, found)
             continue
         }
         let decoded: Option<harness.app.ExtensionManifest> = try harness.app.decode_manifest(manifest_bytes.view_of())
         let .Some(manifest) = decoded else {
-            ok = false
-            issues.push("plugin '${found.id}@${found.version}' has an invalid extension manifest")
-            plugins.push(plugin_result(found.id, found.version, found.sha256, found.manifest_sha256, found.project, "manifest-invalid", manifest_path, artifact_path))
+            reject_plugin(mut ok, mut issues, mut plugins, "manifest-invalid", "plugin '${found.id}@${found.version}' has an invalid extension manifest", manifest_path, artifact_path, found)
             continue
         }
         if manifest.id != found.id || manifest.version != found.version || manifest.sha256 != found.sha256 {
-            ok = false
-            issues.push("plugin '${found.id}@${found.version}' manifest identity, version, or SHA-256 does not match the catalog pin")
-            plugins.push(plugin_result(found.id, found.version, found.sha256, found.manifest_sha256, found.project, "manifest-mismatch", manifest_path, artifact_path))
+            reject_plugin(mut ok, mut issues, mut plugins, "manifest-mismatch", "plugin '${found.id}@${found.version}' manifest identity, version, or SHA-256 does not match the catalog pin", manifest_path, artifact_path, found)
             continue
         }
         let existing = harness.app.locked_extension(lock, found.id)
         if existing is .Some(locked) {
             if locked.manifest.version != found.version {
-                ok = false
-                issues.push("plugin '${found.id}' is already installed at ${locked.manifest.version}; installer updates are unsupported (remove and reinstall the pinned version explicitly)")
-                plugins.push(plugin_result(found.id, found.version, found.sha256, found.manifest_sha256, found.project, "update-rejected", manifest_path, artifact_path))
+                reject_plugin(mut ok, mut issues, mut plugins, "update-rejected", "plugin '${found.id}' is already installed at ${locked.manifest.version}; installer updates are unsupported (remove and reinstall the pinned version explicitly)", manifest_path, artifact_path, found)
                 continue
             }
             if std.json.encode(manifest) != std.json.encode(locked.manifest) {
-                ok = false
-                issues.push("plugin '${found.id}@${found.version}' immutable manifest has different content")
-                plugins.push(plugin_result(found.id, found.version, found.sha256, found.manifest_sha256, found.project, "immutable-conflict", manifest_path, artifact_path))
+                reject_plugin(mut ok, mut issues, mut plugins, "immutable-conflict", "plugin '${found.id}@${found.version}' immutable manifest has different content", manifest_path, artifact_path, found)
                 continue
             }
             let installed_path: Option<str> = try extension_manifest_install_path(found.id, found.version)
             let .Some(installed_path) = installed_path else {
-                ok = false
-                issues.push("plugin '${found.id}@${found.version}' installed manifest path could not be resolved")
-                plugins.push(plugin_result(found.id, found.version, found.sha256, found.manifest_sha256, found.project, "installed-manifest-mismatch", manifest_path, artifact_path))
+                reject_plugin(mut ok, mut issues, mut plugins, "installed-manifest-mismatch", "plugin '${found.id}@${found.version}' installed manifest path could not be resolved", manifest_path, artifact_path, found)
                 continue
             }
             if !file_mode_is(installed_path, 384u16) {
-                ok = false
-                issues.push("plugin '${found.id}@${found.version}' installed manifest is not a regular 0600 file")
-                plugins.push(plugin_result(found.id, found.version, found.sha256, found.manifest_sha256, found.project, "installed-manifest-mismatch", manifest_path, artifact_path))
+                reject_plugin(mut ok, mut issues, mut plugins, "installed-manifest-mismatch", "plugin '${found.id}@${found.version}' installed manifest is not a regular 0600 file", manifest_path, artifact_path, found)
                 continue
             }
             let installed_bytes: Option<std.bytes.Bytes> = try read_verified(installed_path, found.manifest_sha256, harness.app.MAX_MANIFEST_BYTES)
             let .Some(installed_bytes) = installed_bytes else {
-                ok = false
-                issues.push("plugin '${found.id}@${found.version}' installed manifest failed exact-byte or permission verification")
-                plugins.push(plugin_result(found.id, found.version, found.sha256, found.manifest_sha256, found.project, "installed-manifest-mismatch", manifest_path, artifact_path))
+                reject_plugin(mut ok, mut issues, mut plugins, "installed-manifest-mismatch", "plugin '${found.id}@${found.version}' installed manifest failed exact-byte or permission verification", manifest_path, artifact_path, found)
                 continue
             }
             if !std.bytes.eq(installed_bytes.view_of(), manifest_bytes.view_of()) {
-                ok = false
-                issues.push("plugin '${found.id}@${found.version}' installed manifest bytes differ from the catalog snapshot")
-                plugins.push(plugin_result(found.id, found.version, found.sha256, found.manifest_sha256, found.project, "installed-manifest-mismatch", manifest_path, artifact_path))
+                reject_plugin(mut ok, mut issues, mut plugins, "installed-manifest-mismatch", "plugin '${found.id}@${found.version}' installed manifest bytes differ from the catalog snapshot", manifest_path, artifact_path, found)
                 continue
             }
             let installed_entry_path: Option<str> = try harness.app.extension_entry_path(locked.manifest)
             let .Some(installed_entry_path) = installed_entry_path else {
-                ok = false
-                issues.push("plugin '${found.id}@${found.version}' installed entry path could not be resolved")
-                plugins.push(plugin_result(found.id, found.version, found.sha256, found.manifest_sha256, found.project, "installed-entry-mismatch", manifest_path, artifact_path))
+                reject_plugin(mut ok, mut issues, mut plugins, "installed-entry-mismatch", "plugin '${found.id}@${found.version}' installed entry path could not be resolved", manifest_path, artifact_path, found)
                 continue
             }
             if !file_mode_is(installed_entry_path, 448u16) {
-                ok = false
-                issues.push("plugin '${found.id}@${found.version}' installed entry is not a regular 0700 file")
-                plugins.push(plugin_result(found.id, found.version, found.sha256, found.manifest_sha256, found.project, "installed-entry-mismatch", manifest_path, artifact_path))
+                reject_plugin(mut ok, mut issues, mut plugins, "installed-entry-mismatch", "plugin '${found.id}@${found.version}' installed entry is not a regular 0700 file", manifest_path, artifact_path, found)
                 continue
             }
             let installed_entry: Option<std.bytes.Bytes> = try read_verified(installed_entry_path, found.sha256, MAX_ARTIFACT_BYTES)
             if installed_entry.is_none() {
-                ok = false
-                issues.push("plugin '${found.id}@${found.version}' installed entry failed exact-byte verification")
-                plugins.push(plugin_result(found.id, found.version, found.sha256, found.manifest_sha256, found.project, "installed-entry-mismatch", manifest_path, artifact_path))
+                reject_plugin(mut ok, mut issues, mut plugins, "installed-entry-mismatch", "plugin '${found.id}@${found.version}' installed entry failed exact-byte verification", manifest_path, artifact_path, found)
                 continue
             }
             plugins.push(plugin_result(found.id, found.version, found.sha256, found.manifest_sha256, found.project, "already-installed", manifest_path, artifact_path))
@@ -360,6 +325,9 @@ pub fn compute_plan(catalog: Catalog, profile: str, sets: Vec<InstallerSelection
     }
     if profile == "recommended" {
         notes.push("recommended uses measured end-to-end Linux x86-64 medians: search=ripgrep and find/json/pick/diff=native; blood-only retains native search")
+    }
+    if profile == "full-parity" {
+        notes.push("full-parity uses recommended measured backends and permits all official optional plugins/features offered by the catalog; gated features remain opt-in")
     }
     if profile == "classic" {
         notes.push("classic selects established modern executables; web-search remains gated")

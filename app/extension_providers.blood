@@ -1,0 +1,402 @@
+namespace harness.app
+
+pub const MAX_EXTENSION_PROVIDERS: u64 = 16u64
+pub const MAX_EXTENSION_MODELS: u64 = 512u64
+pub const PROVIDER_LOGIN_NEEDS_APPROVAL: str = "extension provider login requires explicit approval; pass --yes"
+
+/// Resolve the scrubbed launch command for an extension provider stream
+/// handler. Built-in providers never call this. The entry path comes from the
+/// locked version directory and is SHA-verified against the manifest before
+/// the command is returned; network-permission providers require approval.
+pub fn extension_stream_command(extension: str, approved: bool) -> Option<(str, Vec<str>)> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
+    let locked = locked_extension_loaded(extension.clone())
+    let .Some(entry) = locked else { return .None }
+    if !entry.enabled || !entry.trusted { return .None }
+    if !manifest_declares_capability(entry.manifest, "providers") { return .None }
+    if manifest_has_permission(entry.manifest, "network") && !approved { return .None }
+    let path_opt: Option<str> = try extension_entry_path(entry.manifest.clone())
+    let .Some(path) = path_opt else { return .None }
+    let bytes_opt = read_bounded_optional(path.clone(), MAX_ENTRY_BYTES)
+    let .Some(bytes) = bytes_opt else { return .None }
+    let digest: Option<str> = try extension_sha256(bytes.view_of())
+    let .Some(actual) = digest else { return .None }
+    if actual != entry.manifest.sha256 { return .None }
+    let args = extension_sandbox_env_args()
+    args.push(path)
+    .Some(("/usr/bin/env", args))
+}
+
+@derive(std.Json, Eq)
+pub struct ExtensionProviderRow {
+    pub extension: str
+    pub id: str
+    pub base_url: str
+    pub api: str
+    pub model_count: u64
+    pub virtual_count: u64
+}
+
+@derive(std.Json, Eq)
+pub struct ExtensionModelRow {
+    pub extension: str
+    pub provider: str
+    pub id: str
+    pub name: str
+    pub model_type: str
+    pub context_window: u64
+    pub max_tokens: u64
+}
+
+@derive(std.Json, Eq)
+pub struct ExtensionProviderAuth {
+    pub extension: str
+    pub provider: str
+    pub methods: Vec<str>
+    pub env: Vec<str>
+    pub login_mode: str
+    pub auth_url: str
+}
+
+@derive(std.Json, Eq)
+pub struct ExtensionProviderLogin {
+    pub status: str
+    pub auth_url: str
+    pub verification_url: str
+    pub user_code: str
+    pub state: str
+    pub interval_secs: u64
+    pub stored_header_path: str
+    pub message: str
+}
+
+@derive(std.Json, Eq)
+pub struct ExtensionProviderStream {
+    pub extension: str
+    pub provider: str
+    pub model: str
+    pub payload: str
+    pub chunks: u64
+}
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+priv struct ProviderAuthResponse {
+    provider: str
+    methods: Vec<str>
+    env: Vec<str> = []
+    login_mode: str = "interactive"
+    auth_url: str = ""
+}
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+priv struct ProviderLoginResponse {
+    status: str
+    headers: str = ""
+    auth_url: str = ""
+    state: str = ""
+    verification_url: str = ""
+    user_code: str = ""
+    device_code: str = ""
+    interval: u64 = 0u64
+    message: str = ""
+}
+
+@derive(Eq)
+pub struct ExtensionProviderRegistry {
+    pub providers: Vec<ExtensionProviderRow>
+    pub models: Vec<ExtensionModelRow>
+}
+
+priv fn provider_ident_valid(text: str) -> bool {
+    provider_token_valid(text, 64u64)
+}
+
+priv fn provider_auth_method_valid(method: str) -> bool {
+    str_list_contains(["api_key", "oauth_pkce", "device_code", "env"], method)
+}
+
+priv fn provider_url_valid(url: str) -> bool {
+    if !extension_http_url_valid(url.clone()) { return false }
+    if !harness.app.ui_safe_text(url.clone(), 2048u64) { return false }
+    !url.contains(" ") && !url.contains("\t") && !url.contains("\n")
+}
+
+priv fn provider_token_valid(text: str, maximum: u64) -> bool {
+    if text.is_empty() || text.len() > maximum { return false }
+    for scalar in text.chars() {
+        let valid = (scalar >= 'a' && scalar <= 'z') || (scalar >= 'A' && scalar <= 'Z') || (scalar >= '0' && scalar <= '9') || scalar == '_' || scalar == '-' || scalar == '.'
+        if !valid { return false }
+    }
+    true
+}
+
+priv fn provider_env_name_valid(name: str) -> bool {
+    if name.is_empty() || name.len() > 64u64 { return false }
+    for scalar in name.chars() {
+        let valid = (scalar >= 'A' && scalar <= 'Z') || (scalar >= '0' && scalar <= '9') || scalar == '_'
+        if !valid { return false }
+    }
+    true
+}
+
+priv fn provider_allow_fields(cursor: std.json.Cursor, allowed: [str], label: str) fails { std.sys.IoError, std.json.Bad } {
+    harness.tools.strict_fields_unique(cursor, allowed, "unknown field in ${label}", "duplicate field in ${label}")?
+}
+
+priv fn provider_model_fields(extension: str, provider: str, model: std.json.Cursor) -> ExtensionModelRow fails { std.sys.IoError, std.json.Bad } {
+    let model_id_opt = model.opt_str("id")?
+    let .Some(model_id) = model_id_opt else { fail std.sys.io(std.sys.IoKind.Invalid, "extension model requires id") }
+    if !provider_ident_valid(model_id.clone()) { fail std.sys.io(std.sys.IoKind.Invalid, "invalid extension model id") }
+    let model_name = (model.opt_str("name")?) ?? model_id.clone()
+    if !harness.app.ui_safe_text(model_name.clone(), 256u64) { fail std.sys.io(std.sys.IoKind.Invalid, "invalid extension model name") }
+    let model_type = (model.opt_str("type")?) ?? "chat"
+    if model_type != "chat" && model_type != "virtual" { fail std.sys.io(std.sys.IoKind.Invalid, "unsupported extension model type") }
+    let context_window = (model.opt_u64("contextWindow")?) ?? 0u64
+    let max_tokens = (model.opt_u64("maxTokens")?) ?? 0u64
+    ExtensionModelRow { extension: extension.clone(), provider: provider.clone(), id: model_id, name: model_name, model_type, context_window, max_tokens }
+}
+
+priv fn provider_doc_inner(extension: str, payload: str) -> ExtensionProviderRegistry fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+    let registry = ExtensionProviderRegistry { providers: Vec.new<ExtensionProviderRow>(), models: Vec.new<ExtensionModelRow>() }
+    if payload.len() > harness.extension.MAX_MESSAGE_BYTES { fail std.sys.io(std.sys.IoKind.Invalid, "provider document is oversized") }
+    let bytes = std.bytes.of_str(payload)
+    let root = json_object_cursor(bytes.view_of(), "provider document must be one object")?
+    provider_allow_fields(root, ["providers", "models"], "provider document")?
+    if root.get_field("providers")? is .Some(providers) {
+        if providers.kind()? != .Object { fail std.sys.io(std.sys.IoKind.Invalid, "provider document providers must be an object") }
+        let piter = providers
+        loop {
+            let next = piter.next_field()?
+            let .Some(field) = next else { break }
+            let id = std.json.key_str(field.key_raw)?
+            if !provider_ident_valid(id.clone()) { fail std.sys.io(std.sys.IoKind.Invalid, "invalid extension provider id") }
+            if registry.providers.len() >= MAX_EXTENSION_PROVIDERS { fail std.sys.io(std.sys.IoKind.Invalid, "extension provider limit exceeded") }
+            let p = field.value
+            if p.kind()? != .Object { fail std.sys.io(std.sys.IoKind.Invalid, "extension provider entry must be an object") }
+            provider_allow_fields(p, ["baseUrl", "api", "models"], "extension provider entry")?
+            let base_opt = p.opt_str("baseUrl")?
+            let .Some(base_url) = base_opt else { fail std.sys.io(std.sys.IoKind.Invalid, "extension provider requires baseUrl") }
+            if !provider_url_valid(base_url.clone()) { fail std.sys.io(std.sys.IoKind.Invalid, "extension provider baseUrl is invalid") }
+            let api_opt = p.opt_str("api")?
+            let .Some(api) = api_opt else { fail std.sys.io(std.sys.IoKind.Invalid, "extension provider requires api") }
+            if !provider_token_valid(api.clone(), 64u64) { fail std.sys.io(std.sys.IoKind.Invalid, "extension provider api is invalid") }
+            let model_count = 0u64
+            let virtual_count = 0u64
+            if p.opt_field("models")? is .Some(models) {
+                if models.kind()? != .Array { fail std.sys.io(std.sys.IoKind.Invalid, "extension provider models must be an array") }
+                let miter = models
+                loop {
+                    let mnext = miter.next_elem()?
+                    let .Some(model) = mnext else { break }
+                    if model.kind()? != .Object { fail std.sys.io(std.sys.IoKind.Invalid, "extension model must be an object") }
+                    if registry.models.len() >= MAX_EXTENSION_MODELS { fail std.sys.io(std.sys.IoKind.Invalid, "extension model limit exceeded") }
+                    let row = provider_model_fields(extension, id.clone(), model)?
+                    let is_virtual = row.model_type == "virtual"
+                    registry.models.push(row)
+                    model_count += 1u64
+                    if is_virtual { virtual_count += 1u64 }
+                }
+            }
+            registry.providers.push(ExtensionProviderRow { extension: extension.clone(), id: id.clone(), base_url, api, model_count, virtual_count })
+        }
+    }
+    if root.get_field("models")? is .Some(models) {
+        if models.kind()? != .Array { fail std.sys.io(std.sys.IoKind.Invalid, "extension models must be an array") }
+        let miter = models
+        loop {
+            let mnext = miter.next_elem()?
+            let .Some(model) = mnext else { break }
+            if model.kind()? != .Object { fail std.sys.io(std.sys.IoKind.Invalid, "extension model must be an object") }
+            if registry.models.len() >= MAX_EXTENSION_MODELS { fail std.sys.io(std.sys.IoKind.Invalid, "extension model limit exceeded") }
+            let provider_opt = model.opt_str("provider")?
+            let .Some(provider) = provider_opt else { fail std.sys.io(std.sys.IoKind.Invalid, "top-level extension model requires provider") }
+            if !provider_ident_valid(provider.clone()) { fail std.sys.io(std.sys.IoKind.Invalid, "invalid extension model provider") }
+            registry.models.push(provider_model_fields(extension, provider, model)?)
+        }
+    }
+    registry
+}
+
+priv fn load_provider_registry(extension: str, approved: bool) -> ExtensionProviderRegistry needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let empty = ExtensionProviderRegistry { providers: Vec.new<ExtensionProviderRow>(), models: Vec.new<ExtensionModelRow>() }
+    let reply_opt = extension_try_call(extension.clone(), "providers", approved, "models", "{}", 30_000_000_000u64)
+    let .Some(reply) = reply_opt else { return empty }
+    let parsed: Option<ExtensionProviderRegistry> = try provider_doc_inner(extension, reply.payload.clone())
+    parsed ?? empty
+}
+
+/// Provider/model registrations across enabled, trusted extensions. Built-in
+/// providers remain native Blood implementations and are not part of this
+/// extension merge.
+pub fn extension_provider_registry(approved: bool) -> ExtensionProviderRegistry needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let providers = Vec.new<ExtensionProviderRow>()
+    let models = Vec.new<ExtensionModelRow>()
+    let loaded = load_lock_option()
+    let .Some(lock) = loaded else { return ExtensionProviderRegistry { providers, models } }
+    for entry in lock.extensions.view_of() {
+        if !entry.enabled || !entry.trusted { continue }
+        if !manifest_declares_capability(entry.manifest, "providers") { continue }
+        let registry = load_provider_registry(entry.manifest.id.clone(), approved)
+        for row in registry.providers.view_of() {
+            let duplicate = for existing in providers.view_of() {
+                if existing.id == row.id { break true }
+            } else {
+                false
+            }
+            if !duplicate { providers.push(row.clone()) }
+        }
+        for model in registry.models.view_of() {
+            models.push(model.clone())
+        }
+    }
+    ExtensionProviderRegistry { providers, models }
+}
+
+/// Resolve a registered extension provider config directly from the live
+/// extension registry (without requiring a prior discovery cache write).
+pub fn extension_provider_config(provider: str, approved: bool) -> Option<harness.app.CustomProvider> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let registry = extension_provider_registry(approved)
+    for row in registry.providers.view_of() {
+        if row.id == provider {
+            return .Some(harness.app.CustomProvider {
+                id: row.id.clone(),
+                base_url: row.base_url.clone(),
+                api: row.api.clone(),
+                api_key: "",
+                header_keys: [],
+                header_values: [],
+            })
+        }
+    }
+    .None
+}
+
+pub fn encode_provider_rows(rows: Vec<ExtensionProviderRow>, models: Vec<ExtensionModelRow>) -> str {
+    encode_json_pair_field("providers", std.json.encode(rows), "models", std.json.encode(models))
+}
+
+pub fn extension_provider_auth(extension: str, provider: str, approved: bool) -> (Option<ExtensionProviderAuth>, Option<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    if !provider_ident_valid(provider.clone()) { return (.None, .Some("invalid extension provider id")) }
+    let (resident_opt, open_error) = open_extension_resident_error(extension.clone(), "providers", approved, "extension provider resident failed to open")
+    let .Some(resident) = resident_opt else { return (.None, open_error) }
+    let payload = "{\"provider\":${std.json.encode<str>(provider.clone())}}"
+    let (reply_opt, reply_error) = extension_resident_call(move resident, "providers", "auth", payload, 10_000_000_000u64, "extension provider auth returned no response")
+    let .Some(reply) = reply_opt else { return (.None, reply_error) }
+    let decoded: Option<ProviderAuthResponse> = decode_json_trimmed<ProviderAuthResponse>(reply.payload.clone())
+    let .Some(auth) = decoded else { return (.None, .Some("extension provider auth descriptor is invalid")) }
+    if auth.provider != provider || auth.methods.is_empty() || auth.methods.len() > 8u64 {
+        return (.None, .Some("extension provider auth descriptor is invalid"))
+    }
+    for index in 0..auth.methods.len() {
+        let method = auth.methods[index]
+        if !provider_auth_method_valid(method.clone()) { return (.None, .Some("unsupported extension provider auth method")) }
+        if str_list_has_duplicate_at(auth.methods.view_of(), index) { return (.None, .Some("duplicate extension provider auth method")) }
+    }
+    if auth.env.len() > 8u64 { return (.None, .Some("too many extension provider env keys")) }
+    for index in 0..auth.env.len() {
+        let key = auth.env[index]
+        if !provider_env_name_valid(key.clone()) { return (.None, .Some("invalid extension provider env key")) }
+        if str_list_has_duplicate_at(auth.env.view_of(), index) { return (.None, .Some("duplicate extension provider env key")) }
+    }
+    if auth.login_mode != "interactive" && auth.login_mode != "browser" && auth.login_mode != "device" {
+        return (.None, .Some("invalid extension provider login mode"))
+    }
+    if !auth.auth_url.is_empty() && !provider_url_valid(auth.auth_url.clone()) {
+        return (.None, .Some("invalid extension provider auth url"))
+    }
+    (.Some(ExtensionProviderAuth {
+        extension: extension.clone(),
+        provider: provider.clone(),
+        methods: auth.methods,
+        env: auth.env,
+        login_mode: auth.login_mode,
+        auth_url: auth.auth_url,
+    }), .None)
+}
+
+/// Run an extension-defined auth/login flow. Network-equivalent: an explicit
+/// approval is required before spawning the sidecar. Credential headers are
+/// stored through the private provider header store and never echoed.
+pub fn extension_provider_login(extension: str, provider: str, method: str, credentials_json: str, approved: bool) -> (Option<ExtensionProviderLogin>, Option<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    if !approved { return (.None, .Some(PROVIDER_LOGIN_NEEDS_APPROVAL.clone())) }
+    if !provider_ident_valid(provider.clone()) { return (.None, .Some("invalid extension provider id")) }
+    if !provider_auth_method_valid(method.clone()) { return (.None, .Some("unsupported extension provider auth method")) }
+    if credentials_json.len() > harness.extension.MAX_MESSAGE_BYTES {
+        return (.None, .Some("extension provider credentials are oversized"))
+    }
+    let .Some(credentials_value) = json_value_parse(credentials_json) else { return (.None, .Some("extension provider credentials are not valid JSON")) }
+    if !credentials_value.is_object() { return (.None, .Some("extension provider credentials must be an object")) }
+    let (resident_opt, open_error) = open_extension_resident_error(extension.clone(), "providers", approved, "extension provider resident failed to open")
+    let .Some(resident) = resident_opt else { return (.None, open_error) }
+    let payload = "{\"provider\":${std.json.encode<str>(provider.clone())},\"method\":${std.json.encode<str>(method.clone())},\"credentials\":${credentials_json}}"
+    let (reply_opt, reply_error) = extension_resident_call(move resident, "providers", "login", payload, 30_000_000_000u64, "extension provider login returned no response")
+    let .Some(reply) = reply_opt else { return (.None, reply_error) }
+    let decoded: Option<ProviderLoginResponse> = decode_json_trimmed<ProviderLoginResponse>(reply.payload.clone())
+    let .Some(login) = decoded else { return (.None, .Some("extension provider login result is invalid")) }
+    if login.status != "ok" && login.status != "redirect" && login.status != "device" {
+        return (.None, .Some("extension provider login status is invalid"))
+    }
+    if !login.message.is_empty() && !harness.app.ui_safe_text(login.message.clone(), 512u64) {
+        return (.None, .Some("extension provider login message is invalid"))
+    }
+    let stored_path = ""
+    if login.status == "ok" {
+        if login.headers.is_empty() { return (.None, .Some("extension provider login returned no credential headers")) }
+        let dir_opt: Option<str> = try harness_config_root()
+        let .Some(root) = dir_opt else { return (.None, .Some("provider config root is unavailable")) }
+        let dir = std.path.join(root, "providers")
+        let saved: Option<str> = try write_headers_at(dir, provider.clone(), login.headers.clone())
+        let .Some(path) = saved else { return (.None, .Some("extension provider credentials failed validation or storage")) }
+        stored_path = path
+    }
+    if login.status == "redirect" {
+        if !provider_url_valid(login.auth_url.clone()) || !provider_token_valid(login.state.clone(), 256u64) {
+            return (.None, .Some("extension provider redirect login is invalid"))
+        }
+    }
+    if login.status == "device" {
+        if !provider_url_valid(login.verification_url.clone()) || !provider_token_valid(login.user_code.clone(), 64u64) || !provider_token_valid(login.device_code.clone(), 512u64) || login.interval == 0u64 || login.interval > 900u64 {
+            return (.None, .Some("extension provider device login is invalid"))
+        }
+    }
+    (.Some(ExtensionProviderLogin {
+        status: login.status,
+        auth_url: login.auth_url,
+        verification_url: login.verification_url,
+        user_code: login.user_code,
+        state: login.state,
+        interval_secs: login.interval,
+        stored_header_path: stored_path,
+        message: login.message,
+    }), .None)
+}
+
+/// Run an extension streaming provider handler over the v2 streaming frames.
+/// The request object is passed as provider/model/request JSON; chunks are
+/// accumulated with the shared bounded streaming client.
+pub fn extension_provider_stream(extension: str, provider: str, model: str, request_json: str, approved: bool) -> (Option<ExtensionProviderStream>, Option<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    if !approved { return (.None, .Some("extension provider stream requires explicit approval; pass --yes")) }
+    if !provider_ident_valid(provider.clone()) || !provider_token_valid(model.clone(), 128u64) {
+        return (.None, .Some("invalid extension provider stream request"))
+    }
+    if request_json.len() > harness.extension.MAX_MESSAGE_BYTES {
+        return (.None, .Some("extension provider stream request is oversized"))
+    }
+    let .Some(request_value) = json_value_parse(request_json) else { return (.None, .Some("extension provider stream request is not valid JSON")) }
+    if !request_value.is_object() { return (.None, .Some("extension provider stream request must be an object")) }
+    let (resident_opt, open_error) = open_extension_resident_error(extension.clone(), "providers", approved, "extension provider resident failed to open")
+    let .Some(resident) = resident_opt else { return (.None, open_error) }
+    let payload = "{\"provider\":${std.json.encode<str>(provider.clone())},\"model\":${std.json.encode<str>(model.clone())},\"request\":${request_json}}"
+    let outcome = Resident.call_stream(move resident, "providers", "stream", payload, 60_000_000_000u64)
+    let ResidentStreamOutcome { resident, payload: streamed, chunks, error } = move outcome
+    Resident.abort(move resident)
+    if error is .Some(failure) { return (.None, .Some(failure.message)) }
+    if streamed.len() > harness.extension.MAX_STREAM_TOTAL_BYTES {
+        return (.None, .Some("extension provider stream payload is oversized"))
+    }
+    if !harness.app.ui_safe_text(streamed.clone(), streamed.len()) {
+        return (.None, .Some("extension provider stream payload contains unsafe control characters"))
+    }
+    (.Some(ExtensionProviderStream { extension: extension.clone(), provider: provider.clone(), model: model.clone(), payload: streamed, chunks }), .None)
+}
