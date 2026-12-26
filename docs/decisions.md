@@ -1159,3 +1159,120 @@ P5.7 is complete and verified. The bounded-read buffer reuse (walk.blood + manag
 **Phase 7 gate and scorecard.** Full gate `bench/gates.sh evidence/phase7/gate` on clean source commit `99c58746108a2f2e72c0179606db42d26e6cadbb` with `HARNESS_LOC_LIMIT=60000`, pinned tokei, baseline `/tmp/harnes-search-baseline-2c7ac84`, and host reference manifest: exit **0**, **60/60 records**. `blood check --all-errors` rc 0; `blood lint` rc 0 (79 advice; one workspace-store ignore notice); debug tests **452/452**, release tests **443/443** (`--skip-tag vm`); all 14 entries built with `--lto thin --opt 3`; contract freeze **77 files / 175 checks** (manifest SHA-256 `a042fe209c8e23437950452b5d0a9b8cbd8aeedbea711083366d958f78c039aa`, docs/contracts SHA-256 `838e1e131dfec9e845fb8e5a673efb2ef5709ebdf10abe04978e6f2c761eb99d`); clean-room **58 checks**, 172 ACP checks, 8 external-client checks, 19 artifacts, all five profiles; bootstrap **40 checks**; installer integration **163 checks**; startup gates 30/30 verified on CPU 0 (gate medians: version 0.333 ms, help 0.308 ms, status 0.310 ms, fresh-HOME 0.319 ms; p95 ≤ 0.423 ms; max RSS ≤ 3,244 KiB); idle RSS median **5,412 KiB**, p95 5,468 KiB (30/30 clean exits); cold warm 0.260/0.250 ms vs file-scoped 1.129/1.101 ms (version/help; system-wide skipped unprivileged); search A/B pass, zero violations. `evidence/phase7/scorecard/scorecard.json` (30 reps, CPU-pinned, source commit `99c5874`, `git_dirty: false`): startup gates PASS (medians version 0.336 ms, help 0.322 ms, status 0.306 ms, fresh-HOME 0.304 ms; R1 faster at 0.195/0.196/0.192 ms); idle RSS median 5,428 KiB; warm 0.252/0.257 ms vs file-scoped 1.288/1.100 ms; dispatch 25.5 µs; sidecar p95 7,419 ns; search/JSON output verified. `evidence/phase7/release-acceptance/inspect-release.py` passed **113 checks** (including live Stencil evidence presence/content, an automated secret-material scan over the live artifacts, and archived Phase 7 review verdict); samples: session log 1,694 B, snapshot 919 B, no key leak. No universal fastest claim.
 
 **Boundaries.** One live provider/model path was exercised (Stencil OpenAI-compatible DeepSeek over host curl/OpenSSL); Anthropic live transport and other providers remain fixture-only. No external pentest/audit, publisher signature/trust policy, system-wide root cold-cache run, GitHub-hosted CI execution, or release publication is claimed. Checksums are not signatures; plugin fs/process permissions remain declarative; Linux x86-64-v3 only; GUI remains deferred. Phase 6 evidence is historical; Phase 7 acceptance is recorded under `evidence/phase7/release-acceptance/`.
+
+### Phase 8+ parity work — measured runtime cap re-baseline (2.75 MiB)
+
+The Phase 6/7 `harness-runtime` cap of 2,818,048 bytes left only **640 bytes** of headroom at the start of this parity increment (measured 2,817,408 bytes). Implementing config `!command` secret resolution (with process capability wiring, bounded capture/status/validation, and fail-closed diagnostics) measured **2,820,544 bytes**, 2,496 bytes over the old cap. Rather than deleting safety coverage or further contorting the credential path, this measured decision raises only the `harness-runtime` ceiling to **2,883,584 bytes (2.75 MiB)**, leaving **63,040 bytes** of headroom for Phase 8+ parity work. Launcher and ACP ceilings remain 2,097,152 bytes; manager/native remain uncapped; all other budgets and gates are unchanged. `bench/gates.sh`, `tests/core_reachability.py`, README, and current docs were updated together. This is a transparent measured decision under the standing rule, not a gate failure; the runtime remains ~2.8 MiB versus the 18–124 MiB local reference binaries. Historical Phase 6/7 evidence keeps its recorded cap.
+
+### Phase 8+ parity work — measured runtime cap re-baseline (3 MiB)
+
+At the start of this Phase 8+ slice, the measured `harness-runtime` binary was
+**2,882,720 bytes** against the 2,883,584-byte (2.75 MiB) ceiling — only 864
+bytes of headroom. The parity work added model catalog/context-window
+resolution, pricing/cost helpers, reasoning-token usage fields, and custom
+provider/MCP configuration paths; even after consolidating the catalog parser
+and trimming the bundled model table to four entries, the runtime could not
+absorb further Phase 8–15 core/TUI parity work without deleting existing
+safety coverage.
+
+This measured decision raises only the `harness-runtime` ceiling to
+**3,145,728 bytes (3 MiB)**, leaving **263,008 bytes** of headroom for the
+remaining Phase 8–15 parity increments. Launcher and ACP ceilings remain
+2,097,152 bytes; manager/native/helper budgets are unchanged. `bench/gates.sh`
+and `tests/core_reachability.py` were updated together. Measured binary:
+`harness-runtime` 2,882,720 B at decision time; launcher 1,579,040 B; ACP
+1,583,432 B. Re-baselining is recorded here to keep the growth explicit rather
+than silently exceeding the previous ceiling.
+
+### Phase 9 crypto decision gate (accepted)
+
+**Decision.** Implement the required non-TLS primitives in Blood (`core/crypto/crypto.blood`):
+`std.crypto.sha256`/`HmacSha256` for hashing and HMAC, pure-Blood strict base64url,
+PKCE S256 (RFC 7636), constant-time comparison, HS256 JWT verification with
+`exp`/`nbf` leeway and issuer/audience validation, and bounded `/dev/urandom`
+random bytes/tokens. Transport stays on fixed-host `/usr/bin/curl` with mode-0600
+header files until a Blood TLS implementation is independently audited and approved.
+
+**Evidence.** RFC 4231 HMAC-SHA-256 case 2, FIPS SHA-256("abc"), RFC 4648 base64url
+vectors, RFC 7636 PKCE Appendix B, and an HS256 JWT fixture cover positive and
+failure paths (`core/crypto/crypto_tests.blood`, 5 tests): invalid chars/padding,
+wrong key, tampered signature, expired, not-yet-valid, `alg=none`, malformed parts.
+**Boundaries.** Compiler `std.crypto` is pre-alpha/unaudited; no TLS implementation
+or external audit is claimed. See `evidence/phase9/crypto/security-review.md`.
+
+### Phase 9 OAuth/auth store — measured runtime cap re-baseline (3.25 MiB)
+
+Adding the blood-native OAuth account store, PKCE/device flows, token refresh,
+revocation, and load_provider credential precedence measured
+`harness-runtime` at 3,277,760 bytes, above the prior 3,145,728-byte (3 MiB)
+ceiling. The auth path is required for stored OAuth tokens to resolve during
+normal provider loading without spawning a separate credential helper. This
+measured decision raises only the runtime ceiling to **3,407,872 bytes (3.25
+MiB)**, leaving 130,112 bytes of headroom; launcher/ACP ceilings remain
+2,097,152 bytes and manager remains uncapped. **Security deviation:** runtime
+API-key override uses `HARNESS_RUNTIME_API_KEY` instead of an argv `--api-key`
+flag so secrets never appear in process listings or shell history; auth.json is
+mode-0600 and provider header files remain mode-0600.
+
+
+### Full provider/model catalog — measured runtime cap re-baseline (3.328 MiB)
+
+The pinned provider/model catalog snapshot adds 36 provider profiles (51 profiles
+including legacy/local aliases) and 1,427 validated chat models with costs,
+context/output limits, modalities, reasoning maps, cache lifetimes, input
+limits, and compatibility objects. It is embedded compressed (36.6 KiB zlib,
+48.9 KiB base64) and decoded only on catalog/model lookup. `harness-runtime`
+measured **3,435,512 bytes**, above the prior 3,407,872-byte ceiling. This
+measured decision raises only the runtime ceiling to **3,489,792 bytes (3.328
+MiB)**, leaving 54,280 bytes of headroom; launcher/ACP ceilings remain
+2,097,152 bytes and manager remains uncapped. `--version`, `--help`, and
+`status --json` do not decode the catalog.
+
+
+### Multimodal image codec isolation — core ceiling unchanged (2 MiB)
+
+Linking the pinned `image` decoder/resizer directly into the launcher and ACP
+measured `harness` 2,221,528 bytes, `harness-acp` 2,163,952 bytes, and raised
+populated-status peak RSS from ~3.4 MiB to 4.4 MiB, above the 4,096 KiB startup
+gate. Rather than raising the core ceilings, the codec lives in the separate
+`harness-bimg` executable (827,296 bytes, uncapped helper) and `bimg.prepare`
+speaks its bounded stdin/stdout protocol over `std.sys.spawn_stdin`; when the
+helper is absent it degrades to bounded validation/pass-through. After the
+split, `harness` is 1,545,376 bytes and `harness-acp` 1,489,768 bytes under
+the unchanged 2,097,152-byte ceiling, `harness-runtime` is 2,624,096 bytes under
+3,489,792, and startup/RSS gates pass. Release gates build core entries with
+`--lto full --opt z`; manager/native/helper budgets remain otherwise unchanged.
+
+### Phase 17 parity closure — lint allowlist and final measured caps
+
+`blood lint --fix` removed 954 warnings (mostly redundant literal/borrow
+clones). The remaining 193 warning-tier findings are explicitly allowlisted in
+`blood-lint.json` (`empty_catch_swallow`, `silent_catch`, `clone_in_loop`,
+`unwired_export`, `conditional_assert`, `unused_local`) because they are
+deliberate ownership choices, test assertions, cleanup paths, or public
+SDK/test exports; 2,738 advisory findings remain visible. The allowlist is a
+measured scope decision, not a claim that those findings are absent; a future
+ownership-refactor increment can shrink it. Final optimized binaries in the
+scorecard are launcher **1,617,976 B** (2 MiB cap; 479,176 B headroom), ACP
+**1,757,192 B** (339,960 B headroom), runtime **3,088,592 B** (3.328 MiB cap;
+401,200 B headroom), manager 2,929,448 B, native 2,369,328 B, image helper
+827,296 B. The x86-64 release archive is
+`harness-0.1.0-linux-x86_64-v3.tar.gz` (12,469,455 B, SHA-256
+`f7b6ba07950e6e329b5ebfad672112afdf5e15892d2f4ad0ed81ed7b26f37b42`), rebuilt
+offline; the Arm64 archive was built and verified under QEMU separately for
+Linux-arm64 parity evidence (see `evidence/phase16/arm64-clean-room.json`).
+
+### Phase 17 parity closure — LOC ceiling measured re-baseline (112,000)
+
+After consolidating duplicated JSON/config, secure-filesystem, provider,
+command/TUI dispatch, test-harness, and benchmark helpers, the full parity
+surface measures **108,980 code lines across 378 files** by `bench/loc.py`
+(tokei for C/Python/Shell with a documented Python fallback when tokei is
+unavailable, Blood counter for `.blood`): **69,671 production** lines
+(235 files) and **39,309 test** lines (143 files). This is a reduction of
+11,676 code lines (9.7%) from the prior 120,656-line measurement despite 20
+more files. This measured decision lowers the LOC gate to **112,000 code
+lines** (3,020-line headroom); `bench/gates.sh` default, CI/release workflow
+`HARNESS_LOC_LIMIT`, and `docs/benchmarking.md`/`docs/ci.md`/
+`docs/conformance-testing.md` are updated together. Binary caps are unchanged
+(launcher/ACP 2 MiB, runtime 3.328 MiB).

@@ -69,7 +69,7 @@ Run `blood check`/`blood lint` and the focused suites in [conformance-testing.md
 | Symptom | Likely cause / fix |
 |---|---|
 | `code-line ceiling exceeded` | LOC ceiling (Phase 6/7 release 60,000; gate `HARNESS_LOC_LIMIT=60000`) was exceeded; run `bench/loc.py --output /tmp/loc.json` and inspect per-file code counts. Do not delete safety tests to fit. |
-| Binary size cap failure | Check `harness`/`harness-acp` (≤2 MiB) or `harness-runtime` (≤2,818,048 B). Build with never/strip? No — run gate/reachability audit and record a measured decision; do not silently change ceilings. |
+| Binary size cap failure | Check `harness`/`harness-acp` (≤2,097,152 B) or `harness-runtime` (≤3,489,792 B). Build with never/strip? No — run gate/reachability audit and record a measured decision; do not silently change ceilings. |
 | `bootstrap: SHA-256 verification failed` | The downloaded archive does not match `release.lock`; check the URL/network/proxy or republish the pinned archive. Do not edit the digest to bypass verification. |
 | `bootstrap: refusing non-HTTPS/non-loopback URL` | Only HTTPS or exact loopback HTTP (`127.0.0.1`, `localhost`, `[::1]`) is accepted; use the pinned release URL or a local loopback test server. |
 | `bootstrap: release archive contains ...` | The archive failed member safety checks (absolute/parent traversal/symlink/special file) or is missing required entries; reject it and regenerate with `bench/release_bundle.sh`. |

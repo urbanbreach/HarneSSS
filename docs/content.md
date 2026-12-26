@@ -1,0 +1,84 @@
+# Skills, prompts, context, and themes
+
+Content is managed as immutable, hash-verified records in the content store via
+`harness content`. Records can be kind Skill, Prompt, Theme, or Workspace
+context, with user/project/package origins, enable/deselect state, and explicit
+trust for project origins. Selected records resolve to bounded instruction
+frames with untrusted-data labeling where applicable; resolution is fail-closed
+and respects workspace trust.
+
+- **Extension commands:** enabled API v2 extension commands take precedence
+  over prompt templates with the same ID; disabling the extension restores
+  template expansion. Extension command metadata and argument completion come
+  from manifests, and invocation uses the framed `commands` call capability.
+- **Prompt templates:** prompt argument expansion supports positional, default,
+  and `${@:N}`/`${@:N:L}` slice substitutions, shell-like quoting, leading
+  Markdown frontmatter (`description`, `argument-hint`) parsed and stripped
+  before expansion, and secret redaction before intake; command shape
+  `/<name> args` is expanded through the shared new-input path. Selected prompt
+  rows and Markdown prompt files expose verified metadata through `content
+  commands --rows`, and TUI inline completion lists them as `/name` commands
+  with argument-hint and description while reserved built-ins still win
+  collisions.
+- **Prompt files:** Markdown prompts are discovered from
+  `<workspace>/.harness/prompts/`, `<config home>/harness/prompts/`,
+  `<workspace>/.harness/packages/<pkg>/prompts/`, and
+  `<config home>/harness/packages/<pkg>/prompts/` (`<name>.md`). Workspace
+  prompt files require an exact workspace trust grant. Precedence is workspace
+  direct files > user direct files > selected content-store prompts > workspace
+  package files > user package files, first ID wins. Malformed frontmatter,
+  unsafe files, and oversized metadata fail closed for both command listing and
+  expansion. Explicit template files expand with `/prompt FILE [ARGS...]`
+  (alias `/prompt-file FILE [ARGS...]`); relative paths resolve against the
+  workspace, final symlinks/non-files/missing files fail closed, and shell-like
+  argument quoting/shape bounds match content prompt expansion.
+- **Context:** workspace `AGENTS.md` files are discovered root-to-leaf and
+  injected with an untrusted-data label; project content requires trust.
+  `SYSTEM.md` / `APPEND_SYSTEM.md` load from `<config home>/harness/` (user)
+  and `<workspace>/.harness/` (project); a present project file requires an
+  exact workspace trust grant and overrides the corresponding user file rather
+  than combining with it. System instruction blocks shape the single base
+  system message (replace or append), are omitted from appended provider
+  blocks, and are re-resolved with TUI per-turn preparation so removal/trust
+  revocation reverts the base prompt. `ask`, `resume`, `tui`, `rpc`, `json-v2`,
+  and `acp` accept `--system-prompt TEXT` (replace), `--append-system-prompt
+  TEXT` (append after file/instruction appends), and `--no-context-files`
+  (skip AGENTS discovery/trust while still resolving SYSTEM/APPEND and selected
+  content-store instructions).
+- **Themes:** built-in `dark`, `light`, and `system`, plus user
+  (`<config home>/harness/themes`), workspace
+  (`<workspace>/.harness/themes`), and package
+  (`<workspace>/.harness/packages/<pkg>/themes` and
+  `<config home>/harness/packages/<pkg>/themes`) JSON themes validated strictly
+  (semantic roles, vars, oklch/hex/palette), fail closed on invalid documents,
+  reload via TUI `/reload`, and feed both TUI palettes and HTML session export.
+  Direct workspace/user themes override package themes; workspace package
+  themes override user package themes; package directories are visited in
+  sorted order and an invalid first match fails closed.
+- **Skills:** Agent Skills are discovered lazily from
+  `<workspace>/.agents/skills/<name>/SKILL.md`,
+  `<workspace>/.harness/skills/<name>/SKILL.md`,
+  `<workspace>/.harness/packages/<pkg>/skills/<name>/SKILL.md`,
+  `$HOME/.agents/skills/<name>/SKILL.md`,
+  `<config home>/harness/skills/<name>/SKILL.md`, and
+  `<config home>/harness/packages/<pkg>/skills/<name>/SKILL.md`. Only
+  metadata (name, description, path) is advertised to the model in a bounded
+  kind-7 index block; full instructions load on demand through model file
+  reads or `/skill:<name> [ARGS...]` (which strips frontmatter and expands
+  prompt placeholders). Required frontmatter is `name` (matching the
+  directory) and `description`; optional `argument-hint` and
+  `disable-model-invocation` / `user-invocable` booleans control completion
+  and invocation. Workspace-scoped skills require an exact workspace trust
+  grant and untrusted project skills shadow/fail closed rather than falling
+  through to user skills; symlinked files/directories and malformed or
+  control/bidi-bearing metadata are rejected. Bundled `references/` and
+  `assets/` directories remain available beside the advertised SKILL.md path.
+  Installed content-store skill records continue to resolve as selected
+  kind-1 instruction blocks.
+
+## Current boundaries
+
+Extension-command precedence and manifest-declared static commands are
+implemented; dynamic extension-command registration, network command approval
+prompts, and unified package management remain parity work tracked in
+`docs/parity.md`.

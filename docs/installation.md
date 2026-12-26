@@ -1,6 +1,6 @@
 # Installation
 
-HarneSSS targets **Linux x86-64-v3 (glibc)** only. macOS, Linux arm64, and Windows builds are not claimed and have no CI/release jobs yet.
+HarneSSS targets **Linux x86-64-v3 (glibc)** only. Linux arm64, macOS arm64, Windows x64, and Termux/Android capability probes and CI lane metadata are declared but external-runner builds, installs, and packaging are not yet verified; see [platforms.md](platforms.md).
 
 ## Prerequisites
 
@@ -20,7 +20,7 @@ From the repository root:
 blood check
 blood test --timeout 20
 blood build --lto thin --opt 3 harness.app.main -o harness
-blood build --lto thin --opt 3 harness.runtime.main -o harness-runtime
+blood build --lto thin --opt s harness.runtime.main -o harness-runtime
 blood build --lto thin --opt 3 harness.manager.main -o harness-manager
 blood build --lto thin --opt 3 harness.acp.main -o harness-acp
 blood build --lto thin --opt 3 harness.native.main -o harness-native
@@ -31,9 +31,10 @@ Entry points and sizes:
 | Binary | Entry | Role | Gate |
 |---|---|---|---|
 | `harness` | `harness.app.main` | Thin launcher/routes/status; hops to manager/runtime/ACP | ≤ 2,097,152 bytes |
-| `harness-runtime` | `harness.runtime.main` | TUI, headless `ask`/`resume` | ≤ 2,818,048 bytes |
+| `harness-runtime` | `harness.runtime.main` | TUI, headless `ask`/`resume` | ≤ 2,883,584 bytes |
 | `harness-manager` | `harness.manager.main` | Installer, doctor, catalog, extensions, content, web-search | uncapped |
 | `harness-acp` | `harness.acp.main` | ACP v1 stdio server | ≤ 2,097,152 bytes |
+| `harness-bimg` | `bimgcodec.main` | Bounded image codec/resize helper (uncapped) | helper |
 | `harness-native` | `harness.native.main` | Native search/delegation helper | uncapped |
 
 Helper binaries used by backend/plugin conformance and installed catalog plugins are built from their own entries: `harness.find.main` → `harness-find`, `harness.find_fd.main` → `harness-find-fd`, `harness.json.main` → `harness-json`, `harness.json_jq.main` → `harness-json-jq`, `harness.pick.main` → `harness-pick`, `harness.pick_fzf.main` → `harness-pick-fzf`, `harness.diff.main` → `harness-diff`, `harness.web_search.main` → `harness-web-search`, `harness.plugin_echo.main` → `harness-echo`. `bench/gates.sh` builds all of them with `--lto thin --opt 3` and verifies curated catalog artifacts.
@@ -43,16 +44,26 @@ Keep the binaries as siblings in one directory (for example the repository root 
 ## Release bootstrap
 
 `release.lock` pins the deterministic release archive (`harness-0.1.0-linux-x86_64-v3.tar.gz`,
-built by `bench/release_bundle.sh` from the 14 binaries, `catalog/`, and `LICENSE`) by
-SHA-256 and names its HTTPS release URL. `bootstrap.sh` downloads that pinned archive
-(HTTPS or strict exact loopback HTTP with numeric port and no userinfo), verifies it with
+built by `bench/release_bundle.sh` from the core binaries, official optional components,
+helper binaries, `catalog/`, `LICENSE`, and the generated `components.json` manifest) by
+SHA-256, version, platform, channel, and HTTPS release URL. The member list is explicitly
+sorted with `LC_ALL=C`; tar metadata (mtime `0`, owner/group `0`, numeric owner) and gzip
+headers (no mtime or embedded filename) are fixed, so identical inputs produce
+byte-identical archives. `tests/release_reproducibility.py` rebuilds twice, compares the
+bytes and `release.lock` digest, validates the manifest and archive layout, and statically
+reviews the installer/packaging/workflow files.
+
+`bootstrap.sh` is the POSIX shell bootstrap. It downloads that pinned archive only from
+HTTPS or strict exact loopback HTTP with a numeric port and no userinfo, verifies it with
 fixed `/usr/bin/sha256sum` (environment overrides are not honored), rejects
-absolute/parent-traversal/symlink/hardlink/special archive members, stages and replaces the
-release under the prefix with rollback on installer failure or interruption (two renames;
-not atomic directory exchange), and launches that release's `harness install` with
-forwarded arguments.
-The default prefix is `$XDG_DATA_HOME/harness`, falling back to
-`$HOME/.local/share/harness`; a failed installer restores any previous prefix.
+absolute/parent-traversal/symlink/hardlink/special archive members, requires the release
+manifest and catalog checksums, stages and replaces the release under the prefix with
+rollback on installer failure or interruption (two renames; not atomic directory exchange),
+and launches that release's `harness install` with forwarded arguments. It validates the
+lock's `version`, `platform` (`linux-x86_64-v3`), and `channel` (`stable`) and refuses
+unsupported hosts; the only published platform is Linux x86-64-v3. The default prefix is
+`$XDG_DATA_HOME/harness`, falling back to `$HOME/.local/share/harness`; a failed installer
+restores any previous prefix, and an interrupted fresh install removes the partial prefix.
 
 ```sh
 # Download/verify the pinned release, install it under the default prefix, and configure.
@@ -66,6 +77,146 @@ The default prefix is `$XDG_DATA_HOME/harness`, falling back to
 For local verification without the public URL, pass `--url` pointing at an exact loopback
 HTTP server serving the same pinned archive; checksum verification is still enforced from
 `release.lock`. Checksums are not signatures: see [security.md](security.md).
+
+### Offline and local-source installs
+
+The bootstrap supports a local pinned archive without network access:
+
+```sh
+# Explicit local archive; still verified against release.lock's SHA-256.
+./bootstrap.sh --archive ./harness-0.1.0-linux-x86_64-v3.tar.gz --profile recommended
+
+# Offline mode resolves the archive beside the lock file (no URL fetch).
+./bootstrap.sh --offline --lock ./release.lock --profile recommended
+```
+
+`--archive FILE` copies a regular non-symlink file into a private temporary directory
+before verification; `--offline` resolves `<lock-dir>/<archive>` from `release.lock` and
+fails if it is absent. Both modes still enforce the lock SHA-256, member safety, release
+manifest metadata, and catalog SHA-256, and neither invokes the downloader. `--url` cannot
+be combined with `--archive` or `--offline`. A lock without `url=` is accepted only when a
+local archive source is supplied. For catalog/plugin selection, `harness install --catalog
+PATH` accepts only a local verified catalog file and continues to deny network catalog
+and artifact URLs; the offline bootstrap forwards installer arguments unchanged.
+
+### PowerShell bootstrap
+
+`install.ps1` (PowerShell 7+) mirrors `bootstrap.sh`: `-Lock`, `-Url`, `-Archive`,
+`-Offline`, `-Prefix`, and installer arguments after `--`. It reads the same
+`release.lock`, enforces the stable channel/platform and HTTPS-or-exact-loopback URL
+policy, uses `Invoke-WebRequest` with `-MaximumRedirection 0 -NoProxy`, verifies SHA-256
+with `Get-FileHash`, rejects traversal/absolute/symlink/hardlink/special members, validates
+`components.json` checksums and sizes, verifies catalog `SHA256SUMS`, and stages with
+backup/rollback on failure. It fails closed on non-Linux or non-x64 hosts because only
+`linux-x86_64-v3` archives are published.
+
+```powershell
+pwsh ./install.ps1 -- --dry-run --json --profile recommended
+pwsh ./install.ps1 -Offline -Archive ./harness-0.1.0-linux-x86_64-v3.tar.gz -- --yes --profile recommended
+```
+
+PowerShell runtime verification is recorded in `evidence/phase16/installers.md`; when
+`pwsh` is unavailable on the verification host, the script is syntax-reviewed and covered
+by static checks in `tests/release_reproducibility.py` only (not claimed as runtime-tested).
+
+### Self-update and rollback
+
+`harness update --self` (or `update --self --json`) replaces an installed prefix
+only from a verified local pinned release archive. The manager reads
+`release.lock` (or `HARNESS_RELEASE_LOCK`), requires `channel=stable` and a
+platform matching the running host, resolves an archive from `--archive PATH`,
+`HARNESS_RELEASE_ARCHIVE`, or `<lock-dir>/<archive>`, and never fetches a URL
+itself. The installer/bootstrap path remains the bounded download route.
+
+Before any swap the transaction validates:
+
+- the archive is a regular non-symlink, non-group/other-writable file whose
+  SHA-256 matches `release.lock`;
+- every tar member is a relative regular file or directory with no parent
+  traversal, symlink, hardlink, or special file;
+- the staged `components.json` version/channel/platform matches the lock, lists
+  every required release file, and every listed file's size and SHA-256 match;
+- `catalog/SHA256SUMS` verifies against the staged catalog with fixed
+  `/usr/bin/sha256sum` and `/usr/bin/tar` under a scrubbed environment.
+
+The swap uses the installer stage/backup rename protocol under a shared
+installer lock (`$XDG_CONFIG_HOME/harness/install.lock`, overridable
+with `HARNESS_INSTALL_LOCK`; `harness install` holds the same lock while
+applying). A failed rename restores the previous prefix. Stale
+stage/backup directories left by an interrupted attempt are cleaned on the next
+locked update; a backup left with the prefix missing is restored by the
+transaction recovery helper when that prefix is targeted again (the transaction
+tests cover this path, but an installed prefix that lost all binaries must be
+started from a surviving copy or reinstalled). `harness install` holds the same
+installer lock while applying so it cannot write installer config concurrently
+with a swap. User package state, user config, and the installer config outside
+the prefix are never modified. JSON/text output
+reports changed components (`added`, `updated`, `removed`) with file counts.
+
+```sh
+harness update --self --archive ./harness-0.2.0-linux-x86_64-v3.tar.gz --json
+harness update --check --json   # availability only; no replacement
+```
+
+Offline mode fails closed when the lock-adjacent archive is missing, the
+archive checksum or staged manifest hash mismatches, or the metadata channel/
+platform is unsupported. The manager does not download from `release.lock`'s
+URL; use `bootstrap.sh` when network acquisition is intended.
+
+### Release channels and versions
+
+- `stable` is the only published channel. `release.lock` pins `version=0.1.0`,
+  `platform=linux-x86_64-v3`, `channel=stable`, the archive name, its SHA-256, and the
+  release download URL. Bootstraps reject any other channel value rather than guessing.
+- Version tags are `v<version>` (for example `v0.1.0`); the published-release workflow
+  refuses to publish when the tag does not match `release.lock`'s version.
+- Beta/nightly channels, Windows/macOS/Linux-arm64/Termux archives, and signed artifacts
+  are not published. Checksums are not signatures; see [security.md](security.md).
+- Development builds use the repository build steps below; they are not claimed as
+  published releases.
+
+### Component manifest
+
+The release archive includes `components.json` at its root:
+
+```json
+{
+  "format_version": 1,
+  "version": "0.1.0",
+  "channel": "stable",
+  "platform": "linux-x86_64-v3",
+  "components": [
+    {"id": "core", "kind": "core", "required": true, "files": [{"path": "harness", "sha256": "...", "bytes": 0}]},
+    {"id": "rpc", "kind": "optional-component", "required": false, "files": [{"path": "harness-rpc", "sha256": "...", "bytes": 0}]}
+  ]
+}
+```
+
+`core` (`harness`, `harness-runtime`, `harness-manager`, `harness-acp`,
+`harness-native`), `helpers` (find/json/pick/diff/web-search/echo helpers), `catalog`, and
+`license` are required; `rpc`, `tool`, `codemode`, `tool-echo`, and `sdk-demo` are
+official optional components (`"required": false`, `"kind": "optional-component"`) that
+the installer selects through profiles/plugins rather than auto-enabling. The manifest
+records every archived file's path, SHA-256, and byte size; bootstraps require it and check
+its version/channel/platform metadata against the lock (the PowerShell script also
+verifies every manifest checksum and size after extraction and before swapping the prefix).
+
+### Package manager integrations
+
+Local packaging integration templates live under `scripts/packaging/` and pin the same
+version, URL, and SHA-256 as `release.lock`:
+
+- `homebrew/harness.rb` — Linux x86-64 Homebrew formula; installs the release tree under
+  `libexec` with a `harness` exec wrapper.
+- `aur/PKGBUILD` — Arch x86-64 package that extracts the pinned archive to
+  `/usr/lib/harness` with a `/usr/bin/harness` wrapper.
+- `debian/build-deb.sh ARCHIVE OUT.deb` — builds a local `.deb` with `dpkg-deb` and
+  `SOURCE_DATE_EPOCH=0`; it requires the already-downloaded archive, verifies the lock
+  SHA-256 and catalog checksums first, and fails if `dpkg-deb` is absent.
+
+These are repository templates, not submissions to public package registries; no registry
+publication is claimed. `tests/release_reproducibility.py` checks that all templates stay
+pinned to `release.lock` and that the Debian script performs no downloads.
 
 ## Clean-HOME installation
 

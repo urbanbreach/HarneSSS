@@ -4,6 +4,13 @@ Plugins (extensions) are separate Blood binaries installed under `$XDG_CONFIG_HO
 
 ## Package layout and build
 
+A copyable v2 starter lives in `templates/blood-plugin/` (buildable
+`harness.plugin_template.main`, manifest skeleton, README). It dogfoods the
+lightweight `harness.sdk.ext` (`sdk/ext/`) helpers for tool descriptors and
+result envelopes; the main `harness.sdk` package additionally builds and
+validates manifests, framed requests/responses, command/UI descriptors, and
+conformance fixtures.
+
 Official examples live in `plugin/echo/` and `plugin/web_search/`:
 
 ```text
@@ -44,13 +51,24 @@ The entry is later read from a no-follow descriptor, re-hashed with external `/u
 }
 ```
 
-- `id`, `version`: `[a-z0-9._-]`, 1–64 chars, not `.`/`..`; `api_version` must be `1`.
+- `id`, `version`: `[a-z0-9._-]`, 1–64 chars, not `.`/`..`; `api_version` is `1` for v1 plugins and `1` or `2` for v2 plugins.
 - `entry_point`: relative path only; no leading `/`, backslash, NUL, empty, `.` or `..` components; ≤256 chars. Installed under the immutable version directory and executed from the verified descriptor.
 - `capabilities`: 1–64 tokens (`[a-z0-9._-]`, ≤64 chars, unique; encoded via `harness.extension.encode_capabilities`).
 - `permissions`: allowlist `fs.read`, `fs.write`, `process`, `network`; no duplicates. `network` (and any `web-search` capability) requires explicit approval before spawn; fs/process permissions are declarative (no OS sandbox).
 - `dependencies`: `id@version` pins; no self-dependency, duplicates, or empty parts. Enabled dependents protect updates/disable/remove.
 - `sha256`: exactly 64 lowercase hex; verified at install/update/doctor and every call.
-- `config_schema`: must be a JSON object; schemas containing credential markers (`default`, `token`, `api_key`, `secret`, `password` in lowercased encoded text) are rejected.
+- `config_schema`: strict JSON object schema. Required shape: `{"type":"object","properties":{...}}` (at most 64 properties), optional `required` list, optional `additionalProperties: false`; no other root/property keys are accepted. Property types are `string` (optional `minLength`/`maxLength` up to 4096), `integer` (optional `minimum`/`maximum`), and `boolean`; properties may declare a bounded `enum` of matching scalar values and a printable `description` (≤256 chars). Unknown/duplicate properties, fractional bounds, invalid names, and schemas containing credential markers (`default`, `token`, `api_key`, `secret`, `password` in lowercased encoded text) are rejected.
+- `commands` (optional, API v2 + `commands` capability): up to 64 static slash-command descriptors `{"name":"echo","description":"Echo an argument","argument_hint":"[text]","completions":["alpha","beta"]}`. Names use the prompt-ID alphabet; descriptions are ≤4096 printable bytes, hints ≤256, completions ≤64 unique values of ≤256 bytes. Control characters, duplicate names/completions, API v1 declarations, and declarations without the `commands` capability are rejected.
+
+Plugin values are stored at `$XDG_CONFIG_HOME/harness/extension-config/<id>.json` (private directory mode 0700, file mode 0600, atomic writes). Strings must be printable and ≤4096 bytes; unknown/duplicate keys, wrong types, out-of-range values, symlinks, and wrong modes fail closed. Use the settings panel (plugin config rows, reload item, boolean/enum cycling) or the CLI:
+
+```sh
+harness extension config ID                 # render key=value fields
+harness extension config ID --schema [--json]
+harness extension config ID KEY=VALUE ...   # validate + write (required fields enforced)
+harness extension config ID --json
+harness extension config ID --reset
+```
 
 Project-origin plugins require explicit trust (`--project --trust-project` or `harness install --trust-project` with a trusted catalog/plan). Untrusted projects are reported and never executed.
 
@@ -75,6 +93,44 @@ Extension request JSON (`version`, `id`, `capability`, `operation`, `payload`):
 
 The `echo` plugin implements this in `plugin/echo/main.blood` using `harness.frame` + `harness.extension` helpers. It answers `hello` with `["echo"]`, `remote-error` with a denied error, and otherwise requires `capability=="echo"` and `operation=="echo"`, echoing the payload.
 
+## Tool-provider protocol (API version 2)
+
+API version 2 manifests use the same framed sidecar transport and permissions. A
+plugin that declares the `tools` capability answers two operations:
+
+- `operation: "list"`, payload `{}` or empty: payload is a JSON array of tool
+  descriptors `{"name": "...", "description": "...", "parameters": <JSON Schema>}`.
+- `operation: "call"`, payload `{"name": "<tool>", "arguments": {<object>}}`: payload is
+  either a result envelope `{"content": [{"type": "text", "text": "..."}], "isError": false}`
+  or a remote error.
+
+`plugin/tool_echo/` is a minimal working Blood example. It can be exercised directly:
+
+```sh
+blood build --lto thin --opt 3 harness.plugin_tools.main -o harness-tool-echo
+harness extension install manifest.json harness-tool-echo --json
+harness extension call tool-echo tools list '{}' --json
+harness extension call tool-echo tools call '{"name":"echo_text","arguments":{"text":"hi"}}' --json
+```
+
+Tool results are bounded JSON strings; model-schema registration and the single
+permission path for extension tools are the runtime integration layer above this
+protocol.
+
+## Command-provider protocol (API version 2)
+
+An API v2 manifest declares static command metadata in `commands` and the
+`commands` capability. The sidecar answers `commands` `call` requests with
+payload `{"name": "<command>", "arguments": "<raw argument text>"}` and returns
+`{"action": "prompt"|"message", "text": "<injected text>"}` or a remote error.
+Argument text is bounded to 65536 bytes with no NUL; injected text must be
+non-empty and bounded the same way. The host validates the exact object keys
+and action before injecting; command metadata is read from the manifest, so
+completion does not spawn the plugin. `plugin/command_echo/` is the reference
+fixture and `harness.sdk.ext.command_descriptor_with_completions`,
+`command_call_payload`, `command_prompt_result`, and `command_message_result`
+build the manifest/call/result shapes.
+
 ## Install, trust, lifecycle, and calls
 
 ```sh
@@ -93,7 +149,7 @@ harness extension doctor --json
 - Identical reinstall is idempotent; immutable version content rejects differing bytes; interrupted writes heal only the missing counterpart. Updates/replacements that would break an enabled dependent are rejected.
 - `--yes` authorizes network/web-search approval; non-network plugins still run with a fixed minimal environment. `HARNESS_CAPABILITY_TOKEN` is validated and passed only through the trusted web-search path; do not rely on inherited environment variables.
 - Web-search configuration (`HARNESS_WEB_SEARCH_BASE_URL`, `HARNESS_WEB_SEARCH_AUTH_FILE`, `HARNESS_WEB_SEARCH_TIMEOUT_MS`) is validated in the app/runtime gate and inside the sidecar; see `plugin/web_search/` for a production network plugin (snapshotted auth fd, URL/auth/timeout bounds, loopback HTTP or HTTPS).
-- Plugins can be listed read-only in the TUI with `/plugins`; malformed locks report an unavailable state and `harness doctor` diagnoses them.
+- Plugins can be listed read-only in the TUI with `/plugins`; extension-declared commands appear in slash completion (with argument completion) and take precedence over prompt templates. Malformed locks report an unavailable state and `harness doctor` diagnoses them.
 
 ## Testing a plugin
 

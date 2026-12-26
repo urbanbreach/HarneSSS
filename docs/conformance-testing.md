@@ -33,7 +33,7 @@ Fuzz failures print a `bt1_` replay token; replay it on the same source. ASan ru
 ## Full release gate
 
 ```sh
-TOKEI=$(command -v tokei) HARNESS_LOC_LIMIT=60000 \
+TOKEI=$(command -v tokei) HARNESS_LOC_LIMIT=112000 \
   HARNESS_SEARCH_BASELINE_DIR=/path/to/previous-release-binaries \
   bash bench/gates.sh evidence/phase7/gate
 ```
@@ -42,7 +42,7 @@ TOKEI=$(command -v tokei) HARNESS_LOC_LIMIT=60000 \
 
 - `blood check --all-errors`, `blood lint`, full debug `blood test --timeout 20`, release `blood test --release --timeout 20 --skip-tag vm`.
 - `blood build --lto thin --opt 3` for the five release binaries (`harness`, `harness-runtime`, `harness-manager`, `harness-acp`, `harness-native`) and helper/plugin binaries (`harness-find`, `harness-find-fd`, `harness-json`, `harness-json-jq`, `harness-pick`, `harness-pick-fzf`, `harness-diff`, `harness-web-search`, `harness-echo`).
-- Binary size/SHA-256 records for `harness`, `harness-runtime` (2,818,048 cap), `harness-acp` (2 MiB cap), helpers/plugins; `bench/loc.py --max-code ${HARNESS_LOC_LIMIT}` with Blood-specific counting (tokei for C/Python/Shell; blank/`//`/code for Blood, triple-quoted block lines counted as code).
+- Binary size/SHA-256 records for `harness`, `harness-runtime` (3,489,792 cap), `harness-acp` (2,097,152 cap), helpers/plugins; `bench/loc.py --max-code ${HARNESS_LOC_LIMIT}` with Blood-specific counting (tokei for C/Python/Shell; blank/`//`/code for Blood, triple-quoted block lines counted as code).
 - Release artifact pinning: deterministic `bench/release_bundle.sh` archive must match `release.lock` SHA-256, and `tests/bootstrap_integration.py` verifies the bootstrap's loopback download, strict loopback URL/userinfo rejection, fixed-tool checksum rejection, absolute/parent-traversal/symlink/hardlink/special archive rejection, trailing-slash prefix normalization, clean-HOME install, idempotence, and content/mode-preserving installer-failure prefix rollback.
 - Core reachability/marker audit (`tests/core_reachability.py`).
 - Integration/conformance: `ask_integration.sh`, `runtime_integration.py`, `harness_integration.py`, `capability_tools_integration.py`, `echo` plugin build, `extension_integration.py`, curated catalog `sha256sum -c` + `cmp`, `installer_integration.py` (clean temporary HOME/XDG matrix), `content_integration.py`, `content_runtime_integration.py`, `acp_integration.py`, standalone `examples/acp_client.py` via `tests/external_acp_client.py`, web conformance/modular/benchmark, search/find/json/pick/diff conformance + modular + benchmarks, JSON sweep, sidecar integration.

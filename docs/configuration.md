@@ -1,6 +1,6 @@
 # Configuration
 
-HarneSSS follows XDG paths, requires absolute `HOME` or `XDG_CONFIG_HOME`, and refuses symlinked configuration or `.harness` directories. Unknown keys are rejected (fail closed).
+HarneSSS follows XDG paths, requires absolute `HOME` or `XDG_CONFIG_HOME`, and refuses symlinked configuration or `.harness` directories. Unknown keys are rejected (fail closed). `--agent-dir DIR` (or `HARNESS_AGENT_DIR=DIR`) overrides the XDG configuration and state roots and places `config.json`, `installer/`, `extensions/`, `packages/`, `content/`, `mcp.json`, and `sessions/` directly under `DIR`.
 
 ## User provider configuration
 
@@ -9,6 +9,7 @@ File: `$XDG_CONFIG_HOME/harness/config.json` (fallback `$HOME/.config/harness/co
 Allowed keys: `provider` (`openai` or `anthropic`), `base_url`, `model`, `api_key`, `theme`, `max_turns`, `timeout_ms`.
 
 - Defaults: `provider=openai`, `base_url` defaults to `https://api.openai.com/v1` or `https://api.anthropic.com/v1`, `max_turns=4` (1..16), `timeout_ms=30000` (1..300000). A nonempty `model` and `api_key` (≤4096 bytes, single line) are required at provider load.
+- An `api_key` (config or provider-specific environment variable) beginning with `!` is run as a secret command through `/bin/sh -c` with a 10-second timeout and bounded 8 KiB capture; its trimmed stdout must be one non-empty line ≤4096 bytes. Nonzero exit, empty output, multiline output, timeout, truncation, or non-UTF-8 output fails closed with an actionable diagnostic. The stored config keeps the `!` command; the resolved key goes only to the mode-0600 provider header file, and TUI/launcher processes resolve at provider load (reloading only on explicit credential changes).
 - `base_url` ≤2048 bytes and validated as **HTTPS or exact loopback HTTP** (`localhost`, `::1`, `127.0.0.1`) with no userinfo, backslash, query, or fragment. Remote plaintext HTTP is rejected.
 - `theme` is TUI-only and defaults to `system`; user config may set any valid theme name (built-in `dark`, `light`, `system`, or a custom JSON theme), project config cannot. Custom themes live in `$XDG_CONFIG_HOME/harness/themes/<name>.json` (fallback `$HOME/.config/harness/themes/<name>.json`) and `<workspace>/.harness/themes/<name>.json`; workspace files override user files. Theme JSON uses `name`, optional `appearance` (`dark`/`light`), optional `vars`, required `colors`, and optional `export`; values accept empty terminal default, 256-color indices, `#rgb`/`#rrggbb`, `oklch()`, `okhsl()`, and variable references. Invalid files are ignored by the picker and rejected at startup. Press `/reload` to reload changed theme files.
 - The provider API key is written to `$XDG_CONFIG_HOME/harness/providers/<provider>.header` (mode 0600, directory 0700) as `Authorization: Bearer …` (OpenAI) or `x-api-key: …` (Anthropic). Curl receives `--header @<file>` and stdin body; the key itself is never passed in argv. Redaction uses the header value (`ProviderConfig.secrets`).
@@ -35,6 +36,8 @@ Environment is applied after user + project configuration:
 | `HARNESS_OPENAI_MODEL`, `HARNESS_ANTHROPIC_MODEL` | Model name |
 | `HARNESS_MAX_TURNS` | Integer turn limit (1..16) |
 | `HARNESS_TIMEOUT_MS` | Provider timeout in ms (1..300000) |
+| `HARNESS_BRANCH_SUMMARY_SKIP` | `1`/`true` skips branch-summary provider calls while still tracking touched files (`0`/`false`/empty disables skipping) |
+| `HARNESS_BRANCH_SUMMARY_RESERVE_TOKENS` | Branch-summary byte budget in tokens (64..1000000, ×4 bytes, capped at 32 KiB; default 2048) |
 | `HARNESS_THEME` | Startup TUI theme (`dark`/`light`/`system`/custom); also accepted in user config |
 | `HARNESS_GLYPHS` | TUI glyph mode environment knob (see `app/ui/run.blood`) |
 | `HARNESS_MANAGER`, `HARNESS_RUNTIME`, `HARNESS_ACP` | Trusted absolute launcher/delegate overrides used by the launcher; relative paths, invalid UTF-8, missing/non-executable files fail closed |
