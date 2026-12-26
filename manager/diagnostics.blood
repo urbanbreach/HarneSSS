@@ -1,0 +1,1131 @@
+namespace harness.manager
+
+// Phase 12 update/diagnostics surfaces. Package mutation helpers reuse the
+// existing strict immutable package store and extension installer; this file
+// only adds top-level target selection, release-lock checks, changelog output,
+// config inspection, and package state inspection.
+
+@derive(std.Json, Eq)
+priv struct ConfigExtensionRow {
+    id: str
+    version: str
+    enabled: bool
+    trusted: bool
+    capabilities: Vec<str>
+    permissions: Vec<str>
+}
+
+@derive(std.Json, Eq)
+priv struct ConfigPackageRow {
+    id: str
+    version: str
+    source_kind: str
+    source_origin: str
+    git_commit: str
+    scope: str
+    workspace: str
+    trusted: bool
+    extensions: Vec<str>
+}
+
+@derive(std.Json, Eq)
+priv struct ConfigMcpRow {
+    name: str
+    transport: str
+    enabled: bool
+    exposure: str
+}
+
+priv struct PackageUpdateResult {
+    id: str
+    from_version: str
+    to_version: str
+    changed: bool
+}
+
+@derive(std.Json, Eq)
+priv struct UpdateFailure {
+    id: str
+    error: str
+}
+
+priv struct ReleaseMetadata {
+    version: str
+    platform: str
+    channel: str
+    archive: str
+    sha256: str
+    url: str
+    lock_dir: str = ""
+}
+
+@derive(std.Json, Eq)
+pub struct ReleaseSummary {
+    pub present: bool
+    pub version: str
+    pub platform: str
+    pub channel: str
+    pub archive: str
+    pub sha256_present: bool
+    pub update_available: bool
+}
+
+pub fn empty_release_summary() -> ReleaseSummary {
+    ReleaseSummary { present: false, version: "", platform: "", channel: "", archive: "", sha256_present: false, update_available: false }
+}
+
+priv struct SelfUpdateReport {
+    ok: bool
+    code: u8
+    updated: bool
+    available: bool
+    check: bool
+    force: bool
+    offline: bool
+    latest: str
+    message: str
+    release: ReleaseSummary
+    components: Vec<UpdateComponentChange> = []
+}
+
+priv const FALLBACK_CHANGELOG: str = """
+# Changelog
+
+## [0.1.0]
+
+- Initial HarneSSS release: launcher, runtime, TUI, ACP v1, sessions, providers, models, extensions, content, packages, installer, and diagnostics.
+- Added top-level `version`, `changelog`, `config --inspect`, package-aware `remove`/`uninstall`, `list --packages`, self/catalog `update`, and `--agent-dir`.
+"""
+
+priv fn diagnostics_write(text: str) -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(text)?
+        0u8
+    } catch {
+        std.sys.IoError { .. } => 1u8,
+    }
+}
+
+
+priv fn diagnostics_read_text_optional(path: str, limit: u64) -> Option<str> needs { std.sys.Fs } {
+    let bytes_opt: Option<std.bytes.Bytes> = try {
+        read_optional(path, limit)?
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(bytes) = bytes_opt else { return .None }
+    harness.app.utf8_text(bytes.view_of())
+}
+
+priv fn diagnostics_search_paths(env_name: str, relative: str) -> Vec<str> needs { std.sys.Env, std.sys.Process, std.sys.FsSys } {
+    let candidates = Vec.new<str>()
+    match std.sys.Env.var(env_name) {
+        .Some(path) if path.starts_with("/") && path.len() > 1u64 => candidates.push(path),
+        _ => (),
+    }
+    let executable_opt: Option<str> = try std.sys.Process.self_path()
+    match executable_opt {
+        .Some(executable) => {
+            let parent_opt = store_parent_or_none(executable)
+            match parent_opt {
+                .Some(parent) => {
+                    candidates.push(std.path.join(parent.clone(), relative.clone()))
+                    candidates.push(std.path.join(parent, "../${relative}"))
+                },
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+    let cwd = std.sys.cwd() ?? "."
+    candidates.push(std.path.join(cwd, relative))
+    candidates
+}
+
+// ---- Changelog -----------------------------------------------------------
+
+priv fn read_changelog_candidate(path: str) -> Option<str> needs { std.sys.Fs } {
+    let text = diagnostics_read_text_optional(path, 262_144u64)
+    let .Some(text) = text else { return .None }
+    if text.is_empty() { return .None }
+    .Some(text)
+}
+
+priv fn load_changelog() -> str needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process } {
+    let candidates = diagnostics_search_paths("HARNESS_CHANGELOG_PATH", "CHANGELOG.md")
+    for path in candidates.view_of() {
+        match read_changelog_candidate(path.clone()) {
+            .Some(text) => return text,
+            .None => (),
+        }
+    }
+    FALLBACK_CHANGELOG.clone()
+}
+
+pub fn changelog_main(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Stdio } {
+    let json = false
+    let index = 1u64
+    while index < args.len() {
+        let arg = args[index]
+        if arg == "--help" || arg == "-h" {
+            if args.len() != 2u64 { std.sys.Stdio.eprintln("usage: harness changelog [--json]"); return 2u8 }
+            return diagnostics_write("usage: harness changelog [--json]\n")
+        }
+        if arg == "--json" { json = true } else { std.sys.Stdio.eprintln("usage: harness changelog [--json]"); return 2u8 }
+        index += 1u64
+    }
+    let text = load_changelog()
+    if json {
+        let out = "{\"name\":\"harness\",\"version\":\"${harness.app.VERSION}\",\"changelog\":${std.json.encode(text)}}\n"
+        return diagnostics_write(out)
+    }
+    let out = text.clone()
+    if !out.ends_with("\n") { out.push("\n") }
+    diagnostics_write(out)
+}
+
+// ---- Release metadata and self update -----------------------------------
+
+priv fn release_bool_text(value: str) -> bool {
+    !value.is_empty() && store_clean_text(value, 4096u64)
+}
+
+priv fn release_version_valid(text: str) -> bool {
+    if text.is_empty() || text.len() > 64u64 { return false }
+    for scalar in text.chars() {
+        let ok = (scalar >= '0' && scalar <= '9') || scalar == '.'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn parse_release_lock(text: str) -> Option<ReleaseMetadata> {
+    let version = ""
+    let platform = ""
+    let channel = ""
+    let archive = ""
+    let sha256 = ""
+    let url = ""
+    let seen = Set.new<str>()
+    for raw_line in std.text.split(text, "\n") {
+        let line = raw_line.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        let eq_opt: Option<u64> = try line.find("=")
+        let .Some(eq) = eq_opt else { return .None }
+        let key = line[0..eq].trim()
+        let value = line[eq + 1u64..].trim()
+        if !seen.insert(key.clone()) { return .None }
+        if key == "version" { version = value.clone() }
+        else if key == "platform" { platform = value.clone() }
+        else if key == "channel" { channel = value.clone() }
+        else if key == "archive" { archive = value.clone() }
+        else if key == "sha256" { sha256 = value.clone() }
+        else if key == "url" { url = value.clone() }
+        else { return .None }
+    }
+    if !seen.contains("version") || !seen.contains("platform") || !seen.contains("channel") || !seen.contains("archive") || !seen.contains("sha256") {
+        return .None
+    }
+    if !release_version_valid(version.clone()) || !release_bool_text(platform.clone()) || !release_bool_text(channel.clone()) {
+        return .None
+    }
+    if !valid_hash(sha256.clone()) || !release_bool_text(archive.clone()) || !release_bool_text(url.clone()) {
+        return .None
+    }
+    .Some(ReleaseMetadata { version, platform, channel, archive, sha256, url })
+}
+
+priv fn load_release_metadata() -> Option<ReleaseMetadata> needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process } {
+    let candidates = diagnostics_search_paths("HARNESS_RELEASE_LOCK", "release.lock")
+    for path in candidates.view_of() {
+        let text_opt = diagnostics_read_text_optional(path.clone(), 65_536u64)
+        let .Some(text) = text_opt else { continue }
+        let parsed = parse_release_lock(text)
+        match parsed {
+            .Some(meta) => {
+                let lock_parent = std.path.parent(path.clone()) ?? "."
+                meta.lock_dir = lock_parent
+                return .Some(meta)
+            },
+            .None => (),
+        }
+    }
+    .None
+}
+
+pub fn release_summary() -> ReleaseSummary needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process } {
+    let current = harness.app.VERSION
+    let release_opt = load_release_metadata()
+    let .Some(release) = release_opt else {
+        return empty_release_summary()
+    }
+    let newer = release.version != current && version_at_least(release.version.clone(), current.clone())
+    release_summary_for(release, newer)
+}
+
+pub fn release_summary_json(summary: ReleaseSummary) -> str {
+    std.json.encode(summary)
+}
+
+pub fn release_display_line(release: ReleaseSummary) -> str {
+    if release.present {
+        return "release: version=${release.version} platform=${release.platform} channel=${release.channel} offline_metadata=local update=${if release.update_available { "available" } else { "current" }}\n"
+    }
+    "release: unavailable offline_metadata=none\n"
+}
+
+priv fn release_summary_for(release: ReleaseMetadata, newer: bool) -> ReleaseSummary {
+    ReleaseSummary { present: true, version: release.version.clone(), platform: release.platform.clone(), channel: release.channel.clone(), archive: release.archive.clone(), sha256_present: true, update_available: newer }
+}
+
+priv fn self_report_fail(move report: SelfUpdateReport, message: str) -> SelfUpdateReport {
+    report.ok = false
+    report.code = 1u8
+    report.message = message.clone()
+    report
+}
+
+priv fn self_update_report(check: bool, force: bool, archive_arg: str, offline: bool) -> SelfUpdateReport needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.os.Libc } {
+    let report = SelfUpdateReport { ok: true, code: 0u8, updated: false, available: false, check, force, offline, latest: "", message: "", release: empty_release_summary(), components: Vec.new<UpdateComponentChange>() }
+    let release_opt = load_release_metadata()
+    let .Some(release) = release_opt else {
+        let message = if offline { "release metadata is unavailable or malformed; offline mode uses local release.lock only" } else { "release metadata is unavailable or malformed" }
+        return self_report_fail(report, message)
+    }
+    let newer = release.version != harness.app.VERSION && version_at_least(release.version.clone(), harness.app.VERSION)
+    report.available = newer
+    report.latest = release.version.clone()
+    report.release = release_summary_for(release.clone(), newer)
+    if check {
+        report.message = if newer { "update available" } else { "harness is up to date" }
+        return report
+    }
+    if !newer && !force {
+        report.message = "harness is already up to date"
+        return report
+    }
+    let prefix = try {
+        self_install_prefix()?
+    } catch {
+        err => return self_report_fail(report, "self-update could not resolve the installation prefix: ${store_error_detail(err)}"),
+    }
+    let outcome = perform_self_update(prefix, release.lock_dir.clone(), release.version.clone(), release.platform.clone(), release.channel.clone(), release.archive.clone(), release.sha256.clone(), archive_arg)
+    if !outcome.ok { return self_report_fail(report, outcome.message.clone()) }
+    report.updated = true
+    report.message = outcome.message.clone()
+    report.components = move outcome.components
+    report
+}
+
+priv fn self_report_json(report: SelfUpdateReport, extra_ok: bool) -> str {
+    let ok = report.ok && extra_ok
+    "{\"ok\":${harness.app.json_bool_text(ok)},\"updated\":${harness.app.json_bool_text(report.updated)},\"check\":${harness.app.json_bool_text(report.check)},\"available\":${harness.app.json_bool_text(report.available)},\"offline\":${harness.app.json_bool_text(report.offline)},\"current\":${std.json.encode(harness.app.VERSION)},\"latest\":${std.json.encode(report.latest.clone())},\"message\":${std.json.encode(report.message.clone())},\"release\":${release_summary_json(report.release.clone())},\"components\":${std.json.encode<Vec<UpdateComponentChange>>(report.components)}}"
+}
+
+priv fn self_report_text(report: SelfUpdateReport) -> str {
+    if report.ok && report.check && report.available {
+        return "update available: harness ${harness.app.VERSION} -> ${report.latest}\n"
+    }
+    if report.ok && report.updated {
+        let out = "updated harness ${harness.app.VERSION} -> ${report.latest}\n"
+        for change in report.components.view_of() {
+            out.push("  component ${change.id}: ${change.change} (+${std.text.show(change.files_added)} ~${std.text.show(change.files_changed)} -${std.text.show(change.files_removed)})\n")
+        }
+        return out
+    }
+    if report.ok && report.available {
+        return "harness is up to date (v${harness.app.VERSION})\n"
+    }
+    if report.ok {
+        return "harness is already up to date (v${harness.app.VERSION})\n"
+    }
+    "harness update: ${report.message}\n".clone()
+}
+
+priv fn emit_self_report(report: SelfUpdateReport, json: bool) -> u8 needs { std.sys.Stdio } {
+    if json {
+        let out = "${self_report_json(report.clone(), true)}\n"
+        let code = diagnostics_write(out)
+        if code != 0u8 { return code }
+        return report.code
+    }
+    if report.ok {
+        let code = diagnostics_write(self_report_text(report))
+        return code
+    }
+    std.sys.Stdio.eprintln("harness update: ${report.message}")
+    report.code
+}
+
+// ---- Package update helpers ---------------------------------------------
+
+priv fn package_apply_update(target_id: str, move prepared: PreparedPackage, existing: LockedPackage) -> PackageUpdateResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
+    if prepared.manifest.id != target_id || prepared.manifest.id != existing.id {
+        fail std.sys.io(std.sys.IoKind.Invalid, "manifest id does not match update target")
+    }
+    let scope = PackageScope { scope: "user", workspace: "", project: false }
+    if existing.scope == "project" {
+        scope = PackageScope { scope: "project", workspace: existing.workspace.clone(), project: true }
+    } else if existing.scope != "user" {
+        fail std.sys.io(std.sys.IoKind.Invalid, "invalid installed package scope")
+    }
+    let trust = scope.project
+    let result = package_install_or_update(prepared, .Update, scope, trust)?
+    let changed = result.package_row.tree_sha256 != existing.tree_sha256 || result.package_row.version != existing.version
+    PackageUpdateResult { id: result.package_row.id.clone(), from_version: existing.version.clone(), to_version: result.package_row.version.clone(), changed }
+}
+
+priv fn installed_for_update(id: str, missing: str) -> LockedPackage needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let installed_lock = load_package_lock()?
+    let existing_opt = locked_package(installed_lock, id.clone())
+    let .Some(existing) = existing_opt else {
+        fail std.sys.io(std.sys.IoKind.NotFound, missing.clone())
+    }
+    existing
+}
+
+priv fn verify_update_workspace(existing: LockedPackage, project_workspace: str) -> () fails { std.sys.IoError } {
+    if project_workspace.is_empty() { return () }
+    let requested = normalize_content_workspace(project_workspace)?
+    if existing.scope != "project" || requested != existing.workspace {
+        fail std.sys.io(std.sys.IoKind.Invalid, "project scope does not match the installed package")
+    }
+}
+
+priv fn update_catalog_single(catalog_path: str, target_spec: str, version_override: str, project_workspace: str) -> PackageUpdateResult needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
+    let spec_opt = package_parse_catalog_spec(target_spec.clone(), version_override.clone())
+    let .Some((id, version)) = spec_opt else {
+        fail std.sys.io(std.sys.IoKind.Invalid, "invalid catalog update target")
+    }
+    let existing = installed_for_update(id.clone(), "package is not installed")?
+    verify_update_workspace(existing, project_workspace)?
+    let prepared = package_prepare_catalog(catalog_path, id.clone(), version)?
+    package_apply_update(id, move prepared, existing)?
+}
+
+priv fn update_origin_single(id: str) -> PackageUpdateResult needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
+    let existing = installed_for_update(id.clone(), "package is not installed")?
+    let source_spec = ""
+    if existing.source_kind == "local" {
+        source_spec = existing.source_origin.clone()
+    } else if existing.source_kind == "git" {
+        source_spec = "git+file://${existing.source_origin}@HEAD"
+    } else if existing.source_kind == "catalog" {
+        fail std.sys.io(std.sys.IoKind.Invalid, "package ${id} was installed from a catalog; pass harness update --catalog PATH")
+    } else {
+        fail std.sys.io(std.sys.IoKind.Invalid, "unknown package source kind")
+    }
+    let source = package_resolve_source(source_spec)?
+    let prepared = package_prepare(source, "", "")?
+    package_apply_update(id, move prepared, existing)?
+}
+
+priv fn update_source_single(source_spec: str, project_workspace: str) -> PackageUpdateResult needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
+    let source = package_resolve_source(source_spec.clone())?
+    let prepared = package_prepare(source, "", "")?
+    let pid = prepared.manifest.id.clone()
+    let existing = installed_for_update(pid.clone(), "no matching installed package for ${source_spec}")?
+    verify_update_workspace(existing, project_workspace)?
+    package_apply_update(pid, move prepared, existing)?
+}
+
+priv fn update_one_target(target: str, catalog_path: str, version_override: str, project_workspace: str) -> PackageUpdateResult needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
+    if !catalog_path.is_empty() {
+        return update_catalog_single(catalog_path, target.clone(), version_override, project_workspace)?
+    }
+    if valid_name(target.clone()) {
+        let installed_lock = load_package_lock()?
+        if locked_package(installed_lock, target.clone()) is .Some(_) {
+            return update_origin_single(target)?
+        }
+    }
+    update_source_single(target, project_workspace)?
+}
+
+priv fn update_all_extensions(catalog_path: str) -> (Vec<PackageUpdateResult>, Vec<UpdateFailure>) needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
+    let results = Vec.new<PackageUpdateResult>()
+    let failures = Vec.new<UpdateFailure>()
+    let installed_lock = load_package_lock()?
+    let catalog_ids = Vec.new<str>()
+    if !catalog_path.is_empty() {
+        if is_network_location(catalog_path.clone()) {
+            fail std.sys.io(std.sys.IoKind.Denied, "network package catalog is default-denied")
+        }
+        let absolute = package_absolute(catalog_path.clone())?
+        let bytes = package_read_source_file(absolute, MAX_PACKAGE_CATALOG_BYTES)?
+        let catalog = package_decode_catalog_strict(bytes.view_of())?
+        for entry in catalog.packages.view_of() {
+            if !catalog_ids.contains(entry.id.clone()) { catalog_ids.push(entry.id.clone()) }
+        }
+    }
+    for row in installed_lock.packages.view_of() {
+        if !catalog_path.is_empty() && !catalog_ids.contains(row.id.clone()) { continue }
+        try {
+            let result = if !catalog_path.is_empty() {
+                update_catalog_single(catalog_path.clone(), row.id.clone(), "", "")?
+            } else {
+                update_origin_single(row.id.clone())?
+            }
+            results.push(move result)
+        } catch {
+            err => failures.push(UpdateFailure { id: row.id.clone(), error: store_error_detail(err) }),
+        }
+    }
+    (results, failures)
+}
+
+priv fn update_all_collect(catalog_path: str, failure_id: str) -> (Vec<PackageUpdateResult>, Vec<UpdateFailure>) needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.os.Libc } {
+    let outcome: std.Result<(Vec<PackageUpdateResult>, Vec<UpdateFailure>), std.sys.IoError> = try {
+        .Ok(update_all_extensions(catalog_path)?)
+    } catch {
+        err => .Err(err),
+    }
+    match move outcome {
+        .Ok(pair) => pair,
+        .Err(err) => {
+            let failures = Vec.new<UpdateFailure>()
+            failures.push(UpdateFailure { id: failure_id.clone(), error: store_error_detail(err) })
+            (Vec.new<PackageUpdateResult>(), failures)
+        },
+    }
+}
+
+priv fn package_update_json(results: Vec<PackageUpdateResult>, failures: Vec<UpdateFailure>, self_json: str, offline: bool) -> (str, bool) needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let ok = failures.is_empty()
+    let lock_opt: Option<PackageLock> = try load_package_lock()
+    let lock_text = match lock_opt {
+        .Some(lock) => std.json.encode(lock),
+        .None => {
+            ok = false
+            "{\"format_version\":1,\"packages\":[]}"
+        },
+    }
+    let out = "{"
+    if !self_json.is_empty() { out.push("\"self\":${self_json},") }
+    out.push("\"offline\":${harness.app.json_bool_text(offline)},\"ok\":${harness.app.json_bool_text(ok)},\"updated\":[")
+    let first = true
+    for result in results.view_of() {
+        if !first { out.push(",") }
+        first = false
+        out.push("{\"id\":${std.json.encode(result.id.clone())},\"from\":${std.json.encode(result.from_version.clone())},\"to\":${std.json.encode(result.to_version.clone())},\"changed\":${harness.app.json_bool_text(result.changed)}}")
+    }
+    out.push("],\"failures\":${std.json.encode<Vec<UpdateFailure>>(failures)},\"packages\":${lock_text}}\n")
+    (out, ok)
+}
+
+priv fn emit_package_update(json: bool, results: Vec<PackageUpdateResult>, failures: Vec<UpdateFailure>, label: str, self_json: str, offline: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+    if json {
+        let (out, ok) = package_update_json(results, failures, self_json, offline)
+        let written = diagnostics_write(out)
+        if written != 0u8 { return written }
+        return if ok { 0u8 } else { 1u8 }
+    }
+    let changed = Vec.new<PackageUpdateResult>()
+    for result in results.view_of() {
+        if result.changed { changed.push(result.clone()) }
+    }
+    for failure in failures.view_of() {
+        std.sys.Stdio.eprintln("harness update: ${failure.id}: ${failure.error}")
+    }
+    let out = ""
+    if changed.len() > 0u64 {
+        out.push("Updated ${changed.len()} package${if changed.len() == 1u64 { "" } else { "s" }}:\n")
+        for result in changed.view_of() {
+            out.push("  ${result.id} ${result.from_version} -> ${result.to_version}\n")
+        }
+    } else if failures.is_empty() {
+        if label.is_empty() {
+            out.push("Packages are already up to date\n")
+        } else {
+            out.push("${label} is already up to date\n")
+        }
+    }
+    if !out.is_empty() {
+        let written = diagnostics_write(out)
+        if written != 0u8 { return written }
+    }
+    if failures.is_empty() { 0u8 } else { 1u8 }
+}
+
+pub fn update_command_managed(args: [str]) -> bool {
+    if args.len() < 2u64 { return false }
+    let control = false
+    let positionals = 0u64
+    let index = 1u64
+    while index < args.len() {
+        let arg = args[index]
+        if arg == "--json" { index += 1u64; continue }
+        if arg == "--self" || arg == "--extensions" || arg == "--models" || arg == "--all" || arg == "--check" || arg == "--force" || arg == "--help" || arg == "-h" || arg == "--trust-project" || arg == "--offline" {
+            control = true
+            index += 1u64
+            continue
+        }
+        if arg == "--catalog" || arg == "--extension" || arg == "--project" || arg == "--version" || arg == "--archive" {
+            control = true
+            if index + 1u64 < args.len() { index += 2u64 } else { index += 1u64 }
+            continue
+        }
+        if arg.starts_with("--catalog=") || arg.starts_with("--extension=") || arg.starts_with("--project=") || arg.starts_with("--version=") || arg.starts_with("--archive=") {
+            control = true
+            index += 1u64
+            continue
+        }
+        if arg.starts_with("-") {
+            control = true
+            index += 1u64
+            continue
+        }
+        positionals += 1u64
+        index += 1u64
+    }
+    if control { return true }
+    positionals == 1u64
+}
+
+priv fn update_usage_text() -> str {
+    "usage: harness update [self|--self|--check|--force|--all] [--offline] [--archive PATH] [--extensions [SOURCE]|--extension SOURCE] [--models] [--catalog PATH [ID[@VERSION]] [--version VERSION]] [--json] [--project WORKSPACE --trust-project]\n"
+}
+
+priv fn update_usage_error(message: str) -> u8 needs { std.sys.Stdio } {
+    if !message.is_empty() { std.sys.Stdio.eprintln("harness update: ${message}") }
+    std.sys.Stdio.eprintln(update_usage_text().trim())
+    2u8
+}
+
+pub fn update_main(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let json = false
+    let check = false
+    let force = false
+    let self_flag = false
+    let extensions_flag = false
+    let models_flag = false
+    let all_flag = false
+    let offline = false
+    let catalog_path = ""
+    let version_override = ""
+    let project_workspace = ""
+    let trust_project = false
+    let extension_source = ""
+    let archive_path = ""
+    let positionals = Vec.new<str>()
+    let index = 1u64
+    while index < args.len() {
+        let arg = args[index]
+        if arg == "--help" || arg == "-h" {
+            return diagnostics_write(update_usage_text())
+        }
+        if arg == "--json" { json = true; index += 1u64; continue }
+        if arg == "--check" { check = true; index += 1u64; continue }
+        if arg == "--force" { force = true; index += 1u64; continue }
+        if arg == "--self" { self_flag = true; index += 1u64; continue }
+        if arg == "--extensions" { extensions_flag = true; index += 1u64; continue }
+        if arg == "--models" { models_flag = true; index += 1u64; continue }
+        if arg == "--all" { all_flag = true; index += 1u64; continue }
+        if arg == "--offline" { offline = true; index += 1u64; continue }
+        if arg == "--trust-project" { trust_project = true; index += 1u64; continue }
+        if arg == "--catalog" || arg == "--extension" || arg == "--project" || arg == "--version" || arg == "--archive" {
+            if index + 1u64 >= args.len() || args[index + 1u64].is_empty() { return update_usage_error("missing option value for ${arg}") }
+            let value = args[index + 1u64].clone()
+            if arg == "--catalog" { catalog_path = value.clone() }
+            else if arg == "--extension" { extension_source = value.clone() }
+            else if arg == "--project" { project_workspace = value.clone() }
+            else if arg == "--archive" { archive_path = value.clone() }
+            else { version_override = value.clone() }
+            index += 2u64
+            continue
+        }
+        if arg.starts_with("--catalog=") { catalog_path = arg[10..].clone(); index += 1u64; continue }
+        if arg.starts_with("--extension=") { extension_source = arg[12..].clone(); index += 1u64; continue }
+        if arg.starts_with("--project=") { project_workspace = arg[10..].clone(); index += 1u64; continue }
+        if arg.starts_with("--version=") { version_override = arg[10..].clone(); index += 1u64; continue }
+        if arg.starts_with("--archive=") { archive_path = arg[10..].clone(); index += 1u64; continue }
+        if arg.starts_with("-") { return update_usage_error("unknown option ${arg}") }
+        positionals.push(arg.clone())
+        index += 1u64
+    }
+    if trust_project && project_workspace.is_empty() { return update_usage_error("--trust-project requires --project WORKSPACE") }
+    if all_flag && (self_flag || extensions_flag || models_flag || !extension_source.is_empty() || !catalog_path.is_empty() || positionals.len() > 0u64) {
+        return update_usage_error("--all cannot be combined with other targets")
+    }
+    if models_flag && (self_flag || extensions_flag || all_flag || !extension_source.is_empty() || !catalog_path.is_empty() || positionals.len() > 1u64) {
+        return update_usage_error("--models cannot be combined with another target")
+    }
+    if !extension_source.is_empty() && (self_flag || extensions_flag || all_flag || models_flag || positionals.len() > 0u64 || !catalog_path.is_empty()) {
+        return update_usage_error("--extension cannot be combined with another target")
+    }
+    if !catalog_path.is_empty() && (self_flag || all_flag || models_flag || !extension_source.is_empty() || positionals.len() > 1u64) {
+        return update_usage_error("--catalog cannot be combined with another target")
+    }
+    if !version_override.is_empty() && (catalog_path.is_empty() || positionals.len() != 1u64) {
+        return update_usage_error("--version requires --catalog PATH ID")
+    }
+    if positionals.len() > 1u64 { return update_usage_error("unexpected extra update target") }
+    if self_flag && positionals.len() == 1u64 && positionals[0] != "self" {
+        return update_usage_error("--self cannot be combined with a positional target")
+    }
+    if !archive_path.is_empty() && (models_flag || extensions_flag || !extension_source.is_empty() || !catalog_path.is_empty() || (positionals.len() == 1u64 && positionals[0] != "self")) {
+        return update_usage_error("--archive applies only to self update")
+    }
+
+    if models_flag {
+        if offline {
+            std.sys.Stdio.eprintln("harness update: --models requires network access and cannot run with --offline")
+            return 1u8
+        }
+        let forwarded = Vec.new<str>()
+        forwarded.push("models")
+        if json { forwarded.push("--json") }
+        forwarded.push("--refresh-openrouter")
+        return harness.app.models_main(forwarded)
+    }
+
+    if all_flag {
+        let report = self_update_report(false, force, archive_path.clone(), offline)
+        if !report.ok {
+            return emit_self_report(report, json)
+        }
+        let (results, failures) = update_all_collect("", "packages")
+        if json {
+            return emit_package_update(true, results, failures, "", self_report_json(report, true), offline)
+        }
+        let self_code = emit_self_report(report, false)
+        if self_code != 0u8 { return self_code }
+        return emit_package_update(false, results, failures, "", "", offline)
+    }
+
+    let self_target = self_flag || (positionals.len() == 1u64 && positionals[0] == "self")
+    let has_package_target = !catalog_path.is_empty() || extensions_flag || !extension_source.is_empty() || (positionals.len() == 1u64 && !self_target)
+    if !has_package_target {
+        return emit_self_report(self_update_report(check, force, archive_path.clone(), offline), json)
+    }
+
+    let all_packages = extensions_flag && extension_source.is_empty() && positionals.len() == 0u64 && catalog_path.is_empty()
+    let all_catalog_packages = !catalog_path.is_empty() && positionals.len() == 0u64
+    if all_packages || all_catalog_packages {
+        let failure_id = if catalog_path.is_empty() { "packages" } else { "catalog" }
+        let (results, failures) = update_all_collect(catalog_path.clone(), failure_id)
+        return emit_package_update(json, results, failures, "", "", offline)
+    }
+
+    let target = ""
+    if !extension_source.is_empty() {
+        target = extension_source.clone()
+    } else if positionals.len() == 1u64 {
+        target = positionals[0].clone()
+    } else {
+        return update_usage_error("missing update target")
+    }
+    let outcome: std.Result<PackageUpdateResult, std.sys.IoError> = try {
+        .Ok(update_one_target(target.clone(), catalog_path.clone(), version_override.clone(), project_workspace.clone())?)
+    } catch {
+        err => .Err(err),
+    }
+    let results = Vec.new<PackageUpdateResult>()
+    let failures = Vec.new<UpdateFailure>()
+    match move outcome {
+        .Ok(result) => results.push(result),
+        .Err(err) => failures.push(UpdateFailure { id: target.clone(), error: store_error_detail(err) }),
+    }
+    emit_package_update(json, results, failures, target, "", offline)
+}
+
+// ---- Package inspection and top-level remove/list ------------------------
+
+pub fn package_doctor_issues() -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
+    let issues = Vec.new<str>()
+    let lock_path = package_lock_path()?
+    let lock_stat_opt = package_lstat_optional(lock_path.clone())?
+    let .Some(lock_stat) = lock_stat_opt else { return issues }
+    if lock_stat.kind is std.sys.FileKind.Symlink || !(lock_stat.kind is std.sys.FileKind.File) || (lock_stat.mode & 4095u16) != 384u16 {
+        issues.push("package lock must be a regular non-symlink mode-0600 file")
+        return issues
+    }
+    let loaded: Option<PackageLock> = try load_package_lock()
+    let .Some(lock) = loaded else {
+        issues.push("package lock is malformed, oversized, or unreadable")
+        return issues
+    }
+    let extension_lock_opt: Option<harness.app.ExtensionLock> = try harness.app.load_lock()
+    for row in lock.packages.view_of() {
+        let identity = "${row.id}@${row.version}"
+        try {
+            package_validate_installed_row(row.clone())?
+        } catch {
+            err => {
+                issues.push("package ${identity} installed state is invalid: ${store_error_detail(err)}")
+                continue
+            },
+        }
+        let manifest_opt: Option<PackageManifest> = try package_installed_manifest(row.clone())
+        let .Some(manifest) = manifest_opt else {
+            issues.push("package ${identity} installed manifest is invalid")
+            continue
+        }
+        try {
+            package_validate_existing_config_for_manifest(row.id.clone(), manifest)?
+        } catch {
+            err => issues.push("package ${identity} config is invalid: ${store_error_detail(err)}"),
+        }
+        match extension_lock_opt.clone() {
+            .Some(extension_lock) => {
+                for ext in row.extensions.view_of() {
+                    if ext.preexisting { continue }
+                    let entry_opt = harness.app.locked_extension(extension_lock.clone(), ext.id.clone())
+                    match entry_opt {
+                        .Some(entry) => {
+                            if entry.manifest.version != ext.version || entry.manifest.sha256 != ext.sha256 {
+                                issues.push("package ${identity} extension ${ext.id}@${ext.version} does not match the extension lock")
+                            }
+                        },
+                        .None => issues.push("package ${identity} extension ${ext.id}@${ext.version} is missing from the extension lock"),
+                    }
+                }
+            },
+            .None => (),
+        }
+    }
+    issues
+}
+
+pub fn remove_main(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    if args.len() >= 2u64 {
+        let id = args[1]
+        let json = args.len() == 3u64 && args[2] == "--json"
+        let shape_ok = args.len() == 2u64 || json
+        if shape_ok && valid_name(id.clone()) {
+            let lock_opt: Option<PackageLock> = try load_package_lock()
+            match lock_opt {
+                .Some(lock) => {
+                    if locked_package(lock, id.clone()) is .Some(_) {
+                        let outcome: std.Result<PackageLock, std.sys.IoError> = try {
+                            .Ok(remove_package(id.clone())?)
+                        } catch {
+                            err => .Err(err),
+                        }
+                        match move outcome {
+                            .Ok(new_lock) => return package_cli_emit_lock(new_lock, json, "removed ${id}"),
+                            .Err(err) => return package_cli_error(err),
+                        }
+                    }
+                },
+                .None => (),
+            }
+        }
+    }
+    let forwarded = Vec.new<str>()
+    forwarded.push("extension")
+    forwarded.push("remove")
+    let index = 1u64
+    while index < args.len() {
+        forwarded.push(args[index].clone())
+        index += 1u64
+    }
+    harness.app.extension_main(forwarded.view_of())
+}
+
+pub fn list_main(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let json = false
+    let packages = false
+    let index = 1u64
+    while index < args.len() {
+        let arg = args[index]
+        if arg == "--packages" { packages = true }
+        else if arg == "--json" { json = true }
+        else {
+            std.sys.Stdio.eprintln("usage: harness list [--json] | harness list --packages [--json]")
+            return 2u8
+        }
+        index += 1u64
+    }
+    if !packages {
+        let forwarded = Vec.new<str>()
+        forwarded.push("extension")
+        forwarded.push("discover")
+        if json { forwarded.push("--json") }
+        return harness.app.extension_main(forwarded.view_of())
+    }
+    let forwarded = Vec.new<str>()
+    forwarded.push("package")
+    forwarded.push("list")
+    if json { forwarded.push("--json") }
+    dispatch_package_command(forwarded)
+}
+
+pub fn dispatch_package_command(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Stdio, std.os.Libc } {
+    let outcome: std.Result<u8, std.sys.IoError> = try {
+        .Ok(package_dispatch(args)?)
+    } catch {
+        err => .Err(err),
+    }
+    match move outcome {
+        .Ok(code) => code,
+        .Err(err) => package_cli_error(err),
+    }
+}
+
+// ---- Config inspection ---------------------------------------------------
+
+priv fn config_inspect_usage() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: harness config --inspect [--json] [--workspace PATH]")
+    2u8
+}
+
+pub fn config_inspect_main(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Process, std.os.Libc } {
+    let json = false
+    let workspace = ""
+    let index = 1u64
+    while index < args.len() {
+        let arg = args[index]
+        if arg == "--inspect" || arg == "--show" || arg == "--all" || arg == "inspect" || arg == "show" {
+            index += 1u64
+            continue
+        }
+        if arg == "--json" { json = true; index += 1u64; continue }
+        if arg == "--workspace" {
+            if index + 1u64 >= args.len() { return config_inspect_usage() }
+            workspace = args[index + 1u64].clone()
+            index += 2u64
+            continue
+        }
+        if arg.starts_with("--workspace=") {
+            workspace = arg[12..].clone()
+            index += 1u64
+            continue
+        }
+        return config_inspect_usage()
+    }
+    let cwd = std.sys.cwd() ?? "."
+    let effective_workspace = if workspace.is_empty() { cwd } else { workspace.clone() }
+
+    let issues = Vec.new<str>()
+    let root_opt: Option<str> = try harness.app.harness_config_root()
+    let .Some(root) = root_opt else {
+        issues.push("configuration root is unavailable")
+        let failed = "{\"name\":\"harness\",\"version\":\"${harness.app.VERSION}\",\"ok\":false,\"issues\":[\"configuration root is unavailable\"]}\n".clone()
+        let written = diagnostics_write(failed)
+        if written != 0u8 { return written }
+        return 1u8
+    }
+
+    let installer_present = false
+    let installer_valid = true
+    let installer_profile = ""
+    let installer_selections = Vec.new<InstallerSelection>()
+    let installer_plugins = Vec.new<InstallerPlugin>()
+    let installer_path_opt: Option<str> = try installer_config_path()
+    match installer_path_opt {
+        .Some(path) => {
+            let raw: Option<std.bytes.Bytes> = try {
+                read_optional(path.clone(), MAX_CONFIG_BYTES)?
+            } catch {
+                std.sys.IoError { .. } => {
+                    installer_present = true
+                    installer_valid = false
+                    issues.push("installer config must be a regular non-symlink file with mode 0600")
+                    .None
+                },
+            }
+            match raw {
+                .Some(bytes) => {
+                    installer_present = true
+                    if !config_mode_ok() {
+                        installer_valid = false
+                        issues.push("installer config must be a regular non-symlink file with mode 0600")
+                    }
+                    let decoded: Option<InstallerConfig> = try decode_config(bytes.view_of())
+                    match move decoded {
+                        .Some(config) => {
+                            installer_profile = config.profile.clone()
+                            installer_selections = config.selections
+                            installer_plugins = config.plugins
+                        },
+                        .None => {
+                            installer_valid = false
+                            issues.push("installer config is malformed")
+                        },
+                    }
+                },
+                .None => (),
+            }
+        },
+        .None => issues.push("installer config path is unavailable"),
+    }
+
+    let user = harness.app.user_config_snapshot()
+    if user.present && !user.valid { issues.push("user config is malformed or has unsafe permissions") }
+    let project = harness.app.project_config_snapshot(effective_workspace)
+    if project.present && !project.valid { issues.push("project config is malformed or has unsafe permissions") }
+
+    let extension_lock_opt: Option<harness.app.ExtensionLock> = try {
+        .Some(harness.app.load_lock()?)
+    } catch {
+        std.sys.IoError { .. } => {
+            issues.push("extension lock is invalid")
+            .None
+        },
+    }
+    let extension_rows = Vec.new<ConfigExtensionRow>()
+    match extension_lock_opt {
+        .Some(lock) => {
+            for entry in lock.extensions.view_of() {
+                extension_rows.push(ConfigExtensionRow {
+                    id: entry.manifest.id.clone(),
+                    version: entry.manifest.version.clone(),
+                    enabled: entry.enabled,
+                    trusted: entry.trusted,
+                    capabilities: entry.manifest.capabilities.clone(),
+                    permissions: entry.manifest.permissions.clone(),
+                })
+            }
+        },
+        .None => (),
+    }
+
+    let packages_opt: Option<PackageLock> = try {
+        .Some(load_package_lock()?)
+    } catch {
+        std.sys.IoError { .. } => {
+            issues.push("package lock is malformed, oversized, or has unsafe permissions")
+            .None
+        },
+    }
+    let package_rows = Vec.new<ConfigPackageRow>()
+    match packages_opt {
+        .Some(lock) => {
+            for row in lock.packages.view_of() {
+                let extension_ids = Vec.new<str>()
+                for ext in row.extensions.view_of() { extension_ids.push(ext.id.clone()) }
+                package_rows.push(ConfigPackageRow {
+                    id: row.id.clone(),
+                    version: row.version.clone(),
+                    source_kind: row.source_kind.clone(),
+                    source_origin: row.source_origin.clone(),
+                    git_commit: row.git_commit.clone(),
+                    scope: row.scope.clone(),
+                    workspace: row.workspace.clone(),
+                    trusted: row.trusted,
+                    extensions: extension_ids,
+                })
+            }
+        },
+        .None => (),
+    }
+
+    let mcp_present = false
+    let mcp_rows = Vec.new<ConfigMcpRow>()
+    match load_mcp_config() {
+        .Some(config) => {
+            mcp_present = true
+            for server in config.servers.view_of() {
+                mcp_rows.push(ConfigMcpRow {
+                    name: server.name.clone(),
+                    transport: server.transport.clone(),
+                    enabled: server.enabled,
+                    exposure: server.exposure.clone(),
+                })
+            }
+        },
+        .None => issues.push("MCP config is malformed or has unsafe permissions"),
+    }
+
+    let release = release_summary()
+    if json {
+        let out = "{\"name\":\"harness\",\"version\":\"${harness.app.VERSION}\",\"format_version\":1"
+        out.push(",\"agent_dir\":${std.json.encode(root.clone())}")
+        out.push(",\"ok\":${harness.app.json_bool_text(issues.is_empty())}")
+        out.push(",\"issues\":${std.json.encode(issues)}")
+        out.push(",\"installer\":{\"present\":${harness.app.json_bool_text(installer_present)},\"valid\":${harness.app.json_bool_text(installer_valid)},\"profile\":${std.json.encode(installer_profile.clone())},\"selections\":${std.json.encode(installer_selections)},\"plugins\":${std.json.encode(installer_plugins)}}")
+        out.push(",\"user\":${std.json.encode(user)}")
+        out.push(",\"project\":${std.json.encode(project)}")
+        out.push(",\"extensions\":${std.json.encode(extension_rows)}")
+        out.push(",\"packages\":${std.json.encode(package_rows)}")
+        out.push(",\"release\":${release_summary_json(release.clone())}")
+        out.push(",\"mcp\":{\"present\":${harness.app.json_bool_text(mcp_present)},\"servers\":${std.json.encode(mcp_rows)}}}\n")
+        let written = diagnostics_write(out)
+        if written != 0u8 { return written }
+        return if issues.is_empty() { 0u8 } else { 1u8 }
+    }
+
+    let out = "version: harness ${harness.app.VERSION}\n"
+    out.push("agent dir: ${root}\n")
+    out.push("installer: ${if installer_present { "present" } else { "absent" }}")
+    if installer_present { out.push(" profile=${installer_profile}") }
+    out.push("\n")
+    out.push("user config: ${if user.present { "present" } else { "absent" }}\n")
+    out.push("project config: ${if project.present { "present" } else { "absent" }}\n")
+    out.push("extensions: ${extension_rows.len()}\n")
+    out.push("packages: ${package_rows.len()}\n")
+    out.push(release_display_line(release))
+    out.push("mcp: ${mcp_rows.len()} server${if mcp_rows.len() == 1u64 { "" } else { "s" }}\n")
+    let written = diagnostics_write(out)
+    if written != 0u8 { return written }
+    for issue in issues.view_of() { std.sys.Stdio.eprintln("issue: ${issue}") }
+    if issues.is_empty() { 0u8 } else { 1u8 }
+}
+
+// ---- Text status summary ------------------------------------------------
+
+/// Human-readable status summary across installer, extension, package, and
+/// local release metadata. The machine-readable `status --json` schema stays
+/// frozen at status_version 1; this view never prints release URLs or secrets.
+pub fn status_text_main(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Stdio, std.os.Libc } {
+    if args.len() > 1u64 {
+        if args[1] == "--help" || args[1] == "-h" {
+            return diagnostics_write("usage: harness status [--json]\n")
+        }
+        std.sys.Stdio.eprintln("usage: harness status [--json]")
+        return 2u8
+    }
+    let installer = harness.app.installer_status()
+    let installer_line = if !installer.valid {
+        "invalid (run harness doctor)"
+    } else if installer.present {
+        "present profile=${installer.profile}".clone()
+    } else {
+        "absent"
+    }
+    let lock_opt: Option<harness.app.ExtensionLock> = try harness.app.load_lock()
+    let lock = match lock_opt { .Some(value) => value, .None => harness.app.empty_lock() }
+    let enabled_count = 0u64
+    for entry in lock.extensions.view_of() {
+        if entry.enabled { enabled_count += 1u64 }
+    }
+    let packages_count = 0u64
+    let packages_ok = true
+    let package_opt: Option<PackageLock> = try {
+        .Some(load_package_lock()?)
+    } catch {
+        std.sys.IoError { .. } => {
+            packages_ok = false
+            .None
+        },
+    }
+    if package_opt is .Some(value) { packages_count = value.packages.len() }
+    let release = release_summary()
+    let out = "version: harness ${harness.app.VERSION}\n"
+    out.push("runtime: blood\n")
+    let root_opt: Option<str> = try harness.app.harness_config_root()
+    match root_opt {
+        .Some(root) => out.push("agent dir: ${root}\n"),
+        .None => out.push("agent dir: unavailable\n"),
+    }
+    out.push("installer: ${installer_line}\n")
+    out.push("capabilities: ")
+    if installer.selections.is_empty() {
+        out.push("none")
+    } else {
+        let first = true
+        for selection in installer.selections.view_of() {
+            if !first { out.push(",") }
+            first = false
+            out.push("${selection.capability}=${selection.backend}")
+        }
+    }
+    out.push("\n")
+    out.push("extensions: ${lock.extensions.len()} (enabled ${enabled_count})\n")
+    out.push("packages: ${packages_count}${if packages_ok { "" } else { " (state invalid)" }}\n")
+    out.push(release_display_line(release))
+    let written = diagnostics_write(out)
+    if written != 0u8 { return written }
+    if installer.valid && packages_ok { 0u8 } else { 1u8 }
+}

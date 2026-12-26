@@ -1,0 +1,195 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: 'Publish a GitHub release for the checked-out tag (requires a v* tag ref)'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: release (linux-x86_64-v3)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: write
+    env:
+      BLOOD_VERSION: 0.0.23
+      HARNESS_LOC_LIMIT: "125000"
+    steps:
+      - name: Checkout full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Verify stable release tag matches release.lock
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^version=//p' release.lock)"
+          channel="$(sed -n 's/^channel=//p' release.lock)"
+          platform="$(sed -n 's/^platform=//p' release.lock)"
+          archive="$(sed -n 's/^archive=//p' release.lock)"
+          test -n "$version" && test "$channel" = stable && test "$platform" = linux-x86_64-v3
+          test "$archive" = "harness-${version}-${platform}.tar.gz"
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            test "${GITHUB_REF_NAME}" = "v${version}"
+          fi
+
+      - name: Install pinned Blood 0.0.23 and host tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y clang curl ca-certificates ripgrep jq fzf fd-find python3 git
+          if ! command -v fd >/dev/null 2>&1; then
+            sudo ln -sf "$(command -v fdfind)" /usr/local/bin/fd
+          fi
+          if ! command -v tokei >/dev/null 2>&1; then
+            sudo apt-get install -y tokei || cargo install tokei --locked
+          fi
+
+          base="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}"
+          archive="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+          install_dir="$RUNNER_TEMP/blood-${BLOOD_VERSION}"
+          mkdir -p "$install_dir"
+          curl -fsSL "$base/$archive" -o "$install_dir/$archive"
+          curl -fsSL "$base/SHA256SUMS.txt" -o "$install_dir/SHA256SUMS.txt"
+          (
+            cd "$install_dir"
+            grep "  $archive\$" SHA256SUMS.txt > archive.sha256
+            sha256sum -c archive.sha256
+          )
+          expected="$(sed -n 's/^sha256=//p' toolchain.lock)"
+          test -n "$expected"
+          printf '%s  %s\n' "$expected" "$archive" | (cd "$install_dir" && sha256sum -c -)
+          tar -xzf "$install_dir/$archive" -C "$install_dir"
+          test -x "$install_dir/blood"
+          test -s "$install_dir/std-store/sysroot.k2"
+          echo "$install_dir" >> "$GITHUB_PATH"
+          export PATH="$install_dir:$PATH"
+          blood --version | grep -F "blood ${BLOOD_VERSION}"
+
+          blood pkg fetch
+          git diff --exit-code -- package.lock
+
+      - name: Build benchmark baseline from the previous commit
+        run: |
+          set -euo pipefail
+          base="$(git rev-parse HEAD^ 2>/dev/null || git rev-parse HEAD)"
+          baseline_bin="$RUNNER_TEMP/harnes-baseline-bin"
+          baseline_src="$RUNNER_TEMP/harnes-baseline-src"
+          rm -rf "$baseline_bin" "$baseline_src"
+          mkdir -p "$baseline_bin"
+          git worktree add --detach "$baseline_src" "$base"
+          (
+            cd "$baseline_src"
+            blood pkg fetch
+            blood build --lto full --opt z harness.app.main -o "$baseline_bin/harness"
+            blood build --lto full --opt z harness.native.main -o "$baseline_bin/harness-native"
+            blood build --lto full --opt z harness.manager.main -o "$baseline_bin/harness-manager"
+          )
+          git worktree remove --force "$baseline_src"
+          test -x "$baseline_bin/harness" && test -x "$baseline_bin/harness-native" && test -x "$baseline_bin/harness-manager"
+          echo "HARNESS_SEARCH_BASELINE_DIR=$baseline_bin" >> "$GITHUB_ENV"
+
+      - name: Run full release gate
+        run: |
+          set -euo pipefail
+          TOKEI="$(command -v tokei)" bash bench/gates.sh evidence/release
+
+      - name: Verify reproducible release archive and component manifest
+        run: |
+          set -euo pipefail
+          python3 tests/release_reproducibility.py --project . --output evidence/release/release-reproducibility.json
+
+      - name: Verify pinned bootstrap integration (loopback, offline, local archive)
+        run: |
+          set -euo pipefail
+          archive="$(sed -n 's/^archive=//p' release.lock)"
+          python3 tests/bootstrap_integration.py --project . \
+            --archive "evidence/release/release/$archive" --lock release.lock \
+            --output evidence/release/bootstrap-integration-release.json
+
+      - name: Stage release assets and verify artifact checksums
+        run: |
+          set -euo pipefail
+          archive="$(sed -n 's/^archive=//p' release.lock)"
+          expected="$(sed -n 's/^sha256=//p' release.lock)"
+          test -f "evidence/release/release/$archive"
+          mkdir -p dist
+          cp "evidence/release/release/$archive" "dist/$archive"
+          cp release.lock dist/release.lock
+          cp evidence/release/release-bundle.json dist/release-bundle.json
+          tar -xOzf "dist/$archive" components.json > dist/components.json
+          (
+            cd dist
+            sha256sum "$archive" > SHA256SUMS
+            sha256sum -c SHA256SUMS
+          )
+          actual="$(sha256sum "dist/$archive" | cut -d' ' -f1)"
+          test "$actual" = "$expected"
+          python3 - "$archive" <<'PY'
+          import json
+          manifest = json.load(open("dist/components.json"))
+          lock = dict(
+              line.split("=", 1)
+              for line in open("release.lock").read().splitlines()
+              if "=" in line and not line.startswith("#")
+          )
+          assert manifest["format_version"] == 1
+          assert manifest["version"] == lock["version"]
+          assert manifest["channel"] == lock["channel"] == "stable"
+          assert manifest["platform"] == lock["platform"]
+          assert any(c["kind"] == "optional-component" for c in manifest["components"])
+          print("release asset checksums and component manifest verified")
+          PY
+
+      - name: Naming audit
+        run: |
+          set -euo pipefail
+          python3 tests/naming_audit.py ./harness
+
+      - name: Upload release evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-evidence
+          path: evidence/release
+          if-no-files-found: error
+
+      - name: Upload staged release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-assets
+          path: dist
+          if-no-files-found: error
+
+      - name: Publish GitHub release
+        if: startsWith(github.ref, 'refs/tags/v') && (github.event_name == 'push' || inputs.publish == true)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^version=//p' release.lock)"
+          tag="v${version}"
+          test "${GITHUB_REF_NAME}" = "$tag"
+          notes="HarneSSS ${version} (stable, linux-x86_64-v3).
+          Assets: deterministic release archive, SHA256SUMS, release.lock, components.json, and release-bundle.json.
+          Verify the archive SHA-256 against release.lock before use; checksums are not signatures."
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" dist/* --clobber
+          else
+            gh release create "$tag" dist/* --title "HarneSSS ${version}" --notes "$notes" --verify-tag
+          fi

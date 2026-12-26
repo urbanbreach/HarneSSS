@@ -1,0 +1,555 @@
+namespace harness.manager
+
+// Self-update transaction shared with the installer family. Release metadata,
+// archive checksum, archive members, component manifest entries, and catalog
+// checksums are verified before the installed prefix is swapped. The swap uses
+// the installer staging/backup rename protocol; failures restore the previous
+// prefix and an interrupted swap is recovered on the next locked invocation.
+// User package/catalog state lives outside the prefix and is never touched.
+
+pub const MAX_UPDATE_MANIFEST_BYTES: u64 = 2u64 * 1024u64 * 1024u64
+pub const MAX_UPDATE_LISTING_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+const UPDATE_TOOL_TIMEOUT_NS: u64 = 120_000_000_000u64
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct UpdateComponentFile {
+    pub path: str
+    pub sha256: str
+    pub bytes: u64
+}
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct UpdateComponent {
+    pub id: str
+    pub kind: str
+    pub required: bool
+    pub files: Vec<UpdateComponentFile>
+}
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct UpdateManifest {
+    pub format_version: u64
+    pub version: str
+    pub channel: str
+    pub platform: str
+    pub components: Vec<UpdateComponent>
+}
+
+@derive(std.Json, Eq)
+pub struct UpdateComponentChange {
+    pub id: str
+    pub change: str
+    pub files_added: u64
+    pub files_changed: u64
+    pub files_removed: u64
+}
+
+pub struct UpdateOutcome {
+    pub ok: bool
+    pub updated: bool
+    pub message: str
+    pub components: Vec<UpdateComponentChange>
+}
+
+fn release_tool_fail(program: str, reason: str) -> std.sys.IoError {
+    std.sys.io(std.sys.IoKind.Invalid, "${program}: ${reason}")
+}
+
+/// Run a fixed host tool through a scrubbed `/usr/bin/env`, never a shell or
+/// PATH-resolved name. Output is bounded by `limit`.
+priv fn run_fixed(program: str, args: [str], cwd: str, limit: u64) -> Option<std.sys.BytesOutput> needs { std.sys.Process } {
+    let command = std.sys.command("/usr/bin/env")
+    for entry in ["-i", "PATH=/usr/local/bin:/usr/bin:/bin", "HOME=/nonexistent", "LANG=C.UTF-8", "LC_ALL=C.UTF-8", "TZ=UTC"] {
+        std.sys.arg(mut command, entry)
+    }
+    std.sys.arg(mut command, program)
+    for arg in args {
+        std.sys.arg(mut command, arg)
+    }
+    if !cwd.is_empty() { std.sys.in_dir(mut command, cwd) }
+    std.sys.timeout(mut command, UPDATE_TOOL_TIMEOUT_NS)
+    let outcome: Option<std.sys.BytesOutput> = try std.sys.run_bytes(command, limit)
+    outcome
+}
+
+priv fn run_fixed_ok(program: str, args: [str], cwd: str, limit: u64) -> Option<std.sys.BytesOutput> needs { std.sys.Process } {
+    let output = run_fixed(program, args, cwd, limit)
+    let .Some(output) = output else { return .None }
+    if output.timed_out || output.truncated || output.status != (std.sys.Exit.Code { code: 0u8 }) { return .None }
+    .Some(output)
+}
+
+priv fn run_fixed_text(program: str, args: [str], cwd: str, limit: u64) -> Option<str> needs { std.sys.Process } {
+    let output = run_fixed_ok(program, args, cwd, limit)
+    let .Some(output) = output else { return .None }
+    harness.app.utf8_text(output.stdout.view_of())
+}
+
+fn remove_tree_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove_tree(path)
+}
+
+fn file_exists_regular(path: str) -> bool needs { std.sys.Fs } {
+    let stat: Option<std.sys.Stat> = try std.sys.Fs.lstat(path)
+    let .Some(stat) = stat else { return false }
+    stat.kind is std.sys.FileKind.File
+}
+
+/// Shared installer/self-update guard in the private config home. Installer
+/// apply and self-update swap hold it exclusively; concurrent writers wait.
+pub fn install_lock_path() -> str needs { std.sys.Env } fails { std.sys.IoError } {
+    match std.sys.Env.var("HARNESS_INSTALL_LOCK") {
+        .Some(path) if path.starts_with("/") && path.len() > 1u64 => return path,
+        _ => (),
+    }
+    std.path.join(config_home()?, "install.lock")
+}
+
+pub fn acquire_install_lock() -> std.os.Fd needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let path = install_lock_path()?
+    std.sys.Fs.make_dir_all(std.path.parent(path.clone()) ?? ".")?
+    let fd = std.sys.Fs.open(path.clone(), std.sys.OpenHow.ReadWriteCreateNoFollow)?
+    try {
+        std.sys.Fs.lock(fd, std.os.FlockMode.Exclusive)?
+    } catch {
+        std.sys.IoError { kind, path: error_path } => {
+            std.sys.Fs.close_quiet(move fd)
+            fail std.sys.io(kind, error_path)
+        },
+    }
+    fd
+}
+
+pub fn release_install_lock(move fd: std.os.Fd) needs { std.sys.Fs } {
+    std.sys.Fs.close_quiet(move fd)
+}
+
+/// Parent directory of the running manager binary; self-update replaces this
+/// installation prefix. Symlinks are resolved so the real prefix is swapped.
+pub fn self_install_prefix() -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let executable = std.sys.Process.self_path()?
+    let resolved = std.sys.Fs.resolve(executable)?
+    let parent_opt = store_parent_or_none(resolved)
+    let .Some(parent) = parent_opt else {
+        fail std.sys.io(std.sys.IoKind.Denied, "installation executable has no parent directory")
+    }
+    if parent.is_empty() || parent == "/" {
+        fail std.sys.io(std.sys.IoKind.Denied, "refusing to replace the filesystem root")
+    }
+    parent
+}
+
+fn host_release_platform() -> str needs { std.sys.Env } {
+    match harness.platform.current_platform() {
+        .LinuxX64 => "linux-x86_64-v3",
+        .LinuxArm64 => "linux-arm64",
+        .MacosArm64 => "macos-arm64",
+        .WindowsX64 => "windows-x86_64",
+        .TermuxAndroid => "termux-aarch64",
+        .Other => "",
+    }
+}
+
+fn archive_member_safe(member: str) -> bool {
+    if member.is_empty() || member.starts_with("/") { return false }
+    for component in std.text.split(member, "/") {
+        if component == ".." { return false }
+    }
+    true
+}
+
+fn verify_archive_members(archive_path: str) -> Option<()> needs { std.sys.Process } {
+    let names = run_fixed_text("/usr/bin/tar", ["-tzf", archive_path.clone()], "", MAX_UPDATE_LISTING_BYTES)
+    let .Some(names_text) = names else { return .None }
+    let count = 0u64
+    for raw in std.text.split(names_text, "\n") {
+        if raw.is_empty() { continue }
+        if !archive_member_safe(raw.clone()) { return .None }
+        count += 1u64
+    }
+    if count == 0u64 { return .None }
+    let verbose = run_fixed_text("/usr/bin/tar", ["-tvzf", archive_path.clone()], "", MAX_UPDATE_LISTING_BYTES)
+    let .Some(verbose_text) = verbose else { return .None }
+    for raw in std.text.split(verbose_text, "\n") {
+        if raw.is_empty() { continue }
+        let kind = raw.byte(0u64)
+        if kind != '-' && kind != 'd' { return .None }
+    }
+    .Some(())
+}
+
+fn verify_archive_sha256(archive_path: str, expected: str) -> bool needs { std.sys.Process } {
+    if !valid_hash(expected.clone()) { return false }
+    let output = run_fixed_text("/usr/bin/sha256sum", ["--", archive_path.clone()], "", 4096u64)
+    let .Some(text) = output else { return false }
+    text.trim().starts_with(expected)
+}
+
+fn catalog_sums_valid(stage: str) -> bool needs { std.sys.Process } {
+    let catalog = std.path.join(stage, "catalog")
+    run_fixed_ok("/usr/bin/sha256sum", ["-c", "SHA256SUMS"], catalog, 1024u64 * 1024u64).is_some()
+}
+
+fn command_paths_valid(stage: str, manifest: UpdateManifest) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let args = Vec.new<str>()
+    args.push("--")
+    let expected = Map.new<str, str>()
+    let expected_bytes = Map.new<str, u64>()
+    let seen_paths = Set.new<str>()
+    for component in manifest.components.view_of() {
+        for entry in component.files.view_of() {
+            if !valid_relative_path(entry.path.clone()) || !valid_hash(entry.sha256.clone()) { return false }
+            if !seen_paths.insert(entry.path.clone()) { return false }
+            let full = std.path.join(stage, entry.path.clone())
+            let stat: Option<std.sys.Stat> = try std.sys.Fs.lstat(full)
+            let .Some(stat) = stat else { return false }
+            if stat.kind is std.sys.FileKind.Symlink || !(stat.kind is std.sys.FileKind.File) { return false }
+            if stat.len != entry.bytes { return false }
+            if !entry.path.contains("/") && (entry.path == "harness" || entry.path == "harness-manager") {
+                if stat.mode & 73u16 == 0u16 { return false }
+            }
+            expected.insert(entry.path.clone(), entry.sha256.clone())
+            expected_bytes.insert(entry.path.clone(), entry.bytes)
+            args.push(entry.path.clone())
+        }
+    }
+    if args.len() <= 1u64 { return false }
+    let output = run_fixed_text("/usr/bin/sha256sum", args.view_of(), stage, 1024u64 * 1024u64)
+    let .Some(text) = output else { return false }
+    let actual = Map.new<str, str>()
+    for raw in std.text.split(text, "\n") {
+        let line = raw.trim()
+        if line.is_empty() { continue }
+        if line.len() < 66u64 { return false }
+        let hash = line[0..64]
+        if !valid_hash(hash.clone()) { return false }
+        let path = line[64..].trim()
+        actual.insert(path.clone(), hash.clone())
+    }
+    if actual.len() != expected.len() { return false }
+    let files = expected.keys_view()
+    for path in files {
+        let wanted = expected.lookup(path.clone()) ?? ""
+        if (actual.lookup(path.clone()) ?? "") != wanted { return false }
+        let wanted_bytes = expected_bytes.lookup(path.clone()) ?? 0u64
+        let full = std.path.join(stage, path.clone())
+        let stat: Option<std.sys.Stat> = try std.sys.Fs.lstat(full)
+        let .Some(stat) = stat else { return false }
+        if stat.len != wanted_bytes { return false }
+    }
+    true
+}
+
+pub fn decode_update_manifest(bytes: [u8]) -> Option<UpdateManifest> {
+    if bytes.len() > MAX_UPDATE_MANIFEST_BYTES { return .None }
+    let .Some(text) = harness.app.utf8_text(bytes) else { return .None }
+    try std.json.decode<UpdateManifest>(text)
+}
+
+priv fn read_update_manifest_file(path: str) -> Option<UpdateManifest> needs { std.sys.Fs } {
+    let bytes_opt: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded_nofollow(path, MAX_UPDATE_MANIFEST_BYTES)
+    let .Some(bytes) = bytes_opt else { return .None }
+    decode_update_manifest(bytes.view_of())
+}
+
+/// Validate the staged manifest against the release lock and the extracted
+/// files. Required release entries must be present in the manifest.
+pub fn validate_staged_release(stage: str, version: str, channel: str, platform: str) -> Option<UpdateManifest> needs { std.sys.Fs, std.sys.Process } {
+    if !file_exists_regular(std.path.join(stage, "components.json")) { return .None }
+    if !file_exists_regular(std.path.join(stage, "catalog/SHA256SUMS")) { return .None }
+    if !file_exists_regular(std.path.join(stage, "LICENSE")) { return .None }
+    let manifest_opt = read_update_manifest_file(std.path.join(stage, "components.json"))
+    let .Some(manifest) = manifest_opt else { return .None }
+    if manifest.format_version != 1u64 { return .None }
+    if manifest.version != version || manifest.channel != channel || manifest.platform != platform { return .None }
+    if !catalog_sums_valid(stage) { return .None }
+    if !command_paths_valid(stage, manifest.clone()) { return .None }
+
+    let listed_paths = Set.new<str>()
+    for component in manifest.components.view_of() {
+        for entry in component.files.view_of() { listed_paths.insert(entry.path.clone()) }
+    }
+    let required = ["harness", "harness-runtime", "harness-manager", "harness-acp", "harness-native", "harness-find", "harness-find-fd", "harness-json", "harness-json-jq", "harness-pick", "harness-pick-fzf", "harness-diff", "harness-web-search", "harness-echo", "harness-bimg", "components.json", "catalog/SHA256SUMS", "LICENSE"]
+    for name in required {
+        if !file_exists_regular(std.path.join(stage, name)) { return .None }
+        if name != "components.json" && !listed_paths.contains(name.clone()) { return .None }
+    }
+    let harness_stat: Option<std.sys.Stat> = try std.sys.Fs.lstat(std.path.join(stage, "harness"))
+    let .Some(harness_stat) = harness_stat else { return .None }
+    if harness_stat.kind is std.sys.FileKind.Symlink || harness_stat.mode & 73u16 == 0u16 { return .None }
+
+    let seen_ids = Set.new<str>()
+    let has_core = false
+    let has_catalog = false
+    for component in manifest.components.view_of() {
+        if !valid_name(component.id.clone()) || component.kind.is_empty() { return .None }
+        if !seen_ids.insert(component.id.clone()) { return .None }
+        if component.id == "core" { has_core = true }
+        if component.id == "catalog" { has_catalog = true }
+    }
+    if !has_core || !has_catalog { return .None }
+    .Some(manifest)
+}
+
+fn read_old_manifest(prefix: str) -> Option<UpdateManifest> needs { std.sys.Fs } {
+    read_update_manifest_file(std.path.join(prefix, "components.json"))
+}
+
+fn find_component(components: [UpdateComponent], id: str) -> Option<UpdateComponent> {
+    for component in components {
+        if component.id == id { return .Some(component.clone()) }
+    }
+    .None
+}
+
+fn find_file(files: [UpdateComponentFile], path: str) -> Option<UpdateComponentFile> {
+    for entry in files {
+        if entry.path == path { return .Some(entry.clone()) }
+    }
+    .None
+}
+
+pub fn compare_component_manifests(old_opt: Option<UpdateManifest>, next: UpdateManifest) -> Vec<UpdateComponentChange> {
+    let changes = Vec.new<UpdateComponentChange>()
+    let old_components = match old_opt {
+        .Some(old) => old.components,
+        .None => Vec.new<UpdateComponent>(),
+    }
+    for component in next.components.view_of() {
+        let old_opt = find_component(old_components.view_of(), component.id.clone())
+        let .Some(old) = old_opt else {
+            changes.push(UpdateComponentChange { id: component.id.clone(), change: "added", files_added: component.files.len(), files_changed: 0u64, files_removed: 0u64 })
+            continue
+        }
+        let added = 0u64
+        let changed = 0u64
+        let removed = 0u64
+        for entry in component.files.view_of() {
+            match find_file(old.files.view_of(), entry.path.clone()) {
+                .None => added += 1u64,
+                .Some(previous) => {
+                    if previous.sha256 != entry.sha256 || previous.bytes != entry.bytes { changed += 1u64 }
+                },
+            }
+        }
+        for previous in old.files.view_of() {
+            if find_file(component.files.view_of(), previous.path.clone()) is .None { removed += 1u64 }
+        }
+        let metadata_changed = old.kind != component.kind || old.required != component.required
+        if added > 0u64 || changed > 0u64 || removed > 0u64 || metadata_changed {
+            changes.push(UpdateComponentChange { id: component.id.clone(), change: "updated", files_added: added, files_changed: changed, files_removed: removed })
+        }
+    }
+    for previous in old_components.view_of() {
+        if find_component(next.components.view_of(), previous.id.clone()) is .None {
+            changes.push(UpdateComponentChange { id: previous.id.clone(), change: "removed", files_added: 0u64, files_changed: 0u64, files_removed: previous.files.len() })
+        }
+    }
+    changes
+}
+
+fn parent_of_prefix(prefix: str) -> str fails { std.sys.IoError } {
+    let parent_opt = store_parent_or_none(prefix)
+    let .Some(parent) = parent_opt else {
+        fail std.sys.io(std.sys.IoKind.Invalid, "installation prefix has no parent directory")
+    }
+    if parent.is_empty() { return "/" }
+    parent
+}
+
+fn leaf_of_prefix(prefix: str) -> str fails { std.sys.IoError } {
+    let name_opt: Option<str> = try std.path.file_name(prefix)
+    let .Some(name) = name_opt else {
+        fail std.sys.io(std.sys.IoKind.Invalid, "installation prefix has no leaf name")
+    }
+    if name.is_empty() || name == "." || name == ".." {
+        fail std.sys.io(std.sys.IoKind.Invalid, "installation prefix has an invalid leaf name")
+    }
+    name
+}
+
+/// Complete or undo an interrupted swap before starting another transaction.
+/// Missing prefix + backup restores the previous installation; present prefix +
+/// stale backup/stage cleans up the finished transaction's leftovers.
+pub fn recover_interrupted(prefix: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = parent_of_prefix(prefix.clone())?
+    let leaf = leaf_of_prefix(prefix.clone())?
+    let backup_prefix = "${leaf}.backup."
+    let stage_prefix = "${leaf}.stage."
+    let entries = std.sys.Fs.list(parent)?
+    let backups = Vec.new<str>()
+    let stages = Vec.new<str>()
+    for entry in entries.view_of() {
+        if !(entry.kind is std.sys.FileKind.Dir) { continue }
+        if entry.name.starts_with(backup_prefix.clone()) { backups.push(std.path.join(parent.clone(), entry.name.clone())) }
+        if entry.name.starts_with(stage_prefix.clone()) { stages.push(std.path.join(parent.clone(), entry.name.clone())) }
+    }
+    let restored = false
+    let prefix_exists = std.sys.Fs.exists(prefix.clone())?
+    if !prefix_exists && backups.len() > 0u64 {
+        let chosen = backups[backups.len() - 1u64].clone()
+        std.sys.Fs.rename(chosen, prefix.clone())?
+        restored = true
+        for index in 0..backups.len() {
+            if index + 1u64 == backups.len() { continue }
+            remove_tree_quiet(backups[index].clone())
+        }
+    } else if prefix_exists {
+        for backup in backups.view_of() {
+            remove_tree_quiet(backup.clone())
+        }
+    }
+    for stage in stages.view_of() {
+        remove_tree_quiet(stage.clone())
+    }
+    restored
+}
+
+/// Restore a prefix from its backup after an interrupted or failed swap.
+pub fn restore_prefix_backup(prefix: str, backup: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(backup.clone())? { return }
+    if std.sys.Fs.exists(prefix.clone())? { std.sys.Fs.remove_tree(prefix.clone())? }
+    std.sys.Fs.rename(backup.clone(), prefix.clone())?
+}
+
+/// Installer staging/backup swap protocol: rename the old prefix to backup,
+/// rename the verified stage into place, and remove the backup on success.
+/// Any rename failure restores the old prefix before returning the error.
+pub fn swap_prefix(prefix: str, stage: str, backup: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let had_old = std.sys.Fs.exists(prefix.clone())?
+    if had_old && std.sys.Fs.exists(backup.clone())? {
+        fail std.sys.io(std.sys.IoKind.Exists, backup.clone())
+    }
+    if !std.sys.Fs.exists(stage.clone())? {
+        fail std.sys.io(std.sys.IoKind.NotFound, stage.clone())
+    }
+    if had_old { std.sys.Fs.rename(prefix.clone(), backup.clone())? }
+    let move_failure: Option<std.sys.IoError> = try {
+        std.sys.Fs.rename(stage.clone(), prefix.clone())?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    match move_failure {
+        .None => {
+            if had_old { remove_tree_quiet(backup.clone()) }
+        },
+        .Some(err) => {
+            if had_old && (std.sys.Fs.exists(backup.clone()) ?? false) {
+                try {
+                    restore_prefix_backup(prefix.clone(), backup.clone())?
+                } catch {
+                    _ => fail std.sys.io(std.sys.IoKind.Invalid, "update swap failed and rollback failed"),
+                }
+            }
+            fail err
+        },
+    }
+}
+
+fn resolve_archive_path(lock_dir: str, archive_name: str, archive_arg: str) -> str needs { std.sys.Env } {
+    if !archive_arg.is_empty() { return archive_arg.clone() }
+    match std.sys.Env.var("HARNESS_RELEASE_ARCHIVE") {
+        .Some(path) if !path.is_empty() => return path,
+        _ => (),
+    }
+    if !lock_dir.is_empty() { return std.path.join(lock_dir, archive_name) }
+    ""
+}
+
+fn failure(message: str) -> UpdateOutcome {
+    UpdateOutcome { ok: false, updated: false, message: message.clone(), components: Vec.new<UpdateComponentChange>() }
+}
+
+/// Perform the locked, verified, atomic self-update. Errors are returned as a
+/// fail-closed outcome; the previous prefix is restored on every structured
+/// failure after the swap begins.
+pub fn perform_self_update(prefix: str, lock_dir: str, version: str, platform: str, channel: str, archive_name: str, expected_sha256: str, archive_arg: str) -> UpdateOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
+    if channel != "stable" { return failure("release channel is not stable") }
+    let host_platform = host_release_platform()
+    if host_platform.is_empty() || platform != host_platform {
+        return failure("release platform ${platform} does not match this host (${host_platform})")
+    }
+    if !valid_name(archive_name.clone()) || archive_name.contains("/") || archive_name.contains("\\") {
+        return failure("release archive name is invalid")
+    }
+    let archive_path = resolve_archive_path(lock_dir, archive_name.clone(), archive_arg)
+    if archive_path.is_empty() { return failure("self-update requires a pinned local release archive; pass --archive PATH or run bootstrap.sh") }
+    let archive_stat = try {
+        std.sys.Fs.lstat(archive_path.clone())?
+    } catch {
+        err => {
+            if err.kind is std.sys.IoKind.NotFound { return failure("self-update archive not found: ${archive_path}; pass --archive PATH or run bootstrap.sh") }
+            return failure("self-update archive is unreadable: ${store_error_detail(err)}")
+        },
+    }
+    if archive_stat.kind is std.sys.FileKind.Symlink || !(archive_stat.kind is std.sys.FileKind.File) {
+        return failure("self-update archive must be a regular non-symlink file")
+    }
+    if archive_stat.mode & 18u16 != 0u16 {
+        return failure("self-update archive is group/other writable")
+    }
+
+    let lock_fd = try {
+        acquire_install_lock()?
+    } catch {
+        err => return failure("installer lock is unavailable: ${store_error_detail(err)}"),
+    }
+    defer release_install_lock(move lock_fd)
+
+    try {
+        let _ = recover_interrupted(prefix.clone())?
+    } catch {
+        err => return failure("interrupted update recovery failed: ${store_error_detail(err)}"),
+    }
+    let prefix_exists: Option<bool> = try { .Some(std.sys.Fs.exists(prefix.clone())?) } catch { _ => .None }
+    let .Some(prefix_exists) = prefix_exists else { return failure("installation prefix is unreachable") }
+    if !prefix_exists { return failure("installation prefix is missing: ${prefix}") }
+
+    let stage = "${prefix}.stage.${std.sys.Process.pid()}"
+    let backup = "${prefix}.backup.${std.sys.Process.pid()}"
+    if std.sys.Fs.exists(stage.clone()) ?? false { return failure("update staging directory already exists: ${stage}") }
+    if std.sys.Fs.exists(backup.clone()) ?? false { return failure("update backup directory already exists: ${backup}") }
+
+    if !verify_archive_sha256(archive_path.clone(), expected_sha256) {
+        return failure("archive SHA-256 verification failed for ${archive_name}")
+    }
+    if verify_archive_members(archive_path.clone()) is .None {
+        return failure("release archive contains unsafe, missing, or invalid members")
+    }
+    try {
+        std.sys.Fs.create_dir_mode(stage.clone(), 448u32)?
+    } catch {
+        err => return failure("update staging directory could not be created: ${store_error_detail(err)}"),
+    }
+    defer remove_tree_quiet(stage.clone())
+
+    let extract_args = Vec.new<str>()
+    extract_args.push("-xzf")
+    extract_args.push(archive_path.clone())
+    extract_args.push("-C")
+    extract_args.push(stage.clone())
+    extract_args.push("--no-same-owner")
+    extract_args.push("--no-same-permissions")
+    let extracted = run_fixed("/usr/bin/tar", extract_args.view_of(), "", 4096u64)
+    let .Some(extraction) = extracted else { return failure("release archive extraction tool failed") }
+    if extraction.timed_out || extraction.truncated || extraction.status != (std.sys.Exit.Code { code: 0u8 }) {
+        return failure("release archive extraction failed")
+    }
+    let manifest_opt = validate_staged_release(stage.clone(), version.clone(), channel.clone(), platform.clone())
+    let .Some(manifest) = manifest_opt else {
+        return failure("release manifest or staged component checksums are invalid")
+    }
+    let old_manifest = read_old_manifest(prefix.clone())
+    let changes = compare_component_manifests(old_manifest, manifest)
+
+    try {
+        swap_prefix(prefix.clone(), stage.clone(), backup.clone())?
+    } catch {
+        err => return failure("update swap failed: ${store_error_detail(err)}"),
+    }
+    UpdateOutcome { ok: true, updated: true, message: "updated harness to ${version}", components: changes }
+}
