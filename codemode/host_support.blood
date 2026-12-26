@@ -1,0 +1,239 @@
+namespace harness.codemode
+
+priv enum StoreRead {
+    Missing
+    Invalid
+    Text { text: str }
+}
+
+priv fn read_bounded_text(path: str, limit: u64) -> StoreRead needs { std.sys.Fs } {
+    let bytes_opt: Option<std.bytes.Bytes> = try {
+        .Some(std.sys.Fs.read_regular_bounded_nofollow(path, limit)?)
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => .None,
+        std.sys.IoError { .. } => return .Invalid,
+    }
+    let .Some(bytes) = bytes_opt else { return .Missing }
+    let text_opt: Option<str> = try {
+        .Some(bytes.to_str()?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    let .Some(text) = text_opt else { return .Invalid }
+    .Text { text: text.clone() }
+}
+
+priv fn ensure_safe_dir(path: str) -> bool needs { std.sys.Fs } {
+    let before: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if before is .None {
+        let made: Option<()> = try {
+            std.sys.Fs.make_dir_all(path)?
+            .Some(())
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        if made.is_none() { return false }
+    }
+    let after: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(stat) = after else { return false }
+    stat.kind is std.sys.FileKind.Dir
+}
+
+priv fn safe_harness_dir(workspace: str) -> Option<str> needs { std.sys.Fs } {
+    let dir = std.path.join(workspace, ".harness")
+    if !ensure_safe_dir(dir.clone()) { return .None }
+    .Some(dir)
+}
+
+priv fn write_private_file(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let written: Option<()> = try {
+        std.sys.Fs.write(path, std.bytes.of_str(text))?
+        .Some(())
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if written.is_none() { return false }
+    let fd_opt: Option<std.os.Fd> = try {
+        .Some(std.sys.Fs.open(path, std.sys.OpenHow.Read)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(fd) = fd_opt else { return false }
+    let mode_ok = try {
+        std.sys.set_file_mode(fd, 384u32)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let closed: Option<()> = try {
+        std.sys.Fs.close(move fd)?
+        .Some(())
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    mode_ok && closed.is_some()
+}
+
+priv fn str_vec(values: [str]) -> Vec<str> {
+    let out = Vec.new<str>()
+    for value in values { out.push(value.clone()) }
+    out
+}
+
+priv fn env_map_entries(env_map: std.sys.EnvMap) -> Option<Vec<str>> needs { std.sys.Env } {
+    let child_env = Vec.new<str>()
+    for pair in env_map.entries_bytes().view_of() {
+        let key_opt: Option<str> = try std.text.from_utf8_slice(pair.key.view_of())
+        let value_opt: Option<str> = try std.text.from_utf8_slice(pair.value.view_of())
+        let .Some(key) = key_opt else { return .None }
+        let .Some(value) = value_opt else { return .None }
+        child_env.push("${key}=${value}")
+    }
+    .Some(child_env)
+}
+
+priv fn resolve_tool_runtime(runtime: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    if runtime.is_empty() { return .None }
+    let requested = runtime.clone()
+    if !runtime.starts_with("/") {
+        if runtime.contains("/") { return .None }
+        let executable: Option<str> = try std.sys.Process.self_path()
+        let .Some(self_path) = executable else { return .None }
+        let parent = std.path.parent(self_path) ?? return .None
+        requested = std.path.join(parent, runtime)
+    }
+    let resolved: Option<str> = try std.sys.Fs.resolve(requested)
+    let .Some(path) = resolved else { return .None }
+    if !path.starts_with("/") { return .None }
+    let stat_opt: Option<std.sys.Stat> = try std.sys.Fs.stat(path.clone())
+    let .Some(stat) = stat_opt else { return .None }
+    if !(stat.kind is std.sys.FileKind.File) || stat.mode & 73u16 == 0u16 { return .None }
+    .Some(path)
+}
+
+priv enum ChildRead {
+    Count { n: u64 }
+    Timeout
+    Failed
+}
+
+priv fn child_read_pipe(mut child: std.sys.IoChild, mut into: std.bytes.Bytes, stderr: bool) -> ChildRead needs { std.sys.Process } {
+    let outcome: std.Result<u64, std.sys.IoError> = try {
+        if stderr { .Ok(child.read_stderr_within(mut into, 5_000_000u64)?) }
+        else { .Ok(child.read_stdout_within(mut into, 5_000_000u64)?) }
+    } catch {
+        err => .Err(err),
+    }
+    match move outcome {
+        .Ok(n) => .Count { n },
+        .Err(err) => if err.kind is std.sys.IoKind.TimedOut { .Timeout } else { .Failed },
+    }
+}
+
+priv enum HelperCapture {
+    Done { status: std.sys.Exit, stdout: std.bytes.Bytes, stderr: std.bytes.Bytes }
+    Aborted { reason: str, stdout_bytes: u64 }
+    CloseFailed { stdout_bytes: u64 }
+}
+
+priv fn spawn_helper(program: str, cli_args: [str], move child_env: Vec<str>, timeout_ns: u64) -> Option<std.sys.IoChild> needs { std.sys.Process } {
+    let cmd = harness.process.command(program, cli_args)
+    cmd.env = .Some(child_env)
+    std.sys.timeout(mut cmd, timeout_ns)
+    let options = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let spawned: Option<std.sys.IoChild> = try std.sys.spawn_io(cmd, options)
+    spawned
+}
+
+priv fn capture_helper(move child: std.sys.IoChild, deadline: u64, stdout_limit: u64, stderr_limit: u64, token: str) -> HelperCapture needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let root_pid = child.pid()
+    let stdout = std.bytes.Bytes.new()
+    let stderr = std.bytes.Bytes.new()
+    let stdout_eof = false
+    let stderr_eof = false
+    let exit_status: Option<std.sys.Exit> = .None
+    let abort_reason = ""
+    loop {
+        if std.perf.now_ns() >= deadline {
+            abort_reason = "tool helper timed out"
+            break
+        }
+        if !stdout_eof {
+            let chunk = std.bytes.Bytes.new()
+            match child_read_pipe(mut child, mut chunk, false) {
+                .Count { n } => if n == 0u64 { stdout_eof = true } else { stdout.push_bytes(chunk.view_of()) },
+                .Timeout => (),
+                .Failed => { abort_reason = "tool helper read failed"; break },
+            }
+        }
+        if !stderr_eof {
+            let chunk = std.bytes.Bytes.new()
+            match child_read_pipe(mut child, mut chunk, true) {
+                .Count { n } => if n == 0u64 { stderr_eof = true } else { stderr.push_bytes(chunk.view_of()) },
+                .Timeout => (),
+                .Failed => { abort_reason = "tool helper read failed"; break },
+            }
+        }
+        if stdout.len() > stdout_limit {
+            abort_reason = "tool helper output exceeded its byte bound"
+            break
+        }
+        if stderr.len() > stderr_limit {
+            abort_reason = "tool helper stderr exceeded its byte bound"
+            break
+        }
+        if stdout_eof && stderr_eof {
+            let outcome: std.Result<Option<std.sys.Exit>, std.sys.IoError> = try {
+                .Ok(child.try_wait()?)
+            } catch {
+                err => .Err(err),
+            }
+            match move outcome {
+                .Ok(waited) => if waited is .Some(status) {
+                    exit_status = waited
+                    break
+                },
+                .Err(_) => { abort_reason = "tool helper wait failed"; break },
+            }
+        }
+        std.time.sleep(std.time.millis(1))
+    }
+    if !abort_reason.is_empty() {
+        let _tree = harness.tools.abort_process_tree(root_pid)
+        if !token.is_empty() {
+            let _swept = harness.tools.abort_process_token(token.clone())
+        }
+        child.abort()
+        return .Aborted { reason: abort_reason.clone(), stdout_bytes: stdout.len() }
+    }
+    let .Some(raw_exit) = exit_status else {
+        let _tree = harness.tools.abort_process_tree(root_pid)
+        if !token.is_empty() {
+            let _swept = harness.tools.abort_process_token(token.clone())
+        }
+        child.abort()
+        return .Aborted { reason: "tool helper wait failed", stdout_bytes: stdout.len() }
+    }
+    let close_status: Option<std.sys.Exit> = try child.close_exit()
+    let .Some(status) = close_status else {
+        return .CloseFailed { stdout_bytes: stdout.len() }
+    }
+    if status != raw_exit {
+        return .CloseFailed { stdout_bytes: stdout.len() }
+    }
+    .Done { status, stdout, stderr }
+}

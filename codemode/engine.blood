@@ -1,0 +1,486 @@
+namespace harness.codemode
+
+priv const SIDE_FORMAT: u64 = 1u64
+priv const SIDE_BUILD: str = "codemode-sidecar-1"
+
+@derive(std.Json, Eq)
+priv struct SidePending {
+    pub call_id: u64
+    pub path: str
+    pub args_json: str
+    pub idempotency_key: str
+    pub state: str
+    pub is_error: bool
+    pub error_kind: str
+    pub result_json: str
+}
+
+@derive(std.Json, Eq)
+priv struct SideFile {
+    pub format: u64
+    pub build: str
+    pub branch: str
+    pub session: str
+    pub source: str
+    pub source_hash: str
+    pub status: str
+    pub snapshot: str
+    pub pending: Vec<SidePending>
+    pub prelude_lines: u64
+}
+
+priv struct PendingCall {
+    pub call_id: u64
+    pub path: str
+    pub args_json: str
+}
+
+priv struct ScriptOutcome {
+    pub state: str
+    pub value_json: str
+    pub error_kind: str
+    pub error_message: str
+    pub error_line: u32
+    pub error_column: u32
+    pub logs: Vec<str>
+    pub pending_json: str
+}
+
+priv fn clone_host_context(ctx: HostContext) -> HostContext {
+    HostContext {
+        runtime: ctx.runtime.clone(),
+        workspace: ctx.workspace.clone(),
+        approve: ctx.approve,
+        counter_path: ctx.counter_path.clone(),
+        tool_limit: ctx.tool_limit,
+        store_dir: ctx.store_dir.clone(),
+        branch: ctx.branch.clone(),
+        pending_path: ctx.pending_path.clone(),
+        audit_path: ctx.audit_path.clone(),
+        secrets: ctx.secrets.clone(),
+        run_deadline_ns: ctx.run_deadline_ns,
+        parent_prefix: ctx.parent_prefix.clone(),
+    }
+}
+
+priv fn script_failure(kind: str, message: str) -> ScriptOutcome {
+    ScriptOutcome { state: "failed", value_json: "null", error_kind: kind.clone(), error_message: message.clone(), error_line: 0u32, error_column: 0u32, logs: [], pending_json: "[]" }
+}
+
+priv fn diagnostic_kind(d: ps.Diagnostic) -> str {
+    if !d.host_kind.is_empty() { return d.host_kind.clone() }
+    if d.kind == 0u8 { return "ParseError" }
+    if d.kind == 1u8 { return "UnsupportedSyntax" }
+    if d.kind == 2u8 { return "InvalidDataValue" }
+    if d.kind == 3u8 { return "TimeoutExceeded" }
+    if d.kind == 4u8 { return "SliceExceeded" }
+    if d.kind == 5u8 { return "MemoryLimitExceeded" }
+    if d.kind == 6u8 { return "StepExceeded" }
+    if d.kind == 7u8 { return "ExecutionFailure" }
+    if d.kind == 8u8 { return "Truncated" }
+    if d.kind == 9u8 { return "HostFailure" }
+    if d.kind == 10u8 { return "ObjectLimitExceeded" }
+    if d.kind == 11u8 { return "StringLimitExceeded" }
+    if d.kind == 12u8 { return "ResultLimitExceeded" }
+    "ExecutionFailure"
+}
+
+priv fn normalize_value_json(raw: str) -> str {
+    let parsed = parse_stored_ps(raw.clone())
+    match parsed {
+        .Some(value) => value_to_json(value) ?? raw.clone(),
+        .None => if raw.trim().is_empty() { "null" } else { raw.clone() },
+    }
+}
+
+priv fn outcome_to_script(out: ps.OutcomeData, prelude_lines: u32) -> ScriptOutcome {
+    if out.ok {
+        return ScriptOutcome { state: "done", value_json: normalize_value_json(out.value_json.clone()), error_kind: "", error_message: "", error_line: 0u32, error_column: 0u32, logs: out.logs.clone(), pending_json: "[]" }
+    }
+    let line = if out.error.has_loc && out.error.line > prelude_lines { out.error.line - prelude_lines } else { out.error.line }
+    let kind = diagnostic_kind(out.error.clone())
+    ScriptOutcome { state: "failed", value_json: "null", error_kind: kind.clone(), error_message: out.error.message.clone(), error_line: line, error_column: out.error.col, logs: out.logs.clone(), pending_json: "[]" }
+}
+
+priv fn make_limits(timeout_ms: u64, max_steps: u64, max_value_depth: u64, max_source_bytes: u64) -> ps.VmLimits {
+    let lim = ps.diag_limits_default()
+    lim.has_timeout_ms = true
+    lim.timeout_ms = timeout_ms
+    lim.has_max_steps = true
+    lim.max_steps = max_steps
+    lim.has_max_heap_bytes = true
+    lim.max_heap_bytes = 64u64 * 1024u64 * 1024u64
+    lim.has_max_output_bytes = true
+    lim.max_output_bytes = 4u64 * 1024u64 * 1024u64
+    lim.has_max_result_bytes = true
+    lim.max_result_bytes = 4u64 * 1024u64 * 1024u64
+    lim.has_max_objects = true
+    lim.max_objects = 100_000u64
+    lim.has_max_strings = true
+    lim.max_strings = 100_000u64
+    lim.max_array_length = 100_000u64
+    lim.max_source_bytes = max_source_bytes
+    lim.max_value_depth = if max_value_depth > 256u64 { 256u32 } else { max_value_depth.to_u32() }
+    lim
+}
+
+priv fn register_code_hosts(mut rt: ps.Runtime) {
+    for name in ["tool", "toolResult", "api", "searchTools", "describeTool", "describeNamespace", "store", "__cm_store_raw", "load", "image", "log", "text", "__cm_host_call", "__cm_models_decide", "__cm_models_image"] {
+        ps.rt_register_host_fn(mut rt, name.clone(), 0u32, 4u32, 4096u64, 0u64)
+    }
+    for name in ["toolAsync", "toolResultAsync", "apiAsync"] {
+        ps.rt_register_host_fn(mut rt, name.clone(), 0u32, 7u32, 4096u64, 0u64)
+    }
+}
+
+priv fn new_code_runtime(lim: ps.VmLimits, bindings_json: str, apply_bindings: bool) -> ps.Runtime needs { std.sys.Clock } {
+    let rt = ps.rt_new()
+    let bad = ps.rt_set_limits(mut rt, lim)
+    let _ = bad
+    register_code_hosts(mut rt)
+    if apply_bindings && !bindings_json.is_empty() {
+        ps.rt_set_bindings_json(mut rt, bindings_json.clone())
+    }
+    rt
+}
+
+priv fn pending_calls_inner(text: str) -> Vec<PendingCall> fails { CatalogError, std.json.Bad } {
+    let out = Vec.new<PendingCall>()
+    let bytes = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(bytes)
+    if root.kind()? != .Array { return out }
+    let iter = root
+    loop {
+        let next = iter.next_elem()?
+        let .Some(item) = next else { break }
+        if out.len() >= 64u64 { break }
+        if item.kind()? != .Object { continue }
+        let id_cursor = item.field("call_id")?
+        let call_id = id_cursor.as_u64()?
+        let path = (item.opt_str("path")?) ?? ""
+        let args_json = match item.opt_field("args")? {
+            .Some(cursor) => code_cursor_text(cursor) ?? "[]",
+            .None => "[]",
+        }
+        out.push(PendingCall { call_id, path: path.clone(), args_json: args_json.clone() })
+    }
+    out
+}
+
+priv fn pending_calls_from_json(text: str) -> Vec<PendingCall> {
+    let parsed: Option<Vec<PendingCall>> = try {
+        .Some(pending_calls_inner(text.clone())?)
+    } catch {
+        CatalogError { .. } => .None,
+        std.json.Bad { .. } => .None,
+    }
+    parsed ?? Vec.new<PendingCall>()
+}
+
+priv fn pending_call_idempotent(catalog: [CatalogTool], call: PendingCall) -> bool {
+    let args_opt = parse_json_args(call.args_json.clone())
+    let .Some(args) = args_opt else { return false }
+    if call.path == "apiAsync" && args.len() == 1u64 { return true }
+    if args.len() < 2u64 { return false }
+    let tool_name = args[0].text() ?? return false
+    for tool in catalog {
+        if tool.name == tool_name { return tool.idempotent }
+    }
+    idempotent_tool_name(tool_name.clone())
+}
+
+priv fn execute_pending_call(ctx: HostContext, catalog: [CatalogTool], call: PendingCall, idempotency_key: str, parent_override: str) -> (bool, str, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    let args_opt = parse_json_args(call.args_json.clone())
+    let .Some(args) = args_opt else {
+        let msg = "code-mode async call arguments are invalid"
+        return (true, "HostFailure", std.json.encode<str>(msg))
+    }
+    if call.path == "apiAsync" && args.len() == 1u64 {
+        let tool_name = args[0].text() ?? return (true, "HostFailure", std.json.encode<str>("tool name must be a string"))
+        let described = if catalog.is_empty() {
+            let catalog_now = fetch_catalog(ctx.runtime.clone(), ctx.workspace.clone()) ?? Vec.new<CatalogTool>()
+            describe_tool_ps(catalog_now.view_of(), tool_name)
+        } else {
+            describe_tool_ps(catalog, tool_name)
+        }
+        let rendered = value_to_json(described) ?? "null"
+        return (false, "", rendered)
+    }
+    if args.len() < 2u64 {
+        let msg = "${call.path}(name, args) requires two arguments"
+        return (true, "HostFailure", std.json.encode<str>(msg.clone()))
+    }
+    let tool_name = args[0].text() ?? return (true, "HostFailure", std.json.encode<str>("tool name must be a string"))
+    let tool_args = value_to_json(args[1].clone()) ?? return (true, "HostFailure", std.json.encode<str>("tool arguments are not JSON-serializable"))
+    let result = host_tool_call(ctx.runtime.clone(), ctx.workspace.clone(), ctx.approve, tool_name, tool_args, ctx.counter_path.clone(), ctx.tool_limit, ctx.audit_path.clone(), ctx.secrets.view_of(), ctx.run_deadline_ns, ctx.parent_prefix.clone(), parent_override.clone(), idempotency_key.clone())
+    let (content, uncertain, failure) = result
+    if call.path == "toolAsync" {
+        if !failure.is_empty() { return (true, "HostFailure", std.json.encode<str>(failure.clone())) }
+        if content.starts_with("ERROR") { return (true, "HostFailure", std.json.encode<str>(content.clone())) }
+        let encoded = std.json.encode<str>(content.clone())
+        return (false, "", encoded)
+    }
+    let value = tool_result_value(content, uncertain, failure)
+    let rendered = value_to_json(value) ?? "{\"ok\":false,\"content\":[],\"isError\":true,\"uncertain\":true,\"error\":\"tool result is not JSON-serializable\"}"
+    (false, "", rendered)
+}
+
+priv fn read_side_text(path: str) -> StoreRead needs { std.sys.Fs } {
+    read_bounded_text(path, 32u64 * 1024u64 * 1024u64)
+}
+
+@overflow(wrap)
+priv fn side_hash_step(h: u64, byte: u8) -> u64 {
+    (h ^ byte.to_u64()) * 1099511628211u64
+}
+
+priv fn side_source_hash(text: str) -> str {
+    let h = 14695981039346656037u64
+    for byte in std.bytes.of_str(text) {
+        h = side_hash_step(h, byte)
+    }
+    std.text.show(h)
+}
+
+priv fn valid_session_name(name: str) -> bool {
+    valid_store_branch(name.clone())
+}
+
+priv fn session_branch_dir(workspace: str, branch: str) -> Option<str> needs { std.sys.Fs } {
+    if !valid_store_branch(branch.clone()) { return .None }
+    let .Some(harness_dir) = safe_harness_dir(workspace.clone()) else { return .None }
+    let root = std.path.join(harness_dir, "codemode-sessions")
+    if !ensure_safe_dir(root.clone()) { return .None }
+    let branch_dir = std.path.join(root, branch.clone())
+    if !ensure_safe_dir(branch_dir.clone()) { return .None }
+    .Some(branch_dir)
+}
+
+priv fn session_file_path(workspace: str, branch: str, session: str, suffix: str) -> Option<str> needs { std.sys.Fs } {
+    if !valid_session_name(session.clone()) { return .None }
+    let .Some(dir) = session_branch_dir(workspace, branch.clone()) else { return .None }
+    .Some(std.path.join(dir, "${session}${suffix}"))
+}
+
+priv fn snapshot_base64(bytes: [u8]) -> str {
+    std.enc.base64_str(bytes, std.enc.Base64.Standard)
+}
+
+priv fn snapshot_decode(text: str) -> Option<Vec<u8>> {
+    if text.len() > 48u64 * 1024u64 * 1024u64 { return .None }
+    let decoded: Option<Vec<u8>> = try {
+        .Some(std.enc.base64_decode_vec(std.bytes.of_str(text).view_of(), std.enc.Base64.Standard)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    decoded
+}
+
+priv fn snapshot_format_check(bytes: [u8]) -> Option<str> {
+    if bytes.len() < 16u64 { return .Some("snapshot is truncated") }
+    if bytes[0] != 0x50u8 || bytes[1] != 0x53u8 || bytes[2] != 0x42u8 || bytes[3] != 0x31u8 {
+        return .Some("snapshot format is invalid")
+    }
+    if bytes[4] != 1u8 || bytes[5] != 0u8 || bytes[6] != 0u8 || bytes[7] != 0u8 {
+        return .Some("snapshot format version is unsupported")
+    }
+    .None
+}
+
+priv fn save_side_file(path: str, side: SideFile) -> bool needs { std.sys.Fs } {
+    let encoded = std.json.encode<SideFile>(side)
+    write_store_file(path, encoded)
+}
+
+priv fn side_write_failure() -> ScriptOutcome {
+    script_failure("SnapshotError", "session side file write failed")
+}
+
+priv fn load_side_file(path: str, branch: str, session: str) -> Result<SideFile, str> needs { std.sys.Fs } {
+    let text = match read_side_text(path) {
+        .Missing => return .Err("session snapshot is missing"),
+        .Invalid => return .Err("session side file is invalid"),
+        .Text { text } => text.clone(),
+    }
+    let decoded: Option<SideFile> = try {
+        .Some(std.json.decode<SideFile>(text.clone())?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(side) = decoded else { return .Err("session side file is invalid") }
+    if side.format != SIDE_FORMAT { return .Err("unsupported session side-file format") }
+    if side.build != SIDE_BUILD { return .Err("snapshot build mismatch") }
+    if side.branch != branch { return .Err("session branch does not match") }
+    if side.session != session { return .Err("session name does not match") }
+    if side.source_hash != side_source_hash(side.source.clone()) { return .Err("session source hash mismatch") }
+    if side.pending.len() > 64u64 { return .Err("session pending call list is oversized") }
+    Result.Ok(side)
+}
+
+priv fn pending_entry_for(side: SideFile, call_id: u64) -> Option<u64> {
+    for i in 0..side.pending.len() {
+        if side.pending[i].call_id == call_id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn session_pending_from_calls(branch: str, session: str, calls: [PendingCall]) -> Vec<SidePending> {
+    let out = Vec.new<SidePending>()
+    for call in calls {
+        let key = "cm:${branch}:${session}:${std.text.show(call.call_id)}"
+        out.push(SidePending { call_id: call.call_id, path: call.path.clone(), args_json: call.args_json.clone(), idempotency_key: key.clone(), state: "pending", is_error: false, error_kind: "", result_json: "" })
+    }
+    out
+}
+
+priv fn session_parent_call(session: str, call_id: u64) -> str {
+    "codemode-${session}:${std.text.show(call_id)}"
+}
+
+priv fn uncertain_pending_result(call: PendingCall) -> (bool, str, str) {
+    let message = "ERROR uncertain: tool call was interrupted and cannot be replayed"
+    if call.path == "toolAsync" {
+        return (true, "HostFailure", std.json.encode<str>(message.clone()))
+    }
+    let value = tool_result_value(message.clone(), true, "tool call was interrupted and cannot be replayed")
+    let rendered = value_to_json(value) ?? "{\"ok\":false,\"content\":[],\"isError\":true,\"uncertain\":true,\"error\":\"uncertain\"}"
+    (false, "", rendered)
+}
+
+priv fn run_initial_script(ctx: HostContext, source: str, limits: ps.VmLimits, bindings_json: str, catalog: [CatalogTool], prelude_lines: u32, session_mode: bool, session_name: str, side_path: str, side_source: str) -> ScriptOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, CodemodeAbi(clone_host_context(ctx.clone())) } {
+        let rt = new_code_runtime(limits.clone(), bindings_json.clone(), true)
+        let first = ps.rt_eval_resumable_batch(mut rt, source.clone())
+        let current = first
+        let pending_text = ps.rt_pending_calls_json(rt)
+        let pending = pending_calls_from_json(pending_text.clone())
+        if pending.is_empty() {
+            return outcome_to_script(current, prelude_lines)
+        }
+        if session_mode {
+            let snapshot_bytes = match ps.rt_snapshot_to_bytes(rt) {
+                .Ok(bytes) => bytes,
+                .Err(message) => return script_failure("SnapshotError", "script snapshot failed: ${message}"),
+            }
+            let side = SideFile { format: SIDE_FORMAT, build: SIDE_BUILD.clone(), branch: ctx.branch.clone(), session: session_name.clone(), source: side_source.clone(), source_hash: side_source_hash(side_source.clone()), status: "suspended", snapshot: snapshot_base64(snapshot_bytes.view_of()), pending: session_pending_from_calls(ctx.branch.clone(), session_name.clone(), pending.view_of()), prelude_lines: prelude_lines.to_u64() }
+            if !save_side_file(side_path.clone(), side.clone()) { return side_write_failure() }
+            let out = outcome_to_script(current, prelude_lines)
+            out.state = "suspended"
+            out.pending_json = pending_text.clone()
+            return out
+        }
+        let mut_out = current
+        let pending_now = pending
+        for call in pending_now.view_of() {
+            let (is_error, error_kind, result_json) = execute_pending_call(ctx, catalog, call.clone(), "", "")
+            mut_out = ps.rt_resume_call(mut rt, call.call_id, is_error, error_kind, result_json)
+        }
+        let more = pending_calls_from_json(ps.rt_pending_calls_json(rt))
+        let guard = 0u64
+        while !more.is_empty() && guard < 64u64 {
+            guard += 1u64
+            for call in more.view_of() {
+                let (is_error, error_kind, result_json) = execute_pending_call(ctx, catalog, call.clone(), "", "")
+                mut_out = ps.rt_resume_call(mut rt, call.call_id, is_error, error_kind, result_json)
+            }
+            more = pending_calls_from_json(ps.rt_pending_calls_json(rt))
+        }
+        outcome_to_script(mut_out, prelude_lines)
+    }
+}
+
+priv fn resume_script(ctx: HostContext, side_path: str, side_in: SideFile, limits: ps.VmLimits, catalog: [CatalogTool]) -> ScriptOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, CodemodeAbi(clone_host_context(ctx.clone())) } {
+        let snapshot_opt = snapshot_decode(side_in.snapshot.clone())
+        let .Some(snapshot_bytes) = snapshot_opt else {
+            return script_failure("SnapshotError", "snapshot encoding is invalid")
+        }
+        let format_bad = snapshot_format_check(snapshot_bytes.view_of())
+        if format_bad is .Some(message) {
+            let .Some(msg) = format_bad else { return script_failure("SnapshotError", "snapshot format is invalid") }
+            return script_failure("SnapshotError", msg.clone())
+        }
+        let rt = new_code_runtime(limits.clone(), "", false)
+        let restored = ps.rt_snapshot_from_bytes(mut rt, snapshot_bytes.view_of())
+        if restored is .Some(message) {
+            return script_failure("SnapshotError", message.clone())
+        }
+        let pending_text = ps.rt_pending_calls_json(rt)
+        let runtime_pending = pending_calls_from_json(pending_text.clone())
+        if runtime_pending.is_empty() {
+            return script_failure("SnapshotError", "snapshot has no pending tool call")
+        }
+        let side = side_in.clone()
+        let current_opt: Option<ps.OutcomeData> = .None
+        for call in runtime_pending.view_of() {
+            let idx_opt = pending_entry_for(side.clone(), call.call_id)
+            let idx = match idx_opt {
+                .Some(at) => at,
+                .None => {
+                    let key = "cm:${side.branch}:${side.session}:${std.text.show(call.call_id)}"
+                    side.pending.push(SidePending { call_id: call.call_id, path: call.path.clone(), args_json: call.args_json.clone(), idempotency_key: key.clone(), state: "pending", is_error: false, error_kind: "", result_json: "" })
+                    side.pending.len() - 1u64
+                },
+            }
+            let is_error = false
+            let error_kind = ""
+            let result_json = ""
+            let state = side.pending[idx].state.clone()
+            if state == "resolved" {
+                is_error = side.pending[idx].is_error
+                error_kind = side.pending[idx].error_kind.clone()
+                result_json = side.pending[idx].result_json.clone()
+            } else if state == "inflight" && !pending_call_idempotent(catalog, call.clone()) {
+                let uncertain = uncertain_pending_result(call.clone())
+                is_error = uncertain.0
+                error_kind = uncertain.1.clone()
+                result_json = uncertain.2.clone()
+                side.pending[idx].state = "resolved"
+                side.pending[idx].is_error = is_error
+                side.pending[idx].error_kind = error_kind.clone()
+                side.pending[idx].result_json = result_json.clone()
+                if !save_side_file(side_path.clone(), side.clone()) { return side_write_failure() }
+            } else {
+                side.pending[idx].state = "inflight"
+                if !save_side_file(side_path.clone(), side.clone()) { return side_write_failure() }
+                let key = side.pending[idx].idempotency_key.clone()
+                let called = execute_pending_call(ctx, catalog, call.clone(), key, session_parent_call(side.session.clone(), call.call_id))
+                is_error = called.0
+                error_kind = called.1.clone()
+                result_json = called.2.clone()
+                side.pending[idx].state = "resolved"
+                side.pending[idx].is_error = is_error
+                side.pending[idx].error_kind = error_kind.clone()
+                side.pending[idx].result_json = result_json.clone()
+                if !save_side_file(side_path.clone(), side.clone()) { return side_write_failure() }
+            }
+            current_opt = .Some(ps.rt_resume_call(mut rt, call.call_id, is_error, error_kind, result_json))
+        }
+        let following_text = ps.rt_pending_calls_json(rt)
+        let following = pending_calls_from_json(following_text.clone())
+        if !following.is_empty() {
+            let snapshot_bytes2 = match ps.rt_snapshot_to_bytes(rt) {
+                .Ok(bytes) => bytes,
+                .Err(message) => return script_failure("SnapshotError", "script snapshot failed: ${message}"),
+            }
+            side.status = "suspended"
+            side.snapshot = snapshot_base64(snapshot_bytes2.view_of())
+            side.pending = session_pending_from_calls(side.branch.clone(), side.session.clone(), following.view_of())
+            if !save_side_file(side_path.clone(), side.clone()) { return side_write_failure() }
+            let out = ScriptOutcome { state: "suspended", value_json: "null", error_kind: "", error_message: "", error_line: 0u32, error_column: 0u32, logs: [], pending_json: following_text.clone() }
+            return out
+        }
+        let .Some(final_out) = current_opt else {
+            return script_failure("SnapshotError", "snapshot resume produced no outcome")
+        }
+        outcome_to_script(final_out, side.prelude_lines.to_u32())
+    }
+}
+
+priv fn write_terminal_side(side_path: str, side_in: SideFile, status: str) -> bool needs { std.sys.Fs } {
+    let side = side_in.clone()
+    side.status = status.clone()
+    side.snapshot = ""
+    side.pending = []
+    save_side_file(side_path, side)
+}

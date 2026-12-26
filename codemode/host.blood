@@ -1,0 +1,418 @@
+namespace harness.codemode
+
+priv struct HostContext {
+    pub runtime: str
+    pub workspace: str
+    pub approve: bool
+    pub counter_path: str
+    pub tool_limit: u64
+    pub store_dir: str
+    pub branch: str
+    pub pending_path: str
+    pub audit_path: str
+    pub secrets: Vec<str>
+    pub run_deadline_ns: u64
+    pub parent_prefix: str
+}
+
+priv struct HelperOutcome {
+    pub ok: bool
+    pub value: ps.Value
+    pub error: str
+    pub uncertain: bool
+}
+
+priv fn helper_failure(message: str, uncertain: bool) -> HelperOutcome {
+    HelperOutcome { ok: false, value: ps.Value.Undefined, error: message.clone(), uncertain }
+}
+
+priv fn code_cursor_text(cursor: std.json.Cursor) -> Option<str> {
+    let parsed: Option<str> = try {
+        .Some(std.text.from_utf8_slice(cursor.raw()?)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    parsed
+}
+
+priv fn parse_json_args_inner(text: str) -> Vec<ps.Value> fails { CatalogError, std.json.Bad } {
+    let out = Vec.new<ps.Value>()
+    let bytes = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(bytes)
+    if root.kind()? != .Array { fail CatalogError { detail: "host arguments must be an array" } }
+    let iter = root
+    loop {
+        let next = iter.next_elem()?
+        let .Some(item) = next else { break }
+        out.push(json_cursor_to_ps(item, 0u64)?)
+        if out.len() > 64u64 { fail CatalogError { detail: "host arguments are oversized" } }
+    }
+    out
+}
+
+priv fn parse_json_args(text: str) -> Option<Vec<ps.Value>> {
+    let parsed: Option<Vec<ps.Value>> = try {
+        .Some(parse_json_args_inner(text.clone())?)
+    } catch {
+        CatalogError { .. } => .None,
+        std.json.Bad { .. } => .None,
+    }
+    parsed
+}
+
+priv fn tool_result_value(content: str, uncertain: bool, failure: str) -> ps.Value {
+    let keys = Vec.new<str>()
+    let values = Vec.new<ps.Value>()
+    let is_error = !failure.is_empty() || content.starts_with("ERROR")
+    keys.push("ok")
+    values.push(ps.Value.Bool { value: !is_error })
+    let item_keys = Vec.new<str>()
+    let item_values = Vec.new<ps.Value>()
+    item_keys.push("type")
+    item_values.push(ps.str("text"))
+    item_keys.push("text")
+    item_values.push(ps.str(content.clone()))
+    let items = Vec.new<ps.Value>()
+    items.push(ps.Value.Object { keys: item_keys, values: item_values })
+    keys.push("content")
+    values.push(ps.Value.Array { items })
+    keys.push("isError")
+    values.push(ps.Value.Bool { value: is_error })
+    keys.push("uncertain")
+    values.push(ps.Value.Bool { value: uncertain })
+    keys.push("error")
+    values.push(ps.str(failure))
+    ps.Value.Object { keys, values }
+}
+
+priv fn run_helper_json(ctx: HostContext, cli_args: Vec<str>, timeout_ns: u64) -> HelperOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let now = std.perf.now_ns()
+    if now >= ctx.run_deadline_ns {
+        return helper_failure("codemode run deadline exceeded", true)
+    }
+    let remaining = ctx.run_deadline_ns - now
+    let budget = if timeout_ns < remaining { timeout_ns } else { remaining }
+    let .Some(program) = resolve_tool_runtime(ctx.runtime.clone()) else {
+        return helper_failure("tool helper is unavailable", false)
+    }
+    let .Some(child_env) = env_map_entries(std.sys.Env.snapshot()) else {
+        return helper_failure("tool helper environment is unavailable", false)
+    }
+    let .Some(child) = spawn_helper(program, cli_args.view_of(), move child_env, budget) else {
+        return helper_failure("tool helper failed", false)
+    }
+    match capture_helper(move child, now + budget, 16u64 * 1024u64 * 1024u64, 64u64 * 1024u64, "") {
+        .Aborted { reason, .. } => return helper_failure(reason.clone(), true),
+        .CloseFailed { .. } => return helper_failure("tool helper close failed", true),
+        .Done { status, stdout, stderr } => {
+            let text_opt: Option<str> = try std.text.from_utf8_slice(stdout.view_of())
+            let .Some(raw_text) = text_opt else {
+                return helper_failure("tool helper returned non-UTF-8 output", false)
+            }
+            let trimmed = raw_text.trim().clone()
+            let exit_ok = false
+            match status {
+                std.sys.Exit.Code { code } => if code == 0u8 { exit_ok = true },
+                _ => (),
+            }
+            if exit_ok {
+                let parsed = parse_stored_ps(trimmed.clone())
+                let .Some(value) = parsed else {
+                    return helper_failure("tool helper returned invalid JSON", false)
+                }
+                return HelperOutcome { ok: true, value, error: "", uncertain: false }
+            }
+            if trimmed.starts_with("{") {
+                let parsed: Option<std.json.Value> = try std.json.Value.parse(trimmed.clone())
+                match parsed {
+                    .Some(root) => {
+                        match root.get_view("error") {
+                            .Some(error_view) => {
+                                let message = error_view.as_str() ?? "tool helper error"
+                                return helper_failure(message.clone(), false)
+                            },
+                            .None => (),
+                        }
+                    },
+                    .None => (),
+                }
+            }
+            let stderr_text: Option<str> = try std.text.from_utf8_slice(stderr.view_of())
+            let detail = match stderr_text {
+                .Some(text) if !text.trim().is_empty() => text.trim().clone(),
+                _ => if trimmed.is_empty() { "tool helper failed" } else { trimmed.clone() },
+            }
+            helper_failure(detail, false)
+        },
+    }
+}
+
+priv fn model_request_text(value: ps.Value) -> Option<str> {
+    match value {
+        ps.Value.Str { value: text, .. } => .Some(text.clone()),
+        _ => value_to_json(value),
+    }
+}
+
+priv fn model_call_arguments(args: Vec<ps.Value>) -> Option<(str, str, str)> {
+    if args.len() == 1u64 {
+        match args[0] {
+            ps.Value.Object { keys, values } => {
+                let provider = ""
+                let model = ""
+                let request = ""
+                let has_request = false
+                for i in 0..keys.len() {
+                    if keys[i] == "provider" { provider = values[i].text() ?? "" }
+                    if keys[i] == "model" || keys[i] == "id" { model = values[i].text() ?? "" }
+                    if keys[i] == "request" || keys[i] == "input" {
+                        request = model_request_text(values[i].clone()) ?? ""
+                        has_request = true
+                    }
+                }
+                if model.is_empty() || !has_request || request.is_empty() { return .None }
+                return .Some((provider.clone(), model.clone(), request.clone()))
+            },
+            _ => return .None,
+        }
+    }
+    if args.len() == 2u64 {
+        let model = args[0].text() ?? return .None
+        let request = model_request_text(args[1].clone()) ?? return .None
+        return .Some(("", model.clone(), request.clone()))
+    }
+    if args.len() >= 3u64 {
+        let provider = args[0].text() ?? return .None
+        let model = args[1].text() ?? return .None
+        let request = model_request_text(args[2].clone()) ?? return .None
+        return .Some((provider.clone(), model.clone(), request.clone()))
+    }
+    .None
+}
+
+priv fn extension_call_arguments(args: Vec<ps.Value>) -> Option<(str, str)> {
+    if args.len() < 2u64 { return .None }
+    let name = args[0].text() ?? return .None
+    let rendered = match args[1] {
+        ps.Value.Array { items } => {
+            if items.len() == 1u64 {
+                value_to_json(items[0].clone()) ?? return .None
+            } else if items.is_empty() {
+                "{}"
+            } else {
+                value_to_json(args[1].clone()) ?? return .None
+            }
+        },
+        _ => value_to_json(args[1].clone()) ?? return .None,
+    }
+    .Some((name.clone(), rendered.clone()))
+}
+
+priv fn host_call_ps(ctx: HostContext, name: str, args: Vec<ps.Value>) -> ps.Return needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    if name == "log" {
+        let text = if args.len() > 0u64 { args[0].text() ?? "null" } else { "" }
+        std.sys.Stdio.eprintln("[codemode] ${text}")
+        return ps.Return.Value { value: ps.Value.Null }
+    }
+    if name == "text" {
+        if args.len() == 0u64 { return ps.Return.Value { value: ps.str("") } }
+        let rendered = args[0].text() ?? value_to_json(args[0].clone()) ?? "null"
+        return ps.Return.Value { value: ps.str(rendered.clone()) }
+    }
+    if name == "searchTools" {
+        let query = if args.len() > 0u64 { args[0].text() ?? "" } else { "" }
+        let limit = limit_from_arg(args)
+        let catalog = fetch_catalog(ctx.runtime.clone(), ctx.workspace.clone()) ?? Vec.new<CatalogTool>()
+        return ps.Return.Value { value: search_catalog(catalog.view_of(), query, limit) }
+    }
+    if name == "describeTool" {
+        if args.len() < 1u64 { return ps.Return.Throw { value: ps.str("describeTool(name) requires a name") } }
+        let tool_name = args[0].text() ?? return ps.Return.Throw { value: ps.str("tool name must be a string") }
+        let catalog = fetch_catalog(ctx.runtime.clone(), ctx.workspace.clone()) ?? Vec.new<CatalogTool>()
+        return ps.Return.Value { value: describe_tool_ps(catalog.view_of(), tool_name) }
+    }
+    if name == "describeNamespace" {
+        if args.len() < 1u64 { return ps.Return.Throw { value: ps.str("describeNamespace(name) requires a namespace") } }
+        let group = args[0].text() ?? return ps.Return.Throw { value: ps.str("namespace must be a string") }
+        let catalog = fetch_catalog(ctx.runtime.clone(), ctx.workspace.clone()) ?? Vec.new<CatalogTool>()
+        return ps.Return.Value { value: describe_namespace_ps(catalog.view_of(), group) }
+    }
+    if name == "api" && args.len() == 1u64 {
+        let tool_name = args[0].text() ?? return ps.Return.Throw { value: ps.str("tool name must be a string") }
+        let catalog = fetch_catalog(ctx.runtime.clone(), ctx.workspace.clone()) ?? Vec.new<CatalogTool>()
+        return ps.Return.Value { value: describe_tool_ps(catalog.view_of(), tool_name) }
+    }
+    if name == "tool" || name == "toolResult" || name == "api" {
+        if args.len() < 2u64 {
+            return ps.Return.Throw { value: ps.str("${name}(name, args) requires two arguments") }
+        }
+        let tool_name = args[0].text() ?? return ps.Return.Throw { value: ps.str("tool name must be a string") }
+        let args_json = value_to_json(args[1].clone()) ?? return ps.Return.Throw { value: ps.str("tool arguments are not JSON-serializable") }
+        let result = host_tool_call(ctx.runtime.clone(), ctx.workspace.clone(), ctx.approve, tool_name, args_json, ctx.counter_path.clone(), ctx.tool_limit, ctx.audit_path.clone(), ctx.secrets.view_of(), ctx.run_deadline_ns, ctx.parent_prefix.clone(), "", "")
+        let (content, uncertain, failure) = result
+        if name == "tool" {
+            if !failure.is_empty() { return ps.Return.Throw { value: ps.str(failure) } }
+            if content.starts_with("ERROR") { return ps.Return.Throw { value: ps.str(content) } }
+            return ps.Return.Value { value: ps.str(content) }
+        }
+        return ps.Return.Value { value: tool_result_value(content, uncertain, failure) }
+    }
+    if name == "store" || name == "__cm_store_raw" {
+        let min_args = if name == "__cm_store_raw" { 3u64 } else { 2u64 }
+        if args.len() < min_args {
+            return ps.Return.Throw { value: ps.str("store(key, value) requires two arguments") }
+        }
+        let key = args[0].text() ?? return ps.Return.Throw { value: ps.str("store key must be a string") }
+        let remove = if name == "__cm_store_raw" {
+            match args[2] {
+                ps.Value.Bool { value: flag } => flag,
+                _ => false,
+            }
+        } else {
+            match args[1] {
+                ps.Value.Undefined => true,
+                _ => false,
+            }
+        }
+        let value_json = ""
+        if !remove {
+            value_json = value_to_json(args[1].clone()) ?? return ps.Return.Throw { value: ps.str("store value is not JSON-serializable") }
+        }
+        let stored = store_set_value(ctx.store_dir.clone(), ctx.branch.clone(), ctx.pending_path.clone(), key, value_json, remove)
+        let (ok, message) = stored
+        if !ok { return ps.Return.Throw { value: ps.str(message) } }
+        return ps.Return.Value { value: ps.Value.Undefined }
+    }
+    if name == "load" {
+        if args.len() < 1u64 {
+            return ps.Return.Throw { value: ps.str("load(key) requires one argument") }
+        }
+        let key = args[0].text() ?? return ps.Return.Throw { value: ps.str("load key must be a string") }
+        let loaded = store_load_value(ctx.store_dir.clone(), ctx.branch.clone(), ctx.pending_path.clone(), key)
+        let (ok, found, value_json, message) = loaded
+        if !ok { return ps.Return.Throw { value: ps.str(message) } }
+        if !found { return ps.Return.Value { value: ps.Value.Undefined } }
+        let parsed = parse_stored_ps(value_json)
+        let .Some(value) = parsed else {
+            return ps.Return.Throw { value: ps.str("stored value is invalid JSON") }
+        }
+        return ps.Return.Value { value }
+    }
+    if name == "image" {
+        if args.len() < 1u64 { return ps.Return.Throw { value: ps.str("image(source, mimeType?) requires a source") } }
+        let source = args[0].text() ?? return ps.Return.Throw { value: ps.str("image source must be a string") }
+        let mime = if args.len() > 1u64 { args[1].text() ?? "application/octet-stream" } else { "application/octet-stream" }
+        let keys = Vec.new<str>()
+        let values = Vec.new<ps.Value>()
+        keys.push("type")
+        values.push(ps.str("image"))
+        keys.push("mimeType")
+        values.push(ps.str(mime))
+        keys.push("source")
+        values.push(ps.str(source))
+        return ps.Return.Value { value: ps.Value.Object { keys, values } }
+    }
+    if name == "__cm_host_call" {
+        let pair_opt = extension_call_arguments(args)
+        let .Some((global_name, args_json)) = pair_opt else {
+            return ps.Return.Throw { value: ps.str("extension global call is invalid") }
+        }
+        let cli_args = str_vec(["tool", "--extensions", "call", global_name.clone(), args_json.clone(), "--workspace", ctx.workspace.clone(), "--json"])
+        if ctx.approve { cli_args.push("--yes") }
+        let outcome = run_helper_json(ctx, cli_args, 60_000_000_000u64)
+        if outcome.ok { return ps.Return.Value { value: outcome.value } }
+        return ps.Return.Throw { value: ps.str(outcome.error) }
+    }
+    if name == "__cm_models_decide" || name == "__cm_models_image" {
+        let parsed_opt = model_call_arguments(args)
+        let .Some((provider, model, request_json)) = parsed_opt else {
+            let op_label = if name == "__cm_models_decide" { "decide" } else { "image" }
+            return ps.Return.Throw { value: ps.str("models.${op_label}(provider?, model, request) arguments are invalid") }
+        }
+        let operation = if name == "__cm_models_decide" { "decide" } else { "image" }
+        let cli_args = str_vec(["tool", "--models", operation, provider.clone(), model.clone(), request_json.clone(), "--workspace", ctx.workspace.clone(), "--json", "--yes"])
+        let outcome = run_helper_json(ctx, cli_args, 120_000_000_000u64)
+        if outcome.ok { return ps.Return.Value { value: outcome.value } }
+        return ps.Return.Throw { value: ps.str(outcome.error) }
+    }
+    ps.Return.Fail { failure: ps.failure("HostFailure", "unknown host function '${name}'") }
+}
+
+priv fn abi_write_ok(text: str, mut out_buf: [u8]) -> i64 {
+    let bytes = std.bytes.of_str(text)
+    let count = if bytes.len() < out_buf.len() { bytes.len() } else { out_buf.len() }
+    let i = 0u64
+    while i < count {
+        out_buf[i] = bytes.byte(i)
+        i += 1u64
+    }
+    bytes.len().to_i64()
+}
+
+priv fn abi_write_err(code: i64, text: str, mut out_buf: [u8]) -> i64 {
+    if out_buf.len() == 0u64 { return code }
+    let bytes = std.bytes.of_str(text)
+    let cap = out_buf.len() - 1u64
+    let count = if bytes.len() < cap { bytes.len() } else { cap }
+    let i = 0u64
+    while i < count {
+        out_buf[i] = bytes.byte(i)
+        i += 1u64
+    }
+    out_buf[count] = 0u8
+    code
+}
+
+priv layer CodemodeAbi(ctx: HostContext): ps.OsAbi needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    fn invoke(_fp: u64, _ud: u64, _cid: u64, path: [u8], args_json: [u8], _lented: [u8], _kind: u32, mut out_buf: [u8]) -> i64 {
+        let name = std.text.from_utf8_lossy(path)
+        if name == "toolAsync" || name == "toolResultAsync" || name == "apiAsync" {
+            return -100i64
+        }
+        let args_text = std.text.from_utf8_lossy(args_json)
+        let parsed = parse_json_args(args_text.clone())
+        let .Some(args) = parsed else {
+            return abi_write_err(-10i64, "HostTypeError\nhost arguments are invalid", mut out_buf)
+        }
+        let result = host_call_ps(clone_host_context(ctx), name.clone(), args)
+        match result {
+            ps.Return.Value { value } => {
+                match value {
+                    ps.Value.Undefined => return 0i64,
+                    _ => (),
+                }
+                let rendered = value_to_json(value) ?? return abi_write_err(-1i64, "HostTypeError\nhost result is not JSON-serializable", mut out_buf)
+                return abi_write_ok(rendered, mut out_buf)
+            },
+            ps.Return.Throw { value } => {
+                let message = match value.text() {
+                    .Some(text) => text,
+                    .None => value_to_json(value) ?? "host error",
+                }
+                return abi_write_err(-5i64, message, mut out_buf)
+            },
+            ps.Return.Fail { failure } => {
+                return abi_write_err(-10i64, "${failure.kind}\n${failure.message}", mut out_buf)
+            },
+            ps.Return.Interrupt => return -101i64,
+        }
+    }
+    fn ns_keys(_fp: u64, _ud: u64, _p: [u8], mut _out: [u8]) -> i64 { -3i64 }
+    fn label_decide(_fp: u64, _ud: u64, _j: [u8], mut _out: [u8]) -> i64 { 0i64 }
+    fn label_derive(_fp: u64, _ud: u64, _j: [u8], mut _out: [u8]) -> i64 { 0i64 }
+    fn fetch_hook(_fp: u64, _ud: u64, _r: [u8], mut _out: [u8]) -> i64 { -1i64 }
+    fn module_hook(_fp: u64, _ud: u64, _n: [u8], mut _out: [u8]) -> i64 { -3i64 }
+    fn reply_len() -> i64 { 0i64 }
+    fn take_reply(mut _out: [u8]) -> i64 { 0i64 }
+    fn sys_random(mut _out: [u8]) -> i64 { -1i64 }
+    fn sys_env_get(_name: [u8], mut _out: [u8]) -> i64 { -1i64 }
+    fn sys_fs_read_bounded(_path: [u8], _max: u64, mut _out: [u8]) -> i64 { -1013i64 }
+    fn sys_fs_write_atomic(_path: [u8], _data: [u8], _mode: i32) -> i64 { 13i64 }
+    fn sys_fs_stat(_path: [u8], mut _out: [u8]) -> i64 { -1013i64 }
+    fn sys_fs_list(_path: [u8], mut _out: [u8]) -> i64 { -1013i64 }
+    fn sys_fs_remove(_path: [u8], _rec: i32) -> i64 { -1013i64 }
+    fn sys_proc_exec(_ab: [u8], _ac: u32, _eb: [u8], _ec: u32, _c: [u8], _sb: [u8], _hs: i32, _tm: u64, _cb: u64, _lb: u64, mut _out: [u8]) -> i64 { -1i64 }
+    fn sys_dns_resolve(_host: [u8], mut _out: [u8]) -> i64 { -1i64 }
+    fn sys_http_exchange(_ip: [u8], _port: u32, _v6: i32, _req: [u8], _tm: u32, _mr: u64, mut _out: [u8]) -> i64 { -1i64 }
+}

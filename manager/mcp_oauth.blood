@@ -1,0 +1,1370 @@
+namespace harness.manager
+
+// MCP remote OAuth 2.1 support: protected-resource metadata (RFC 9728),
+// authorization-server metadata (RFC 8414 / OIDC), issuer validation, PKCE S256,
+// Client ID Metadata Documents, dynamic and pre-registered clients, loopback
+// callback or paste redirect, refresh/scope escalation, per-server 0600
+// credentials, logout/revocation, and bearer injection decisions.
+//
+// Tokens live only in the mode-0600 credential file and are never passed in
+// process arguments or written to logs/errors.
+
+pub const MCP_OAUTH_MAX_RESPONSE_BYTES: u64 = 262_144u64
+pub const MCP_OAUTH_MAX_CREDENTIAL_BYTES: u64 = 65_536u64
+pub const MCP_OAUTH_HTTP_TIMEOUT_SECS: u64 = 20u64
+pub const MCP_OAUTH_REFRESH_SKEW_SECS: u64 = 60u64
+pub const MCP_OAUTH_MAX_SECRET_BYTES: u64 = 16_384u64
+pub const MCP_OAUTH_MAX_URL_BYTES: u64 = 2048u64
+pub const MCP_OAUTH_DEFAULT_CALLBACK_PORT: u16 = 8976u16
+
+@derive(Eq, Copy)
+pub enum McpOAuthClientMode {
+    Auto
+    PreRegistered
+    DynamicRegistration
+    ClientMetadataDocument
+}
+
+@derive(Eq, Copy)
+pub enum McpOAuthAuthMode {
+    None
+    ExplicitHeader
+    OAuthBearer
+}
+
+pub struct McpOAuthOptions {
+    pub server_name: str
+    pub server_url: str
+    pub oauth_enabled: bool
+    pub explicit_auth_header: bool
+    pub user_level: bool
+    pub scope: str
+    pub resource_metadata_url: str
+    pub authorization_server: str
+    pub client_mode: McpOAuthClientMode
+    pub client_id: str
+    pub client_secret: str
+    pub client_metadata_url: str
+    pub redirect_uri: str
+    pub callback_port: u16
+    pub paste_redirect: bool
+}
+
+pub struct McpProtectedResourceMetadata {
+    pub resource: str
+    pub authorization_servers: Vec<str>
+    pub scopes_supported: Vec<str>
+    pub bearer_methods_supported: Vec<str>
+}
+
+pub struct McpAuthorizationServerMetadata {
+    pub issuer: str
+    pub authorization_endpoint: str
+    pub token_endpoint: str
+    pub registration_endpoint: str
+    pub revocation_endpoint: str
+    pub scopes_supported: Vec<str>
+    pub response_types_supported: Vec<str>
+    pub grant_types_supported: Vec<str>
+    pub code_challenge_methods_supported: Vec<str>
+    pub token_endpoint_auth_methods_supported: Vec<str>
+    pub client_id_metadata_document_supported: bool
+}
+
+pub struct McpOAuthResolved {
+    pub resource: str
+    pub issuer: str
+    pub protected_resource: McpProtectedResourceMetadata
+    pub authorization_server: McpAuthorizationServerMetadata
+}
+
+pub struct McpOAuthClient {
+    pub client_id: str
+    pub client_secret: str
+    pub auth_method: str
+    pub registration_access_token: str
+    pub registration_client_uri: str
+}
+
+pub struct McpOAuthTokens {
+    pub access_token: str
+    pub refresh_token: str
+    pub token_type: str
+    pub scope: str
+    pub expires_at: u64
+}
+
+pub struct McpOAuthAuthorization {
+    pub url: str
+    pub state: str
+    pub verifier: str
+    pub redirect_uri: str
+}
+
+pub struct McpOAuthCallback {
+    pub code: str
+    pub state: str
+    pub error: str
+}
+
+pub struct McpOAuthSession {
+    pub server_name: str
+    pub server_url: str
+    pub issuer: str
+    pub resource: str
+    pub token_endpoint: str
+    pub revocation_endpoint: str
+    pub client_id: str
+    pub client_secret: str
+    pub auth_method: str
+    pub access_token: str
+    pub refresh_token: str
+    pub token_type: str
+    pub expires_at: u64
+    pub scope: str
+}
+
+pub struct McpOAuthHttpResponse {
+    pub status: u64
+    pub body: str
+}
+
+pub fn mcp_oauth_options(server_name: str, server_url: str) -> McpOAuthOptions {
+    McpOAuthOptions {
+        server_name: server_name.clone(),
+        server_url: server_url.clone(),
+        oauth_enabled: true,
+        explicit_auth_header: false,
+        user_level: true,
+        scope: "",
+        resource_metadata_url: "",
+        authorization_server: "",
+        client_mode: McpOAuthClientMode.Auto,
+        client_id: "",
+        client_secret: "",
+        client_metadata_url: "",
+        redirect_uri: "",
+        callback_port: 0u16,
+        paste_redirect: true,
+    }
+}
+
+pub fn mcp_oauth_client_mode(text: str) -> Option<McpOAuthClientMode> {
+    if text == "auto" || text.is_empty() { return .Some(McpOAuthClientMode.Auto) }
+    if text == "pre_registered" || text == "preregistered" { return .Some(McpOAuthClientMode.PreRegistered) }
+    if text == "dynamic" || text == "dynamic_registration" { return .Some(McpOAuthClientMode.DynamicRegistration) }
+    if text == "client_metadata_document" || text == "cimd" { return .Some(McpOAuthClientMode.ClientMetadataDocument) }
+    .None
+}
+
+pub fn mcp_oauth_client_mode_text(mode: McpOAuthClientMode) -> str {
+    if mode is .PreRegistered { return "pre_registered" }
+    if mode is .DynamicRegistration { return "dynamic" }
+    if mode is .ClientMetadataDocument { return "client_metadata_document" }
+    "auto"
+}
+
+priv fn mcp_oauth_now_secs() -> u64 needs { std.sys.Clock } {
+    let wall = std.sys.Clock.wall()
+    if wall.ns <= 0i64 { return 0u64 }
+    (wall.ns / 1_000_000_000i64).to_u64()
+}
+
+priv fn mcp_oauth_find_optional(text: str, needle: str) -> Option<u64> {
+    let found: Option<u64> = try text.find(needle)
+    found
+}
+
+priv fn mcp_oauth_random_token(bytes: u64) -> Option<str> needs { std.sys.Fs } {
+    let token_opt: Option<str> = try {
+        .Some(harness.crypto.random_token(bytes)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    token_opt
+}
+
+priv fn mcp_oauth_trim_slash(text: str) -> str {
+    let end = text.len()
+    while end > 0u64 && text.byte(end - 1u64) == 47u8 { end -= 1u64 }
+    text[0..end].clone()
+}
+
+priv fn mcp_oauth_url_parts(url: str) -> Option<(str, str, str)> {
+    if !harness.webcontract.valid_url(url, true) { return .None }
+    let scheme = ""
+    let rest = ""
+    if url.starts_with("https://") {
+        scheme = "https"
+        rest = url[8..].clone()
+    } else {
+        scheme = "http"
+        rest = url[7..].clone()
+    }
+    let path_start = rest.len()
+    for index in 0..rest.len() {
+        if rest.byte(index) == 47u8 {
+            path_start = index
+            break
+        }
+    }
+    let authority = rest[0..path_start].clone()
+    let path = if path_start < rest.len() { rest[path_start..].clone() } else { "" }
+    .Some((scheme, authority, path))
+}
+
+/// RFC 9728 §3.1 protected-resource metadata URL for a resource identifier.
+/// The well-known segment is inserted before the resource path.
+pub fn mcp_oauth_protected_resource_url(resource_url: str) -> Option<str> {
+    let parts_opt = mcp_oauth_url_parts(resource_url)
+    let .Some((scheme, authority, path)) = parts_opt else { return .None }
+    let suffix = if path.is_empty() || path == "/" { "" } else { mcp_oauth_trim_slash(path) }
+    .Some("${scheme}://${authority}/.well-known/oauth-protected-resource${suffix}")
+}
+
+/// RFC 8414 §3 authorization-server metadata URL for an issuer with optional
+/// path component. The well-known segment is inserted before the issuer path.
+pub fn mcp_oauth_authorization_server_url(issuer: str) -> Option<str> {
+    let normalized = mcp_oauth_trim_slash(issuer)
+    let parts_opt = mcp_oauth_url_parts(normalized.clone())
+    let .Some((scheme, authority, path)) = parts_opt else { return .None }
+    let suffix = if path.is_empty() || path == "/" { "" } else { mcp_oauth_trim_slash(path) }
+    .Some("${scheme}://${authority}/.well-known/oauth-authorization-server${suffix}")
+}
+
+pub fn mcp_oauth_openid_configuration_url(issuer: str) -> Option<str> {
+    let normalized = mcp_oauth_trim_slash(issuer)
+    if mcp_oauth_url_parts(normalized.clone()) is .None { return .None }
+    .Some("${normalized}/.well-known/openid-configuration")
+}
+
+/// Extract the `resource_metadata` parameter from a `WWW-Authenticate` header
+/// (RFC 9728 §5.1) when present; the value must be an HTTPS or loopback URL.
+pub fn mcp_oauth_resource_metadata_from_challenge(header: str) -> Option<str> {
+    if !mcp_clean_text(header, 4096u64, true) { return .None }
+    let marker = "resource_metadata="
+    let lower = std.text.ascii_lower_str(header)
+    let .Some(at) = mcp_oauth_find_optional(lower.clone(), marker) else { return .None }
+    let rest = header[at + marker.len()..].clone()
+    let quoted = rest.starts_with("\"")
+    let value = if quoted {
+        let .Some(close) = mcp_oauth_find_optional(rest[1..], "\"") else { return .None }
+        rest[1u64..1u64 + close].clone()
+    } else {
+        let end = rest.len()
+        for index in 0..rest.len() {
+            let byte = rest.byte(index)
+            if byte == 32u8 || byte == 44u8 || byte == 59u8 { end = index; break }
+        }
+        rest[0..end].clone()
+    }
+    if value.is_empty() || !harness.webcontract.valid_url(value.clone(), true) { return .None }
+    .Some(value)
+}
+
+pub fn mcp_oauth_scope_list(scope: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    for raw in std.text.split(scope.clone(), " ") {
+        let item = raw.trim().clone()
+        if item.is_empty() { continue }
+        if item.len() > 256u64 { continue }
+        if out.contains(item.clone()) { continue }
+        out.push(item)
+    }
+    out
+}
+
+pub fn mcp_oauth_scope_join(first: str, second: str) -> str {
+    let out = ""
+    for item in mcp_oauth_scope_list(first.clone()) {
+        if !out.is_empty() { out.push(" ") }
+        out.push(item)
+    }
+    for item in mcp_oauth_scope_list(second.clone()) {
+        let items = mcp_oauth_scope_list(out.clone())
+        if items.contains(item.clone()) { continue }
+        if !out.is_empty() { out.push(" ") }
+        out.push(item)
+    }
+    out
+}
+
+pub fn mcp_oauth_scope_escalates(current: str, requested: str) -> bool {
+    let have = mcp_oauth_scope_list(current)
+    for item in mcp_oauth_scope_list(requested) {
+        if !have.contains(item) { return true }
+    }
+    false
+}
+
+pub fn mcp_oauth_auth_mode(oauth_enabled: bool, explicit_auth_header: bool, user_level: bool, server_url: str) -> McpOAuthAuthMode {
+    if explicit_auth_header { return McpOAuthAuthMode.ExplicitHeader }
+    if !oauth_enabled || !user_level { return McpOAuthAuthMode.None }
+    if !harness.webcontract.valid_url(server_url, true) { return McpOAuthAuthMode.None }
+    McpOAuthAuthMode.OAuthBearer
+}
+
+pub fn mcp_oauth_auth_mode_from_options(options: McpOAuthOptions) -> McpOAuthAuthMode {
+    mcp_oauth_auth_mode(options.oauth_enabled, options.explicit_auth_header, options.user_level, options.server_url.clone())
+}
+
+pub fn mcp_oauth_bearer_allowed(options: McpOAuthOptions) -> bool {
+    (mcp_oauth_auth_mode_from_options(options) is McpOAuthAuthMode.OAuthBearer)
+}
+
+priv fn mcp_oauth_form_add(mut out: str, key: str, value: str) {
+    harness.tools.form_add(mut out, key, value)
+}
+
+pub fn mcp_oauth_urldecode(text: str) -> Option<str> {
+    harness.tools.url_decode(text)
+}
+
+pub fn mcp_oauth_query_param(url: str, key: str) -> Option<str> {
+    harness.tools.query_param(url, key)
+}
+
+priv fn mcp_oauth_basic_auth(client_id: str, client_secret: str) -> str {
+    let joined = "${harness.tools.url_encode(client_id)}:${harness.tools.url_encode(client_secret)}"
+    "Basic ${std.enc.base64_str(std.bytes.of_str(joined).view_of(), std.enc.Base64.Standard)}"
+}
+
+priv fn mcp_oauth_optional_bool(root: std.json.Value, key: str) -> Option<bool> {
+    let view_opt = root.get_view(key)
+    let .Some(view) = view_opt else { return .Some(false) }
+    view.as_bool()
+}
+
+priv fn mcp_oauth_optional_str(root: std.json.Value, key: str, max: u64) -> Option<str> {
+    let result = mcp_oauth_get_str(root, key, max, true)
+    let .Some((_, value)) = result else { return .None }
+    .Some(value)
+}
+
+priv fn mcp_oauth_required_str(root: std.json.Value, key: str, max: u64) -> Option<str> {
+    let result = mcp_oauth_get_str(root, key, max, false)
+    let .Some((present, value)) = result else { return .None }
+    if !present { return .None }
+    .Some(value)
+}
+
+priv fn mcp_oauth_optional_str_list(root: std.json.Value, key: str, max_items: u64, max_len: u64) -> Option<Vec<str>> {
+    let result = mcp_oauth_get_str_list(root, key, max_items, max_len)
+    let .Some((_, items)) = result else { return .None }
+    .Some(items)
+}
+
+priv fn mcp_oauth_parse_json(text: str) -> Option<std.json.Value> {
+    if text.len() > MCP_OAUTH_MAX_RESPONSE_BYTES { return .None }
+    let parsed: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(text.clone())?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    parsed
+}
+
+priv fn mcp_oauth_parse_object(text: str) -> Option<std.json.Value> {
+    let root_opt = mcp_oauth_parse_json(text)
+    let .Some(root) = root_opt else { return .None }
+    if !root.is_object() { return .None }
+    .Some(root)
+}
+
+priv fn mcp_oauth_get_str(root: std.json.Value, key: str, max: u64, allow_empty: bool) -> Option<(bool, str)> {
+    let view_opt = root.get_view(key)
+    let .Some(view) = view_opt else { return .Some((false, "")) }
+    let text_opt = view.as_str()
+    let .Some(text) = text_opt else { return .None }
+    if !mcp_clean_text(text.clone(), max, allow_empty) { return .None }
+    .Some((true, text.clone()))
+}
+
+priv fn mcp_oauth_get_u64(root: std.json.Value, key: str) -> Option<(bool, u64)> {
+    let view_opt = root.get_view(key)
+    let .Some(view) = view_opt else { return .Some((false, 0u64)) }
+    let number_opt = view.as_u64()
+    let .Some(number) = number_opt else { return .None }
+    .Some((true, number))
+}
+
+priv fn mcp_oauth_get_str_list(root: std.json.Value, key: str, max_items: u64, max_len: u64) -> Option<(bool, Vec<str>)> {
+    let out = Vec.new<str>()
+    let view_opt = root.get_view(key)
+    let .Some(view) = view_opt else { return .Some((false, out)) }
+    if !view.is_array() { return .None }
+    let count = view.len()
+    if count > max_items { return .None }
+    for index in 0..count {
+        let item_opt = view.at_view(index)
+        let .Some(item) = item_opt else { return .None }
+        let text_opt = item.as_str()
+        let .Some(text) = text_opt else { return .None }
+        if !mcp_clean_text(text.clone(), max_len, false) { return .None }
+        out.push(text.clone())
+    }
+    .Some((true, out))
+}
+
+pub fn mcp_oauth_parse_protected_resource(body: str, server_url: str) -> Option<McpProtectedResourceMetadata> {
+    if !harness.webcontract.valid_url(server_url.clone(), true) { return .None }
+    let .Some(root) = mcp_oauth_parse_object(body) else { return .None }
+    let .Some(resource) = mcp_oauth_required_str(root, "resource", MCP_OAUTH_MAX_URL_BYTES) else { return .None }
+    if mcp_oauth_trim_slash(resource.clone()) != mcp_oauth_trim_slash(server_url.clone()) { return .None }
+    let servers_result = mcp_oauth_get_str_list(root.clone(), "authorization_servers", 16u64, MCP_OAUTH_MAX_URL_BYTES)
+    let .Some((servers_present, authorization_servers)) = servers_result else { return .None }
+    if !servers_present || authorization_servers.is_empty() { return .None }
+    for server in authorization_servers.view_of() {
+        if !harness.webcontract.valid_url(server.clone(), true) { return .None }
+    }
+    let .Some(scopes_supported) = mcp_oauth_optional_str_list(root, "scopes_supported", 64u64, 256u64) else { return .None }
+    let methods_result = mcp_oauth_get_str_list(root.clone(), "bearer_methods_supported", 8u64, 64u64)
+    let .Some((methods_present, bearer_methods_supported)) = methods_result else { return .None }
+    if methods_present && !bearer_methods_supported.is_empty() && !bearer_methods_supported.contains("header") {
+        return .None
+    }
+    .Some(McpProtectedResourceMetadata { resource, authorization_servers, scopes_supported, bearer_methods_supported })
+}
+
+pub fn mcp_oauth_parse_authorization_server(body: str, expected_issuer: str) -> Option<McpAuthorizationServerMetadata> {
+    let expected = mcp_oauth_trim_slash(expected_issuer)
+    if mcp_oauth_url_parts(expected.clone()) is .None { return .None }
+    let .Some(root) = mcp_oauth_parse_object(body) else { return .None }
+    let .Some(issuer) = mcp_oauth_required_str(root, "issuer", MCP_OAUTH_MAX_URL_BYTES) else { return .None }
+    if mcp_oauth_trim_slash(issuer.clone()) != expected { return .None }
+    let .Some(authorization_endpoint) = mcp_oauth_required_str(root, "authorization_endpoint", MCP_OAUTH_MAX_URL_BYTES) else { return .None }
+    let .Some(token_endpoint) = mcp_oauth_required_str(root, "token_endpoint", MCP_OAUTH_MAX_URL_BYTES) else { return .None }
+    if !harness.webcontract.valid_url(authorization_endpoint.clone(), true) { return .None }
+    if !harness.webcontract.valid_url(token_endpoint.clone(), true) { return .None }
+    let .Some(registration_endpoint) = mcp_oauth_optional_str(root, "registration_endpoint", MCP_OAUTH_MAX_URL_BYTES) else { return .None }
+    if !registration_endpoint.is_empty() && !harness.webcontract.valid_url(registration_endpoint.clone(), true) { return .None }
+    let .Some(revocation_endpoint) = mcp_oauth_optional_str(root, "revocation_endpoint", MCP_OAUTH_MAX_URL_BYTES) else { return .None }
+    if !revocation_endpoint.is_empty() && !harness.webcontract.valid_url(revocation_endpoint.clone(), true) { return .None }
+    let .Some(scopes_supported) = mcp_oauth_optional_str_list(root, "scopes_supported", 64u64, 256u64) else { return .None }
+    let .Some(response_types_supported) = mcp_oauth_optional_str_list(root, "response_types_supported", 16u64, 64u64) else { return .None }
+    let .Some(grant_types_supported) = mcp_oauth_optional_str_list(root, "grant_types_supported", 16u64, 96u64) else { return .None }
+    let pkce_result = mcp_oauth_get_str_list(root.clone(), "code_challenge_methods_supported", 8u64, 32u64)
+    let .Some((pkce_present, code_challenge_methods_supported)) = pkce_result else { return .None }
+    if pkce_present && !code_challenge_methods_supported.contains("S256") { return .None }
+    let .Some(token_endpoint_auth_methods_supported) = mcp_oauth_optional_str_list(root, "token_endpoint_auth_methods_supported", 16u64, 64u64) else { return .None }
+    let .Some(cimd_supported) = mcp_oauth_optional_bool(root, "client_id_metadata_document_supported") else { return .None }
+    .Some(McpAuthorizationServerMetadata {
+        issuer: expected,
+        authorization_endpoint,
+        token_endpoint,
+        registration_endpoint,
+        revocation_endpoint,
+        scopes_supported,
+        response_types_supported,
+        grant_types_supported,
+        code_challenge_methods_supported,
+        token_endpoint_auth_methods_supported,
+        client_id_metadata_document_supported: cimd_supported,
+    })
+}
+
+priv fn mcp_oauth_temp_path(tag: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let base = match std.sys.Env.var("TMPDIR") {
+        .Some(value) if value.starts_with("/") && value.len() > 1u64 => value,
+        _ => "/tmp",
+    }
+    let .Some(nonce) = mcp_oauth_random_token(8u64) else { return .None }
+    .Some(std.path.join(base, "harness-mcp-oauth-${tag}-${nonce}-${std.perf.now_ns()}"))
+}
+
+priv fn mcp_oauth_parse_http_output(raw: [u8]) -> Option<McpOAuthHttpResponse> {
+    let .Some(text) = mcp_utf8(raw) else { return .None }
+    if text.len() > MCP_OAUTH_MAX_RESPONSE_BYTES + 16_384u64 { return .None }
+    let crlf_opt = mcp_oauth_find_optional(text.clone(), "\r\n\r\n")
+    let lf_opt = mcp_oauth_find_optional(text.clone(), "\n\n")
+    let separator = 0u64
+    let separator_len = 0u64
+    if crlf_opt is .Some(crlf) && (lf_opt is .None || crlf <= (lf_opt ?? std.u64.MAX)) {
+        separator = crlf
+        separator_len = 4u64
+    } else if lf_opt is .Some(lf) {
+        separator = lf
+        separator_len = 2u64
+    } else {
+        return .None
+    }
+    let head = text[0..separator].clone()
+    let body = text[separator + separator_len..].clone()
+    if body.len() > MCP_OAUTH_MAX_RESPONSE_BYTES { return .None }
+    let lines = head.lines()
+    if lines.is_empty() { return .None }
+    let status_line = lines[0u64].trim().clone()
+    if !status_line.starts_with("HTTP/") { return .None }
+    let parts = status_line.split(" ")
+    if parts.len() < 2u64 { return .None }
+    let status_opt: Option<u64> = try std.num.parse_u64(parts[1])
+    let .Some(status) = status_opt else { return .None }
+    if status < 100u64 || status > 599u64 { return .None }
+    .Some(McpOAuthHttpResponse { status, body })
+}
+
+pub fn mcp_oauth_http_get(url: str, headers: [str]) -> Option<McpOAuthHttpResponse> needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.os.Libc } {
+    mcp_oauth_http_request("GET", url.clone(), headers, .None, "")
+}
+
+priv fn mcp_oauth_http_request(move method: str, move url: str, headers: [str], body: Option<str>, content_type: str) -> Option<McpOAuthHttpResponse> needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.os.Libc } {
+    if !harness.webcontract.valid_url(url.clone(), false) || url.contains("#") { return .None }
+    let body_path_opt = mcp_oauth_temp_path("body")
+    let .Some(body_path) = body_path_opt else { return .None }
+    defer harness.tools.remove_quiet(body_path.clone())
+    let headers_path_opt = mcp_oauth_temp_path("headers")
+    let .Some(headers_path) = headers_path_opt else { return .None }
+    defer harness.tools.remove_quiet(headers_path.clone())
+    let body_written = false
+    match body {
+        .Some(text) => {
+            if text.len() > MCP_OAUTH_MAX_RESPONSE_BYTES { return .None }
+            if !harness.tools.write_regular_private_text(body_path.clone(), text, "MCP OAuth") { return .None }
+            body_written = true
+        },
+        .None => (),
+    }
+    let header_text = ""
+    header_text.push("Accept: application/json\n")
+    if !content_type.is_empty() {
+        header_text.push("Content-Type: ${content_type}\n")
+    }
+    for header in headers {
+        if !mcp_clean_text(header.clone(), 8192u64, true) { return .None }
+        header_text.push("${header}\n")
+    }
+    if !harness.tools.write_regular_private_text(headers_path.clone(), header_text, "MCP OAuth") { return .None }
+    let args = mcp_curl_args("HOME=/nonexistent", MCP_OAUTH_HTTP_TIMEOUT_SECS, ["--max-filesize", std.text.show(MCP_OAUTH_MAX_RESPONSE_BYTES), "--request", method, "--header", "@${headers_path}"])
+    if body_written {
+        args.push("--data-binary")
+        args.push("@${body_path}")
+    }
+    args.push("--url")
+    args.push(url.clone())
+    let cmd = harness.process.command("/usr/bin/env", args.view_of())
+    std.sys.timeout(mut cmd, (MCP_OAUTH_HTTP_TIMEOUT_SECS + 5u64) * 1_000_000_000u64)
+    let result: Option<std.sys.BytesOutput> = try std.sys.run_bytes(cmd, MCP_OAUTH_MAX_RESPONSE_BYTES + 32_768u64)
+    let .Some(output) = result else { return .None }
+    if output.truncated || output.timed_out || !(output.status is std.sys.Exit.Code { code: 0u8 }) { return .None }
+    mcp_oauth_parse_http_output(output.stdout.view_of())
+}
+
+pub fn mcp_oauth_discover_protected_resource(server_url: str, override_url: str) -> Option<McpProtectedResourceMetadata> needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.os.Libc } {
+    if !harness.webcontract.valid_url(server_url.clone(), true) { return .None }
+    let url = if !override_url.is_empty() {
+        if !harness.webcontract.valid_url(override_url.clone(), true) { return .None }
+        override_url.clone()
+    } else {
+        mcp_oauth_protected_resource_url(server_url.clone()) ?? return .None
+    }
+    let response_opt = mcp_oauth_http_get(url, [])
+    let .Some(response) = response_opt else { return .None }
+    if response.status != 200u64 { return .None }
+    mcp_oauth_parse_protected_resource(response.body, server_url)
+}
+
+pub fn mcp_oauth_discover_authorization_server(issuer: str) -> Option<McpAuthorizationServerMetadata> needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.os.Libc } {
+    let normalized = mcp_oauth_trim_slash(issuer)
+    if mcp_oauth_url_parts(normalized.clone()) is .None { return .None }
+    let first_opt = mcp_oauth_authorization_server_url(normalized.clone())
+    let .Some(first_url) = first_opt else { return .None }
+    let first = mcp_oauth_http_get(first_url, [])
+    if first is .Some(response) && response.status == 200u64 {
+        return mcp_oauth_parse_authorization_server(response.body, normalized.clone())
+    }
+    let second_opt = mcp_oauth_openid_configuration_url(normalized.clone())
+    let .Some(second_url) = second_opt else { return .None }
+    let second = mcp_oauth_http_get(second_url, [])
+    let .Some(oidc) = second else { return .None }
+    if oidc.status != 200u64 { return .None }
+    mcp_oauth_parse_authorization_server(oidc.body, normalized)
+}
+
+pub fn mcp_oauth_resolve_metadata(options: McpOAuthOptions) -> Option<McpOAuthResolved> needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.os.Libc } {
+    if !harness.webcontract.valid_url(options.server_url.clone(), true) { return .None }
+    let protected = if !options.resource_metadata_url.is_empty() {
+        let found = mcp_oauth_discover_protected_resource(options.server_url.clone(), options.resource_metadata_url.clone())
+        let .Some(metadata) = found else { return .None }
+        metadata
+    } else if !options.authorization_server.is_empty() {
+        McpProtectedResourceMetadata {
+            resource: mcp_oauth_trim_slash(options.server_url.clone()),
+            authorization_servers: [options.authorization_server.clone()],
+            scopes_supported: Vec.new<str>(),
+            bearer_methods_supported: Vec.new<str>(),
+        }
+    } else {
+        let found = mcp_oauth_discover_protected_resource(options.server_url.clone(), "")
+        let .Some(metadata) = found else { return .None }
+        metadata
+    }
+    let issuer = if !options.authorization_server.is_empty() {
+        mcp_oauth_trim_slash(options.authorization_server.clone())
+    } else {
+        mcp_oauth_trim_slash(protected.authorization_servers[0u64].clone())
+    }
+    let metadata_opt = mcp_oauth_discover_authorization_server(issuer.clone())
+    let .Some(server) = metadata_opt else { return .None }
+    if mcp_oauth_trim_slash(server.issuer.clone()) != issuer { return .None }
+    if mcp_oauth_trim_slash(protected.resource.clone()) != mcp_oauth_trim_slash(options.server_url.clone()) { return .None }
+    .Some(McpOAuthResolved {
+        resource: protected.resource.clone(),
+        issuer,
+        protected_resource: protected,
+        authorization_server: server,
+    })
+}
+
+pub fn mcp_oauth_default_redirect_uri(options: McpOAuthOptions) -> str {
+    if !options.redirect_uri.is_empty() { return options.redirect_uri.clone() }
+    let port = if options.callback_port != 0u16 { options.callback_port } else { MCP_OAUTH_DEFAULT_CALLBACK_PORT }
+    "http://127.0.0.1:${std.text.show(port)}/callback"
+}
+
+priv fn mcp_oauth_valid_redirect(uri: str) -> bool {
+    if !mcp_clean_text(uri.clone(), MCP_OAUTH_MAX_URL_BYTES, false) { return false }
+    harness.webcontract.valid_url(uri.clone(), true)
+}
+
+priv fn mcp_oauth_method_supported(metadata: McpAuthorizationServerMetadata, method: str) -> bool {
+    if metadata.token_endpoint_auth_methods_supported.is_empty() { return true }
+    metadata.token_endpoint_auth_methods_supported.contains(method.clone())
+}
+
+priv fn mcp_oauth_pick_auth_method(metadata: McpAuthorizationServerMetadata, has_secret: bool) -> Option<str> {
+    if !has_secret {
+        if metadata.token_endpoint_auth_methods_supported.is_empty() || mcp_oauth_method_supported(metadata.clone(), "none") {
+            return .Some("none")
+        }
+        return .None
+    }
+    if mcp_oauth_method_supported(metadata.clone(), "client_secret_post") { return .Some("client_secret_post") }
+    if mcp_oauth_method_supported(metadata.clone(), "client_secret_basic") { return .Some("client_secret_basic") }
+    .None
+}
+
+pub fn mcp_oauth_register_client(options: McpOAuthOptions, metadata: McpAuthorizationServerMetadata, redirect_uri: str) -> Option<McpOAuthClient> needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.os.Libc } {
+    if !mcp_oauth_valid_redirect(redirect_uri.clone()) { return .None }
+    let mode = options.client_mode
+    let explicit_id = options.client_id.clone()
+    let cimd_url = if !options.client_metadata_url.is_empty() { options.client_metadata_url.clone() } else { explicit_id.clone() }
+    let auto_cimd = explicit_id.starts_with("https://") && metadata.client_id_metadata_document_supported
+    let chosen = if mode is .ClientMetadataDocument {
+        McpOAuthClientMode.ClientMetadataDocument
+    } else if mode is .PreRegistered {
+        McpOAuthClientMode.PreRegistered
+    } else if mode is .DynamicRegistration {
+        McpOAuthClientMode.DynamicRegistration
+    } else if !explicit_id.is_empty() && auto_cimd {
+        McpOAuthClientMode.ClientMetadataDocument
+    } else if !explicit_id.is_empty() {
+        McpOAuthClientMode.PreRegistered
+    } else if !metadata.registration_endpoint.is_empty() {
+        McpOAuthClientMode.DynamicRegistration
+    } else if metadata.client_id_metadata_document_supported && !cimd_url.is_empty() {
+        McpOAuthClientMode.ClientMetadataDocument
+    } else {
+        return .None
+    }
+    if chosen is .ClientMetadataDocument {
+        if cimd_url.is_empty() || cimd_url.len() > MCP_OAUTH_MAX_URL_BYTES || !cimd_url.starts_with("https://") {
+            return .None
+        }
+        if !harness.webcontract.valid_url(cimd_url.clone(), true) { return .None }
+        return .Some(mcp_oauth_client_basic(cimd_url, "", "none"))
+    }
+    if chosen is .PreRegistered {
+        if !mcp_clean_text(explicit_id.clone(), 512u64, false) { return .None }
+        if !mcp_clean_text(options.client_secret.clone(), 4096u64, true) { return .None }
+        let method_opt = mcp_oauth_pick_auth_method(metadata, !options.client_secret.is_empty())
+        let .Some(method) = method_opt else { return .None }
+        return .Some(mcp_oauth_client_basic(explicit_id, options.client_secret.clone(), method))
+    }
+    if metadata.registration_endpoint.is_empty() { return .None }
+    let body = "{\"client_name\":\"HarneSSS MCP\",\"redirect_uris\":[${std.json.encode<str>(redirect_uri.clone())}],\"grant_types\":[\"authorization_code\",\"refresh_token\"],\"response_types\":[\"code\"],\"token_endpoint_auth_method\":\"none\""
+    let payload = if options.scope.is_empty() {
+        "${body}}"
+    } else {
+        "${body},\"scope\":${std.json.encode<str>(options.scope.clone())}}"
+    }
+    let response_opt = mcp_oauth_http_request("POST", metadata.registration_endpoint.clone(), [], .Some(payload), "application/json")
+    let .Some(response) = response_opt else { return .None }
+    if response.status != 200u64 && response.status != 201u64 { return .None }
+    let .Some(root) = mcp_oauth_parse_object(response.body) else { return .None }
+    let .Some(client_id) = mcp_oauth_required_str(root, "client_id", 512u64) else { return .None }
+    let .Some(client_secret) = mcp_oauth_optional_str(root, "client_secret", 4096u64) else { return .None }
+    let method_result = mcp_oauth_get_str(root.clone(), "token_endpoint_auth_method", 64u64, true)
+    let .Some((method_present, returned_method)) = method_result else { return .None }
+    let method = if method_present && !returned_method.is_empty() {
+        if returned_method != "none" && returned_method != "client_secret_post" && returned_method != "client_secret_basic" { return .None }
+        returned_method
+    } else {
+        mcp_oauth_pick_auth_method(metadata.clone(), !client_secret.is_empty()) ?? return .None
+    }
+    if !mcp_oauth_method_supported(metadata, method.clone()) { return .None }
+    if method != "none" && client_secret.is_empty() { return .None }
+    let .Some(registration_access_token) = mcp_oauth_optional_str(root, "registration_access_token", 4096u64) else { return .None }
+    let .Some(registration_client_uri) = mcp_oauth_optional_str(root, "registration_client_uri", MCP_OAUTH_MAX_URL_BYTES) else { return .None }
+    if !registration_client_uri.is_empty() && !harness.webcontract.valid_url(registration_client_uri.clone(), true) { return .None }
+    .Some(McpOAuthClient { client_id, client_secret, auth_method: method, registration_access_token, registration_client_uri })
+}
+
+pub fn mcp_oauth_parse_token_response(body: str, now_secs: u64) -> Option<McpOAuthTokens> {
+    let .Some(root) = mcp_oauth_parse_object(body) else { return .None }
+    let .Some(access_token) = mcp_oauth_required_str(root, "access_token", MCP_OAUTH_MAX_SECRET_BYTES) else { return .None }
+    let .Some(refresh_token) = mcp_oauth_optional_str(root, "refresh_token", MCP_OAUTH_MAX_SECRET_BYTES) else { return .None }
+    let .Some(token_type_raw) = mcp_oauth_optional_str(root, "token_type", 32u64) else { return .None }
+    let token_type = if token_type_raw.is_empty() { "Bearer" } else { token_type_raw.clone() }
+    if std.text.ascii_lower_str(token_type.clone()) != "bearer" { return .None }
+    let .Some(scope) = mcp_oauth_optional_str(root, "scope", 4096u64) else { return .None }
+    let expires_result = mcp_oauth_get_u64(root.clone(), "expires_in")
+    let .Some((expires_present, expires_in)) = expires_result else { return .None }
+    let expires_at = if expires_present {
+        if expires_in > 1_000_000_000u64 { return .None }
+        now_secs + expires_in
+    } else {
+        0u64
+    }
+    .Some(McpOAuthTokens { access_token, refresh_token, token_type, scope, expires_at })
+}
+
+priv fn mcp_oauth_apply_client_auth(mut form: str, client: McpOAuthClient) {
+    if client.auth_method == "client_secret_basic" { return }
+    mcp_oauth_form_add(mut form, "client_id", client.client_id.clone())
+    if client.auth_method == "client_secret_post" {
+        mcp_oauth_form_add(mut form, "client_secret", client.client_secret.clone())
+    }
+}
+
+priv fn mcp_oauth_token_headers(client: McpOAuthClient) -> Vec<str> {
+    let headers = Vec.new<str>()
+    if client.auth_method == "client_secret_basic" {
+        let value = mcp_oauth_basic_auth(client.client_id.clone(), client.client_secret.clone())
+        headers.push("Authorization: ${value}")
+    }
+    headers
+}
+
+priv fn mcp_oauth_client_basic(client_id: str, client_secret: str, auth_method: str) -> McpOAuthClient {
+    McpOAuthClient { client_id: client_id.clone(), client_secret: client_secret.clone(), auth_method: auth_method.clone(), registration_access_token: "", registration_client_uri: "" }
+}
+
+priv fn mcp_oauth_post_form(move form: str, client: McpOAuthClient, endpoint: str) -> Option<McpOAuthHttpResponse> needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.os.Libc } {
+    mcp_oauth_apply_client_auth(mut form, client.clone())
+    let headers = mcp_oauth_token_headers(client)
+    mcp_oauth_http_request("POST", endpoint.clone(), headers, .Some(form), "application/x-www-form-urlencoded")
+}
+
+pub fn mcp_oauth_begin(metadata: McpAuthorizationServerMetadata, client: McpOAuthClient, redirect_uri: str, resource: str, scope: str) -> Option<McpOAuthAuthorization> needs { std.sys.Fs } {
+    if !harness.webcontract.valid_url(metadata.authorization_endpoint.clone(), true) { return .None }
+    if !mcp_oauth_valid_redirect(redirect_uri.clone()) { return .None }
+    if !mcp_clean_text(client.client_id.clone(), 512u64, false) { return .None }
+    if !resource.is_empty() && !harness.webcontract.valid_url(resource.clone(), true) { return .None }
+    if !mcp_clean_text(scope.clone(), 4096u64, true) { return .None }
+    let .Some(verifier) = mcp_oauth_random_token(32u64) else { return .None }
+    let .Some(state) = mcp_oauth_random_token(16u64) else { return .None }
+    let challenge_opt: Option<str> = try {
+        .Some(harness.crypto.pkce_challenge(verifier.clone())?)
+    } catch {
+        _ => .None,
+    }
+    let .Some(challenge) = challenge_opt else { return .None }
+    let query = ""
+    mcp_oauth_form_add(mut query, "response_type", "code")
+    mcp_oauth_form_add(mut query, "client_id", client.client_id.clone())
+    mcp_oauth_form_add(mut query, "redirect_uri", redirect_uri.clone())
+    mcp_oauth_form_add(mut query, "state", state.clone())
+    mcp_oauth_form_add(mut query, "code_challenge", challenge)
+    mcp_oauth_form_add(mut query, "code_challenge_method", "S256")
+    if !resource.is_empty() { mcp_oauth_form_add(mut query, "resource", resource.clone()) }
+    if !scope.is_empty() { mcp_oauth_form_add(mut query, "scope", scope.clone()) }
+    let url = "${metadata.authorization_endpoint}?${query}"
+    .Some(McpOAuthAuthorization { url, state, verifier, redirect_uri: redirect_uri.clone() })
+}
+
+pub fn mcp_oauth_callback_from_url(url: str, expected_state: str) -> Option<McpOAuthCallback> {
+    if !mcp_clean_text(url.clone(), 8192u64, false) { return .None }
+    let state_opt = mcp_oauth_query_param(url.clone(), "state")
+    let .Some(state) = state_opt else { return .None }
+    let expected_bytes = std.bytes.of_str(expected_state.clone())
+    let returned_bytes = std.bytes.of_str(state.clone())
+    if !harness.crypto.constant_time_eq(returned_bytes.view_of(), expected_bytes.view_of()) { return .None }
+    let error = mcp_oauth_query_param(url.clone(), "error") ?? ""
+    if !error.is_empty() {
+        if error.len() > 256u64 { return .None }
+        return .Some(McpOAuthCallback { code: "", state, error })
+    }
+    let code_opt = mcp_oauth_query_param(url.clone(), "code")
+    let .Some(code) = code_opt else { return .None }
+    if !mcp_clean_text(code.clone(), 4096u64, false) { return .None }
+    .Some(McpOAuthCallback { code, state, error: "" })
+}
+
+pub fn mcp_oauth_parse_code(url: str, expected_state: str) -> Option<str> {
+    let callback_opt = mcp_oauth_callback_from_url(url, expected_state)
+    let .Some(callback) = callback_opt else { return .None }
+    if !callback.error.is_empty() || callback.code.is_empty() { return .None }
+    .Some(callback.code)
+}
+
+pub fn mcp_oauth_exchange_code(metadata: McpAuthorizationServerMetadata, client: McpOAuthClient, authorization: McpOAuthAuthorization, code: str, resource: str) -> Option<McpOAuthTokens> needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    if !harness.webcontract.valid_url(metadata.token_endpoint.clone(), true) { return .None }
+    if !mcp_clean_text(code.clone(), 4096u64, false) { return .None }
+    if !mcp_oauth_valid_redirect(authorization.redirect_uri.clone()) { return .None }
+    let form = ""
+    mcp_oauth_form_add(mut form, "grant_type", "authorization_code")
+    mcp_oauth_form_add(mut form, "code", code)
+    mcp_oauth_form_add(mut form, "redirect_uri", authorization.redirect_uri.clone())
+    mcp_oauth_form_add(mut form, "code_verifier", authorization.verifier.clone())
+    if !resource.is_empty() { mcp_oauth_form_add(mut form, "resource", resource.clone()) }
+    let response_opt = mcp_oauth_post_form(move form, client, metadata.token_endpoint.clone())
+    let .Some(response) = response_opt else { return .None }
+    if response.status != 200u64 { return .None }
+    mcp_oauth_parse_token_response(response.body, mcp_oauth_now_secs())
+}
+
+pub fn mcp_oauth_refresh_session(session: McpOAuthSession, requested_scope: str, now_secs: u64) -> Option<McpOAuthSession> needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.os.Libc } {
+    let wants_scope = !requested_scope.is_empty() && mcp_oauth_scope_escalates(session.scope.clone(), requested_scope.clone())
+    if !wants_scope && (session.expires_at == 0u64 || now_secs + MCP_OAUTH_REFRESH_SKEW_SECS < session.expires_at) {
+        return .Some(session.clone())
+    }
+    if session.refresh_token.is_empty() || session.client_id.is_empty() { return .None }
+    if !harness.webcontract.valid_url(session.token_endpoint.clone(), true) { return .None }
+    if !mcp_clean_text(requested_scope.clone(), 4096u64, true) { return .None }
+    let client = mcp_oauth_client_basic(session.client_id.clone(), session.client_secret.clone(), session.auth_method.clone())
+    let form = ""
+    mcp_oauth_form_add(mut form, "grant_type", "refresh_token")
+    mcp_oauth_form_add(mut form, "refresh_token", session.refresh_token.clone())
+    if !requested_scope.is_empty() { mcp_oauth_form_add(mut form, "scope", requested_scope.clone()) }
+    if !session.resource.is_empty() { mcp_oauth_form_add(mut form, "resource", session.resource.clone()) }
+    let response_opt = mcp_oauth_post_form(move form, client, session.token_endpoint.clone())
+    let .Some(response) = response_opt else { return .None }
+    if response.status != 200u64 { return .None }
+    let tokens_opt = mcp_oauth_parse_token_response(response.body, now_secs)
+    let .Some(tokens) = tokens_opt else { return .None }
+    let refresh_token = if tokens.refresh_token.is_empty() { session.refresh_token.clone() } else { tokens.refresh_token.clone() }
+    let scope = if !tokens.scope.is_empty() {
+        tokens.scope.clone()
+    } else if !requested_scope.is_empty() {
+        requested_scope.clone()
+    } else {
+        session.scope.clone()
+    }
+    let updated = session.clone()
+    updated.access_token = tokens.access_token
+    updated.refresh_token = refresh_token
+    updated.token_type = tokens.token_type
+    updated.expires_at = tokens.expires_at
+    updated.scope = scope
+    .Some(updated)
+}
+
+pub fn mcp_oauth_revoke_session(session: McpOAuthSession) -> bool needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.os.Libc } {
+    if session.revocation_endpoint.is_empty() { return true }
+    if !harness.webcontract.valid_url(session.revocation_endpoint.clone(), true) { return false }
+    let use_refresh = !session.refresh_token.is_empty()
+    let token = if use_refresh { session.refresh_token.clone() } else { session.access_token.clone() }
+    if token.is_empty() { return false }
+    let client = mcp_oauth_client_basic(session.client_id.clone(), session.client_secret.clone(), session.auth_method.clone())
+    let form = ""
+    mcp_oauth_form_add(mut form, "token", token)
+    mcp_oauth_form_add(mut form, "token_type_hint", if use_refresh { "refresh_token" } else { "access_token" })
+    let response_opt = mcp_oauth_post_form(move form, client, session.revocation_endpoint.clone())
+    let .Some(response) = response_opt else { return false }
+    response.status >= 200u64 && response.status < 300u64
+}
+
+pub fn mcp_oauth_credential_path(server_name: str, server_url: str) -> Option<str> needs { std.sys.Env } {
+    if !mcp_clean_text(server_name.clone(), 128u64, false) { return .None }
+    let normalized_url = mcp_oauth_trim_slash(server_url)
+    if !harness.webcontract.valid_url(normalized_url.clone(), true) { return .None }
+    let root_opt: Option<str> = try {
+        .Some(config_home()?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(root) = root_opt else { return .None }
+    let key = harness.crypto.sha256_hex(std.bytes.of_str("mcp-oauth\n${server_name}\n${normalized_url}").view_of())
+    .Some(std.path.join(root, "mcp-oauth/${key}.json"))
+}
+
+priv fn mcp_oauth_credential_dir(server_name: str, server_url: str) -> Option<str> needs { std.sys.Env } {
+    let path_opt = mcp_oauth_credential_path(server_name, server_url)
+    let .Some(path) = path_opt else { return .None }
+    .Some(std.path.parent(path) ?? "")
+}
+
+priv fn mcp_oauth_guard_path(server_name: str, server_url: str) -> Option<str> needs { std.sys.Env } {
+    let path_opt = mcp_oauth_credential_path(server_name, server_url)
+    let .Some(path) = path_opt else { return .None }
+    .Some("${path}.lock")
+}
+
+priv fn mcp_oauth_release_guard(move fd: std.os.Fd) needs { std.sys.Fs } {
+    harness.tools.close_fd_safe(move fd)
+}
+
+priv fn mcp_oauth_acquire_guard(server_name: str, server_url: str) -> Option<std.os.Fd> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let .Some(path) = mcp_oauth_guard_path(server_name.clone(), server_url.clone()) else { return .None }
+    let .Some(dir) = mcp_oauth_credential_dir(server_name, server_url) else { return .None }
+    if !mcp_oauth_ensure_private_dir(dir) { return .None }
+    let opened: Option<std.os.Fd> = try {
+        .Some(std.sys.Fs.open(path.clone(), std.sys.OpenHow.ReadWriteCreateNoFollow)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(fd) = opened else { return .None }
+    let locked: Option<std.os.Fd> = try {
+        .Some(store_lock_guard(move fd, std.os.FlockMode.Exclusive, path.clone())?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    locked
+}
+
+priv fn mcp_oauth_ensure_private_dir(path: str) -> bool needs { std.sys.Fs, std.os.Libc } {
+    if path.is_empty() || !path.starts_with("/") { return false }
+    let outcome: Option<()> = try {
+        let fd = harness.session.ensure_session_dir(path.clone())?
+        let failure: Option<std.sys.IoError> = try {
+            harness.tools.fchmod_borrowed(fd.borrow(), 448u32)?
+            .None
+        } catch {
+            std.os.Errno { code } => .Some(std.sys.io_of(code, path)),
+        }
+        harness.tools.close_dir(move fd)
+        match move failure {
+            .Some(err) => fail err,
+            .None => (),
+        }
+        .Some(())
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    outcome.is_some()
+}
+
+priv fn mcp_oauth_cred_allow_fields(cursor: std.json.Cursor, allowed: [str]) -> () fails { std.sys.IoError, std.json.Bad } {
+    harness.tools.strict_fields_unique_messages(cursor, allowed, "MCP OAuth credential contains an unknown key", "MCP OAuth credential has a duplicate key")?
+}
+
+priv fn mcp_oauth_cred_str(cursor: std.json.Cursor, key: str, limit: u64, required: bool) -> str fails { std.sys.IoError, std.json.Bad } {
+    let value = (harness.tools.json_optional_string_nullable(cursor, key)?) ?? ""
+    if value.len() > limit || value.contains("\0") || value.contains("\n") || value.contains("\r") {
+        fail std.sys.io(std.sys.IoKind.Invalid, "MCP OAuth credential field is invalid")
+    }
+    if required && value.is_empty() { fail std.sys.io(std.sys.IoKind.Invalid, "MCP OAuth credential field is required") }
+    value
+}
+
+priv fn mcp_oauth_cred_u64(cursor: std.json.Cursor, key: str) -> u64 fails { std.sys.IoError, std.json.Bad } {
+    (harness.tools.json_optional_u64_nullable(cursor, key)?) ?? 0u64
+}
+
+priv fn mcp_oauth_read_private_text(path: str, maximum: u64) -> Option<str> needs { std.sys.Fs } {
+    let (_, bytes_opt) = mcp_read_private_bytes(path, maximum)
+    let .Some(bytes) = bytes_opt else { return .None }
+    mcp_utf8(bytes.view_of())
+}
+
+pub fn mcp_oauth_load_session(server_name: str, server_url: str) -> Option<McpOAuthSession> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let .Some(path) = mcp_oauth_credential_path(server_name.clone(), server_url.clone()) else { return .None }
+    let .Some(source_text) = mcp_oauth_read_private_text(path, MCP_OAUTH_MAX_CREDENTIAL_BYTES) else { return .None }
+    let .Some(source) = harness.tools.single_json_object(source_text, MCP_OAUTH_MAX_CREDENTIAL_BYTES) else { return .None }
+    let root = std.json.Cursor.new(source.view_of())
+    let parsed_opt: Option<McpOAuthSession> = try {
+        mcp_oauth_cred_allow_fields(root, ["version", "server", "server_url", "issuer", "resource", "token_endpoint", "revocation_endpoint", "client_id", "client_secret", "auth_method", "access_token", "refresh_token", "token_type", "expires_at", "scope"])?
+        let version = mcp_oauth_cred_u64(root, "version")?
+        if version != 1u64 { fail std.sys.io(std.sys.IoKind.Invalid, "unsupported MCP OAuth credential version") }
+        let stored_server = mcp_oauth_cred_str(root, "server", 128u64, true)?
+        if stored_server != server_name { fail std.sys.io(std.sys.IoKind.Invalid, "MCP OAuth credential server mismatch") }
+        let stored_url = mcp_oauth_cred_str(root, "server_url", MCP_OAUTH_MAX_URL_BYTES, true)?
+        if stored_url != mcp_oauth_trim_slash(server_url.clone()) { fail std.sys.io(std.sys.IoKind.Invalid, "MCP OAuth credential URL mismatch") }
+        let issuer = mcp_oauth_cred_str(root, "issuer", MCP_OAUTH_MAX_URL_BYTES, false)?
+        let resource = mcp_oauth_cred_str(root, "resource", MCP_OAUTH_MAX_URL_BYTES, false)?
+        let token_endpoint = mcp_oauth_cred_str(root, "token_endpoint", MCP_OAUTH_MAX_URL_BYTES, false)?
+        let revocation_endpoint = mcp_oauth_cred_str(root, "revocation_endpoint", MCP_OAUTH_MAX_URL_BYTES, false)?
+        let client_id = mcp_oauth_cred_str(root, "client_id", 512u64, false)?
+        let client_secret = mcp_oauth_cred_str(root, "client_secret", 4096u64, false)?
+        let auth_method = mcp_oauth_cred_str(root, "auth_method", 64u64, false)?
+        let access_token = mcp_oauth_cred_str(root, "access_token", MCP_OAUTH_MAX_SECRET_BYTES, false)?
+        let refresh_token = mcp_oauth_cred_str(root, "refresh_token", MCP_OAUTH_MAX_SECRET_BYTES, false)?
+        let token_type = mcp_oauth_cred_str(root, "token_type", 32u64, false)?
+        let scope = mcp_oauth_cred_str(root, "scope", 4096u64, false)?
+        let expires_at = mcp_oauth_cred_u64(root, "expires_at")?
+        let method = if auth_method.is_empty() { "none" } else { auth_method.clone() }
+        if method != "none" && method != "client_secret_post" && method != "client_secret_basic" {
+            fail std.sys.io(std.sys.IoKind.Invalid, "MCP OAuth credential auth method is invalid")
+        }
+        if access_token.is_empty() && refresh_token.is_empty() {
+            fail std.sys.io(std.sys.IoKind.Invalid, "MCP OAuth credential has no token")
+        }
+        .Some(McpOAuthSession {
+            server_name: stored_server,
+            server_url: stored_url,
+            issuer,
+            resource,
+            token_endpoint,
+            revocation_endpoint,
+            client_id,
+            client_secret,
+            auth_method: method,
+            access_token,
+            refresh_token,
+            token_type: if token_type.is_empty() { "Bearer" } else { token_type },
+            expires_at,
+            scope,
+        })
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.json.Bad { .. } => .None,
+    }
+    parsed_opt
+}
+
+pub fn mcp_oauth_save_session(session: McpOAuthSession) -> bool needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    if !mcp_clean_text(session.server_name.clone(), 128u64, false) { return false }
+    let normalized_url = mcp_oauth_trim_slash(session.server_url.clone())
+    if !harness.webcontract.valid_url(normalized_url.clone(), true) { return false }
+    if !mcp_clean_text(session.access_token.clone(), MCP_OAUTH_MAX_SECRET_BYTES, false) { return false }
+    if !mcp_clean_text(session.refresh_token.clone(), MCP_OAUTH_MAX_SECRET_BYTES, true) { return false }
+    if !mcp_clean_text(session.client_secret.clone(), 4096u64, true) { return false }
+    if !mcp_clean_text(session.scope.clone(), 4096u64, true) { return false }
+    let path_opt = mcp_oauth_credential_path(session.server_name.clone(), session.server_url.clone())
+    let .Some(path) = path_opt else { return false }
+    let dir_opt = mcp_oauth_credential_dir(session.server_name.clone(), session.server_url.clone())
+    let .Some(dir) = dir_opt else { return false }
+    if !mcp_oauth_ensure_private_dir(dir) { return false }
+    let payload = "{\"version\":1,\"server\":${std.json.encode<str>(session.server_name.clone())},\"server_url\":${std.json.encode<str>(normalized_url.clone())},\"issuer\":${std.json.encode<str>(session.issuer.clone())},\"resource\":${std.json.encode<str>(session.resource.clone())},\"token_endpoint\":${std.json.encode<str>(session.token_endpoint.clone())},\"revocation_endpoint\":${std.json.encode<str>(session.revocation_endpoint.clone())},\"client_id\":${std.json.encode<str>(session.client_id.clone())},\"client_secret\":${std.json.encode<str>(session.client_secret.clone())},\"auth_method\":${std.json.encode<str>(session.auth_method.clone())},\"access_token\":${std.json.encode<str>(session.access_token.clone())},\"refresh_token\":${std.json.encode<str>(session.refresh_token.clone())},\"token_type\":${std.json.encode<str>(session.token_type.clone())},\"expires_at\":${std.text.show(session.expires_at)},\"scope\":${std.json.encode<str>(session.scope.clone())}}"
+    let saved: Option<()> = try {
+        let existing = store_lstat_optional(path.clone())?
+        if existing is .Some(st) && (st.kind is std.sys.FileKind.Symlink || !(st.kind is std.sys.FileKind.File)) {
+            fail std.sys.io(std.sys.IoKind.Denied, "MCP OAuth credential path is not a regular file")
+        }
+        harness.tools.atomic_private_write(path.clone(), std.bytes.of_str(payload), 384u32, false)?
+        .Some(())
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    saved.is_some()
+}
+
+pub fn mcp_oauth_delete_session(server_name: str, server_url: str) -> bool needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let .Some(path) = mcp_oauth_credential_path(server_name, server_url) else { return false }
+    let stat_opt = store_lstat_optional(path.clone()) catch {
+        std.sys.IoError { .. } => return false,
+    }
+    let .Some(stat) = stat_opt else { return true }
+    if stat.kind is std.sys.FileKind.Symlink || !(stat.kind is std.sys.FileKind.File) { return false }
+    let removed: Option<()> = try {
+        let _ = std.sys.Fs.remove(path)?
+        .Some(())
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if removed is .None { return false }
+    let remains: Option<bool> = try {
+        .Some(std.sys.Fs.exists(path.clone())?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    !(remains ?? true)
+}
+
+pub fn mcp_oauth_logout(options: McpOAuthOptions) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
+    let guard_opt = mcp_oauth_acquire_guard(options.server_name.clone(), options.server_url.clone())
+    let .Some(guard) = guard_opt else { return false }
+    defer mcp_oauth_release_guard(move guard)
+    let loaded = mcp_oauth_load_session(options.server_name.clone(), options.server_url.clone())
+    match loaded {
+        .Some(session) => {
+            let _ = mcp_oauth_revoke_session(session)
+        },
+        .None => (),
+    }
+    mcp_oauth_delete_session(options.server_name.clone(), options.server_url.clone())
+}
+
+pub fn mcp_oauth_redact_secrets(text: str, secrets: [str]) -> str {
+    let out = text.clone()
+    for secret in secrets {
+        if secret.is_empty() { continue }
+        out = out.replace(secret.clone(), "[redacted]")
+    }
+    out
+}
+
+pub fn mcp_oauth_redact(text: str, session: McpOAuthSession) -> str {
+    mcp_oauth_redact_secrets(text, [session.access_token.clone(), session.refresh_token.clone(), session.client_secret.clone()])
+}
+
+pub fn mcp_oauth_session_from_tokens(options: McpOAuthOptions, resolved: McpOAuthResolved, client: McpOAuthClient, tokens: McpOAuthTokens, requested_scope: str) -> McpOAuthSession {
+    let scope = if !tokens.scope.is_empty() { tokens.scope.clone() } else if !requested_scope.is_empty() { requested_scope.clone() } else { options.scope.clone() }
+    McpOAuthSession {
+        server_name: options.server_name.clone(),
+        server_url: mcp_oauth_trim_slash(options.server_url.clone()),
+        issuer: resolved.issuer.clone(),
+        resource: resolved.resource.clone(),
+        token_endpoint: resolved.authorization_server.token_endpoint.clone(),
+        revocation_endpoint: resolved.authorization_server.revocation_endpoint.clone(),
+        client_id: client.client_id.clone(),
+        client_secret: client.client_secret.clone(),
+        auth_method: client.auth_method.clone(),
+        access_token: tokens.access_token.clone(),
+        refresh_token: tokens.refresh_token.clone(),
+        token_type: tokens.token_type.clone(),
+        expires_at: tokens.expires_at,
+        scope,
+    }
+}
+
+pub fn mcp_oauth_complete_login_code(options: McpOAuthOptions, resolved: McpOAuthResolved, client: McpOAuthClient, authorization: McpOAuthAuthorization, code: str) -> Option<McpOAuthSession> needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let scope = options.scope.clone()
+    let tokens_opt = mcp_oauth_exchange_code(resolved.authorization_server.clone(), client.clone(), authorization, code, resolved.resource.clone())
+    let .Some(tokens) = tokens_opt else { return .None }
+    let session = mcp_oauth_session_from_tokens(options, resolved, client, tokens, scope)
+    if !mcp_oauth_save_session(session.clone()) { return .None }
+    .Some(session)
+}
+
+pub fn mcp_oauth_complete_login_redirect(options: McpOAuthOptions, resolved: McpOAuthResolved, client: McpOAuthClient, authorization: McpOAuthAuthorization, pasted_url: str) -> Option<McpOAuthSession> needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let code_opt = mcp_oauth_parse_code(pasted_url, authorization.state.clone())
+    let .Some(code) = code_opt else { return .None }
+    mcp_oauth_complete_login_code(options, resolved, client, authorization, code)
+}
+
+pub fn mcp_oauth_load_session_for(options: McpOAuthOptions, resolved: McpOAuthResolved) -> Option<McpOAuthSession> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let loaded = mcp_oauth_load_session(options.server_name.clone(), options.server_url.clone())
+    let .Some(session) = loaded else { return .None }
+    if mcp_oauth_trim_slash(session.server_url.clone()) != mcp_oauth_trim_slash(options.server_url.clone()) { return .None }
+    if mcp_oauth_trim_slash(session.issuer.clone()) != mcp_oauth_trim_slash(resolved.issuer.clone()) { return .None }
+    if mcp_oauth_trim_slash(session.resource.clone()) != mcp_oauth_trim_slash(resolved.resource.clone()) { return .None }
+    if std.text.ascii_lower_str(session.token_type.clone()) != "bearer" { return .None }
+    .Some(session)
+}
+
+pub fn mcp_oauth_refresh_stored(options: McpOAuthOptions, resolved: McpOAuthResolved, requested_scope: str) -> Option<McpOAuthSession> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let guard_opt = mcp_oauth_acquire_guard(options.server_name.clone(), options.server_url.clone())
+    let .Some(guard) = guard_opt else { return .None }
+    defer mcp_oauth_release_guard(move guard)
+    let loaded = mcp_oauth_load_session_for(options, resolved)
+    let .Some(session) = loaded else { return .None }
+    let now = mcp_oauth_now_secs()
+    let refreshed_opt = mcp_oauth_refresh_session(session.clone(), requested_scope, now)
+    let .Some(refreshed) = refreshed_opt else { return .None }
+    let unchanged = refreshed.access_token == session.access_token
+        && refreshed.refresh_token == session.refresh_token
+        && refreshed.expires_at == session.expires_at
+        && refreshed.scope == session.scope
+    if !unchanged && !mcp_oauth_save_session(refreshed.clone()) { return .None }
+    .Some(refreshed)
+}
+
+pub fn mcp_oauth_escalate_scope(options: McpOAuthOptions, resolved: McpOAuthResolved, requested_scope: str) -> Option<McpOAuthSession> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    if requested_scope.is_empty() { return .None }
+    mcp_oauth_refresh_stored(options, resolved, requested_scope)
+}
+
+pub fn mcp_oauth_authorized_bearer(options: McpOAuthOptions, resolved: McpOAuthResolved) -> Option<McpOAuthSession> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    if !(mcp_oauth_auth_mode_from_options(options.clone()) is McpOAuthAuthMode.OAuthBearer) { return .None }
+    let loaded = mcp_oauth_load_session_for(options.clone(), resolved.clone())
+    let .Some(session) = loaded else { return .None }
+    let now = mcp_oauth_now_secs()
+    let expired = session.expires_at == 0u64 || now + MCP_OAUTH_REFRESH_SKEW_SECS >= session.expires_at
+    if !expired && !session.access_token.is_empty() { return .Some(session) }
+    if session.refresh_token.is_empty() { return .None }
+    mcp_oauth_refresh_stored(options, resolved, "")
+}
+
+pub fn mcp_oauth_bearer_header(options: McpOAuthOptions, resolved: McpOAuthResolved) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let session_opt = mcp_oauth_authorized_bearer(options, resolved)
+    let .Some(session) = session_opt else { return .None }
+    if !mcp_clean_text(session.access_token.clone(), MCP_OAUTH_MAX_SECRET_BYTES, false) { return .None }
+    .Some("Authorization: Bearer ${session.access_token}")
+}
+
+pub fn mcp_oauth_open_loopback(port: u16) -> Option<(std.os.Fd, u16)> needs { std.os.Libc } {
+    let listener = try {
+        std.os.tcp_listen(2_130_706_433u32, port, 16i32)?
+    } catch {
+        std.os.Errno { .. } => return .None,
+    }
+    let bound_port = try {
+        std.os.port_of(listener)?
+    } catch {
+        std.os.Errno { .. } => {
+            std.os.close_quiet(move listener)
+            return .None
+        },
+    }
+    .Some((listener, bound_port))
+}
+
+priv fn mcp_oauth_reply(client: std.os.Fd, text: str) needs { std.os.Libc } {
+    let outcome: Option<()> = try {
+        std.os.send_all(client, std.bytes.of_str(text).view_of())?
+        .Some(())
+    } catch {
+        std.os.Errno { .. } => .None,
+    }
+    let _ = outcome
+}
+
+priv fn mcp_oauth_html_response(body: str, status: str) -> str {
+    let out = "HTTP/1.1 ${status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: "
+    out.push_u64(body.len())
+    out.push("\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n")
+    out.push(body)
+    out
+}
+
+priv fn mcp_oauth_html_reply(client: std.os.Fd, body: str, status: str) needs { std.os.Libc } {
+    let response = mcp_oauth_html_response(body, status)
+    mcp_oauth_reply(client, response)
+}
+
+priv fn mcp_oauth_handle_callback_connection(client: std.os.Fd, expected_state: str, deadline_ns: u64) -> Option<McpOAuthCallback> needs { std.os.Libc, std.sys.Clock } {
+    let rx = std.bytes.Bytes.with_capacity(4096)
+    let complete = false
+    while !complete && rx.len() < 8192u64 && std.sys.Clock.now() < deadline_ns {
+        let got: Option<u64> = try {
+            .Some(rx.read_from_fd(client, 1024u64)?)
+        } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EAGAIN {
+                    std.sys.Clock.sleep(std.time.millis(10i64))
+                    .Some(1u64)
+                } else if code == std.os.EINTR {
+                    .Some(1u64)
+                } else {
+                    .None
+                }
+            },
+        }
+        let .Some(count) = got else { break }
+        if count == 0u64 {
+            let .Some(text) = mcp_bytes_text(rx) else { return .None }
+            if text.contains("\n") { complete = true } else { break }
+            continue
+        }
+        let text_opt = mcp_utf8(rx.view_of())
+        if text_opt is .Some(text) && text.contains("\n") { complete = true }
+    }
+    let .Some(request_text) = mcp_bytes_text(rx) else {
+        mcp_oauth_html_reply(client, "Invalid request.\n", "400 Bad Request")
+        return .None
+    }
+    let lines = request_text.lines()
+    if lines.is_empty() { return .None }
+    let request_line = lines[0u64].trim().clone()
+    let parts = request_line.split(" ")
+    if parts.len() < 2u64 || parts[0u64] != "GET" { return .None }
+    let target = parts[1u64].clone()
+    if target.len() > 4096u64 || !target.starts_with("/") {
+        mcp_oauth_html_reply(client, "Not found.\n", "404 Not Found")
+        return .None
+    }
+    let callback_opt = mcp_oauth_callback_from_url(target.clone(), expected_state)
+    let .Some(callback) = callback_opt else {
+        mcp_oauth_html_reply(client, "Sign-in state did not match.\n", "400 Bad Request")
+        return .None
+    }
+    if !callback.error.is_empty() {
+        mcp_oauth_html_reply(client, "Sign-in was not completed.\n", "400 Bad Request")
+        return .Some(callback)
+    }
+    mcp_oauth_html_reply(client, "Signed in. You can close this window.\n", "200 OK")
+    .Some(callback)
+}
+
+priv fn mcp_oauth_await_callback_inner(listener: std.os.Fd, expected_state: str, deadline_ns: u64) -> Option<McpOAuthCallback> needs { std.os.Libc, std.sys.Clock } {
+    while std.sys.Clock.now() < deadline_ns {
+        let client_opt: Option<std.os.Fd> = try {
+            .Some(std.os.accept_nonblocking(listener)?)
+        } catch {
+            std.os.Errno { code } => {
+                if code != std.os.EAGAIN && code != std.os.EINTR { return .None }
+                .None
+            },
+        }
+        match client_opt {
+            .Some(client) => {
+                let outcome = mcp_oauth_handle_callback_connection(client, expected_state.clone(), deadline_ns)
+                std.os.close_quiet(move client)
+                if outcome is .Some(_) { return outcome }
+            },
+            .None => std.sys.Clock.sleep(std.time.millis(25i64)),
+        }
+    }
+    .None
+}
+
+pub fn mcp_oauth_await_callback(move listener: std.os.Fd, expected_state: str, timeout_ms: u64) -> Option<McpOAuthCallback> needs { std.os.Libc, std.sys.Clock } {
+    let bounded = if timeout_ms < 100u64 { 100u64 } else if timeout_ms > 900_000u64 { 900_000u64 } else { timeout_ms }
+    let deadline = std.sys.Clock.now() + bounded * 1_000_000u64
+    let result = mcp_oauth_await_callback_inner(listener, expected_state, deadline)
+    std.os.close_quiet(move listener)
+    result
+}
+
+priv fn mcp_oauth_read_stdin_line() -> Option<str> needs { std.sys.Stdio } {
+    let collected = std.bytes.Bytes.new()
+    let scratch = std.bytes.Bytes.new()
+    while collected.len() < 8192u64 {
+        let count_opt: Option<u64> = try {
+            .Some(std.sys.Stdio.read_in(mut scratch)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let .Some(count) = count_opt else { return .None }
+        if count == 0u64 { break }
+        collected.push_bytes(scratch.view_of())
+        scratch.clear()
+        let text_opt = mcp_utf8(collected.view_of())
+        if text_opt is .Some(text) && (text.contains("\n") || text.contains("\r")) { break }
+    }
+    let .Some(text) = mcp_bytes_text(collected) else { return .None }
+    let clean = text.trim().clone()
+    if !mcp_clean_text(clean.clone(), std.u64.MAX, false) { return .None }
+    .Some(clean)
+}
+
+priv fn mcp_oauth_prepare_login(options: McpOAuthOptions, resolved: McpOAuthResolved, redirect_uri: str) -> Option<(McpOAuthClient, McpOAuthAuthorization)> needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.os.Libc } {
+    let .Some(client) = mcp_oauth_register_client(options.clone(), resolved.authorization_server, redirect_uri) else { return .None }
+    let .Some(authorization) = mcp_oauth_begin(resolved.authorization_server, client, redirect_uri, resolved.resource, options.scope) else { return .None }
+    .Some((client, authorization))
+}
+
+pub fn mcp_oauth_login(options: McpOAuthOptions) -> Option<McpOAuthSession> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    if !options.oauth_enabled || options.explicit_auth_header || !options.user_level { return .None }
+    let resolved_opt = mcp_oauth_resolve_metadata(options.clone())
+    let .Some(resolved) = resolved_opt else { return .None }
+    if !options.paste_redirect {
+        let opened = mcp_oauth_open_loopback(options.callback_port)
+        let .Some((listener, port)) = opened else { return .None }
+        let redirect = if options.redirect_uri.is_empty() {
+            "http://127.0.0.1:${std.text.show(port)}/callback"
+        } else {
+            options.redirect_uri.clone()
+        }
+        let prepared = mcp_oauth_prepare_login(options.clone(), resolved.clone(), redirect)
+        let .Some((client, authorization)) = prepared else {
+            std.os.close_quiet(move listener)
+            return .None
+        }
+        std.sys.Stdio.eprintln("Open ${authorization.url}")
+        std.sys.Stdio.eprintln("Waiting for the loopback sign-in callback on 127.0.0.1:${std.text.show(port)}")
+        let callback_opt = mcp_oauth_await_callback(listener, authorization.state.clone(), 180_000u64)
+        let .Some(callback) = callback_opt else { return .None }
+        if !callback.error.is_empty() || callback.code.is_empty() { return .None }
+        return mcp_oauth_complete_login_code(options, resolved, client, authorization, callback.code)
+    }
+    let redirect = mcp_oauth_default_redirect_uri(options.clone())
+    let prepared = mcp_oauth_prepare_login(options.clone(), resolved.clone(), redirect)
+    let .Some((client, authorization)) = prepared else { return .None }
+    std.sys.Stdio.eprintln("Open ${authorization.url}")
+    std.sys.Stdio.eprintln("Paste the redirect URL:")
+    let pasted_opt = mcp_oauth_read_stdin_line()
+    let .Some(pasted) = pasted_opt else { return .None }
+    mcp_oauth_complete_login_redirect(options, resolved, client, authorization, pasted)
+}

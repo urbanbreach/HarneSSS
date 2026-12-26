@@ -1,0 +1,188 @@
+namespace harness.codemode
+
+priv fn extension_lock_exists() -> bool needs { std.sys.Env, std.sys.Fs } {
+    let config = std.sys.Env.var("XDG_CONFIG_HOME")
+    let path = match config {
+        .Some(value) if !value.is_empty() => std.path.join(value.clone(), "harness/extensions/lock.json"),
+        _ => match std.sys.Env.var("HOME") {
+            .Some(home) if !home.is_empty() => std.path.join(std.path.join(home.clone(), ".config"), "harness/extensions/lock.json"),
+            _ => "",
+        },
+    }
+    if path.is_empty() { return false }
+    let found: Option<bool> = try {
+        .Some(std.sys.Fs.exists(path.clone())?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    found ?? false
+}
+
+priv fn script_namespace_tokens(script: str, root: str) -> bool {
+    script.contains("${root}.") || script.contains("${root}[")
+}
+
+priv fn script_needs_catalog(script: str) -> bool {
+    script.contains("ALL_TOOLS") || script_namespace_tokens(script.clone(), "tools")
+        || script_namespace_tokens(script.clone(), "mcp") || script_namespace_tokens(script.clone(), "ext")
+}
+
+priv fn valid_js_ident(text: str) -> bool {
+    if text.is_empty() { return false }
+    let first = text.byte(0u64)
+    let first_ok = (first >= 97u8 && first <= 122u8) || (first >= 65u8 && first <= 90u8) || first == 95u8 || first == 36u8
+    if !first_ok { return false }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let ok = (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 36u8
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn reserved_global_name(name: str) -> bool {
+    name == "tools" || name == "mcp" || name == "ext" || name == "models"
+        || name == "tool" || name == "toolResult" || name == "toolAsync" || name == "toolResultAsync"
+        || name == "api" || name == "apiAsync" || name == "searchTools" || name == "describeTool"
+        || name == "describeNamespace" || name == "store" || name == "load" || name == "image"
+        || name == "log" || name == "text" || name == "ALL_TOOLS" || name == "console"
+}
+
+priv fn tool_leaf_name(exposed: str, prefix: str) -> str {
+    if exposed.starts_with(prefix) { return exposed[prefix.len()..].clone() }
+    exposed.clone()
+}
+
+priv fn append_tool_wrapper(mut out: str, target_expr: str, tool_name: str) {
+    let name_json = std.json.encode<str>(tool_name.clone())
+    out.push("${target_expr} = function(...a){ return tool(${name_json}, a.length ? a[0] : {}); };\n")
+}
+
+priv fn append_namespace_tools(mut out: str, catalog: [CatalogTool], root: str, leaf_prefix: str) {
+    out.push("var ${root} = {};\n")
+    for tool in catalog {
+        if tool.space.starts_with("${root}.") {
+            let space = tool.space[root.len() + 1u64..].clone()
+            let leaf = tool_leaf_name(tool.name.clone(), "${leaf_prefix}${space}__")
+            let space_key = std.json.encode<str>(space.clone())
+            out.push("${root}[${space_key}] = ${root}[${space_key}] || {};\n")
+            append_tool_wrapper(mut out, "${root}[${space_key}][${std.json.encode<str>(leaf.clone())}]", tool.name.clone())
+        }
+    }
+}
+
+priv fn append_extension_global(mut out: str, global_name: str) {
+    let parts = std.text.split(global_name, ".")
+    if parts.is_empty() { return }
+    for part in parts.view_of() {
+        if !valid_js_ident(part.clone()) { return }
+    }
+    let root = parts[0u64]
+    if reserved_global_name(root.clone()) { return }
+    let full_json = std.json.encode<str>(global_name.clone())
+    if parts.len() == 1u64 {
+        out.push("var ${root} = function(...a){ return __cm_host_call(${full_json}, a); };\n")
+        return
+    }
+    out.push("var ${root} = ${root} || {};\n")
+    let expr = root.clone()
+    let last = parts.len() - 1u64
+    for i in 1u64..last {
+        let segment = parts[i]
+        let access = "${expr}[${std.json.encode<str>(segment.clone())}]"
+        out.push("${access} = ${access} || {};\n")
+        expr = access
+    }
+    let leaf = parts[last]
+    let access = "${expr}[${std.json.encode<str>(leaf.clone())}]"
+    out.push("${access} = function(...a){ return __cm_host_call(${full_json}, a); };\n")
+}
+
+priv fn add_extension_globals(mut out: str, ctx: HostContext) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !extension_lock_exists() { return }
+    let cli_args = str_vec(["tool", "--extensions", "globals", "--workspace", ctx.workspace.clone(), "--json"])
+    let outcome = run_helper_json(ctx, cli_args, 10_000_000_000u64)
+    if !outcome.ok { return }
+    match outcome.value {
+        ps.Value.Array { items } => {
+            for item in items.view_of() {
+                match item {
+                    ps.Value.Object { keys, values } => {
+                        let name = ""
+                        for i in 0..keys.len() {
+                            if keys[i] == "name" {
+                                match values[i] {
+                                    ps.Value.Str { value: text, .. } => name = text.clone(),
+                                    _ => (),
+                                }
+                            }
+                        }
+                        if !name.is_empty() && name.len() <= 128u64 {
+                            append_extension_global(mut out, name.clone())
+                        }
+                    },
+                    _ => (),
+                }
+            }
+        },
+        _ => (),
+    }
+}
+
+priv fn build_prelude(ctx: HostContext, script: str, catalog: [CatalogTool]) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let out = ""
+    if script.contains("store") {
+        out.push("var store = function(k, v){ return __cm_store_raw(k, v, arguments.length < 2 || v === undefined); };\n")
+    }
+    let need_tools = script_namespace_tokens(script.clone(), "tools")
+    let need_mcp = script_namespace_tokens(script.clone(), "mcp")
+    let need_ext = script_namespace_tokens(script.clone(), "ext")
+    let need_models = script_namespace_tokens(script.clone(), "models")
+    if need_tools {
+        out.push("var tools = {};\n")
+        for tool in catalog {
+            if tool.space == "tools" {
+                append_tool_wrapper(mut out, "tools[${std.json.encode<str>(tool.name.clone())}]", tool.name.clone())
+            }
+        }
+    }
+    if need_mcp {
+        append_namespace_tools(mut out, catalog, "mcp", "mcp__")
+    }
+    if need_ext {
+        append_namespace_tools(mut out, catalog, "ext", "ext__")
+    }
+    if need_models {
+        out.push("var models = models || {};\n")
+        out.push("models.decide = function(...a){ return __cm_models_decide(...a); };\n")
+        out.push("models.classify = models.decide;\n")
+        out.push("models.decision = models.decide;\n")
+        out.push("models.image = function(...a){ return __cm_models_image(...a); };\n")
+        out.push("models.generate = models.image;\n")
+    }
+    add_extension_globals(mut out, ctx)
+    out
+}
+
+priv fn tool_full_json(tool: CatalogTool) -> str {
+    let idem = if tool.idempotent { "true" } else { "false" }
+    "{\"name\":${std.json.encode<str>(tool.name.clone())},\"namespace\":${std.json.encode<str>(tool.space.clone())},\"description\":${std.json.encode<str>(tool.description.clone())},\"parameters\":${tool.parameters},\"idempotent\":${idem}}"
+}
+
+priv fn all_tools_bindings_json(catalog: [CatalogTool]) -> str {
+    let out = "{\"globalThis\":{},\"ALL_TOOLS\":["
+    for i in 0..catalog.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(tool_full_json(catalog[i]))
+    }
+    out.push("]}")
+    out
+}
+
+priv fn count_newlines(text: str) -> u64 {
+    let count = 0u64
+    for byte in std.bytes.of_str(text) {
+        if byte == 10u8 { count += 1u64 }
+    }
+    count
+}

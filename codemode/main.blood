@@ -1,0 +1,1062 @@
+namespace harness.codemode
+
+@derive(Eq, Copy)
+pub enum JsonKind {
+    Null
+    Bool
+    Number
+    Text
+    Other
+}
+
+pub fn value_to_json(value: ps.Value) -> Option<str> {
+    match value {
+        .Undefined => .Some("null"),
+        .Null => .Some("null"),
+        .Hole => .Some("null"),
+        .Bool { value: b } => .Some(if b { "true" } else { "false" }),
+        .Number { value: n } => .Some(std.text.show(n)),
+        .Str { value: text, .. } => .Some(std.json.encode<str>(text)),
+        .Bytes { .. } => .None,
+        .Array { items } => {
+            let out = "["
+            let first = true
+            for item in items {
+                if !first { out.push(",") }
+                first = false
+                let rendered = value_to_json(item) ?? return .None
+                out.push(rendered)
+            }
+            out.push("]")
+            .Some(out)
+        },
+        .Object { keys, values } => {
+            let out = "{"
+            for index in 0..keys.len() {
+                if index > 0u64 { out.push(",") }
+                out.push(std.json.encode<str>(keys[index]))
+                out.push(":")
+                let rendered = value_to_json(values[index].clone()) ?? return .None
+                out.push(rendered)
+            }
+            out.push("}")
+            .Some(out)
+        },
+        .Labeled { value, .. } => value_to_json(value),
+        _ => .None,
+    }
+}
+
+priv struct CatalogError {
+    pub detail: str
+}
+
+priv struct CatalogTool {
+    pub name: str
+    pub description: str
+    pub parameters: str
+    pub space: str
+    pub idempotent: bool
+}
+
+priv fn valid_catalog_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 200u64 { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b < 0x21u8 || b > 0x7eu8 { return false }
+    }
+    true
+}
+
+priv fn idempotent_tool_name(name: str) -> bool {
+    name == "bread" || name == "blist" || name == "bgrep" || name == "bfind"
+        || name == "bjson" || name == "bpick" || name == "bdiff" || name == "tool_search"
+}
+
+priv fn tool_namespace(name: str) -> str {
+    if name.starts_with("mcp__") {
+        let rest = name[5..]
+        let sep: Option<u64> = try rest.find("__")
+        match sep {
+            .Some(at) if at > 0u64 => return "mcp.${rest[0..at]}",
+            _ => (),
+        }
+    }
+    if name.starts_with("ext__") {
+        let rest = name[5..]
+        let sep: Option<u64> = try rest.find("__")
+        match sep {
+            .Some(at) if at > 0u64 => return "ext.${rest[0..at]}",
+            _ => (),
+        }
+    }
+    "tools"
+}
+
+priv fn ascii_lower(text: str) -> str {
+    let bytes = std.bytes.Bytes.with_capacity(text.len())
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            bytes.push_byte(b + 32u8)
+        } else {
+            bytes.push_byte(b)
+        }
+    }
+    let lowered: Option<str> = try std.text.from_utf8_slice(bytes.view_of())
+    lowered ?? text.clone()
+}
+
+priv fn parse_catalog_inner(text: str) -> Vec<CatalogTool> fails { CatalogError, std.json.Bad, std.Malformed } {
+    let out = Vec.new<CatalogTool>()
+    if text.len() > 1024u64 * 1024u64 { fail CatalogError { detail: "tool catalog is oversized" } }
+    let bytes = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(bytes)
+    if root.kind()? != .Array { fail CatalogError { detail: "tool catalog must be a JSON array" } }
+    let iter = root
+    loop {
+        let next = iter.next_elem()?
+        let .Some(item) = next else { break }
+        if item.kind()? != .Object { fail CatalogError { detail: "tool catalog entry must be an object" } }
+        let name_opt = item.opt_str("name")?
+        let .Some(name) = name_opt else { fail CatalogError { detail: "tool catalog entry lacks a name" } }
+        if !valid_catalog_name(name) { fail CatalogError { detail: "tool catalog name is invalid" } }
+        let description = (item.opt_str("description")?) ?? ""
+        let parameters = match item.opt_field("parameters")? {
+            .Some(field) => std.text.from_utf8_slice(field.raw()?)?,
+            .None => "{}",
+        }
+        if parameters.len() > 64_000u64 { fail CatalogError { detail: "tool schema is oversized" } }
+        let space = tool_namespace(name)
+        let explicit_idem = (item.opt_bool("idempotent")?) ?? false
+        let idempotent = explicit_idem || idempotent_tool_name(name.clone()) || description.contains("annotation hint: readOnly")
+        out.push(CatalogTool { name: name.clone(), description: description.clone(), parameters: parameters.clone(), space, idempotent })
+        if out.len() > 1024u64 { fail CatalogError { detail: "tool catalog limit exceeded" } }
+    }
+    out
+}
+
+priv fn parse_catalog(text: str) -> Option<Vec<CatalogTool>> {
+    let parsed: Option<Vec<CatalogTool>> = try {
+        .Some(parse_catalog_inner(text)?)
+    } catch {
+        CatalogError { .. } => .None,
+        std.json.Bad { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    parsed
+}
+
+priv fn fetch_catalog(runtime: str, workspace: str) -> Option<Vec<CatalogTool>> needs { std.sys.Process } {
+    let cli_args = str_vec(["list", "--workspace", workspace.clone(), "--json"])
+    let cmd = harness.process.command(runtime, cli_args.view_of())
+    std.sys.timeout(mut cmd, 10_000_000_000u64)
+    let output_opt: Option<std.sys.BytesOutput> = try std.sys.run_bytes(cmd, 1024u64 * 1024u64)
+    let .Some(output) = output_opt else { return .None }
+    if output.truncated { return .None }
+    let text_opt: Option<str> = try std.text.from_utf8_slice(output.stdout.view_of())
+    let .Some(text) = text_opt else { return .None }
+    parse_catalog(text.trim())
+}
+
+priv fn json_cursor_to_ps(cursor: std.json.Cursor, depth: u64) -> ps.Value fails { CatalogError, std.json.Bad } {
+    if depth > 32u64 { fail CatalogError { detail: "tool schema nesting is too deep" } }
+    let kind = cursor.kind()?
+    if kind is .Null { return ps.Value.Null }
+    if kind is .Bool { return ps.Value.Bool { value: cursor.as_bool()? } }
+    if kind is .Number { return ps.Value.Number { value: cursor.as_f64()? } }
+    if kind is .Str { return ps.str(cursor.as_str()?.clone()) }
+    if kind is .Array {
+        let items = Vec.new<ps.Value>()
+        let iter = cursor
+        loop {
+            let next = iter.next_elem()?
+            let .Some(item) = next else { break }
+            items.push(json_cursor_to_ps(item, depth + 1u64)?)
+            if items.len() > 4096u64 { fail CatalogError { detail: "tool schema array is oversized" } }
+        }
+        return ps.Value.Array { items }
+    }
+    if kind is .Object {
+        let keys = Vec.new<str>()
+        let values = Vec.new<ps.Value>()
+        let iter = cursor
+        loop {
+            let next = iter.next_field()?
+            let .Some(field) = next else { break }
+            keys.push(std.json.key_str(field.key_raw)?)
+            values.push(json_cursor_to_ps(field.value, depth + 1u64)?)
+            if keys.len() > 4096u64 { fail CatalogError { detail: "tool schema object is oversized" } }
+        }
+        return ps.Value.Object { keys, values }
+    }
+    ps.Value.Null
+}
+
+priv fn parse_schema_value(text: str) -> ps.Value {
+    parse_stored_ps(text) ?? ps.Value.Object { keys: [], values: [] }
+}
+
+priv fn tool_ps(tool: CatalogTool, include_parameters: bool) -> ps.Value {
+    let keys = Vec.new<str>()
+    let values = Vec.new<ps.Value>()
+    keys.push("name")
+    values.push(ps.str(tool.name))
+    keys.push("namespace")
+    values.push(ps.str(tool.space))
+    keys.push("description")
+    values.push(ps.str(tool.description))
+    if include_parameters {
+        keys.push("parameters")
+        values.push(parse_schema_value(tool.parameters))
+    }
+    keys.push("idempotent")
+    values.push(ps.Value.Bool { value: tool.idempotent })
+    ps.Value.Object { keys, values }
+}
+
+priv fn limit_from_arg(args: Vec<ps.Value>) -> u64 {
+    if args.len() < 2u64 { return 20u64 }
+    match args[1] {
+        ps.Value.Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] == "limit" {
+                    match values[i] {
+                        ps.Value.Number { value } if value >= 1.0 => {
+                            if value > 100.0 { return 100u64 }
+                            return value.to_u64()
+                        },
+                        _ => (),
+                    }
+                }
+            }
+        },
+        _ => (),
+    }
+    20u64
+}
+
+priv fn search_catalog(catalog: [CatalogTool], query: str, limit: u64) -> ps.Value {
+    let lowered = ascii_lower(query)
+    let tokens = Vec.new<str>()
+    for part in lowered.split(" ") {
+        let token = part.trim()
+        if !token.is_empty() { tokens.push(token.clone()) }
+    }
+    let items = Vec.new<ps.Value>()
+    for tool in catalog {
+        if items.len() >= limit { break }
+        let haystack = ascii_lower("${tool.name} ${tool.space} ${tool.description}")
+        let matched = true
+        for token in tokens.view_of() {
+            if !haystack.contains(token) { matched = false }
+        }
+        if matched { items.push(tool_ps(tool, false)) }
+    }
+    ps.Value.Array { items }
+}
+
+priv fn describe_tool_ps(catalog: [CatalogTool], name: str) -> ps.Value {
+    for tool in catalog {
+        if tool.name == name { return tool_ps(tool, true) }
+    }
+    ps.Value.Null
+}
+
+priv fn describe_namespace_ps(catalog: [CatalogTool], group: str) -> ps.Value {
+    let tools = Vec.new<ps.Value>()
+    for tool in catalog {
+        if tool.space == group { tools.push(tool_ps(tool, false)) }
+    }
+    if tools.is_empty() { return ps.Value.Null }
+    let keys = Vec.new<str>()
+    let values = Vec.new<ps.Value>()
+    keys.push("name")
+    values.push(ps.str(group))
+    keys.push("tools")
+    values.push(ps.Value.Array { items: tools })
+    ps.Value.Object { keys, values }
+}
+
+priv fn env_secret_values() -> Vec<str> needs { std.sys.Env } {
+    let out = Vec.new<str>()
+    for pair in std.sys.Env.vars() {
+        let key = ascii_lower(pair.0.clone())
+        let sensitive = key.contains("secret") || key.contains("token") || key.contains("api_key") || key.contains("password") || key.ends_with("_key")
+        if sensitive && pair.1.len() >= 4u64 && out.len() < 64u64 {
+            let duplicate = out.contains(pair.1.clone())
+            if !duplicate { out.push(pair.1.clone()) }
+        }
+    }
+    out
+}
+
+priv fn append_audit(audit_path: str, line: str) -> bool needs { std.sys.Fs } {
+    if audit_path.is_empty() { return true }
+    let existing = match read_store_text(audit_path) {
+        .Missing => "",
+        .Invalid => return false,
+        .Text { text } => text.clone(),
+    }
+    if existing.len() + line.len() > 900_000u64 { return false }
+    let combined = "${existing}${line}\n"
+    write_private_file(audit_path, combined)
+}
+
+priv fn audit_tool_call(audit_path: str, tool_name: str, args_json: str, approved: bool, elapsed_ms: u64, status: str, result_bytes: u64, uncertain: bool, secrets: [str]) needs { std.sys.Fs } {
+    if audit_path.is_empty() { return }
+    let safe_args = harness.session.redact_text(args_json.clone(), secrets)
+    let preview = if safe_args.len() > 512u64 { safe_args[0..512u64].clone() } else { safe_args.clone() }
+    let line = "{\"tool\":${std.json.encode<str>(tool_name.clone())},\"approved\":${if approved { "true" } else { "false" }},\"args_preview\":${std.json.encode<str>(preview)},\"elapsed_ms\":${std.text.show(elapsed_ms)},\"status\":${std.json.encode<str>(status.clone())},\"result_bytes\":${std.text.show(result_bytes)},\"uncertain\":${if uncertain { "true" } else { "false" }}}"
+    let ignored = append_audit(audit_path, line)
+    let _ = ignored
+}
+
+priv fn host_tool_call(runtime: str, workspace: str, approve: bool, tool_name: str, args_json: str, counter_path: str, tool_limit: u64, audit_path: str, secrets: [str], run_deadline_ns: u64, parent_prefix: str, override_parent_call: str, idempotency_key: str) -> (str, bool, str) needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let started = std.perf.now_ns()
+    let call_seq = 0u64
+    if !counter_path.is_empty() {
+        let previous: Option<str> = try std.sys.Fs.read_text(counter_path)
+        let count = if previous is .Some(text) { std.num.parse_u64(text.trim()) ?? 0u64 } else { 0u64 }
+        if count >= tool_limit {
+            audit_tool_call(audit_path, tool_name.clone(), args_json.clone(), approve, 0u64, "limit_exceeded", 0u64, false, secrets)
+            return ("", false, "tool call limit exceeded")
+        }
+        if !write_private_file(counter_path, "${count + 1u64}") { return ("", false, "tool call counter failed") }
+        call_seq = count + 1u64
+    }
+    let base_parent = if parent_prefix.is_empty() { "codemode" } else { parent_prefix.clone() }
+    let parent_call = if override_parent_call.is_empty() { "${base_parent}:${call_seq}" } else { override_parent_call.clone() }
+    let now_ns = std.perf.now_ns()
+    if now_ns >= run_deadline_ns {
+        audit_tool_call(audit_path, tool_name.clone(), args_json.clone(), approve, 0u64, "timeout", 0u64, true, secrets)
+        return ("", true, "tool helper timed out")
+    }
+    let remaining_ns = run_deadline_ns - now_ns
+    let helper_budget_ns = if remaining_ns < 120_000_000_000u64 { remaining_ns } else { 120_000_000_000u64 }
+    let resolved = resolve_tool_runtime(runtime)
+    let .Some(program) = resolved else {
+        audit_tool_call(audit_path, tool_name.clone(), args_json.clone(), approve, 0u64, "helper_unavailable", 0u64, false, secrets)
+        return ("", false, "tool helper is unavailable")
+    }
+    let cli_args = str_vec(["tool", tool_name.clone(), args_json.clone(), "--workspace", workspace.clone()])
+    if approve { cli_args.push("--yes") }
+    let effective_idempotency = if idempotency_key.is_empty() { parent_call.clone() } else { idempotency_key.clone() }
+    for arg in ["--parent-call", parent_call.clone(), "--call-id", parent_call.clone(), "--idempotency-key", effective_idempotency.clone(), "--full-result", "--json"] {
+        cli_args.push(arg.clone())
+    }
+    let inherited = std.sys.Env.var("HARNESS_CAPABILITY_TOKEN")
+    let token = match inherited {
+        .Some(value) if !value.is_empty() => value.clone(),
+        _ => match harness.tools.process_token_new() {
+            .Some(value) => value,
+            .None => {
+                audit_tool_call(audit_path, tool_name.clone(), args_json.clone(), approve, 0u64, "token_unavailable", 0u64, false, secrets)
+                return ("", false, "tool helper process token is unavailable")
+            },
+        },
+    }
+    let env_map_opt: Option<std.sys.EnvMap> = try {
+        let map = std.sys.Env.snapshot()
+        if inherited is .None {
+            .Some(map.set("HARNESS_CAPABILITY_TOKEN", token.clone())?)
+        } else {
+            .Some(map)
+        }
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    let .Some(env_map) = env_map_opt else {
+        audit_tool_call(audit_path, tool_name.clone(), args_json.clone(), approve, 0u64, "env_unavailable", 0u64, false, secrets)
+        return ("", false, "tool helper environment is unavailable")
+    }
+    let .Some(child_env) = env_map_entries(env_map) else {
+        audit_tool_call(audit_path, tool_name.clone(), args_json.clone(), approve, 0u64, "env_invalid", 0u64, false, secrets)
+        return ("", false, "tool helper environment is invalid")
+    }
+    let .Some(child) = spawn_helper(program, cli_args.view_of(), move child_env, helper_budget_ns) else {
+        audit_tool_call(audit_path, tool_name.clone(), args_json.clone(), approve, 0u64, "spawn_failed", 0u64, false, secrets)
+        return ("", false, "tool helper failed")
+    }
+    match capture_helper(move child, run_deadline_ns, 4u64 * 1024u64 * 1024u64, 64u64 * 1024u64, token.clone()) {
+        .Aborted { reason, stdout_bytes } => {
+            let elapsed = (std.perf.now_ns() - started) / 1_000_000u64
+            let audit_status = if reason == "tool helper wait failed" { "wait_failed" } else { reason.clone() }
+            audit_tool_call(audit_path, tool_name.clone(), args_json.clone(), approve, elapsed, audit_status, stdout_bytes, true, secrets)
+            return ("", true, reason.clone())
+        },
+        .CloseFailed { stdout_bytes } => {
+            let elapsed = (std.perf.now_ns() - started) / 1_000_000u64
+            audit_tool_call(audit_path, tool_name.clone(), args_json.clone(), approve, elapsed, "close_failed", stdout_bytes, true, secrets)
+            return ("", true, "tool helper close failed")
+        },
+        .Done { stdout, .. } => {
+            let elapsed = (std.perf.now_ns() - started) / 1_000_000u64
+            let text_opt: Option<str> = try std.text.from_utf8_slice(stdout.view_of())
+            let .Some(raw_text) = text_opt else {
+                audit_tool_call(audit_path, tool_name.clone(), args_json.clone(), approve, elapsed, "non_utf8", stdout.len(), false, secrets)
+                return ("", false, "tool helper returned non-UTF-8 output")
+            }
+            let text = harness.session.redact_text(raw_text.clone(), secrets)
+            let trimmed = text.trim().clone()
+            if !trimmed.starts_with("{") {
+                let message = if trimmed.is_empty() { "tool helper returned no output" } else { trimmed.clone() }
+                audit_tool_call(audit_path, tool_name.clone(), args_json.clone(), approve, elapsed, "invalid_output", stdout.len(), false, secrets)
+                return ("", false, message)
+            }
+            let parsed: Option<std.json.Value> = try std.json.Value.parse(trimmed)
+            let .Some(root) = parsed else {
+                audit_tool_call(audit_path, tool_name.clone(), args_json.clone(), approve, elapsed, "invalid_json", stdout.len(), false, secrets)
+                return ("", false, "tool helper returned invalid JSON")
+            }
+            if root.get_view("error") is .Some(error_view) {
+                let message = error_view.as_str() ?? "tool helper error"
+                let safe_message = harness.session.redact_text(message.clone(), secrets)
+                audit_tool_call(audit_path, tool_name.clone(), args_json.clone(), approve, elapsed, "error", stdout.len(), false, secrets)
+                return ("", false, safe_message)
+            }
+            let content_view = match root.get_view("content") {
+                .Some(view) => view,
+                .None => {
+                    audit_tool_call(audit_path, tool_name.clone(), args_json.clone(), approve, elapsed, "missing_content", stdout.len(), false, secrets)
+                    return ("", false, "tool helper response lacks content")
+                },
+            }
+            let raw_opt = content_view.as_str()
+            let .Some(raw_content) = raw_opt else {
+                audit_tool_call(audit_path, tool_name.clone(), args_json.clone(), approve, elapsed, "invalid_content", stdout.len(), false, secrets)
+                return ("", false, "tool helper content is not a string")
+            }
+            let content = harness.session.redact_text(raw_content.clone(), secrets)
+            let uncertain = match root.get_view("uncertain") {
+                .Some(view) => view.as_bool() ?? false,
+                .None => false,
+            }
+            let status_text = if content.starts_with("ERROR permission denied") { "permission_denied" } else if content.starts_with("ERROR") { "error" } else { "ok" }
+            audit_tool_call(audit_path, tool_name.clone(), args_json.clone(), approve, elapsed, status_text, content.len(), uncertain, secrets)
+            (content, uncertain, "")
+        },
+    }
+}
+
+priv struct PendingEntry {
+    pub key: str
+    pub value_json: str
+    pub delete: bool
+}
+
+priv fn valid_store_branch(branch: str) -> bool {
+    if branch.is_empty() || branch.len() > 64u64 || branch == "." || branch == ".." || branch.contains("..") { return false }
+    for i in 0..branch.len() {
+        let b = branch.byte(i)
+        let ok = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 45u8 || b == 46u8 || b == 95u8
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn valid_store_key(key: str) -> bool {
+    if key.is_empty() || key.len() > 256u64 { return false }
+    for i in 0..key.len() {
+        let b = key.byte(i)
+        if b < 0x20u8 || b == 127u8 { return false }
+    }
+    true
+}
+
+priv fn read_store_text(path: str) -> StoreRead needs { std.sys.Fs } {
+    read_bounded_text(path, 2_000_000u64)
+}
+
+priv fn remove_file_quiet(path: str) needs { std.sys.Fs } {
+    let ignored: Option<()> = try {
+        std.sys.Fs.remove(path)?
+        .Some(())
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let _ = ignored
+}
+
+priv fn store_object_pairs_inner(text: str) -> (Vec<str>, Vec<str>) fails { CatalogError, std.json.Bad, std.Malformed } {
+    let keys = Vec.new<str>()
+    let values = Vec.new<str>()
+    let cursor = std.json.Cursor.new(std.bytes.of_str(text.trim()))
+    if cursor.kind()? != .Object { fail CatalogError { detail: "store object must be a JSON object" } }
+    let iter = cursor
+    loop {
+        let next = iter.next_field()?
+        let .Some(field) = next else { break }
+        let key = std.json.key_str(field.key_raw)?
+        if key.is_empty() || key.len() > 256u64 { fail CatalogError { detail: "store key is invalid" } }
+        if keys.contains(key.clone()) { fail CatalogError { detail: "duplicate store key" } }
+        let raw = std.text.from_utf8_slice(field.value.raw()?)?;
+        if raw.len() > 262_144u64 { fail CatalogError { detail: "store value is oversized" } }
+        keys.push(key.clone())
+        values.push(raw)
+    }
+    (keys, values)
+}
+
+priv fn parse_store_object(text: str) -> Option<(Vec<str>, Vec<str>)> {
+    let parsed: Option<(Vec<str>, Vec<str>)> = try {
+        .Some(store_object_pairs_inner(text)?)
+    } catch {
+        CatalogError { .. } => .None,
+        std.json.Bad { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    parsed
+}
+
+priv fn pending_entries_inner(text: str) -> Vec<PendingEntry> fails { CatalogError, std.json.Bad, std.Malformed } {
+    let out = Vec.new<PendingEntry>()
+    let cursor = std.json.Cursor.new(std.bytes.of_str(text.trim()))
+    if cursor.kind()? != .Array { fail CatalogError { detail: "pending store must be a JSON array" } }
+    let iter = cursor
+    loop {
+        let next = iter.next_elem()?
+        let .Some(item) = next else { break }
+        if item.kind()? != .Object { fail CatalogError { detail: "pending store entry must be an object" } }
+        let key_opt = item.opt_str("key")?
+        let .Some(key) = key_opt else { fail CatalogError { detail: "pending store entry lacks key" } }
+        if !valid_store_key(key) { fail CatalogError { detail: "pending store key is invalid" } }
+        let delete = (item.opt_bool("delete")?) ?? false
+        let value_json = ""
+        if !delete {
+            let value_opt = item.get_field("value")?
+            let .Some(value) = value_opt else { fail CatalogError { detail: "pending store entry lacks value" } }
+            let raw = std.text.from_utf8_slice(value.raw()?)?;
+            if raw.len() > 262_144u64 { fail CatalogError { detail: "store value is oversized" } }
+            value_json = raw
+        }
+        out.push(PendingEntry { key: key.clone(), value_json, delete })
+        if out.len() > 2048u64 { fail CatalogError { detail: "pending store limit exceeded" } }
+    }
+    out
+}
+
+priv fn parse_pending_store(text: str) -> Option<Vec<PendingEntry>> {
+    let parsed: Option<Vec<PendingEntry>> = try {
+        .Some(pending_entries_inner(text)?)
+    } catch {
+        CatalogError { .. } => .None,
+        std.json.Bad { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    parsed
+}
+
+priv fn pending_store_text(entries: [PendingEntry]) -> str {
+    let out = "["
+    for i in 0..entries.len() {
+        if i > 0u64 { out.push(",") }
+        out.push("{\"key\":")
+        out.push(std.json.encode<str>(entries[i].key.clone()))
+        if entries[i].delete {
+            out.push(",\"delete\":true}")
+        } else {
+            out.push(",\"value\":")
+            out.push(entries[i].value_json.clone())
+            out.push("}")
+        }
+    }
+    out.push("]")
+    out
+}
+
+priv fn existing_store_dir_safe(path: str) -> bool needs { std.sys.Fs } {
+    let found: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(stat) = found else { return false }
+    stat.kind is std.sys.FileKind.Dir
+}
+
+priv fn write_store_file(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let existing: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if existing is .Some(stat) && !(stat.kind is std.sys.FileKind.File) { return false }
+    write_private_file(path, text)
+}
+
+priv fn store_file_path(store_dir: str, branch: str) -> str {
+    std.path.join(store_dir, "${branch}.json")
+}
+
+priv fn store_set_value(store_dir: str, branch: str, pending_path: str, key: str, value_json: str, remove: bool) -> (bool, str) needs { std.sys.Fs } {
+    if !valid_store_key(key) { return (false, "store key must be 1..256 printable bytes") }
+    if !remove && value_json.len() > 262_144u64 { return (false, "store value exceeds 262144 characters") }
+    if !valid_store_branch(branch) { return (false, "store branch is invalid") }
+    let entries = Vec.new<PendingEntry>()
+    match read_store_text(pending_path) {
+        .Missing => (),
+        .Invalid => return (false, "pending store file is invalid"),
+        .Text { text } => {
+            let parsed = parse_pending_store(text)
+            let .Some(existing) = parsed else { return (false, "pending store file is invalid") }
+            for entry in existing.view_of() { entries.push(entry.clone()) }
+        },
+    }
+    let found = false
+    for i in 0..entries.len() {
+        if entries[i].key == key {
+            entries[i].delete = remove
+            entries[i].value_json = if remove { "" } else { value_json.clone() }
+            found = true
+            break
+        }
+    }
+    if !found {
+        entries.push(PendingEntry { key: key.clone(), value_json: if remove { "" } else { value_json.clone() }, delete: remove })
+    }
+    if entries.len() > 2048u64 { return (false, "pending store limit exceeded") }
+    let text = pending_store_text(entries.view_of())
+    if text.len() > 1_048_576u64 { return (false, "store writes exceed 1048576 characters") }
+    if !write_store_file(pending_path, text) { return (false, "pending store write failed") }
+    (true, "")
+}
+
+priv fn store_load_value(store_dir: str, branch: str, pending_path: str, key: str) -> (bool, bool, str, str) needs { std.sys.Fs } {
+    if !valid_store_key(key) { return (false, false, "", "store key must be 1..256 printable bytes") }
+    if !valid_store_branch(branch) { return (false, false, "", "store branch is invalid") }
+    match read_store_text(pending_path) {
+        .Missing => (),
+        .Invalid => return (false, false, "", "pending store file is invalid"),
+        .Text { text } => {
+            let parsed = parse_pending_store(text)
+            let .Some(entries) = parsed else { return (false, false, "", "pending store file is invalid") }
+            for entry in entries.view_of() {
+                if entry.key == key {
+                    if entry.delete { return (true, false, "", "") }
+                    return (true, true, entry.value_json.clone(), "")
+                }
+            }
+        },
+    }
+    let dir_before: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(store_dir)?)
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => .None,
+        std.sys.IoError { .. } => return (false, false, "", "store directory is unsafe or unavailable"),
+    }
+    if dir_before is .None { return (true, false, "", "") }
+    if !existing_store_dir_safe(store_dir) { return (false, false, "", "store directory is unsafe or unavailable") }
+    let path = store_file_path(store_dir, branch)
+    match read_store_text(path) {
+        .Missing => (true, false, "", ""),
+        .Invalid => (false, false, "", "branch store file is invalid"),
+        .Text { text } => {
+            let parsed = parse_store_object(text)
+            let .Some((keys, values)) = parsed else { return (false, false, "", "branch store file is invalid") }
+            for i in 0..keys.len() {
+                if keys[i] == key { return (true, true, values[i].clone(), "") }
+            }
+            (true, false, "", "")
+        },
+    }
+}
+
+priv fn commit_store(store_dir: str, branch: str, pending_path: str) -> (bool, str) needs { std.sys.Fs } {
+    if !valid_store_branch(branch) { return (false, "store branch is invalid") }
+    let pending_text = ""
+    match read_store_text(pending_path) {
+        .Missing => return (true, ""),
+        .Invalid => return (false, "pending store file is invalid"),
+        .Text { text } => pending_text = text,
+    }
+    let parsed_pending = parse_pending_store(pending_text)
+    let .Some(pending) = parsed_pending else { return (false, "pending store file is invalid") }
+    if !ensure_safe_dir(store_dir) { return (false, "store directory is unsafe or unavailable") }
+    let path = store_file_path(store_dir, branch)
+    let keys = Vec.new<str>()
+    let values = Vec.new<str>()
+    match read_store_text(path) {
+        .Missing => (),
+        .Invalid => return (false, "branch store file is invalid"),
+        .Text { text } => {
+            let parsed = parse_store_object(text)
+            let .Some((existing_keys, existing_values)) = parsed else { return (false, "branch store file is invalid") }
+            for i in 0..existing_keys.len() {
+                keys.push(existing_keys[i].clone())
+                values.push(existing_values[i].clone())
+            }
+        },
+    }
+    for entry in pending.view_of() {
+        if entry.delete {
+            let kept_keys = Vec.new<str>()
+            let kept_values = Vec.new<str>()
+            for i in 0..keys.len() {
+                if keys[i] != entry.key {
+                    kept_keys.push(keys[i].clone())
+                    kept_values.push(values[i].clone())
+                }
+            }
+            keys = kept_keys
+            values = kept_values
+            continue
+        }
+        let replaced = false
+        for i in 0..keys.len() {
+            if keys[i] == entry.key {
+                values[i] = entry.value_json.clone()
+                replaced = true
+                break
+            }
+        }
+        if !replaced {
+            keys.push(entry.key.clone())
+            values.push(entry.value_json.clone())
+        }
+    }
+    let total = 0u64
+    let out = "{"
+    for i in 0..keys.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(std.json.encode<str>(keys[i].clone()))
+        out.push(":")
+        out.push(values[i].clone())
+        total += values[i].len()
+    }
+    out.push("}")
+    if total > 1_048_576u64 || out.len() > 1_048_576u64 { return (false, "store total size exceeds 1048576 characters") }
+    if !write_store_file(path, out) { return (false, "branch store write failed") }
+    remove_file_quiet(pending_path)
+    (true, "")
+}
+
+priv fn parse_stored_ps(text: str) -> Option<ps.Value> {
+    let bytes = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(bytes)
+    let parsed: Option<ps.Value> = try {
+        .Some(json_cursor_to_ps(root, 0u64)?)
+    } catch {
+        CatalogError { .. } => .None,
+        std.json.Bad { .. } => .None,
+    }
+    parsed
+}
+
+priv fn bounded_write(text: str, workspace: str) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    if text.len() <= 65_536u64 {
+        let ok: Option<()> = try {
+            std.sys.Stdio.write_out(std.bytes.of_str(text).view_of())?
+            .Some(())
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        return ok.is_some()
+    }
+    let .Some(dir) = safe_harness_dir(workspace) else { return false }
+    let path = std.path.join(dir, "codemode-output-${std.perf.now_ns()}.txt")
+    if !write_private_file(path.clone(), text.clone()) { return false }
+    let head_end = text.floor_char_boundary(32_768u64)
+    let tail_start = if text.len() > 8_192u64 { text.len() - 8_192u64 } else { 0u64 }
+    while tail_start < text.len() && !text.is_char_boundary(tail_start) { tail_start += 1u64 }
+    let omitted = tail_start - head_end
+    let out = "${text[0..head_end]}\n... [output truncated: ${std.text.show(omitted)} bytes omitted; full output: ${path}] ...\n${text[tail_start..]}"
+    let ok: Option<()> = try {
+        std.sys.Stdio.write_out(std.bytes.of_str(out).view_of())?
+        .Some(())
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    ok.is_some()
+}
+
+priv fn print_logs(logs: [str]) needs { std.sys.Stdio } {
+    for entry in logs {
+        std.sys.Stdio.eprintln("[codemode] ${entry}")
+    }
+}
+
+priv fn usage() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: harness-codemode --script FILE [--workspace PATH] [--runtime PATH] [--store-dir DIR] [--branch NAME] [--session NAME] [--resume NAME] [--yes] [--json] [--timeout-ms N] [--max-steps N] [--max-tool-calls N] [--max-value-depth N] | --code TEXT ...")
+    2u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        host_main()
+    }
+}
+
+priv fn host_main() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let args = std.os.args()
+    if args.len() < 1u64 { return usage() }
+    let workspace = std.sys.Env.var("PWD") ?? ""
+    let runtime = "harness-tool"
+    let approve = false
+    let json = false
+    let script_path = ""
+    let code = ""
+    let script_provided = false
+    let timeout_ms = 30_000u64
+    let max_steps = 2_000_000u64
+    let max_tool_calls = 64u64
+    let max_value_depth = 64u64
+    let store_dir = ""
+    let branch = std.sys.Env.var("HARNESS_SESSION_BRANCH") ?? "default"
+    let parent_call = ""
+    let session_name = ""
+    let resume_mode = false
+    let index = 0u64
+    while index < args.len() {
+        let arg = args[index]
+        if arg == "--script" {
+            index += 1u64
+            if index >= args.len() { return usage() }
+            script_path = args[index].clone()
+            script_provided = true
+            index += 1u64
+        } else if arg == "--code" {
+            index += 1u64
+            if index >= args.len() { return usage() }
+            code = args[index].clone()
+            script_provided = true
+            index += 1u64
+        } else if arg == "--workspace" {
+            index += 1u64
+            if index >= args.len() { return usage() }
+            workspace = args[index].clone()
+            index += 1u64
+        } else if arg == "--runtime" {
+            index += 1u64
+            if index >= args.len() { return usage() }
+            runtime = args[index].clone()
+            index += 1u64
+        } else if arg == "--timeout-ms" {
+            index += 1u64
+            if index >= args.len() { return usage() }
+            let parsed: Option<u64> = try std.num.parse_u64(args[index])
+            let .Some(value) = parsed else { return usage() }
+            if value == 0u64 || value > 600_000u64 { return usage() }
+            timeout_ms = value
+            index += 1u64
+        } else if arg == "--max-steps" || arg == "--max-tool-calls" || arg == "--max-value-depth" {
+            index += 1u64
+            if index >= args.len() { return usage() }
+            let parsed: Option<u64> = try std.num.parse_u64(args[index])
+            let .Some(value) = parsed else { return usage() }
+            if value == 0u64 { return usage() }
+            if arg == "--max-steps" { max_steps = value }
+            else if arg == "--max-tool-calls" { max_tool_calls = value }
+            else { max_value_depth = value }
+            index += 1u64
+        } else if arg == "--store-dir" {
+            index += 1u64
+            if index >= args.len() || !store_dir.is_empty() { return usage() }
+            store_dir = args[index].clone()
+            index += 1u64
+        } else if arg == "--branch" {
+            index += 1u64
+            if index >= args.len() { return usage() }
+            branch = args[index].clone()
+            index += 1u64
+        } else if arg == "--session" {
+            index += 1u64
+            if index >= args.len() || !session_name.is_empty() { return usage() }
+            session_name = args[index].clone()
+            index += 1u64
+        } else if arg == "--resume" {
+            index += 1u64
+            if index >= args.len() || !session_name.is_empty() { return usage() }
+            session_name = args[index].clone()
+            resume_mode = true
+            index += 1u64
+        } else if arg == "--parent-call" {
+            index += 1u64
+            if index >= args.len() { return usage() }
+            let candidate = args[index].clone()
+            if candidate.len() > 200u64 || candidate.contains("\0") || candidate.contains("\n") || candidate.contains("\r") { return usage() }
+            for scalar in candidate.chars() {
+                if scalar < 0x20u32 || scalar > 0x7eu32 { return usage() }
+            }
+            parent_call = candidate
+            index += 1u64
+        } else if arg == "--yes" {
+            approve = true
+            index += 1u64
+        } else if arg == "--json" {
+            json = true
+            index += 1u64
+        } else {
+            return usage()
+        }
+    }
+    if workspace.is_empty() || !workspace.starts_with("/") { return usage() }
+    if !valid_store_branch(branch.clone()) { return usage() }
+    if !session_name.is_empty() && !valid_session_name(session_name.clone()) { return usage() }
+    if store_dir.is_empty() {
+        store_dir = std.path.join(std.path.join(workspace, ".harness"), "codemode-store")
+    } else if !store_dir.starts_with("/") {
+        store_dir = std.path.join(workspace, store_dir)
+    }
+    let script_code = code.clone()
+    if !script_path.is_empty() {
+        let read: Option<str> = try std.sys.Fs.read_text(script_path)
+        let .Some(text) = read else {
+            std.sys.Stdio.eprintln("script is unreadable or not UTF-8: ${script_path}")
+            return 1u8
+        }
+        script_code = text
+    } else if !resume_mode && script_code.is_empty() {
+        return usage()
+    }
+    if !resume_mode && script_code.len() > 1024u64 * 1024u64 {
+        std.sys.Stdio.eprintln("codemode error: ExecutionFailure: script exceeds 1048576 bytes")
+        return 1u8
+    }
+    let .Some(harness_dir) = safe_harness_dir(workspace.clone()) else {
+        std.sys.Stdio.eprintln("workspace .harness is unsafe or unavailable")
+        return 1u8
+    }
+    let stamp = std.perf.now_ns()
+    let counter_path = std.path.join(harness_dir, "codemode-counter-${stamp}")
+    let audit_path = std.path.join(harness_dir, "codemode-audit.ndjson")
+    let secrets = env_secret_values()
+    let run_deadline_ns = std.perf.now_ns() + timeout_ms * 1_000_000u64
+    let parent_prefix = if !parent_call.is_empty() { parent_call.clone() } else if !session_name.is_empty() { "codemode-${session_name}" } else { "codemode-${stamp}" }
+    let side_path = ""
+    let pending_path = ""
+    if !session_name.is_empty() {
+        let side_opt = session_file_path(workspace.clone(), branch.clone(), session_name.clone(), ".json")
+        let .Some(found_side) = side_opt else {
+            std.sys.Stdio.eprintln("codemode session error: session directory is unsafe or unavailable")
+            return 1u8
+        }
+        side_path = found_side
+        let pending_opt = session_file_path(workspace.clone(), branch.clone(), session_name.clone(), ".store-pending.json")
+        let .Some(found_pending) = pending_opt else {
+            std.sys.Stdio.eprintln("codemode session error: session directory is unsafe or unavailable")
+            return 1u8
+        }
+        pending_path = found_pending
+    } else {
+        pending_path = std.path.join(harness_dir, "codemode-pending-${stamp}")
+    }
+    let ctx = HostContext {
+        runtime: runtime.clone(),
+        workspace: workspace.clone(),
+        approve,
+        counter_path: counter_path.clone(),
+        tool_limit: max_tool_calls,
+        store_dir: store_dir.clone(),
+        branch: branch.clone(),
+        pending_path: pending_path.clone(),
+        audit_path: audit_path.clone(),
+        secrets: secrets.clone(),
+        run_deadline_ns,
+        parent_prefix: parent_prefix.clone(),
+    }
+    let outcome = script_failure("InternalFailure", "code mode did not run")
+    let resume_side: Option<SideFile> = .None
+    let session_prelude_lines = 0u64
+    if resume_mode {
+        let loaded = load_side_file(side_path.clone(), branch.clone(), session_name.clone())
+        let side = match loaded {
+            .Ok(value) => value,
+            .Err(message) => {
+                std.sys.Stdio.eprintln("codemode session error: ${message}")
+                return 1u8
+            },
+        }
+        if side.status != "suspended" {
+            let detail = if side.status == "done" { "session is already complete" } else if side.status == "failed" { "session failed" } else { "session is not suspended" }
+            std.sys.Stdio.eprintln("codemode session error: ${detail}")
+            return 1u8
+        }
+        if script_provided && script_code != side.source {
+            std.sys.Stdio.eprintln("codemode session error: session source does not match")
+            return 1u8
+        }
+        resume_side = .Some(side.clone())
+        let catalog = fetch_catalog(runtime.clone(), workspace.clone()) ?? Vec.new<CatalogTool>()
+        let limits = make_limits(timeout_ms, max_steps, max_value_depth, 2u64 * 1024u64 * 1024u64)
+        outcome = resume_script(clone_host_context(ctx.clone()), side_path.clone(), side.clone(), limits, catalog.view_of())
+    } else {
+        let catalog = if script_needs_catalog(script_code.clone()) { fetch_catalog(runtime.clone(), workspace.clone()) ?? Vec.new<CatalogTool>() } else { Vec.new<CatalogTool>() }
+        let prelude = build_prelude(clone_host_context(ctx.clone()), script_code.clone(), catalog.view_of())
+        let plines = count_newlines(prelude.clone())
+        session_prelude_lines = plines
+        let full_source = if prelude.is_empty() { script_code.clone() } else { "${prelude}${script_code}" }
+        let bindings_json = if script_code.contains("ALL_TOOLS") { all_tools_bindings_json(catalog.view_of()) } else { "{\"globalThis\":{}}" }
+        let limits = make_limits(timeout_ms, max_steps, max_value_depth, 1024u64 * 1024u64 + prelude.len())
+        outcome = run_initial_script(clone_host_context(ctx.clone()), full_source, limits, bindings_json, catalog.view_of(), plines.to_u32(), !session_name.is_empty(), session_name.clone(), side_path.clone(), script_code.clone())
+    }
+    remove_file_quiet(counter_path)
+    if outcome.state == "suspended" {
+        if json {
+            let line = "{\"ok\":true,\"suspended\":true,\"session\":${std.json.encode<str>(session_name.clone())},\"pending\":${outcome.pending_json},\"logs\":${std.json.encode<Vec<str>>(outcome.logs)}}\n"
+            if !bounded_write(line, workspace.clone()) { return 1u8 }
+        } else {
+            print_logs(outcome.logs.view_of())
+            if !bounded_write("codemode suspended: session ${session_name}\n", workspace.clone()) { return 1u8 }
+        }
+        return 0u8
+    }
+    if outcome.state == "done" {
+        let committed = commit_store(store_dir, branch.clone(), pending_path.clone())
+        let (store_ok, store_message) = committed
+        if !store_ok {
+            remove_file_quiet(pending_path)
+            std.sys.Stdio.eprintln("codemode store error: ${store_message}")
+            return 1u8
+        }
+        if !session_name.is_empty() {
+            match resume_side {
+                .Some(side) => {
+                    let _ = write_terminal_side(side_path.clone(), side.clone(), "done")
+                },
+                .None => {
+                    let side = SideFile { format: SIDE_FORMAT, build: SIDE_BUILD.clone(), branch: branch.clone(), session: session_name.clone(), source: script_code.clone(), source_hash: side_source_hash(script_code.clone()), status: "done", snapshot: "", pending: [], prelude_lines: session_prelude_lines }
+                    let _ = write_terminal_side(side_path.clone(), side, "done")
+                },
+            }
+        }
+        if json {
+            let line = "{\"ok\":true,\"value\":${outcome.value_json},\"logs\":${std.json.encode<Vec<str>>(outcome.logs)}}\n"
+            if !bounded_write(line, workspace) { return 1u8 }
+        } else {
+            print_logs(outcome.logs.view_of())
+            let parsed_value = parse_stored_ps(outcome.value_json.clone())
+            let text_out: Option<str> = match parsed_value {
+                .Some(value) => value.text(),
+                .None => .None,
+            }
+            match text_out {
+                .Some(text) => {
+                    let output = if text.ends_with("\n") { text.clone() } else { "${text}\n" }
+                    if !bounded_write(output, workspace) { return 1u8 }
+                },
+                .None => {
+                    if !bounded_write("${outcome.value_json}\n", workspace) { return 1u8 }
+                },
+            }
+        }
+        return 0u8
+    }
+    remove_file_quiet(pending_path)
+    if resume_mode {
+        match resume_side {
+            .Some(side) => {
+                let _ = write_terminal_side(side_path.clone(), side.clone(), "failed")
+            },
+            .None => (),
+        }
+    }
+    let message = "${outcome.error_kind}: ${outcome.error_message}"
+    if json {
+        let line = "{\"ok\":false,\"error\":${std.json.encode<str>(message.clone())},\"line\":${outcome.error_line},\"column\":${outcome.error_column}}\n"
+        std.sys.Stdio.eprintln(line)
+    } else {
+        std.sys.Stdio.eprintln("codemode error: ${message}")
+    }
+    1u8
+}

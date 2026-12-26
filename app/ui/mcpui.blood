@@ -1,0 +1,348 @@
+namespace harness.app.ui
+
+/// Host-mediated MCP management helpers used by the TUI menu. Every manager
+/// call goes through the fixed sibling CLI route; interactive OAuth and
+/// daemon warm-up fail closed unless stdin/stdout are a terminal. No secrets
+/// from MCP configuration or OAuth state are rendered.
+pub const MCP_UI_MAX_JSON: u64 = 16_384u64
+pub const MCP_UI_MANAGER_TIMEOUT_NS: u64 = 10_000_000_000u64
+pub const MCP_UI_DAEMON_TIMEOUT_NS: u64 = 5_000_000_000u64
+pub const MCP_UI_MAX_REDIRECT_BYTES: u64 = 4096u64
+
+pub struct McpOAuthBegin {
+    pub server: str
+    pub authorization_url: str
+    pub redirect_uri: str
+    pub state: str
+    pub expires_at: u64
+}
+
+pub struct McpOAuthComplete {
+    pub server: str
+    pub status: str
+    pub scope: str
+    pub expires_at: u64
+}
+
+pub struct McpExposureInfo {
+    pub server: str
+    pub exposure: str
+    pub override_keys: Vec<str>
+    pub override_modes: Vec<str>
+}
+
+pub struct McpElicitation {
+    pub request_path: str
+    pub reply_path: str
+    pub message: str
+    pub schema: str
+}
+
+fn mcp_elicitation_dir() -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var("HARNESS_AGENT_DIR") {
+        .Some(path) if path.starts_with("/") && path.len() > 1u64 => return .Some(std.path.join(std.path.join(path, "mcp"), "elicitation")),
+        _ => (),
+    }
+    let base = match std.sys.Env.var("XDG_STATE_HOME") {
+        .Some(path) if path.starts_with("/") && path.len() > 1u64 => path,
+        _ => match std.sys.Env.var("HOME") {
+            .Some(home) if home.starts_with("/") => std.path.join(home, ".local/state"),
+            _ => return .None,
+        },
+    }
+    .Some(std.path.join(std.path.join(base, "harness/mcp"), "elicitation"))
+}
+
+/// Poll the manager-shared elicitation directory for a pending MCP server
+/// request. Missing directories are normal; malformed or unsafe request files
+/// are ignored fail-closed. Only request paths other than `ignore_path` are
+/// returned so a just-answered request is not immediately re-opened.
+pub fn poll_mcp_elicitation(ignore_path: str) -> Option<McpElicitation> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(dir) = mcp_elicitation_dir() else { return .None }
+    let listed_opt: Option<Vec<std.sys.DirEntry>> = try {
+        .Some(std.sys.Fs.list(dir.clone())?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(listed) = listed_opt else { return .None }
+    let names = Vec.new<str>()
+    for entry in listed.view_of() {
+        if entry.name.starts_with("req-") && entry.name.ends_with(".json") && entry.name.len() <= 160u64 {
+            names.push(entry.name.clone())
+        }
+    }
+    names.sort()
+    for name in names.view_of() {
+        let path = std.path.join(dir.clone(), name.clone())
+        if path == ignore_path { continue }
+        let bytes_opt: Option<std.bytes.Bytes> = try {
+            .Some(std.sys.Fs.read_regular_bounded_nofollow(path.clone(), 65_536u64)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let .Some(bytes) = bytes_opt else { continue }
+        let text_opt: Option<str> = try std.text.from_utf8_slice(bytes.view_of())
+        let .Some(text) = text_opt else { continue }
+        let parsed_opt: Option<std.json.Value> = try std.json.Value.parse(text)
+        let .Some(root) = parsed_opt else { continue }
+        if !root.is_object() { continue }
+        let message = match root.get_view("message") {
+            .Some(view) => view.as_str() ?? "",
+            .None => "",
+        }
+        let reply = match root.get_view("reply") {
+            .Some(view) => view.as_str() ?? "",
+            .None => "",
+        }
+        let schema = match root.get_view("schema") {
+            .Some(view) => view.encode(),
+            .None => "{}",
+        }
+        if message.is_empty() || message.len() > 8192u64 || message.contains("\0") { continue }
+        if reply.len() > 1024u64 || reply.contains("\0") { continue }
+        let prefix = "${dir.clone()}/rep-"
+        if !reply.starts_with(prefix) { continue }
+        if !schema.starts_with("{") || !schema.ends_with("}") || schema.len() > 65_536u64 { continue }
+        return .Some(McpElicitation { request_path: path, reply_path: reply.clone(), message, schema })
+    }
+    .None
+}
+
+/// Write an elicitation result to the manager-staged reply path with mode 0600.
+/// `content` must already be a validated JSON object for accept responses.
+pub fn mcp_elicitation_reply(reply_path: str, action: str, content: str) -> bool needs { std.sys.Fs, std.os.Libc } {
+    if reply_path.is_empty() || reply_path.len() > 1024u64 || reply_path.contains("\0") { return false }
+    if action != "accept" && action != "decline" && action != "cancel" { return false }
+    if action == "accept" && (!content.starts_with("{") || !content.ends_with("}")) { return false }
+    let payload = if action == "accept" {
+        "{\"action\":\"accept\",\"content\":${content}}\n"
+    } else {
+        "{\"action\":${std.json.encode<str>(action.clone())}}\n"
+    }
+    harness.tools.atomic_private_write_quiet(reply_path, std.bytes.of_str(payload), 384u32, true, false)
+}
+
+pub fn tui_mcp_is_tty() -> bool needs { std.sys.Stdio } {
+    std.sys.Stdio.is_tty(0i32) && std.sys.Stdio.is_tty(1i32)
+}
+
+pub fn mcp_exposure_valid(mode: str) -> bool {
+    mode == "direct" || mode == "deferred" || mode == "codemode" || mode == "hidden"
+}
+
+priv fn mcp_ui_ident(text: str, maximum: u64) -> bool {
+    if text.is_empty() || text.len() > maximum { return false }
+    for byte in std.bytes.of_str(text).view_of() {
+        let ok = (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z')
+            || (byte >= '0' && byte <= '9') || byte == '.' || byte == '_' || byte == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn mcp_ui_safe_text(text: str, maximum: u64) -> bool {
+    if text.is_empty() || text.len() > maximum { return false }
+    for byte in std.bytes.of_str(text).view_of() {
+        if byte < 0x20u8 || byte == 0x7fu8 { return false }
+    }
+    true
+}
+
+priv fn mcp_ui_url(text: str, maximum: u64) -> bool {
+    if text.len() < 8u64 || text.len() > maximum { return false }
+    if !text.starts_with("http://") && !text.starts_with("https://") { return false }
+    mcp_ui_safe_text(text.clone(), maximum)
+}
+
+/// Strict decode of `harness mcp auth begin --json`.
+pub fn decode_mcp_oauth_begin(text: str) -> Option<McpOAuthBegin> {
+    let .Some(owned) = harness.tools.single_json_object(text, MCP_UI_MAX_JSON) else { return .None }
+    let decoded: Option<McpOAuthBegin> = try {
+        let bytes = owned.view_of()
+        let root = std.json.Cursor.new(bytes)
+        let ok = false
+        let server = ""
+        let authorization_url = ""
+        let redirect_uri = ""
+        let state = ""
+        let expires_at = 0u64
+        let seen = Vec.new<str>()
+        let iter = root
+        loop {
+            let next = iter.next_field()?
+            let .Some(field) = next else { break }
+            let key = std.json.key_str(field.key_raw)?
+            if seen.contains(key.clone()) { return .None }
+            seen.push(key.clone())
+            if key == "ok" { ok = field.value.as_bool()? }
+            else if key == "server" { server = field.value.as_str()?.clone() }
+            else if key == "authorization_url" { authorization_url = field.value.as_str()?.clone() }
+            else if key == "redirect_uri" { redirect_uri = field.value.as_str()?.clone() }
+            else if key == "state" { state = field.value.as_str()?.clone() }
+            else if key == "expires_at" { expires_at = field.value.as_u64()? }
+            else { return .None }
+        }
+        if !ok || !mcp_ui_ident(server.clone(), 64u64) { return .None }
+        if !mcp_ui_url(authorization_url.clone(), 4096u64) || !mcp_ui_url(redirect_uri.clone(), 2048u64) { return .None }
+        if !mcp_ui_safe_text(state.clone(), 512u64) || expires_at == 0u64 { return .None }
+        .Some(McpOAuthBegin { server, authorization_url, redirect_uri, state, expires_at })
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    decoded
+}
+
+/// Strict decode of `harness mcp auth complete --json`.
+pub fn decode_mcp_oauth_complete(text: str) -> Option<McpOAuthComplete> {
+    let .Some(owned) = harness.tools.single_json_object(text, MCP_UI_MAX_JSON) else { return .None }
+    let decoded: Option<McpOAuthComplete> = try {
+        let bytes = owned.view_of()
+        let root = std.json.Cursor.new(bytes)
+        let ok = false
+        let server = ""
+        let status = ""
+        let scope = ""
+        let expires_at = 0u64
+        let seen = Vec.new<str>()
+        let iter = root
+        loop {
+            let next = iter.next_field()?
+            let .Some(field) = next else { break }
+            let key = std.json.key_str(field.key_raw)?
+            if seen.contains(key.clone()) { return .None }
+            seen.push(key.clone())
+            if key == "ok" { ok = field.value.as_bool()? }
+            else if key == "server" { server = field.value.as_str()?.clone() }
+            else if key == "status" { status = field.value.as_str()?.clone() }
+            else if key == "scope" { scope = field.value.as_str()?.clone() }
+            else if key == "expires_at" { expires_at = field.value.as_u64()? }
+            else { return .None }
+        }
+        if !ok || !mcp_ui_ident(server.clone(), 64u64) || status != "authenticated" { return .None }
+        if scope.len() > 512u64 || !mcp_ui_safe_text(scope.clone(), 512u64) && !scope.is_empty() { return .None }
+        .Some(McpOAuthComplete { server, status, scope, expires_at })
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    decoded
+}
+
+/// Strict decode of `harness mcp get-exposure SERVER --json`.
+pub fn decode_mcp_exposure_info(text: str) -> Option<McpExposureInfo> {
+    let .Some(owned) = harness.tools.single_json_object(text, MCP_UI_MAX_JSON) else { return .None }
+    let decoded: Option<McpExposureInfo> = try {
+        let bytes = owned.view_of()
+        let root = std.json.Cursor.new(bytes)
+        let server = ""
+        let exposure = ""
+        let overrides: Option<std.json.Cursor> = .None
+        let seen = Vec.new<str>()
+        let iter = root
+        loop {
+            let next = iter.next_field()?
+            let .Some(field) = next else { break }
+            let key = std.json.key_str(field.key_raw)?
+            if seen.contains(key.clone()) { return .None }
+            seen.push(key.clone())
+            if key == "server" { server = field.value.as_str()?.clone() }
+            else if key == "exposure" { exposure = field.value.as_str()?.clone() }
+            else if key == "toolOverrides" {
+                if field.value.kind()? != .Object { return .None }
+                // Copy the cursor by re-reading the field after the scan.
+                let root2 = std.json.Cursor.new(bytes)
+                let field2 = root2.field("toolOverrides")?
+                overrides = .Some(field2)
+            } else { return .None }
+        }
+        if !mcp_ui_ident(server.clone(), 64u64) || !mcp_exposure_valid(exposure.clone()) { return .None }
+        let keys = Vec.new<str>()
+        let modes = Vec.new<str>()
+        if overrides is .Some(cursor) {
+            let scan = cursor
+            loop {
+                let next = scan.next_field()?
+                let .Some(field) = next else { break }
+                let pattern = std.json.key_str(field.key_raw)?
+                let mode = field.value.as_str()?.clone()
+                if !mcp_ui_safe_text(pattern.clone(), 128u64) || !mcp_exposure_valid(mode.clone()) { return .None }
+                if keys.len() >= 64u64 { return .None }
+                keys.push(pattern)
+                modes.push(mode)
+            }
+        }
+        .Some(McpExposureInfo { server, exposure, override_keys: keys, override_modes: modes })
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    decoded
+}
+
+/// Start or reuse the shared resident MCP daemon for configured servers. Only
+/// called from an interactive terminal; no configured servers means no spawn.
+pub fn maybe_start_mcp_daemon(workspace: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc } {
+    if !tui_mcp_is_tty() { return .None }
+    let rows_opt = harness.app.run_manager_timeout(["mcp", "rows"], 65_536u64, 2_000_000_000u64, workspace.clone())
+    let .Some(rows_bytes) = rows_opt else { return .Some("MCP manager unavailable; daemon not started") }
+    let rows_text: Option<str> = try std.text.from_utf8(rows_bytes)
+    let .Some(rows) = rows_text else { return .Some("MCP rows malformed; daemon not started") }
+    if rows.trim().is_empty() { return .None }
+    let start_opt = harness.app.run_manager_timeout(["mcp", "daemon", "start", "--workspace", workspace.clone()], 4096u64, MCP_UI_DAEMON_TIMEOUT_NS, workspace.clone())
+    let .Some(started) = start_opt else { return .Some("MCP daemon warm-up unavailable; run harness doctor") }
+    let started_text: Option<str> = try std.text.from_utf8(started)
+    let .Some(text) = started_text else { return .Some("MCP daemon warm-up returned malformed output") }
+    if text.contains("daemon started") || text.contains("daemon running") { return .None }
+    .Some("MCP daemon warm-up failed; run harness doctor")
+}
+
+pub fn mcp_oauth_begin(workspace: str, server: str) -> Result<McpOAuthBegin, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc } {
+    if !tui_mcp_is_tty() { return .Err("MCP OAuth sign-in requires an interactive terminal") }
+    if !mcp_ui_ident(server.clone(), 64u64) { return .Err("invalid MCP server name") }
+    let out_opt = harness.app.run_manager_timeout(["mcp", "auth", "begin", server.clone(), "--json"], MCP_UI_MAX_JSON, MCP_UI_MANAGER_TIMEOUT_NS, workspace.clone())
+    let .Some(stdout) = out_opt else { return .Err("MCP OAuth sign-in begin failed; check server config and network") }
+    let text_opt: Option<str> = try std.text.from_utf8(stdout)
+    let .Some(text) = text_opt else { return .Err("MCP OAuth sign-in begin returned malformed output") }
+    match decode_mcp_oauth_begin(text) {
+        .Some(info) => .Ok(info),
+        .None => .Err("MCP OAuth sign-in begin returned invalid guidance"),
+    }
+}
+
+pub fn mcp_oauth_complete(workspace: str, server: str, redirect_input: str) -> Result<McpOAuthComplete, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc } {
+    if !tui_mcp_is_tty() { return .Err("MCP OAuth completion requires an interactive terminal") }
+    if !mcp_ui_ident(server.clone(), 64u64) { return .Err("invalid MCP server name") }
+    let value = redirect_input.trim().clone()
+    if value.is_empty() || value.len() > MCP_UI_MAX_REDIRECT_BYTES || value.contains("\0") || value.contains("\n") || value.contains("\r") {
+        return .Err("MCP OAuth redirect URL or code is invalid")
+    }
+    let out_opt = harness.app.run_manager_timeout(["mcp", "auth", "complete", server.clone(), "--redirect", value, "--json"], MCP_UI_MAX_JSON, MCP_UI_MANAGER_TIMEOUT_NS, workspace.clone())
+    let .Some(stdout) = out_opt else { return .Err("MCP OAuth completion failed; start sign-in again") }
+    let text_opt: Option<str> = try std.text.from_utf8(stdout)
+    let .Some(text) = text_opt else { return .Err("MCP OAuth completion returned malformed output") }
+    match decode_mcp_oauth_complete(text) {
+        .Some(info) => {
+            if info.server != server { return .Err("MCP OAuth completion server mismatch") }
+            .Ok(info)
+        },
+        .None => .Err("MCP OAuth completion returned invalid result"),
+    }
+}
+
+pub fn mcp_oauth_cancel(workspace: str, server: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc } {
+    if !tui_mcp_is_tty() { return false }
+    if !mcp_ui_ident(server.clone(), 64u64) { return false }
+    harness.app.run_manager_timeout(["mcp", "auth", "cancel", server.clone()], 4096u64, 2_000_000_000u64, workspace.clone()) is .Some(_)
+}
+
+pub fn mcp_get_exposure(workspace: str, server: str) -> Option<McpExposureInfo> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
+    if !mcp_ui_ident(server.clone(), 64u64) { return .None }
+    let out_opt = harness.app.run_manager_timeout(["mcp", "get-exposure", server.clone(), "--json"], MCP_UI_MAX_JSON, 2_000_000_000u64, workspace.clone())
+    let .Some(stdout) = out_opt else { return .None }
+    let text_opt: Option<str> = try std.text.from_utf8(stdout)
+    let .Some(text) = text_opt else { return .None }
+    decode_mcp_exposure_info(text)
+}
+
+pub fn mcp_set_exposure(workspace: str, server: str, mode: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
+    if !mcp_ui_ident(server.clone(), 64u64) || !mcp_exposure_valid(mode.clone()) { return false }
+    harness.app.run_manager_timeout(["mcp", "set-exposure", server.clone(), mode.clone()], 4096u64, 2_000_000_000u64, workspace.clone()) is .Some(_)
+}
