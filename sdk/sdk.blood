@@ -1,0 +1,182 @@
+namespace harness.sdk
+
+// In-process Blood SDK helpers over the core agent loop. The core `Agent`
+// types remain the low-level API; `run_prompt` is the convenience loop for
+// hosts that want a single prompt with explicit approval policy.
+
+@derive(std.Json, Eq)
+pub struct SdkRun {
+    pub status: str
+    pub text: str
+    pub error: str
+    pub turns: u64
+    pub messages: u64
+    pub input_tokens: u64
+    pub output_tokens: u64
+    pub cache_read_tokens: u64
+    pub cache_write_tokens: u64
+}
+
+pub fn run_prompt(move config: harness.provider.ProviderConfig, move workspace: str, move prompt: str, approve_all: bool) -> SdkRun needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let max_turns = config.max_turns
+    let agent = harness.agent.Agent.new(move config, move workspace, move prompt, max_turns)
+    let session = harness.provider.ProviderSession.inactive()
+    let status = "running"
+    let text = ""
+    let error = ""
+    loop {
+        let (next_agent, next_session, event) = harness.agent.Agent.next_with_hooks(move agent, move session, { event, payload => harness.app.extension_hook_decision(event, payload, approve_all) })
+        agent = next_agent
+        session = next_session
+        match move event {
+            .Pending => (),
+            .Permission { .. } => {
+                agent = harness.agent.Agent.decide(move agent, approve_all)
+                if !approve_all {
+                    // Rejected tools continue through the ordinary agent loop.
+                    ()
+                }
+            },
+            .Done { text: done_text } => {
+                status = "done"
+                text = done_text.clone()
+                break
+            },
+            .Error { message } => {
+                status = "error"
+                error = message.clone()
+                break
+            },
+            .Cancelled => {
+                status = "cancelled"
+                break
+            },
+            _ => (),
+        }
+    }
+    let usage = harness.agent.Agent.usage(agent)
+    let messages = harness.agent.Agent.messages(agent).len()
+    let turns = harness.agent.Agent.turn(agent)
+    let _ = harness.agent.Agent.snapshot(agent)
+    session.abort()
+    harness.agent.Agent.close(move agent)
+    SdkRun {
+        status,
+        text,
+        error,
+        turns,
+        messages,
+        input_tokens: usage.input,
+        output_tokens: usage.output,
+        cache_read_tokens: usage.cache_read,
+        cache_write_tokens: usage.cache_write,
+    }
+}
+
+@derive(std.Json, Eq)
+pub struct SdkProvider {
+    pub id: str
+    pub wire: str
+    pub default_base: str
+    pub env_key: str
+    pub local: bool
+}
+
+pub fn provider_catalog() -> Vec<SdkProvider> {
+    let out = Vec.new<SdkProvider>()
+    for profile in harness.app.provider_profiles().view_of() {
+        out.push(SdkProvider {
+            id: profile.id.clone(),
+            wire: profile.wire.clone(),
+            default_base: profile.default_base.clone(),
+            env_key: profile.env_key.clone(),
+            local: profile.local,
+        })
+    }
+    out
+}
+
+pub fn open_session_state(move name: Option<str>, resume: bool, session_dir: Option<str>, move secrets: Vec<str>) -> Option<(harness.app.SessionStore, Option<harness.session.AgentState>)> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    harness.app.open_session_at(move name, resume, session_dir, move secrets)
+}
+
+pub fn flush_session(move store: harness.app.SessionStore, agent: harness.agent.Agent, snapshot_now: bool) -> (harness.app.SessionStore, bool) needs { std.sys.Fs, std.os.Libc } {
+    store.flush(agent, snapshot_now)
+}
+
+pub fn resolve_resources(mut config: harness.provider.ProviderConfig, workspace: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
+    harness.app.resolve_startup_instructions(mut config, workspace).is_some()
+}
+
+pub fn instruction_blocks(config: harness.provider.ProviderConfig) -> Vec<harness.provider.InstructionBlock> {
+    config.instructions.clone()
+}
+
+pub fn tool_names(caps: harness.tools.Capabilities) -> Vec<str> {
+    let out = Vec.new<str>()
+    for schema in harness.tools.schemas_for(caps).view_of() {
+        out.push(schema.name.clone())
+    }
+    out
+}
+
+@derive(std.Json, Eq)
+pub struct SdkToolOutcome {
+    pub content: str
+    pub uncertain: bool
+    pub code: u8
+}
+
+pub fn run_tool(workspace: str, name: str, arguments: str, approve_all: bool, caps: harness.tools.Capabilities, spawn: harness.tools.CapabilitySpawn) -> SdkToolOutcome needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let parsed: Option<harness.tools.Action> = try {
+        .Some(harness.tools.parse_action_for(workspace, name, arguments, caps)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(action) = parsed else {
+        return SdkToolOutcome { content: "ERROR invalid tool arguments", uncertain: false, code: 2u8 }
+    }
+    let approved = approve_all || !action.ask
+    let completion = harness.tools.run_action_for(workspace, move action, approved, caps, spawn)
+    let content = completion.content
+    let uncertain = completion.uncertain
+    let code = if content.starts_with("ERROR permission denied") { 3u8 } else if content.starts_with("ERROR") { 1u8 } else { 0u8 }
+    SdkToolOutcome { content, uncertain, code }
+}
+
+pub fn event_name(event: harness.agent.AgentEvent) -> str {
+    match event {
+        .Pending => "pending",
+        .Thinking { .. } => "thinking",
+        .Text { .. } => "text",
+        .Retry { .. } => "retry",
+        .Usage { .. } => "usage",
+        .Compaction { .. } => "compaction",
+        .Permission { .. } => "permission",
+        .ToolResult { .. } => "tool_result",
+        .Done { .. } => "done",
+        .Error { .. } => "error",
+        .Cancelled => "cancelled",
+    }
+}
+
+pub fn event_terminal(event: harness.agent.AgentEvent) -> bool {
+    event is .Done || event is .Error || event is .Cancelled
+}
+
+pub fn event_json(move event: harness.agent.AgentEvent, secrets: [str]) -> str {
+    harness.app.event_json_with_secrets(move event, secrets)
+}
+
+pub fn set_model(move agent: harness.agent.Agent, move model: str) -> harness.agent.Agent {
+    harness.agent.Agent.with_model(move agent, move model)
+}
+
+pub fn set_thinking(move agent: harness.agent.Agent, move level: str) -> harness.agent.Agent {
+    harness.agent.Agent.with_thinking(move agent, move level)
+}
+
+pub fn snapshot(agent: harness.agent.Agent) -> harness.session.AgentState {
+    harness.agent.Agent.snapshot(agent)
+}

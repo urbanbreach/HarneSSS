@@ -1,0 +1,1087 @@
+namespace harness.app
+
+// Long-lived JSONL command mode (contract v2). stdin lines are commands,
+// stdout lines are responses and session events; diagnostics stay on stderr.
+
+priv const RPC_KIND_LINE: u8 = 0u8
+priv const RPC_KIND_OVERSIZED: u8 = 1u8
+priv const RPC_KIND_EOF: u8 = 2u8
+priv const RPC_KIND_INVALID_UTF8: u8 = 3u8
+priv const RPC_MAX_LINE_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+priv const RPC_MAX_QUEUED: u64 = 16u64
+
+@derive(std.Json)
+priv struct RpcCommand {
+    id: str = ""
+    r#type: str = ""
+    message: str = ""
+    level: str = ""
+    modelId: str = ""
+    provider: str = ""
+    name: str = ""
+    instructions: str = ""
+    enabled: Option<bool> = .None
+    images: Vec<harness.provider.ImageBlock> = []
+    extension: str = ""
+    kind: str = ""
+    approve: Option<bool> = .None
+    tools: Vec<str> = []
+    includeTools: Vec<str> = []
+    excludeTools: Vec<str> = []
+    exclude_tools: Vec<str> = []
+    reset: bool = false
+    interactive: Option<bool> = .None
+    cancelled: bool = false
+    confirmed: Option<bool> = .None
+    value: str = ""
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RpcUiReply {
+    r#type: str = ""
+    id: str = ""
+    cancelled: bool = false
+    confirmed: Option<bool> = .None
+    value: str = ""
+}
+
+priv struct RpcInput {
+    kind: u8
+    line: str
+}
+
+priv struct RpcControl {
+    steering: Vec<str>
+    follow_up: Vec<str>
+    pending: Vec<RpcInput>
+    aborted: bool
+    shutdown: bool
+    eof: bool
+}
+
+priv struct RpcUiResult {
+    ok: bool
+    cancelled: bool
+    has_confirmed: bool
+    confirmed: bool
+    value: str
+    error: str
+}
+
+priv fn rpc_control_new() -> RpcControl {
+    RpcControl {
+        steering: Vec.new<str>(),
+        follow_up: Vec.new<str>(),
+        pending: Vec.new<RpcInput>(),
+        aborted: false,
+        shutdown: false,
+        eof: false,
+    }
+}
+
+priv fn rpc_response(command: str, id: str, success: bool, data: str, error: str, secrets: [str]) -> str {
+    let out = "{"
+    if !id.is_empty() {
+        out.push("\"id\":")
+        out.push(cli_redact_json(id.clone(), secrets))
+        out.push(",")
+    }
+    out.push("\"type\":\"response\",\"command\":")
+    out.push(std.json.encode<str>(command))
+    out.push(",\"success\":")
+    out.push(if success { "true" } else { "false" })
+    if success {
+        if !data.is_empty() {
+            out.push(",\"data\":")
+            out.push(data)
+        }
+    } else {
+        out.push(",\"error\":")
+        out.push(cli_redact_json(error, secrets))
+    }
+    out.push("}\n")
+    out
+}
+
+priv fn rpc_queue_command(command: RpcCommand, mut control: RpcControl, secrets: [str]) needs { std.sys.Stdio } {
+    let id = command.id.clone()
+    if command.message.is_empty() || command.message.len() > 65_536u64 || command.message.contains("\0") {
+        let _ = cli_write_line(rpc_response(command.r#type.clone(), id, false, "", "message is required", secrets))
+        return
+    }
+    if control.steering.len() + control.follow_up.len() >= RPC_MAX_QUEUED {
+        let _ = cli_write_line(rpc_response(command.r#type.clone(), id, false, "", "queue is full", secrets))
+        return
+    }
+    if command.r#type == "steer" { control.steering.push(command.message.clone()) } else { control.follow_up.push(command.message.clone()) }
+    let queued = control.steering.len() + control.follow_up.len()
+    let _ = cli_write_line(cli_queue_update_line(control.steering.view_of(), control.follow_up.view_of(), secrets))
+    let data = "{\"queued\":${std.text.show(queued)}}"
+    let _ = cli_write_line(rpc_response(command.r#type.clone(), id, true, data, "", secrets))
+}
+
+priv fn rpc_pop_pending(mut pending: Vec<RpcInput>) -> Option<RpcInput> {
+    let popped: Option<RpcInput> = try {
+        if pending.is_empty() { .None } else { .Some(pending.remove(0u64)?) }
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    popped
+}
+
+// ---------- stdin framing (forked reader) ---------------------------------
+
+priv fn rpc_reader_loop(input: std.sync.Channel<RpcInput>) needs { std.sys.Stdio } {
+    let pending = std.bytes.Bytes.new()
+    let oversized = false
+    loop {
+        let chunk = std.bytes.Bytes.with_capacity(8192u64)
+        let count: Option<u64> = try {
+            .Some(std.sys.Stdio.read_in(mut chunk)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let .Some(count) = count else {
+            let _ = input.send(RpcInput { kind: RPC_KIND_EOF, line: "" })
+            return
+        }
+        if count == 0u64 {
+            if !pending.is_empty() {
+                let text_opt: Option<str> = try {
+                    .Some(std.text.from_utf8_slice(pending.view_of())?)
+                } catch {
+                    std.Malformed { .. } => .None,
+                }
+                match text_opt {
+                    .Some(raw) => {
+                        let mut_text = raw
+                        if mut_text.ends_with("\r") { mut_text = mut_text[0..mut_text.len() - 1u64].clone() }
+                        let _ = input.send(RpcInput { kind: RPC_KIND_LINE, line: mut_text })
+                    },
+                    .None => {
+                        let _ = input.send(RpcInput { kind: RPC_KIND_INVALID_UTF8, line: "" })
+                    },
+                }
+                pending.clear()
+            }
+            let _ = input.send(RpcInput { kind: RPC_KIND_EOF, line: "" })
+            return
+        }
+        for byte in chunk.view_of() {
+            if oversized {
+                if byte == 10u8 { oversized = false }
+                continue
+            }
+            if byte == 10u8 {
+                let text_opt: Option<str> = try {
+                    .Some(std.text.from_utf8_slice(pending.view_of())?)
+                } catch {
+                    std.Malformed { .. } => .None,
+                }
+                pending.clear()
+                match text_opt {
+                    .Some(raw) => {
+                        let mut_text = raw
+                        if mut_text.ends_with("\r") { mut_text = mut_text[0..mut_text.len() - 1u64].clone() }
+                        if input.send(RpcInput { kind: RPC_KIND_LINE, line: mut_text }).is_err() { return }
+                    },
+                    .None => {
+                        if input.send(RpcInput { kind: RPC_KIND_INVALID_UTF8, line: "" }).is_err() { return }
+                    },
+                }
+            } else {
+                pending.push_byte(byte)
+                if pending.len() > RPC_MAX_LINE_BYTES {
+                    pending.clear()
+                    oversized = true
+                    if input.send(RpcInput { kind: RPC_KIND_OVERSIZED, line: "" }).is_err() { return }
+                }
+            }
+        }
+    }
+}
+
+priv fn rpc_decode_command(line: str) -> Option<RpcCommand> {
+    let decoded: Option<RpcCommand> = try {
+        .Some(std.json.decode<RpcCommand>(line)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    decoded
+}
+
+// ---------- provider/config setup -----------------------------------------
+
+priv fn rpc_turn_config(workspace: str, requested_thinking: str, system_override: Option<str>, append_system: Option<str>, no_context_files: bool, context: str, router_state: str) -> Result<(harness.provider.ProviderConfig, str), std.sys.IoError> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
+    let routed_result: Result<(harness.provider.ProviderConfig, str), std.sys.IoError> = try {
+        Result.Ok(load_provider_for_turn(workspace.clone(), context, router_state)?)
+    } catch {
+        std.sys.IoError { kind, path } => Result.Err(std.sys.io(kind, path)),
+    }
+    let routed = match routed_result {
+        .Ok(value) => value,
+        .Err(err) => return Result.Err(err),
+    }
+    let mut_config = routed.0
+    let next_state = routed.1
+    let thinking_opt: Option<str> = if requested_thinking.is_empty() { .None } else { .Some(requested_thinking.clone()) }
+    cli_apply_config_overrides(mut mut_config, thinking_opt, system_override, append_system, no_context_files)
+    apply_manager_capability_state(mut mut_config, workspace.clone())
+    let resolved: Option<()> = resolve_startup_instructions(mut mut_config, workspace)
+    if resolved.is_none() { return Result.Err(std.sys.io(std.sys.IoKind.Invalid, "content resolution failed")) }
+    Result.Ok((mut_config, next_state))
+}
+
+// ---------- asynchronous input during a prompt ----------------------------
+
+priv fn rpc_apply_run_input(event: RpcInput, mut control: RpcControl, secrets: [str]) needs { std.sys.Stdio } {
+    if event.kind == RPC_KIND_EOF {
+        control.eof = true
+        return
+    }
+    if event.kind == RPC_KIND_OVERSIZED {
+        let _ = cli_write_line(rpc_response("parse", "", false, "", "command line exceeds 4 MiB", secrets))
+        return
+    }
+    if event.kind == RPC_KIND_INVALID_UTF8 {
+        let _ = cli_write_line(rpc_response("parse", "", false, "", "command line is not valid UTF-8", secrets))
+        return
+    }
+    if event.line.trim().is_empty() { return }
+    if !control.pending.is_empty() {
+        control.pending.push(RpcInput { kind: RPC_KIND_LINE, line: event.line.clone() })
+        return
+    }
+    let decoded = rpc_decode_command(event.line.clone())
+    let .Some(command) = decoded else {
+        let _ = cli_write_line(rpc_response("parse", "", false, "", "Failed to parse command", secrets))
+        return
+    }
+    let id = command.id.clone()
+    if command.r#type == "abort" {
+        let _ = cli_write_line(rpc_response("abort", id, true, "{}", "", secrets))
+        control.aborted = true
+        return
+    }
+    if command.r#type == "steer" || command.r#type == "follow_up" || command.r#type == "followUp" {
+        rpc_queue_command(command, mut control, secrets)
+        return
+    }
+    if command.r#type == "clear_queue" {
+        control.steering.clear()
+        control.follow_up.clear()
+        let _ = cli_write_line(cli_queue_update_line(control.steering.view_of(), control.follow_up.view_of(), secrets))
+        let _ = cli_write_line(rpc_response("clear_queue", id, true, "{\"steering\":[],\"followUp\":[]}", "", secrets))
+        return
+    }
+    if command.r#type == "shutdown" {
+        let _ = cli_write_line(rpc_response("shutdown", id, true, "{}", "", secrets))
+        control.shutdown = true
+        control.aborted = true
+        return
+    }
+    control.pending.push(RpcInput { kind: RPC_KIND_LINE, line: event.line.clone() })
+}
+
+priv fn rpc_drain_input(input: std.sync.Channel<RpcInput>, mut control: RpcControl, secrets: [str]) needs { std.sys.Stdio } {
+    if control.eof { return }
+    let draining = true
+    while draining {
+        let received = input.try_recv()
+        match move received {
+            .Ok(event) => rpc_apply_run_input(event, mut control, secrets),
+            .Err(.Empty) => { draining = false },
+            .Err(.Closed) => {
+                control.eof = true
+                draining = false
+            },
+        }
+    }
+}
+
+priv fn rpc_run_prompt(config: harness.provider.ProviderConfig, workspace: str, move prompt: str, move images: Vec<harness.provider.ImageBlock>, approve_all: bool, move store: SessionStore, move resume_state: Option<harness.session.AgentState>, initialized: bool, secrets: [str], input: std.sync.Channel<RpcInput>, mut control: RpcControl) -> (Option<harness.session.AgentState>, SessionStore, bool, bool, str) needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    control.aborted = false
+    let resumed_state = resume_state.is_some()
+    let (agent, session) = cli_start_agent(config, workspace, prompt, move images, move resume_state)
+    if !initialized {
+        let CliStoreInitResult { store: next_store, ok } = cli_initialize_store(move store, agent, resumed_state)
+        store = next_store
+        if !ok {
+            session.abort()
+            harness.agent.Agent.close(move agent)
+            return (.None, store, false, false, "session initialization failed")
+        }
+    }
+    let started = cli_write_line(CLI_EVENT_AGENT_START)
+    if !started {
+        session.abort()
+        harness.agent.Agent.close(move agent)
+        return (.None, store, true, false, "RPC output failed")
+    }
+    cli_write_user_turn(prompt, secrets)
+    let failed = false
+    let message = ""
+    loop {
+        rpc_drain_input(input, mut control, secrets)
+        if control.aborted {
+            let snapshot = harness.agent.Agent.snapshot(agent)
+            store = store.record(agent)
+            let (next_store, flushed) = store.flush(agent, true)
+            store = next_store
+            if flushed {
+                let _ = cli_write_line(CLI_EVENT_AGENT_SETTLED_ABORTED)
+            }
+            session.abort()
+            harness.agent.Agent.close(move agent)
+            return (.Some(snapshot), store, true, false, message)
+        }
+        let (next_agent, next_session, event) = harness.agent.Agent.next_with_hooks(move agent, move session, { event, payload => harness.app.extension_hook_decision(event, payload, approve_all) })
+        agent = next_agent
+        session = next_session
+        store = store.record(agent)
+        let terminal = event is .Done || event is .Error || event is .Cancelled
+        let force = terminal || event is .Permission || event is .ToolResult
+        let (next_store, flushed) = store.flush(agent, force)
+        store = next_store
+        if !flushed {
+            session.abort()
+            harness.agent.Agent.close(move agent)
+            return (.None, store, true, false, "session persistence failed")
+        }
+        match event {
+            .Pending => (),
+            .Thinking { delta } => {
+                let _ = cli_write_line(cli_delta_line("thinking_delta", delta, secrets))
+            },
+            .Text { delta } => {
+                let _ = cli_write_line(cli_delta_line("text_delta", delta, secrets))
+            },
+            .Retry { attempt, message: retry_message } => {
+                let _ = cli_write_line(cli_retry_line(attempt, retry_message, secrets))
+            },
+            .Usage { input: usage_in, output, cache_read, cache_write } => {
+                let _ = cli_write_line(cli_usage_line(config, usage_in, output, cache_read, cache_write))
+            },
+            .Compaction { reason, summary_upto, changed } => {
+                let _ = cli_write_line(cli_compaction_line(reason, summary_upto, changed, secrets))
+            },
+            .Permission { action, .. } => {
+                if approve_all {
+                    agent = harness.agent.Agent.decide(move agent, true)
+                } else {
+                    let _ = cli_write_line(cli_permission_request_line(action, secrets))
+                    agent = harness.agent.Agent.decide(move agent, false)
+                    let (rejected_agent, rejected_session, _) = harness.agent.Agent.next_with_hooks(move agent, move session, { event, payload => harness.app.extension_hook_decision(event, payload, approve_all) })
+                    agent = rejected_agent
+                    session = rejected_session
+                    store = store.record(agent)
+                    let (next_store, ok) = store.flush(agent, true)
+                    store = next_store
+                    failed = true
+                    message = "permission required"
+                    if ok {
+                        let _ = cli_write_line(CLI_EVENT_AGENT_SETTLED_ABORTED)
+                    }
+                    break
+                }
+            },
+            .ToolResult { name, content } => {
+                let _ = cli_write_line(cli_tool_result_line(name, content, secrets))
+            },
+            .Done { text } => {
+                let _ = cli_write_line(cli_message_end_line("assistant", text, secrets))
+                let _ = cli_write_line(CLI_EVENT_TURN_END)
+                message = harness.session.redact_text(move text, secrets)
+                let steering_next = cli_pop_text(mut control.steering)
+                let next_prompt: Option<str> = match move steering_next {
+                    .Some(value) => .Some(value),
+                    .None => cli_pop_text(mut control.follow_up),
+                }
+                match move next_prompt {
+                    .Some(queued) => {
+                        let _ = cli_write_line(cli_queue_update_line(control.steering.view_of(), control.follow_up.view_of(), secrets))
+                        let (next_agent, next_session) = harness.agent.Agent.follow_up(move agent, queued.clone(), move session)
+                        agent = next_agent
+                        session = next_session
+                        store = store.record(agent)
+                        let (next_store, ok) = store.flush(agent, true)
+                        store = next_store
+                        if !ok {
+                            session.abort()
+                            harness.agent.Agent.close(move agent)
+                            return (.None, store, true, false, "session persistence failed")
+                        }
+                        cli_write_user_turn(queued, secrets)
+                        continue
+                    },
+                    .None => {
+                        let _ = cli_write_line(CLI_EVENT_AGENT_END)
+                        let _ = cli_write_line(CLI_EVENT_AGENT_SETTLED)
+                    },
+                }
+            },
+            .Error { message: error_message } => {
+                failed = true
+                let line = cli_error_line(error_message.clone(), secrets)
+                message = harness.session.redact_text(move error_message, secrets)
+                let _ = cli_write_line(line)
+                let _ = cli_write_line(CLI_EVENT_AGENT_END)
+                let _ = cli_write_line(CLI_EVENT_AGENT_SETTLED)
+            },
+            .Cancelled => {
+                let _ = cli_write_line(CLI_EVENT_AGENT_SETTLED_ABORTED)
+            },
+        }
+        if terminal { break }
+    }
+    let snapshot = harness.agent.Agent.snapshot(agent)
+    session.abort()
+    harness.agent.Agent.close(move agent)
+    (.Some(snapshot), store, true, failed, message)
+}
+
+// ---------- extension UI subprotocol --------------------------------------
+
+priv fn rpc_ui_token_valid(text: str) -> bool {
+    if text.is_empty() || text.len() > 64u64 { return false }
+    for byte in std.bytes.of_str(text) {
+        let ok = (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') || (byte >= '0' && byte <= '9') || byte == '.' || byte == '_' || byte == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn rpc_ui_method(kind: str) -> str {
+    if kind == "notification" { return "notify" }
+    kind.clone()
+}
+
+priv fn rpc_ui_tui_only(kind: str) -> bool {
+    kind == "widget" || kind == "header" || kind == "footer" || kind == "renderer"
+}
+
+priv fn rpc_ui_descriptors_json(interactive: bool) -> str needs { std.sys.Env, std.sys.Fs } {
+    let lock_opt: Option<ExtensionLock> = try {
+        .Some(harness.app.load_lock()?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let lock = match lock_opt { .Some(value) => value, .None => harness.app.empty_lock() }
+    let rows = harness.app.ui_renderer_rows(lock)
+    let out = "{\"interactive\":${if interactive { "true" } else { "false" }},\"kinds\":[\"dialog\",\"picker\",\"notification\",\"widget\",\"header\",\"footer\",\"editor\",\"renderer\"],\"descriptors\":{\"renderers\":["
+    let first = true
+    for row in rows.view_of() {
+        if !first { out.push(",") }
+        first = false
+        out.push("{\"extension\":${std.json.encode<str>(row.extension.clone())},\"target\":${std.json.encode<str>(row.target.clone())},\"name\":${std.json.encode<str>(row.name.clone())},\"capability\":${std.json.encode<str>(row.capability.clone())},\"operation\":${std.json.encode<str>(row.operation.clone())},\"active\":${if row.active { "true" } else { "false" }},\"conflict\":${std.json.encode<str>(row.conflict.clone())}}")
+    }
+    out.push("]}}")
+    out
+}
+
+priv fn rpc_ui_node_matches(nodes: [harness.app.UiNode], value: str) -> bool {
+    for node in nodes {
+        if node.id == value || node.value == value || node.label == value { return true }
+        if rpc_ui_node_matches(node.children.view_of(), value.clone()) { return true }
+    }
+    false
+}
+
+priv fn rpc_ui_error(move message: str) -> RpcUiResult {
+    RpcUiResult { ok: false, cancelled: false, has_confirmed: false, confirmed: false, value: "", error: message }
+}
+
+priv fn rpc_ui_wait_response(input: std.sync.Channel<RpcInput>, mut control: RpcControl, request_id: str, kind: str, document: harness.app.UiDocument, secrets: [str]) -> RpcUiResult needs { std.sys.Stdio } {
+    loop {
+        let next: Option<RpcInput> = if !control.pending.is_empty() {
+            rpc_pop_pending(mut control.pending)
+        } else {
+            let received: Option<RpcInput> = try input.recv()
+            received
+        }
+        let .Some(event) = next else { return rpc_ui_error("extension UI response channel closed") }
+        if event.kind == RPC_KIND_EOF {
+            control.eof = true
+            return rpc_ui_error("extension UI response channel closed")
+        }
+        if event.kind == RPC_KIND_OVERSIZED { return rpc_ui_error("command line exceeds 4 MiB") }
+        if event.kind == RPC_KIND_INVALID_UTF8 { return rpc_ui_error("command line is not valid UTF-8") }
+        if event.line.trim().is_empty() { continue }
+        let loose = rpc_decode_command(event.line.clone())
+        let .Some(first) = loose else {
+            let _ = cli_write_line(rpc_response("parse", "", false, "", "Failed to parse command", secrets))
+            return rpc_ui_error("malformed extension UI response")
+        }
+        if first.r#type != "extension_ui_response" {
+            control.pending.push(RpcInput { kind: RPC_KIND_LINE, line: event.line.clone() })
+            continue
+        }
+        let strict: Option<RpcUiReply> = try {
+            .Some(std.json.decode<RpcUiReply>(event.line.clone())?)
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        let .Some(reply) = strict else { return rpc_ui_error("malformed extension UI response") }
+        if reply.id.is_empty() { return rpc_ui_error("malformed extension UI response: missing id") }
+        if reply.id != request_id { return rpc_ui_error("extension UI response id mismatch") }
+        if reply.cancelled {
+            if reply.confirmed.is_some() || !reply.value.is_empty() { return rpc_ui_error("malformed extension UI response") }
+            return RpcUiResult { ok: true, cancelled: true, has_confirmed: false, confirmed: false, value: "", error: "" }
+        }
+        if reply.confirmed is .Some(flag) {
+            if !reply.value.is_empty() { return rpc_ui_error("malformed extension UI response") }
+            if !flag {
+                return RpcUiResult { ok: true, cancelled: true, has_confirmed: false, confirmed: false, value: "", error: "" }
+            }
+            return RpcUiResult { ok: true, cancelled: false, has_confirmed: true, confirmed: true, value: "", error: "" }
+        }
+        if reply.value.is_empty() { return rpc_ui_error("malformed extension UI response: value, confirmed, or cancelled required") }
+        if !harness.app.ui_safe_text(reply.value.clone(), harness.app.MAX_UI_TEXT_BYTES) { return rpc_ui_error("malformed extension UI response: unsafe value") }
+        if kind == "dialog" || kind == "picker" {
+            if !rpc_ui_node_matches(document.children.view_of(), reply.value.clone()) {
+                return rpc_ui_error("extension UI response value is not an available option")
+            }
+        }
+        return RpcUiResult { ok: true, cancelled: false, has_confirmed: false, confirmed: false, value: reply.value, error: "" }
+    }
+}
+
+priv fn rpc_ui_result_json(request_id: str, result: RpcUiResult) -> str {
+    let out = "{\"requestId\":${std.json.encode<str>(request_id)},\"cancelled\":${if result.cancelled { "true" } else { "false" }}"
+    if result.has_confirmed { out.push(",\"confirmed\":${if result.confirmed { "true" } else { "false" }}") }
+    if !result.value.is_empty() { out.push(",\"value\":${std.json.encode<str>(result.value.clone())}") }
+    out.push("}")
+    out
+}
+
+priv fn rpc_tools_json(config: harness.provider.ProviderConfig) -> str {
+    let schemas = harness.tools.schemas_for(config.capabilities.clone())
+    let names = Vec.new<str>()
+    for schema in schemas.view_of() {
+        let canonical = harness.tools.canonical_tool_name(schema.name.clone())
+        if !names.contains(canonical.clone()) { names.push(canonical) }
+    }
+    let out = "{\"tools\":${std.json.encode(names)},\"include\":${std.json.encode(config.capabilities.tools_include.clone())},\"exclude\":${std.json.encode(config.capabilities.tools_exclude.clone())}}"
+    out
+}
+
+priv fn rpc_usage() -> u8 needs { std.sys.Stdio } {
+    cli_usage("usage: harness rpc [--fake] [--yes] [--session NAME] [--resume] [--continue] [--session-dir DIR] [--no-session] [--name NAME] [--thinking LEVEL] [--tools LIST] [--exclude-tools LIST] [--offline] [--verbose]")
+}
+
+pub const RPC_HELP: str = """
+usage: harness rpc [--fake] [--yes] [--session NAME] [--resume] [--continue]
+                   [--session-dir DIR] [--no-session] [--name NAME]
+                   [--thinking LEVEL] [--tools LIST] [--exclude-tools LIST]
+                   [--no-skills] [--no-prompts] [--no-extensions] [--no-themes]
+                   [--no-resources] [--offline] [--verbose]
+
+Long-lived strict-LF JSONL command server on stdin/stdout. Every response and
+event is one JSON object per LF-terminated line; diagnostics stay on stderr.
+
+Commands (each with optional id):
+  prompt, steer, follow_up, abort, clear_queue, get_state, get_messages,
+  set_model, set_thinking_level, set_session_name, get_last_assistant_text,
+  get_commands, get_available_thinking_levels, set_steering_mode,
+  set_follow_up_mode, set_auto_compaction, set_auto_retry, abort_retry,
+  get_available_models, cycle_model, get_session_stats, get_tree, compact,
+  set_tools, get_tools, get_extension_ui, set_extension_ui_interactive,
+  extension_ui_render, extension_ui_response, shutdown
+
+Extension UI:
+  extension_ui_render fetches a host-validated component document through the
+  extension UI route and emits extension_ui_request with a unique id; the
+  client answers extension_ui_response {id, value|confirmed|cancelled}.
+  Malformed, mismatched, or contradictory replies fail closed. TUI-only
+  widgets/header/footer/renderer degrade outside interactive mode unless the
+  client enables set_extension_ui_interactive.
+"""
+
+pub fn rpc_main(args: [str]) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } {
+    let run_flags = CliRunFlags {}
+    let session_opts = CliSessionOptions {}
+    let resources = CliResourceOptions {}
+    let tool_filters = CliToolFilterOptions {}
+    let prompts = CliPromptOptions {}
+    let index = 1u64
+    loop {
+        if index >= args.len() { break }
+        let arg = args[index]
+        if arg == "--help" || arg == "-h" {
+            return cli_help(RPC_HELP)
+        }
+        if parse_run_flag(mut run_flags, arg) {
+            index += 1u64
+        } else if arg == "--mode" {
+            index += 1u64
+            if index >= args.len() || args[index] != "rpc" { return rpc_usage() }
+            index += 1u64
+        } else if arg == "--mode=rpc" {
+            index += 1u64
+        } else if is_session_option(arg) {
+            let .Some(next_index) = parse_session_option(mut session_opts, args, index, true, false, false, false) else { return rpc_usage() }
+            index = next_index
+        } else if is_prompt_option(arg) {
+            let .Some(next_index) = parse_prompt_option(mut prompts, args, index) else { return rpc_usage() }
+            index = next_index
+        } else if is_tool_filter_option(arg) {
+            let .Some(next_index) = parse_tool_filter_option(mut tool_filters, args, index) else { return rpc_usage() }
+            index = next_index
+        } else if parse_resource_option(mut resources, arg) {
+            index += 1u64
+        } else {
+            return rpc_usage()
+        }
+    }
+    let CliRunFlags { fake, approve_all, resume, continue_latest, no_session } = run_flags
+    let CliSessionOptions { name: session_name, dir: session_dir, display_name, thinking, explicit_session } = session_opts
+    if no_session && (resume || continue_latest || session_name.is_some()) { return rpc_usage() }
+    if resources.no_tools && !tool_filters.include.is_empty() { return rpc_usage() }
+    let workspace = std.sys.cwd() ?? return 1u8
+    if continue_latest {
+        let root_opt: Option<str> = if session_dir is .Some(root_value) { .Some(root_value.clone()) } else { .Some(session_root() ?? "") }
+        let .Some(root_path) = root_opt else { return 1u8 }
+        if root_path.is_empty() { return 1u8 }
+        match latest_session_in(root_path, workspace) {
+            .Some(name) => {
+                session_name = .Some(name)
+                resume = true
+            },
+            .None => {
+                std.sys.Stdio.eprintln("no session to continue")
+                return 1u8
+            },
+        }
+    }
+    if resume && session_name.is_none() && !no_session {
+        let root_opt: Option<str> = if session_dir is .Some(root_value) { .Some(root_value.clone()) } else { .Some(session_root() ?? "") }
+        let .Some(root_path) = root_opt else { return 1u8 }
+        if root_path.is_empty() { return 1u8 }
+        match latest_session_in(root_path, workspace) {
+            .Some(name) => {
+                session_name = .Some(name)
+                resume = true
+            },
+            .None => {
+                std.sys.Stdio.eprintln("no session to resume")
+                return 1u8
+            },
+        }
+    }
+    let startup = cli_load_provider_config(fake, workspace.clone(), false, no_session, session_name.clone(), resume, session_dir.clone())
+    let .Some(start) = startup else { return 1u8 }
+    let config = start.config
+    if cli_finish_provider_config(mut config, thinking, prompts, resources, tool_filters, workspace.clone(), session_name.clone(), "") is .Some(code) {
+        return code
+    }
+    let secrets: Vec<str> = harness.provider.ProviderConfig.secrets(config) ?? Vec.new<str>()
+    let opened = open_session_at(session_name.clone(), resume, session_dir.clone(), secrets.clone())
+    let .Some((initial_store, initial_resume)) = opened else {
+        std.sys.Stdio.eprintln("session open failed or session state does not match --resume")
+        return 1u8
+    }
+    let store = initial_store
+    let resume_state = initial_resume
+    let virtual_base = !fake && harness.app.configured_virtual_selection(workspace.clone()) is .Some(_)
+    let session_label = match session_name {
+        .Some(value) => value.clone(),
+        .None => "",
+    }
+    if !session_label.is_empty() && !no_session {
+        if !cli_write_session_meta(.Some(session_label.clone()), session_dir.clone(), display_name.clone(), workspace.clone(), config.clone()) { return 1u8 }
+    }
+    let resolved: Option<()> = resolve_startup_instructions(mut config, workspace)
+    if resolved.is_none() {
+        std.sys.Stdio.eprintln("harness: content resolution failed; run harness doctor")
+        return 1u8
+    }
+    if resources.verbose {
+        let line = harness.app.verbose_startup_line(config.clone(), session_label.clone(), "rpc")
+        std.sys.Stdio.eprintln(line)
+    }
+    let initialized = false
+    let last_text = ""
+    let steering_mode = "one-at-a-time"
+    let follow_up_mode = "one-at-a-time"
+    let auto_compaction = true
+    let auto_retry = true
+    let extension_interactive = false
+    let ui_counter = 0u64
+    let control = rpc_control_new()
+    let input = std.sync.Channel.new<RpcInput>(64u64)
+    let code = 0u8
+    scope {
+        let task = fork {
+            rpc_reader_loop(input)
+        }
+        code = rpc_server_loop(mut config, workspace, session_label, session_dir, no_session, virtual_base, prompts.system.clone(), prompts.append.clone(), resources.no_skills, resources.no_prompt_templates, resources.no_extensions, resources.no_themes, mut steering_mode, mut follow_up_mode, mut auto_compaction, mut auto_retry, mut extension_interactive, mut ui_counter, mut initialized, mut last_text, mut store, mut resume_state, secrets, approve_all, input, mut control)
+        input.close()
+        std.tasks.Task.join_ok(move task)
+    }
+    std.sync.Channel.release<RpcInput>(move input)
+    code
+}
+
+priv fn rpc_server_loop(mut config: harness.provider.ProviderConfig, workspace: str, session_label: str, session_dir: Option<str>, no_session: bool, virtual_base: bool, system_override: Option<str>, append_system: Option<str>, no_skills: bool, no_prompt_templates: bool, no_extensions: bool, no_themes: bool, mut steering_mode: str, mut follow_up_mode: str, mut auto_compaction: bool, mut auto_retry: bool, mut extension_interactive: bool, mut ui_counter: u64, mut initialized: bool, mut last_text: str, mut store: SessionStore, mut resume_state: Option<harness.session.AgentState>, secrets: Vec<str>, approve_all: bool, input: std.sync.Channel<RpcInput>, mut control: RpcControl) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    loop {
+        let next: Option<RpcInput> = if !control.pending.is_empty() {
+            rpc_pop_pending(mut control.pending)
+        } else {
+            let received: Option<RpcInput> = try input.recv()
+            received
+        }
+        let .Some(event) = next else { break }
+        if event.kind == RPC_KIND_EOF { break }
+        if event.kind == RPC_KIND_OVERSIZED {
+            let _ = cli_write_line(rpc_response("parse", "", false, "", "command line exceeds 4 MiB", secrets.view_of()))
+            continue
+        }
+        if event.kind == RPC_KIND_INVALID_UTF8 {
+            let _ = cli_write_line(rpc_response("parse", "", false, "", "command line is not valid UTF-8", secrets.view_of()))
+            continue
+        }
+        let line = event.line
+        if line.trim().is_empty() { continue }
+        let decoded = rpc_decode_command(line.clone())
+        let .Some(command) = decoded else {
+            let _ = cli_write_line(rpc_response("parse", "", false, "", "Failed to parse command", secrets.view_of()))
+            continue
+        }
+        let id = command.id.clone()
+        if command.r#type == "prompt" {
+            if command.message.is_empty() && command.images.is_empty() {
+                let _ = cli_write_line(rpc_response("prompt", id, false, "", "message is required", secrets.view_of()))
+                continue
+            }
+            if !harness.provider.validate_images(command.images.view_of()) {
+                let _ = cli_write_line(rpc_response("prompt", id, false, "", "invalid image content block", secrets.view_of()))
+                continue
+            }
+            let _ = cli_write_line(rpc_response("prompt", id.clone(), true, "{\"disposition\":\"started\"}", "", secrets.view_of()))
+            let mut_turn_config = config.clone()
+            if virtual_base {
+                let context = std.sys.Env.var("HARNESS_ROUTER_CONTEXT") ?? ""
+                let branch_state = if no_session {
+                    std.sys.Env.var("HARNESS_ROUTER_STATE") ?? ""
+                } else {
+                    store.router_state()
+                }
+                let routed = rpc_turn_config(workspace.clone(), config.thinking.clone(), system_override.clone(), append_system.clone(), false, context, branch_state)
+                match routed {
+                    .Ok(pair) => {
+                        let (next_config, next_router_state) = pair
+                        harness.app.copy_tool_filter(mut next_config, config.clone())
+                        harness.app.filter_instruction_resources(mut next_config, no_skills, no_prompt_templates, no_extensions, no_themes)
+                        if !no_session {
+                            let (next_store, ok) = store.set_router_state(next_router_state)
+                            store = next_store
+                            if !ok {
+                                let _ = cli_write_line(rpc_response("prompt_run", id.clone(), false, "", "virtual router state could not be stored", secrets.view_of()))
+                                continue
+                            }
+                        }
+                        mut_turn_config = next_config.clone()
+                        config = next_config
+                    },
+                    .Err(err) => {
+                        let _ = cli_write_line(rpc_response("prompt_run", id.clone(), false, "", err.path.clone(), secrets.view_of()))
+                        continue
+                    },
+                }
+            }
+            let (next_state, next_store, next_initialized, failed, text) = rpc_run_prompt(mut_turn_config, workspace, move command.message, move command.images, approve_all, move store, move resume_state, initialized, secrets.view_of(), input, mut control)
+            store = next_store
+            resume_state = next_state
+            initialized = next_initialized
+            if failed {
+                let _ = cli_write_line(rpc_response("prompt_run", id, false, "", text, secrets.view_of()))
+            } else {
+                last_text = text
+            }
+            if control.shutdown { break }
+        } else if command.r#type == "steer" || command.r#type == "follow_up" || command.r#type == "followUp" {
+            rpc_queue_command(command, mut control, secrets.view_of())
+        } else if command.r#type == "get_state" {
+            let message_count = match resume_state {
+                .Some(state) => state.messages.len(),
+                .None => 0u64,
+            }
+            let provider = harness.app.provider_kind_label(config.clone())
+            let session_file = if no_session { "" } else { store.log_path() }
+            let pending_count = control.steering.len() + control.follow_up.len()
+            let data = "{\"model\":{\"provider\":\"${provider}\",\"id\":${std.json.encode<str>(harness.provider.ProviderConfig.model(config))}},\"thinkingLevel\":${std.json.encode<str>(config.thinking)},\"isStreaming\":false,\"isCompacting\":false,\"steeringMode\":${std.json.encode<str>(steering_mode.clone())},\"followUpMode\":${std.json.encode<str>(follow_up_mode.clone())},\"sessionFile\":${std.json.encode<str>(session_file)},\"sessionName\":${std.json.encode<str>(session_label)},\"autoCompactionEnabled\":${if auto_compaction { "true" } else { "false" }},\"autoRetryEnabled\":${if auto_retry { "true" } else { "false" }},\"messageCount\":${std.text.show(message_count)},\"pendingMessageCount\":${std.text.show(pending_count)}}"
+            let _ = cli_write_line(rpc_response("get_state", id, true, data, "", secrets.view_of()))
+        } else if command.r#type == "get_messages" {
+            let messages = match resume_state { .Some(state) => std.json.encode<Vec<harness.provider.Message>>(state.messages), .None => "[]" }
+            let data = "{\"messages\":${messages}}"
+            let _ = cli_write_line(rpc_response("get_messages", id, true, data, "", secrets.view_of()))
+        } else if command.r#type == "set_thinking_level" {
+            if !harness.provider.ProviderConfig.valid_thinking(command.level) {
+                let _ = cli_write_line(rpc_response("set_thinking_level", id, false, "", "invalid thinking level", secrets.view_of()))
+                continue
+            }
+            config = harness.provider.ProviderConfig.with_thinking(config, command.level.clone())
+            let _ = cli_write_line("{\"type\":\"thinking_level_changed\",\"level\":${std.json.encode<str>(command.level.clone())}}\n")
+            let _ = cli_write_line(rpc_response("set_thinking_level", id, true, "{}", "", secrets.view_of()))
+        } else if command.r#type == "set_model" {
+            if !harness.provider.ProviderConfig.valid_model(command.modelId) {
+                let _ = cli_write_line(rpc_response("set_model", id, false, "", "invalid model id", secrets.view_of()))
+                continue
+            }
+            config = harness.provider.ProviderConfig.with_model(config, command.modelId.clone())
+            let data = "{\"provider\":${std.json.encode<str>(command.provider.clone())},\"id\":${std.json.encode<str>(command.modelId.clone())}}"
+            let _ = cli_write_line(rpc_response("set_model", id, true, data, "", secrets.view_of()))
+        } else if command.r#type == "set_session_name" {
+            if !no_session && !session_label.is_empty() {
+                let .Some(paths) = resolve_session_paths(session_label, session_dir.clone()) else { continue }
+                let existing = read_session_meta(paths)
+                let event = "{\"type\":\"session_info_changed\",\"name\":${std.json.encode<str>(command.name)}}\n"
+                let _ = write_session_meta(paths, SessionMeta { cwd: existing.cwd, name: move command.name, model: existing.model.clone(), thinking: existing.thinking.clone() })
+                let _ = cli_write_line(event)
+            }
+            let _ = cli_write_line(rpc_response("set_session_name", id, true, "{}", "", secrets.view_of()))
+        } else if command.r#type == "get_last_assistant_text" {
+            let data = "{\"text\":${std.json.encode<str>(last_text.clone())}}"
+            let _ = cli_write_line(rpc_response("get_last_assistant_text", id, true, data, "", secrets.view_of()))
+        } else if command.r#type == "clear_queue" {
+            control.steering.clear()
+            control.follow_up.clear()
+            let queue_line = cli_queue_update_line(control.steering.view_of(), control.follow_up.view_of(), secrets.view_of())
+            let _ = cli_write_line(queue_line)
+            let _ = cli_write_line(rpc_response("clear_queue", id, true, "{\"steering\":[],\"followUp\":[]}", "", secrets.view_of()))
+        } else if command.r#type == "abort" {
+            let _ = cli_write_line(rpc_response("abort", id, true, "{}", "", secrets.view_of()))
+        } else if command.r#type == "get_available_thinking_levels" {
+            let data = "{\"levels\":[\"off\",\"minimal\",\"low\",\"medium\",\"high\",\"xhigh\",\"max\"]}"
+            let _ = cli_write_line(rpc_response("get_available_thinking_levels", id, true, data, "", secrets.view_of()))
+        } else if command.r#type == "get_commands" {
+            let data = "{\"commands\":[{\"name\":\"compact\",\"source\":\"builtin\"},{\"name\":\"reload\",\"source\":\"builtin\"}]}"
+            let _ = cli_write_line(rpc_response("get_commands", id, true, data, "", secrets.view_of()))
+        } else if command.r#type == "set_tools" {
+            if command.reset {
+                let _ = harness.app.apply_tool_filters(mut config, [], [], false)
+                let data = rpc_tools_json(config.clone())
+                let _ = cli_write_line(rpc_response("set_tools", id, true, data, "", secrets.view_of()))
+            } else {
+                let include_list: Vec<str> = if !command.includeTools.is_empty() { command.includeTools.clone() } else { command.tools.clone() }
+                let exclude_list = Vec.new<str>()
+                for entry in command.excludeTools.view_of() { exclude_list.push(entry.clone()) }
+                for entry in command.exclude_tools.view_of() { exclude_list.push(entry.clone()) }
+                if include_list.is_empty() && exclude_list.is_empty() {
+                    let _ = cli_write_line(rpc_response("set_tools", id, false, "", "set_tools requires tools, includeTools, excludeTools, or reset", secrets.view_of()))
+                    continue
+                }
+                if !harness.app.apply_tool_filters(mut config, include_list.view_of(), exclude_list.view_of(), false) {
+                    let _ = cli_write_line(rpc_response("set_tools", id, false, "", "invalid tool filter", secrets.view_of()))
+                    continue
+                }
+                let data = rpc_tools_json(config.clone())
+                let _ = cli_write_line(rpc_response("set_tools", id, true, data, "", secrets.view_of()))
+            }
+        } else if command.r#type == "get_tools" {
+            let data = rpc_tools_json(config.clone())
+            let _ = cli_write_line(rpc_response("get_tools", id, true, data, "", secrets.view_of()))
+        } else if command.r#type == "get_extension_ui" {
+            let data = rpc_ui_descriptors_json(extension_interactive)
+            let _ = cli_write_line(rpc_response("get_extension_ui", id, true, data, "", secrets.view_of()))
+        } else if command.r#type == "set_extension_ui_interactive" {
+            if command.interactive is .Some(value) { extension_interactive = value }
+            let data = "{\"interactive\":${if extension_interactive { "true" } else { "false" }}}"
+            let _ = cli_write_line(rpc_response("set_extension_ui_interactive", id, true, data, "", secrets.view_of()))
+        } else if command.r#type == "extension_ui_render" {
+            if !rpc_ui_token_valid(command.extension.clone()) {
+                let _ = cli_write_line(rpc_response("extension_ui_render", id, false, "", "invalid extension id", secrets.view_of()))
+                continue
+            }
+            if !harness.app.ui_kind_allowed(command.kind.clone()) {
+                let _ = cli_write_line(rpc_response("extension_ui_render", id, false, "", "invalid extension UI kind", secrets.view_of()))
+                continue
+            }
+            let approved = approve_all || command.approve == .Some(true)
+            let rendered = harness.app.render_extension_ui(command.extension.clone(), command.kind.clone(), approved)
+            let doc_opt = rendered.0
+            let err_opt = rendered.1
+            let .Some(document) = doc_opt else {
+                let message = match err_opt { .Some(value) => value, .None => "extension UI render failed" }
+                let _ = cli_write_line(rpc_response("extension_ui_render", id, false, "", message, secrets.view_of()))
+                continue
+            }
+            if document.kind != command.kind {
+                let _ = cli_write_line(rpc_response("extension_ui_render", id, false, "", "extension UI document kind does not match request", secrets.view_of()))
+                continue
+            }
+            ui_counter += 1u64
+            let request_id = "ui-"
+            std.text.push_u64(mut request_id, ui_counter)
+            if rpc_ui_tui_only(command.kind.clone()) && !extension_interactive {
+                let degraded = "{\"type\":\"extension_ui_degraded\",\"id\":${std.json.encode<str>(request_id.clone())},\"kind\":${std.json.encode<str>(command.kind.clone())},\"reason\":\"tui-only component degraded outside interactive mode\"}\n"
+                let _ = cli_write_line(degraded)
+                let data = "{\"requestId\":${std.json.encode<str>(request_id)},\"kind\":${std.json.encode<str>(command.kind.clone())},\"degraded\":true}"
+                let _ = cli_write_line(rpc_response("extension_ui_render", id, true, data, "", secrets.view_of()))
+                continue
+            }
+            let request_line = "{\"type\":\"extension_ui_request\",\"id\":${std.json.encode<str>(request_id.clone())},\"method\":${std.json.encode<str>(rpc_ui_method(command.kind.clone()))},\"kind\":${std.json.encode<str>(command.kind.clone())},\"tuiOnly\":${if rpc_ui_tui_only(command.kind.clone()) { "true" } else { "false" }},\"document\":"
+            request_line.push(harness.app.encode_ui_document(document.clone()))
+            request_line.push("}\n")
+            let _ = cli_write_line(request_line)
+            let result = rpc_ui_wait_response(input, mut control, request_id.clone(), command.kind.clone(), document, secrets.view_of())
+            if !result.ok {
+                let _ = cli_write_line(rpc_response("extension_ui_render", id, false, "", result.error, secrets.view_of()))
+                continue
+            }
+            let data = rpc_ui_result_json(request_id, result)
+            let _ = cli_write_line(rpc_response("extension_ui_render", id, true, data, "", secrets.view_of()))
+        } else if command.r#type == "extension_ui_response" {
+            let strict: Option<RpcUiReply> = try {
+                .Some(std.json.decode<RpcUiReply>(line.clone())?)
+            } catch {
+                std.json.Bad { .. } => .None,
+            }
+            let .Some(reply) = strict else {
+                let _ = cli_write_line("{\"type\":\"extension_ui_error\",\"error\":\"malformed extension UI response\"}\n")
+                continue
+            }
+            let _ = cli_write_line("{\"type\":\"extension_ui_error\",\"id\":${std.json.encode<str>(reply.id.clone())},\"error\":\"no pending extension UI request\"}\n")
+        } else if command.r#type == "set_steering_mode" || command.r#type == "set_follow_up_mode" {
+            if command.level != "all" && command.level != "one-at-a-time" {
+                let _ = cli_write_line(rpc_response(command.r#type.clone(), id, false, "", "mode must be all or one-at-a-time", secrets.view_of()))
+                continue
+            }
+            if command.r#type == "set_steering_mode" { steering_mode = command.level.clone() } else { follow_up_mode = command.level.clone() }
+            let _ = cli_write_line(rpc_response(command.r#type.clone(), id, true, "{}", "", secrets.view_of()))
+        } else if command.r#type == "set_auto_compaction" {
+            if command.enabled.is_some() { auto_compaction = command.enabled == .Some(true) }
+            let _ = cli_write_line(rpc_response("set_auto_compaction", id, true, "{}", "", secrets.view_of()))
+        } else if command.r#type == "set_auto_retry" {
+            if command.enabled.is_some() { auto_retry = command.enabled == .Some(true) }
+            let _ = cli_write_line(rpc_response("set_auto_retry", id, true, "{}", "", secrets.view_of()))
+        } else if command.r#type == "abort_retry" {
+            let _ = cli_write_line(rpc_response("abort_retry", id, true, "{}", "", secrets.view_of()))
+        } else if command.r#type == "get_available_models" {
+            let provider = if !config.provider_id.is_empty() { config.provider_id.clone() } else { harness.app.provider_kind_label(config.clone()) }
+            let current_model = harness.provider.ProviderConfig.model(config)
+            let catalog_opt: Option<Vec<harness.app.ModelEntry>> = try {
+                .Some(harness.app.all_models()?)
+            } catch {
+                std.sys.IoError { .. } => .None,
+            }
+            let data = "{\"models\":["
+            let first = true
+            let saw_current = false
+            if catalog_opt is .Some(entries) {
+                for entry in entries.view_of() {
+                    if entry.model_type != "chat" || entry.provider != provider { continue }
+                    if !first { data.push(",") }
+                    first = false
+                    data.push("{\"provider\":${std.json.encode<str>(entry.provider)},\"id\":${std.json.encode<str>(entry.id)},\"contextWindow\":${std.text.show(entry.context_window)},\"maxTokens\":${std.text.show(entry.max_tokens)},\"reasoning\":${if entry.reasoning { "true" } else { "false" }},\"imageInput\":${if entry.image_input { "true" } else { "false" }},\"source\":${std.json.encode<str>(entry.source)},\"maxRequestBytes\":${std.text.show(entry.max_request_bytes)},\"pricingMicrosPerMillion\":{\"input\":${std.text.show(entry.input_micros)},\"output\":${std.text.show(entry.output_micros)},\"cacheRead\":${std.text.show(entry.cache_read_micros)},\"cacheWrite\":${std.text.show(entry.cache_write_micros)}},\"promptCache\":{\"short\":${std.text.show(entry.prompt_cache_short)},\"long\":${std.text.show(entry.prompt_cache_long)}},\"compat\":${if entry.compat.is_empty() { "{}" } else { entry.compat.clone() }},\"inputLimits\":${if entry.input_limits.is_empty() { "{}" } else { entry.input_limits.clone() }}}")
+                    if entry.id == current_model { saw_current = true }
+                }
+            }
+            if !saw_current && !current_model.is_empty() {
+                if !first { data.push(",") }
+                data.push("{\"provider\":\"${provider}\",\"id\":${std.json.encode<str>(current_model)}}")
+            }
+            data.push("]}")
+            let _ = cli_write_line(rpc_response("get_available_models", id, true, data, "", secrets.view_of()))
+        } else if command.r#type == "cycle_model" {
+            let _ = cli_write_line(rpc_response("cycle_model", id, true, "null", "", secrets.view_of()))
+        } else if command.r#type == "get_session_stats" {
+            let message_count = 0u64
+            let usage_in = 0u64
+            let usage_out = 0u64
+            let usage_cache_read = 0u64
+            let usage_cache_write = 0u64
+            let usage_reasoning = 0u64
+            let cost_micros = 0u64
+            match resume_state {
+                .Some(state) => {
+                    message_count = state.messages.len()
+                    usage_in = state.usage_input
+                    usage_out = state.usage_output
+                    usage_cache_read = state.usage_cache_read
+                    usage_cache_write = state.usage_cache_write
+                    usage_reasoning = state.usage_reasoning
+                    cost_micros = state.cost_micros
+                },
+                .None => (),
+            }
+            let data = "{\"messageCount\":${std.text.show(message_count)},\"sessionName\":${std.json.encode<str>(session_label)},\"usage\":{\"input\":${std.text.show(usage_in)},\"output\":${std.text.show(usage_out)},\"cacheRead\":${std.text.show(usage_cache_read)},\"cacheWrite\":${std.text.show(usage_cache_write)},\"reasoning\":${std.text.show(usage_reasoning)}},\"costMicros\":${std.text.show(cost_micros)},\"pricingKnown\":${if config.pricing_known { "true" } else { "false" }}}"
+            let _ = cli_write_line(rpc_response("get_session_stats", id, true, data, "", secrets.view_of()))
+        } else if command.r#type == "get_tree" {
+            let data = "{\"tree\":[]}"
+            let _ = cli_write_line(rpc_response("get_tree", id, true, data, "", secrets.view_of()))
+        } else if command.r#type == "compact" {
+            let compacted = false
+            let compacted_upto = 0u64
+            match resume_state {
+                .None => (),
+                .Some(state) => {
+                    let agent = harness.agent.Agent.resume(config.clone(), workspace.clone(), state)
+                    let (next_agent, ok) = harness.agent.Agent.compact_now(move agent, command.instructions.clone())
+                    let snapshot = harness.agent.Agent.snapshot(next_agent)
+                    compacted_upto = snapshot.summary_upto
+                    harness.agent.Agent.close(move next_agent)
+                    resume_state = .Some(snapshot)
+                    compacted = ok
+                },
+            }
+            if compacted {
+                let event = "{\"type\":\"compaction\",\"reason\":\"manual\",\"summaryUpto\":${std.text.show(compacted_upto)},\"changed\":true}\n"
+                let _ = cli_write_line(event)
+                let _ = cli_write_line(rpc_response("compact", id, true, "{\"compacted\":true}", "", secrets.view_of()))
+            } else {
+                let _ = cli_write_line(rpc_response("compact", id, false, "", "nothing to compact or summarization failed", secrets.view_of()))
+            }
+        } else if command.r#type == "shutdown" {
+            let _ = cli_write_line(rpc_response("shutdown", id, true, "{}", "", secrets.view_of()))
+            break
+        } else {
+            let _ = cli_write_line(rpc_response(command.r#type.clone(), id, false, "", "unknown command", secrets.view_of()))
+        }
+    }
+    0u8
+}
+
+
+test "tool filter parsing validates canonical names and aliases" {
+    let parsed = harness.app.parse_tool_filter_list("read,bgrep,mcp__srv__echo")
+    let .Some(entries) = parsed else {
+        assert false
+        return
+    }
+    assert entries == ["read", "bgrep", "mcp__srv__echo"]
+    assert harness.app.parse_tool_filter_list("").is_none()
+    assert harness.app.parse_tool_filter_list("bogus_tool").is_none()
+    assert harness.app.parse_tool_filter_list("none,read").is_none()
+    assert harness.app.parse_tool_filter_list("all") == .Some(["*"])
+}
+
+test "tool filters deny over allow and shape exposed schemas" {
+    let config = harness.provider.ProviderConfig.fake([])
+    assert harness.app.apply_tool_filters(mut config, ["read_file", "shell"], ["shell", "bogus"], false) == false
+    assert harness.app.apply_tool_filters(mut config, ["read_file", "shell"], ["shell"], false)
+    let schemas = harness.tools.schemas_for(config.capabilities.clone())
+    assert schemas.len() == 1u64 && schemas[0].name == "bread"
+    assert harness.app.apply_tool_filters(mut config, [], ["*"], false)
+    assert harness.tools.schemas_for(config.capabilities.clone()).is_empty()
+    assert harness.app.apply_tool_filters(mut config, ["read_file"], [], true) == false
+    assert harness.app.apply_tool_filters(mut config, ["none"], [], false)
+    assert harness.tools.schemas_for(config.capabilities.clone()).is_empty()
+}
+
+test "extension UI method mapping and value validation fail closed" {
+    assert harness.app.rpc_ui_method("notification") == "notify"
+    assert harness.app.rpc_ui_method("dialog") == "dialog"
+    assert harness.app.rpc_ui_tui_only("widget")
+    assert harness.app.rpc_ui_tui_only("renderer")
+    assert !harness.app.rpc_ui_tui_only("dialog")
+    let button = harness.app.UiNode { kind: "button", id: "ok", text: "OK", label: "Confirm", focusable: true }
+    let nodes = [button]
+    assert harness.app.rpc_ui_node_matches(nodes, "ok")
+    assert harness.app.rpc_ui_node_matches(nodes, "Confirm")
+    assert !harness.app.rpc_ui_node_matches(nodes, "nope")
+    assert rpc_ui_token_valid("v2ext")
+    assert !rpc_ui_token_valid("bad/id")
+    assert !rpc_ui_token_valid("")
+}
