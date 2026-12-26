@@ -42,6 +42,16 @@ def read_exact(count):
     return b"".join(chunks)
 
 
+pair_pending_id = None
+pair_payload = ""
+cancel_pending_id = None
+callback_pending_id = None
+
+
+def send_v2_response(request_id, payload, ok=True, error=""):
+    send_json({"version": 2, "id": request_id, "ok": ok, "payload": payload, "error": error, "protocol": 2})
+
+
 while True:
     header = read_exact(20)
     if header is None:
@@ -53,6 +63,66 @@ while True:
     if payload is None:
         sys.exit(4)
     frame = header + payload
+
+    if mode == "v2":
+        message = json.loads(payload)
+        kind = message.get("kind", "request")
+        if kind == "cancel":
+            if cancel_pending_id is not None:
+                send_v2_response(cancel_pending_id, "", ok=False, error="cancelled")
+                cancel_pending_id = None
+            continue
+        if kind == "callback_response":
+            if callback_pending_id is not None:
+                send_v2_response(callback_pending_id, "cb:" + message.get("payload", ""))
+                callback_pending_id = None
+            continue
+        if kind != "request":
+            continue
+        request_id = message["id"]
+        operation = message["operation"]
+        if operation == "hello":
+            send_json({"version": 1, "id": 0, "ok": True,
+                       "payload": json.dumps(["echo", "pair", "notify", "callback", "stream", "cancelable"], separators=(",", ":")),
+                       "error": "", "protocol": 2})
+            continue
+        if pair_pending_id is not None:
+            send_v2_response(request_id, message.get("payload", ""))
+            send_v2_response(pair_pending_id, "pair:" + pair_payload)
+            pair_pending_id = None
+            continue
+        if operation == "pair":
+            pair_pending_id = request_id
+            pair_payload = message.get("payload", "")
+            continue
+        if operation == "echo":
+            send_v2_response(request_id, message.get("payload", ""))
+            continue
+        if operation == "notify":
+            send_json({"version": 2, "kind": "notification", "id": 1, "topic": "event.tick", "payload": "tick"})
+            send_v2_response(request_id, message.get("payload", ""))
+            continue
+        if operation == "callback":
+            callback_pending_id = request_id
+            send_json({"version": 2, "kind": "callback", "id": 77, "capability": "host",
+                       "operation": "echo", "payload": message.get("payload", "")})
+            continue
+        if operation == "stream":
+            for seq, part in enumerate(["hello ", "streamed ", "world"]):
+                send_json({"version": 2, "kind": "stream", "id": request_id, "seq": seq,
+                           "payload": part, "final": seq == 2, "error": ""})
+            continue
+        if operation == "stream-error":
+            send_json({"version": 2, "kind": "stream", "id": request_id, "seq": 0,
+                       "payload": "", "final": True, "error": "stream denied"})
+            continue
+        if operation == "cancelable":
+            cancel_pending_id = request_id
+            continue
+        if operation == "crash":
+            sys.exit(9)
+        send_v2_response(request_id, "", ok=False, error="unsupported operation")
+        continue
 
     if mode in PROTOCOL_MODES:
         request = json.loads(payload)

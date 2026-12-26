@@ -15,8 +15,13 @@ sys.path.insert(0, str(Path(__file__).parent / "fixtures"))
 from web_search_oracle import compact, fake_response, read_frame, request_frame, scan_files
 from web_search_server import WebServer
 from web_search_harness import HarnessFixture
+from harness_support import require, write_report
 
 SECRET = "modular-secret-key"
+
+
+def stat_fields(text):
+    return text[text.rfind(")") + 2:].split()
 
 
 def process_rows(root_pid):
@@ -25,8 +30,7 @@ def process_rows(root_pid):
         if not entry.name.isdigit():
             continue
         try:
-            stat = (entry / "stat").read_text()
-            fields = stat[stat.rfind(")") + 2:].split()
+            fields = stat_fields((entry / "stat").read_text())
             rows[int(entry.name)] = {"ppid": int(fields[1]), "state": fields[0]}
         except (FileNotFoundError, ProcessLookupError, IndexError, ValueError):
             pass
@@ -48,20 +52,48 @@ def proc_bytes(pid, name):
         return b""
 
 
-def process_group(pid):
+def process_fields(pid):
     stat = proc_bytes(pid, "stat")
     if not stat:
         return None
-    text = stat.decode()
-    return int(text[text.rfind(")") + 2:].split()[2])
+    return stat_fields(stat.decode())
+
+
+def process_group(pid):
+    fields = process_fields(pid)
+    return int(fields[2]) if fields else None
 
 
 def process_state(pid):
-    stat = proc_bytes(pid, "stat")
-    if not stat:
-        return None
-    text = stat.decode()
-    return text[text.rfind(")") + 2:].split()[0]
+    fields = process_fields(pid)
+    return fields[0] if fields else None
+
+
+def wait_for(predicate, timeout, interval=0.01):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        value = predicate()
+        if value:
+            return value
+        time.sleep(interval)
+    return None
+
+
+def start_process(command, *, cwd=None, env=None, stdin=False):
+    return subprocess.Popen([str(part) for part in command], cwd=cwd, env=env,
+                            stdin=subprocess.PIPE if stdin else None,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            start_new_session=True)
+
+
+def send_frame(process, frame_id, capability, operation, payload):
+    process.stdin.write(request_frame(frame_id, capability, operation, payload))
+    process.stdin.flush()
+
+
+def read_json_frame(stream, timeout=None):
+    data = read_frame_timeout(stream, timeout) if timeout is not None else read_frame(stream)
+    return json.loads(data)
 
 
 def read_frame_timeout(stream, timeout):
@@ -100,8 +132,7 @@ def main():
     checks = []
 
     def check(name, condition):
-        if not condition:
-            raise AssertionError(name)
+        require(condition, name)
         checks.append(name)
         print(f"ok: {name}")
 
@@ -114,21 +145,16 @@ def main():
         try:
             # Direct frame protocol is tested independently of the CLI and manager.
             direct_env = dict(fixture.env, PROVIDER_SECRET=SECRET)
-            direct = subprocess.Popen([str(fixture.sidecar)], cwd=fixture.root, env=direct_env,
-                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                      start_new_session=True)
+            direct = start_process([fixture.sidecar], cwd=fixture.root, env=direct_env, stdin=True)
             try:
-                direct.stdin.write(request_frame(0, "", "hello", ""))
-                direct.stdin.flush()
-                hello = json.loads(read_frame(direct.stdout))
+                send_frame(direct, 0, "", "hello", "")
+                hello = read_json_frame(direct.stdout)
                 check("direct frame handshake", hello["id"] == 0 and hello["ok"] and json.loads(hello["payload"]) == ["web-search"])
-                direct.stdin.write(request_frame(1, "web-search", "search", payload))
-                direct.stdin.flush()
-                response = json.loads(read_frame(direct.stdout))
+                send_frame(direct, 1, "web-search", "search", payload)
+                response = read_json_frame(direct.stdout)
                 check("direct frame fake response", response["ok"] and json.loads(response["payload"]) == fake_response(2))
-                direct.stdin.write(request_frame(2, "web-search", "search", "{"))
-                direct.stdin.flush()
-                malformed = json.loads(read_frame(direct.stdout))
+                send_frame(direct, 2, "web-search", "search", "{")
+                malformed = read_json_frame(direct.stdout)
                 check("direct malformed payload is categorized", not malformed["ok"] and malformed["error"].startswith("invalid:"))
                 direct.stdin.close()
                 direct.wait(timeout=5)
@@ -147,33 +173,27 @@ def main():
             cancel_server = WebServer()
             cancel_server.reset(delay=5.0)
             cancel_env = fixture.backend_env(cancel_server, auth, timeout="1000", extra={"PROVIDER_SECRET": SECRET})
-            resident = subprocess.Popen([str(fixture.sidecar)], cwd=fixture.root, env=cancel_env,
-                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                        start_new_session=True)
-            cancel_curl = None
+            resident = start_process([fixture.sidecar], cwd=fixture.root, env=cancel_env, stdin=True)
             try:
-                resident.stdin.write(request_frame(0, "", "hello", ""))
-                resident.stdin.flush()
+                send_frame(resident, 0, "", "hello", "")
                 read_frame_timeout(resident.stdout, 3)
                 cancel_request = {"query": "cancel", "limit": 1, "backend": "curl"}
-                resident.stdin.write(request_frame(1, "web-search", "search", compact(cancel_request).decode()))
-                resident.stdin.flush()
+                send_frame(resident, 1, "web-search", "search", compact(cancel_request).decode())
                 cancel_server.wait_request()
-                deadline = time.monotonic() + 3
-                while time.monotonic() < deadline and cancel_curl is None:
+
+                def find_curl():
                     for pid in process_rows(resident.pid):
                         if b"/usr/bin/curl" in proc_bytes(pid, "cmdline"):
-                            cancel_curl = pid
-                            break
-                    if cancel_curl is None:
-                        time.sleep(0.01)
+                            return pid
+                    return None
+
+                cancel_curl = wait_for(find_curl, 3)
                 check("resident timeout has a curl child to reap", cancel_curl is not None)
-                timed = json.loads(read_frame_timeout(resident.stdout, 5))
+                timed = read_json_frame(resident.stdout, 5)
                 check("resident maps backend deadline to timeout", not timed["ok"] and timed["error"].startswith("timeout:"))
                 check("curl is gone and non-zombie while sidecar remains alive", process_state(cancel_curl) is None and resident.poll() is None)
-                resident.stdin.write(request_frame(2, "web-search", "search", payload))
-                resident.stdin.flush()
-                following = json.loads(read_frame_timeout(resident.stdout, 3))
+                send_frame(resident, 2, "web-search", "search", payload)
+                following = read_json_frame(resident.stdout, 3)
                 check("resident accepts a frame after curl reap", following["ok"] and json.loads(following["payload"]) == fake_response(2))
                 resident.stdin.close()
                 resident.wait(timeout=5)
@@ -195,21 +215,22 @@ def main():
             check("non-web non-network extension needs no approval", plain.returncode == 0 and plain.stdout == b"hello\n")
 
             lock_path = fixture.config / "harness" / "extensions" / "lock.json"
+
+            def set_web_search_trust(trusted):
+                lock = json.loads(lock_path.read_text())
+                for row in lock["extensions"]:
+                    if row["manifest"]["id"] == "web-search":
+                        row["trusted"] = trusted
+                lock_path.write_text(json.dumps(lock, separators=(",", ":")))
+
             fixture.run("extension", "disable", "web-search", "--json")
             disabled = fixture.call(fake_request)
             check("disabled lock entry remains refused", disabled.returncode == 1 and b"disabled or untrusted" in disabled.stderr)
             fixture.run("extension", "enable", "web-search", "--json")
-            lock = json.loads(lock_path.read_text())
-            for row in lock["extensions"]:
-                if row["manifest"]["id"] == "web-search":
-                    row["trusted"] = False
-            lock_path.write_text(json.dumps(lock, separators=(",", ":")))
+            set_web_search_trust(False)
             untrusted = fixture.call(fake_request)
             check("untrusted lock entry remains refused", untrusted.returncode == 1 and b"disabled or untrusted" in untrusted.stderr)
-            for row in lock["extensions"]:
-                if row["manifest"]["id"] == "web-search":
-                    row["trusted"] = True
-            lock_path.write_text(json.dumps(lock, separators=(",", ":")))
+            set_web_search_trust(True)
 
             # The probe is executed only after the runtime permission check.
             marker = fixture.root / "probe spawned"
@@ -243,33 +264,32 @@ def main():
             server.reset(delay=5.0)
             env = fixture.backend_env(server, auth, timeout="1000", extra={"PROVIDER_SECRET": SECRET, "OPENAI_API_KEY": SECRET})
             command = [str(fixture.harness), "extension", "call", "web-search", "web-search", "search", compact(curl_request).decode(), "--json", "--yes"]
-            running = subprocess.Popen(command, cwd=fixture.root, env=env, stdout=subprocess.PIPE,
-                                       stderr=subprocess.PIPE, start_new_session=True)
+            running = start_process(command, cwd=fixture.root, env=env)
             curl_pids = []
             sidecar_pids = []
+
+            def scan_processes():
+                for pid in process_rows(running.pid):
+                    cmd = proc_bytes(pid, "cmdline")
+                    if b"/usr/bin/curl" in cmd:
+                        curl_pids.append(pid)
+                        continue
+                    # P5.4 exec-on-verified-descriptors: the resident now
+                    # execs the entry through /proc/self/fd/N, so argv[0]
+                    # no longer names the entry path. /proc/<pid>/exe still
+                    # resolves to the exec'd inode's own path, which names
+                    # the entry file, so identify the sidecar by it.
+                    try:
+                        exe = os.readlink(f"/proc/{pid}/exe").encode()
+                    except (FileNotFoundError, ProcessLookupError, PermissionError):
+                        exe = b""
+                    if b"plugin binary" in exe and b"web-search" in exe:
+                        sidecar_pids.append(pid)
+                return curl_pids
+
             try:
                 server.wait_request()
-                deadline = time.monotonic() + 3
-                while time.monotonic() < deadline and not curl_pids:
-                    rows = process_rows(running.pid)
-                    for pid in rows:
-                        cmd = proc_bytes(pid, "cmdline")
-                        if b"/usr/bin/curl" in cmd:
-                            curl_pids.append(pid)
-                            continue
-                        # P5.4 exec-on-verified-descriptors: the resident now
-                        # execs the entry through /proc/self/fd/N, so argv[0]
-                        # no longer names the entry path. /proc/<pid>/exe still
-                        # resolves to the exec'd inode's own path, which names
-                        # the entry file, so identify the sidecar by it.
-                        try:
-                            exe = os.readlink(f"/proc/{pid}/exe").encode()
-                        except (FileNotFoundError, ProcessLookupError, PermissionError):
-                            exe = b""
-                        if b"plugin binary" in exe and b"web-search" in exe:
-                            sidecar_pids.append(pid)
-                    if not curl_pids:
-                        time.sleep(0.01)
+                wait_for(scan_processes, 3)
                 check("slow loopback request has an inspectable curl child", bool(curl_pids))
                 curl_cmd = proc_bytes(curl_pids[0], "cmdline") if curl_pids else b""
                 check("curl receives fd snapshot rather than original auth pathname", b"/proc/self/fd/" in curl_cmd and str(auth).encode() not in curl_cmd)
@@ -283,20 +303,14 @@ def main():
                         check("curl environment is env -i fixed", keys <= {b"PATH", b"HOME", b"LANG", b"LC_ALL"} and b"HOME=/nonexistent" in environ and b"PATH=/usr/bin:/bin" in environ)
                 stdout, stderr = running.communicate(timeout=10)
                 check("slow backend maps to timeout exit 4", running.returncode == 4 and SECRET.encode() not in stdout + stderr)
-                deadline = time.monotonic() + 3
-                while time.monotonic() < deadline:
-                    states = [proc_bytes(pid, "stat") for pid in curl_pids + sidecar_pids]
-                    if all(not stat for stat in states):
-                        break
-                    time.sleep(0.02)
+                wait_for(lambda: all(not proc_bytes(pid, "stat") for pid in curl_pids + sidecar_pids), 3, 0.02)
                 check("timeout reaps curl and sidecar processes", all(not proc_bytes(pid, "stat") for pid in curl_pids + sidecar_pids))
             finally:
                 stop(running)
             check("modular secret scan of temporary files", not scan_files(fixture.root, SECRET, exclude=(auth,)))
         finally:
             server.close()
-    if args.output:
-        args.output.write_text(json.dumps({"ok": True, "checks": checks}, indent=2) + "\n")
+    write_report(args.output, {"ok": True, "checks": checks}, sort_keys=False, mkdir=False)
     print(f"ok: {len(checks)} web-search modular checks")
 
 

@@ -1,14 +1,24 @@
 #!/usr/bin/env python3
 """Independent and differential conformance for the portable JSON backends."""
 import argparse
-import hashlib
 import json
 import os
 from pathlib import Path
 import re
-import subprocess
 import sys
 import tempfile
+
+from harness_support import (
+    CaseRecorder,
+    clean_environment,
+    conformance_command,
+    error_payload,
+    invoke_json,
+    json_evidence as evidence,
+    path_backend,
+    select_paths,
+    write_report,
+)
 
 PATHS = ("native-direct", "jq-direct", "native-delegated", "jq-delegated")
 MAX_INPUT = 1024 * 1024
@@ -161,35 +171,23 @@ def expected(source, filter_text="."):
     return (canonical(apply_filter(parse(source), filter_text)) + "\n").encode("utf-8")
 
 
+def rejected(parser, value, message, errors=(Invalid,)):
+    try:
+        parser(value)
+    except errors:
+        return
+    raise SystemExit(message)
+
+
 def invoke(harness, native, jq, workspace, filename, backend, path, filter_text=".", extra=(), env=None,
            permitted=True, timeout=20):
-    direct = path.endswith("-direct")
-    binary = (native if backend == "native" else jq) if direct else harness
-    command = [str(binary)]
-    if not direct:
-        command.append("json")
+    command = conformance_command(path, harness, "json", direct={"native": native, "jq": jq})
     command += ["--workspace", str(workspace), "--file", str(filename), "--filter", filter_text,
                 "--backend", backend, "--json"]
     if permitted:
         command.append("--yes")
     command += list(extra)
-    completed = subprocess.run(command, capture_output=True, env=env, timeout=timeout)
-    try:
-        payload = json.loads(completed.stdout) if completed.stdout else None
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        payload = {"invalid_stdout": completed.stdout.decode("utf-8", errors="replace")}
-    return {"code": completed.returncode, "stdout": completed.stdout, "stderr": completed.stderr,
-            "payload": payload, "command": command,
-            "sha256": hashlib.sha256(completed.stdout).hexdigest()}
-
-
-def evidence(result):
-    payload = result["payload"]
-    if result["stdout"] and len(result["stdout"]) > 4096:
-        payload = {"bytes": len(result["stdout"]), "sha256": result["sha256"]}
-    return {"code": result["code"], "payload": payload,
-            "stderr": result["stderr"].decode("utf-8", errors="replace")[:500],
-            "stdout_bytes": len(result["stdout"]), "stdout_sha256": result["sha256"]}
+    return invoke_json(command, env=env, timeout=timeout)
 
 
 def main():
@@ -200,22 +198,20 @@ def main():
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     harness, native, jq = args.harness.resolve(), args.native.resolve(), args.jq.resolve()
-    records = []
-    failures = []
+    recorder = CaseRecorder(evidence)
+    records, failures = recorder.records, recorder.failures
+    record, success = recorder.record, recorder.success
 
     def clean_env():
-        env = os.environ.copy()
-        for key in ("HARNESS_JSON_NATIVE", "HARNESS_JSON_JQ", "HARNESS_JSON_DELEGATING", "HARNESS_JSON_CORE"):
-            env.pop(key, None)
-        env["LANG"] = "C.UTF-8"
-        env["LC_ALL"] = "C.UTF-8"
-        return env
+        return clean_environment(remove=("HARNESS_JSON_NATIVE", "HARNESS_JSON_JQ",
+                                         "HARNESS_JSON_DELEGATING", "HARNESS_JSON_CORE"),
+                                 overrides={"LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"})
 
     def run_all(workspace, filename, filter_text=".", backend=None, extra=(), permitted=True, env=None):
-        selected = PATHS if backend is None else tuple(path for path in PATHS if path.startswith(backend + "-"))
+        selected = select_paths(PATHS, backend)
         results = {}
         for path in selected:
-            backend_name = "native" if path.startswith("native-") else "jq"
+            backend_name = path_backend(path)
             path_env = (env or clean_env()).copy()
             if path == "jq-delegated":
                 path_env["HARNESS_JSON_JQ"] = str(jq)
@@ -223,24 +219,8 @@ def main():
                                    filter_text, extra, path_env, permitted)
         return results
 
-    def record(name, results, ok, detail=None):
-        item = {"case": name, "ok": bool(ok), "results": {path: evidence(result) for path, result in results.items()}}
-        if detail is not None:
-            item["detail"] = detail
-        records.append(item)
-        print(f"{'ok' if item['ok'] else 'FAIL'}: {name}")
-        if not item["ok"]:
-            failures.append(item)
-
-    def success(name, results, expected_bytes):
-        good = all(result["code"] == 0 and result["stdout"] == expected_bytes and not result["stderr"]
-                   for result in results.values())
-        good &= len({result["stdout"] for result in results.values()}) == 1
-        detail = None if good else {path: evidence(result) for path, result in results.items()}
-        record(name, results, good, detail)
-
     def error(name, results, code=2, same=True):
-        good = all(result["code"] == code and isinstance(result["payload"], dict) and "error" in result["payload"]
+        good = all(result["code"] == code and error_payload(result["payload"])
                    for result in results.values())
         if same:
             good &= len({(result["code"], result["stdout"]) for result in results.values()}) == 1
@@ -282,24 +262,14 @@ def main():
             success(name, run_all(root, f"{name}.json"), expected(source))
         for name, source in (("digits-129", "9" * 129), ("decimal-digits-129", "1." + "2" * 128)):
             (root / f"{name}.json").write_text(source)
-            try:
-                parse(source)
-            except Invalid:
-                pass
-            else:
-                raise SystemExit(f"independent parser accepted {name}")
+            rejected(parse, source, f"independent parser accepted {name}")
             error(name, run_all(root, f"{name}.json"))
 
         (root / "index.json").write_text("[1]")
         max_index = ".[18446744073709551615]"
         success("u64 max filter index", run_all(root, "index.json", max_index), b"null\n")
         overflow_index = ".[18446744073709551616]"
-        try:
-            filter_segments(overflow_index)
-        except Invalid:
-            pass
-        else:
-            raise SystemExit("independent parser accepted overflowing filter index")
+        rejected(filter_segments, overflow_index, "independent parser accepted overflowing filter index")
         error("overflowing filter index", run_all(root, "index.json", overflow_index))
 
         invalid = {
@@ -313,12 +283,8 @@ def main():
         }
         for name, source in invalid.items():
             (root / f"invalid-{name}.json").write_bytes(source)
-            try:
-                parse(source)
-            except (Invalid, UnicodeDecodeError, json.JSONDecodeError):
-                pass
-            else:
-                raise SystemExit(f"independent parser unexpectedly accepted {name}")
+            rejected(parse, source, f"independent parser unexpectedly accepted {name}",
+                     (Invalid, UnicodeDecodeError, json.JSONDecodeError))
             error(f"invalid {name}", run_all(root, f"invalid-{name}.json"))
 
         for depth in (0, 1, 128, 129):
@@ -343,12 +309,8 @@ def main():
         error("over output boundary", run_all(root, "over-output.json"))
 
         for filter_text in (".users[-1]", ".users[01]", ".users..name", ".users[*]", ".users[0] | .name", "..users", ".9bad"):
-            try:
-                filter_segments(filter_text)
-            except Invalid:
-                pass
-            else:
-                raise SystemExit(f"independent parser unexpectedly accepted filter {filter_text}")
+            rejected(filter_segments, filter_text,
+                     f"independent parser unexpectedly accepted filter {filter_text}")
             error(f"invalid filter {filter_text}", run_all(root, "basic.json", filter_text))
         error("permission required", run_all(root, "basic.json", permitted=False), 3)
         error("outside workspace", run_all(root, str(outside)), 3)
@@ -392,9 +354,7 @@ def main():
               "paths": list(PATHS), "records": records,
               "passed": sum(item["ok"] for item in records), "total": len(records),
               "ok": not failures}
-    if args.output:
-        args.output.parent.mkdir(parents=True, exist_ok=True)
-        args.output.write_text(json.dumps(report, indent=2, sort_keys=True, ensure_ascii=False) + "\n")
+    write_report(args.output, report, ensure_ascii=False)
     print(f"{report['passed']}/{report['total']} JSON conformance cases passed")
     return 0 if report["ok"] else 1
 

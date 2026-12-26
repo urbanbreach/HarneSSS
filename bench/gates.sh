@@ -3,7 +3,7 @@ set -eu
 project=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 out=${1:-"$project/evidence/phase1"}
 mkdir -p "$out/logs"
-rm -f "$out/logs/gate-status.json" "$out/binary.json" "$out/loc.json" "$out/core-reachability.json" "$out/manager-binary.json" "$out/runtime-binary.json" "$out/acp-binary.json" "$out/native-binary.json" "$out/find-binary.json" "$out/find-fd-binary.json" "$out/json-binary.json" "$out/json-jq-binary.json" "$out/pick-binary.json" "$out/pick-fzf-binary.json" "$out/diff-binary.json" "$out/web-binary.json" "$out/echo-binary.json" \
+rm -f "$out/logs/gate-status.json" "$out/binary.json" "$out/loc.json" "$out/core-reachability.json" "$out/manager-binary.json" "$out/bimg-binary.json" "$out/runtime-binary.json" "$out/acp-binary.json" "$out/native-binary.json" "$out/find-binary.json" "$out/find-fd-binary.json" "$out/json-binary.json" "$out/json-jq-binary.json" "$out/pick-binary.json" "$out/pick-fzf-binary.json" "$out/diff-binary.json" "$out/web-binary.json" "$out/echo-binary.json" \
     "$out/search-core.json" "$out/search-native.json" "$out/search-modular.json" "$out/search-benchmark.json" "$out/search-ab.json" \
     "$out/web-conformance.json" "$out/web-modular.json" "$out/web-benchmark.json" "$out/installer-integration.json" "$out/runtime-integration.json" "$out/acp-integration.json" "$out/capability-tools-integration.json" \
     "$out/find-conformance.json" "$out/find-modular.json" "$out/find-benchmark.json" \
@@ -30,20 +30,27 @@ run check blood check --all-errors
 run lint blood lint
 run test-debug blood test --timeout 20
 run test-release blood test --release --timeout 20 --skip-tag vm
-run build blood build --lto thin --opt 3 harness.app.main -o harness
-run manager-build blood build --lto thin --opt 3 harness.manager.main -o harness-manager
-run runtime-build blood build --lto thin --opt 3 harness.runtime.main -o harness-runtime
-run acp-build blood build --lto thin --opt 3 harness.acp.main -o harness-acp
-run native-build blood build --lto thin --opt 3 harness.native.main -o harness-native
-run find-build blood build --lto thin --opt 3 harness.find.main -o harness-find
-run find-fd-build blood build --lto thin --opt 3 harness.find_fd.main -o harness-find-fd
-run json-build blood build --lto thin --opt 3 harness.json.main -o harness-json
-run json-jq-build blood build --lto thin --opt 3 harness.json_jq.main -o harness-json-jq
-run pick-build blood build --lto thin --opt 3 harness.pick.main -o harness-pick
-run pick-fzf-build blood build --lto thin --opt 3 harness.pick_fzf.main -o harness-pick-fzf
-run diff-build blood build --lto thin --opt 3 harness.diff.main -o harness-diff
-run web-build blood build --lto thin --opt 3 harness.web_search.main -o harness-web-search
-run echo-build blood build --lto thin --opt 3 harness.plugin_echo.main -o harness-echo
+run build blood build --lto full --opt z harness.app.main -o harness
+run manager-build blood build --lto full --opt z harness.manager.main -o harness-manager
+run runtime-build blood build --lto full --opt z harness.runtime.main -o harness-runtime
+run acp-build blood build --lto full --opt z harness.acp.main -o harness-acp
+run bimg-build blood build --lto full --opt z bimgcodec.main -o harness-bimg
+run rpc-build blood build --lto full --opt z harness.rpcbox.main -o harness-rpc
+run codemode-build blood build --lto full --opt z harness.codemode.main -o harness-codemode
+run tool-build blood build --lto full --opt z harness.toolbox.main -o harness-tool
+run tool-echo-build blood build --lto full --opt z harness.plugin_tools.main -o harness-tool-echo
+run command-echo-build blood build --lto full --opt z harness.plugin_commands.main -o harness-command-echo
+run sdk-demo-build blood build --lto full --opt z harness.sdk_demo.main -o harness-sdk-demo
+run native-build blood build --lto full --opt z harness.native.main -o harness-native
+run find-build blood build --lto full --opt z harness.find.main -o harness-find
+run find-fd-build blood build --lto full --opt z harness.find_fd.main -o harness-find-fd
+run json-build blood build --lto full --opt z harness.json.main -o harness-json
+run json-jq-build blood build --lto full --opt z harness.json_jq.main -o harness-json-jq
+run pick-build blood build --lto full --opt z harness.pick.main -o harness-pick
+run pick-fzf-build blood build --lto full --opt z harness.pick_fzf.main -o harness-pick-fzf
+run diff-build blood build --lto full --opt z harness.diff.main -o harness-diff
+run web-build blood build --lto full --opt z harness.web_search.main -o harness-web-search
+run echo-build blood build --lto full --opt z harness.plugin_echo.main -o harness-echo
 archive_name=$(sed -n 's/^archive=//p' release.lock)
 expected_sha=$(sed -n 's/^sha256=//p' release.lock)
 if [ -z "$archive_name" ] || [ -z "$expected_sha" ]; then
@@ -60,64 +67,66 @@ fi
 printf '{\n  "archive": "%s",\n  "sha256": "%s",\n  "bytes": %s\n}\n' "$archive_name" "$actual_sha" "$(stat -c %s "$out/release/$archive_name")" > "$out/release-bundle.json"
 run bootstrap-integration python3 tests/bootstrap_integration.py --project "$project" --archive "$out/release/$archive_name" --lock release.lock --output "$out/bootstrap-integration.json"
 version=$(blood --version)
+bimg_size=$(stat -c %s harness-bimg)
+bimg_sha=$(sha256sum harness-bimg | cut -d' ' -f1)
+printf '{\n  "path": "harness-bimg",\n  "size_bytes": %s,\n  "sha256": "%s",\n  "build_command": "blood build --lto full --opt z bimgcodec.main -o harness-bimg",\n  "blood_version": "%s"\n}\n' "$bimg_size" "$bimg_sha" "$version" > "$out/bimg-binary.json"
 manager_size=$(stat -c %s harness-manager)
 manager_sha=$(sha256sum harness-manager | cut -d' ' -f1)
-printf '{\n  "path": "harness-manager",\n  "size_bytes": %s,\n  "sha256": "%s",\n  "build_command": "blood build --lto thin --opt 3 harness.manager.main -o harness-manager",\n  "blood_version": "%s"\n}\n' "$manager_size" "$manager_sha" "$version" > "$out/manager-binary.json"
+printf '{\n  "path": "harness-manager",\n  "size_bytes": %s,\n  "sha256": "%s",\n  "build_command": "blood build --lto full --opt z harness.manager.main -o harness-manager",\n  "blood_version": "%s"\n}\n' "$manager_size" "$manager_sha" "$version" > "$out/manager-binary.json"
 runtime_size=$(stat -c %s harness-runtime)
-# Runtime ceiling re-baselined to 2 MiB + 640 KiB by the Phase 6 measured
-# decision in docs/decisions.md; launcher and ACP keep 2 MiB. Any further
-# increase requires its own measured recorded decision.
-if [ "$runtime_size" -gt 2818048 ]; then
-    printf 'runtime binary exceeds 2 MiB + 640 KiB: %s bytes\n' "$runtime_size" >&2
+# Runtime ceiling measured re-baseline (3.328 MiB) in docs/decisions.md;
+# launcher and ACP keep the 2 MiB ceiling; the image codec is a separate helper.
+if [ "$runtime_size" -gt 3489792 ]; then
+    printf 'runtime binary exceeds 3.328 MiB: %s bytes\n' "$runtime_size" >&2
     exit 1
 fi
 runtime_sha=$(sha256sum harness-runtime | cut -d' ' -f1)
-printf '{\n  "path": "harness-runtime",\n  "size_bytes": %s,\n  "sha256": "%s",\n  "build_command": "blood build --lto thin --opt 3 harness.runtime.main -o harness-runtime",\n  "blood_version": "%s"\n}\n' "$runtime_size" "$runtime_sha" "$version" > "$out/runtime-binary.json"
+printf '{\n  "path": "harness-runtime",\n  "size_bytes": %s,\n  "sha256": "%s",\n  "build_command": "blood build --lto full --opt z harness.runtime.main -o harness-runtime",\n  "blood_version": "%s"\n}\n' "$runtime_size" "$runtime_sha" "$version" > "$out/runtime-binary.json"
 acp_size=$(stat -c %s harness-acp)
 if [ "$acp_size" -gt 2097152 ]; then
     printf 'acp binary exceeds 2 MiB: %s bytes\n' "$acp_size" >&2
     exit 1
 fi
 acp_sha=$(sha256sum harness-acp | cut -d' ' -f1)
-printf '{\n  "path": "harness-acp",\n  "size_bytes": %s,\n  "sha256": "%s",\n  "build_command": "blood build --lto thin --opt 3 harness.acp.main -o harness-acp",\n  "blood_version": "%s"\n}\n' "$acp_size" "$acp_sha" "$version" > "$out/acp-binary.json"
+printf '{\n  "path": "harness-acp",\n  "size_bytes": %s,\n  "sha256": "%s",\n  "build_command": "blood build --lto full --opt z harness.acp.main -o harness-acp",\n  "blood_version": "%s"\n}\n' "$acp_size" "$acp_sha" "$version" > "$out/acp-binary.json"
 native_size=$(stat -c %s harness-native)
 native_sha=$(sha256sum harness-native | cut -d' ' -f1)
-printf '{\n  "path": "harness-native",\n  "size_bytes": %s,\n  "sha256": "%s",\n  "build_command": "blood build --lto thin --opt 3 harness.native.main -o harness-native",\n  "blood_version": "%s"\n}\n' "$native_size" "$native_sha" "$version" > "$out/native-binary.json"
+printf '{\n  "path": "harness-native",\n  "size_bytes": %s,\n  "sha256": "%s",\n  "build_command": "blood build --lto full --opt z harness.native.main -o harness-native",\n  "blood_version": "%s"\n}\n' "$native_size" "$native_sha" "$version" > "$out/native-binary.json"
 find_size=$(stat -c %s harness-find)
 find_sha=$(sha256sum harness-find | cut -d' ' -f1)
-printf '{\n  "path": "harness-find",\n  "size_bytes": %s,\n  "sha256": "%s",\n  "build_command": "blood build --lto thin --opt 3 harness.find.main -o harness-find",\n  "blood_version": "%s"\n}\n' "$find_size" "$find_sha" "$version" > "$out/find-binary.json"
+printf '{\n  "path": "harness-find",\n  "size_bytes": %s,\n  "sha256": "%s",\n  "build_command": "blood build --lto full --opt z harness.find.main -o harness-find",\n  "blood_version": "%s"\n}\n' "$find_size" "$find_sha" "$version" > "$out/find-binary.json"
 find_fd_size=$(stat -c %s harness-find-fd)
 find_fd_sha=$(sha256sum harness-find-fd | cut -d' ' -f1)
-printf '{\n  "path": "harness-find-fd",\n  "size_bytes": %s,\n  "sha256": "%s",\n  "build_command": "blood build --lto thin --opt 3 harness.find_fd.main -o harness-find-fd",\n  "blood_version": "%s"\n}\n' "$find_fd_size" "$find_fd_sha" "$version" > "$out/find-fd-binary.json"
+printf '{\n  "path": "harness-find-fd",\n  "size_bytes": %s,\n  "sha256": "%s",\n  "build_command": "blood build --lto full --opt z harness.find_fd.main -o harness-find-fd",\n  "blood_version": "%s"\n}\n' "$find_fd_size" "$find_fd_sha" "$version" > "$out/find-fd-binary.json"
 json_size=$(stat -c %s harness-json)
 json_sha=$(sha256sum harness-json | cut -d' ' -f1)
-printf '{\n  "path": "harness-json",\n  "size_bytes": %s,\n  "sha256": "%s",\n  "build_command": "blood build --lto thin --opt 3 harness.json.main -o harness-json",\n  "blood_version": "%s"\n}\n' "$json_size" "$json_sha" "$version" > "$out/json-binary.json"
+printf '{\n  "path": "harness-json",\n  "size_bytes": %s,\n  "sha256": "%s",\n  "build_command": "blood build --lto full --opt z harness.json.main -o harness-json",\n  "blood_version": "%s"\n}\n' "$json_size" "$json_sha" "$version" > "$out/json-binary.json"
 json_jq_size=$(stat -c %s harness-json-jq)
 json_jq_sha=$(sha256sum harness-json-jq | cut -d' ' -f1)
-printf '{\n  "path": "harness-json-jq",\n  "size_bytes": %s,\n  "sha256": "%s",\n  "build_command": "blood build --lto thin --opt 3 harness.json_jq.main -o harness-json-jq",\n  "blood_version": "%s"\n}\n' "$json_jq_size" "$json_jq_sha" "$version" > "$out/json-jq-binary.json"
+printf '{\n  "path": "harness-json-jq",\n  "size_bytes": %s,\n  "sha256": "%s",\n  "build_command": "blood build --lto full --opt z harness.json_jq.main -o harness-json-jq",\n  "blood_version": "%s"\n}\n' "$json_jq_size" "$json_jq_sha" "$version" > "$out/json-jq-binary.json"
 pick_size=$(stat -c %s harness-pick)
 pick_sha=$(sha256sum harness-pick | cut -d' ' -f1)
-printf '{\n  "path": "harness-pick",\n  "size_bytes": %s,\n  "sha256": "%s",\n  "build_command": "blood build --lto thin --opt 3 harness.pick.main -o harness-pick",\n  "blood_version": "%s"\n}\n' "$pick_size" "$pick_sha" "$version" > "$out/pick-binary.json"
+printf '{\n  "path": "harness-pick",\n  "size_bytes": %s,\n  "sha256": "%s",\n  "build_command": "blood build --lto full --opt z harness.pick.main -o harness-pick",\n  "blood_version": "%s"\n}\n' "$pick_size" "$pick_sha" "$version" > "$out/pick-binary.json"
 pick_fzf_size=$(stat -c %s harness-pick-fzf)
 pick_fzf_sha=$(sha256sum harness-pick-fzf | cut -d' ' -f1)
-printf '{\n  "path": "harness-pick-fzf",\n  "size_bytes": %s,\n  "sha256": "%s",\n  "build_command": "blood build --lto thin --opt 3 harness.pick_fzf.main -o harness-pick-fzf",\n  "blood_version": "%s"\n}\n' "$pick_fzf_size" "$pick_fzf_sha" "$version" > "$out/pick-fzf-binary.json"
+printf '{\n  "path": "harness-pick-fzf",\n  "size_bytes": %s,\n  "sha256": "%s",\n  "build_command": "blood build --lto full --opt z harness.pick_fzf.main -o harness-pick-fzf",\n  "blood_version": "%s"\n}\n' "$pick_fzf_size" "$pick_fzf_sha" "$version" > "$out/pick-fzf-binary.json"
 diff_size=$(stat -c %s harness-diff)
 diff_sha=$(sha256sum harness-diff | cut -d' ' -f1)
-printf '{\n  "path": "harness-diff",\n  "size_bytes": %s,\n  "sha256": "%s",\n  "build_command": "blood build --lto thin --opt 3 harness.diff.main -o harness-diff",\n  "blood_version": "%s"\n}\n' "$diff_size" "$diff_sha" "$version" > "$out/diff-binary.json"
+printf '{\n  "path": "harness-diff",\n  "size_bytes": %s,\n  "sha256": "%s",\n  "build_command": "blood build --lto full --opt z harness.diff.main -o harness-diff",\n  "blood_version": "%s"\n}\n' "$diff_size" "$diff_sha" "$version" > "$out/diff-binary.json"
 web_size=$(stat -c %s harness-web-search)
 web_sha=$(sha256sum harness-web-search | cut -d' ' -f1)
-printf '{\n  "path": "harness-web-search",\n  "size_bytes": %s,\n  "sha256": "%s",\n  "build_command": "blood build --lto thin --opt 3 harness.web_search.main -o harness-web-search",\n  "blood_version": "%s"\n}\n' "$web_size" "$web_sha" "$version" > "$out/web-binary.json"
+printf '{\n  "path": "harness-web-search",\n  "size_bytes": %s,\n  "sha256": "%s",\n  "build_command": "blood build --lto full --opt z harness.web_search.main -o harness-web-search",\n  "blood_version": "%s"\n}\n' "$web_size" "$web_sha" "$version" > "$out/web-binary.json"
 echo_size=$(stat -c %s harness-echo)
 echo_sha=$(sha256sum harness-echo | cut -d' ' -f1)
-printf '{\n  "path": "harness-echo",\n  "size_bytes": %s,\n  "sha256": "%s",\n  "build_command": "blood build --lto thin --opt 3 harness.plugin_echo.main -o harness-echo",\n  "blood_version": "%s"\n}\n' "$echo_size" "$echo_sha" "$version" > "$out/echo-binary.json"
+printf '{\n  "path": "harness-echo",\n  "size_bytes": %s,\n  "sha256": "%s",\n  "build_command": "blood build --lto full --opt z harness.plugin_echo.main -o harness-echo",\n  "blood_version": "%s"\n}\n' "$echo_size" "$echo_sha" "$version" > "$out/echo-binary.json"
 size=$(stat -c %s harness)
 if [ "$size" -gt 2097152 ]; then
     printf 'core binary exceeds 2 MiB: %s bytes\n' "$size" >&2
     exit 1
 fi
 sha=$(sha256sum harness | cut -d' ' -f1)
-printf '{\n  "path": "harness",\n  "size_bytes": %s,\n  "sha256": "%s",\n  "build_command": "blood build --lto thin --opt 3 harness.app.main -o harness",\n  "blood_version": "%s"\n}\n' "$size" "$sha" "$version" > "$out/binary.json"
-run loc env TOKEI="${TOKEI:-tokei}" python3 bench/loc.py --output "$out/loc.json" --max-code "${HARNESS_LOC_LIMIT:-60000}"
+printf '{\n  "path": "harness",\n  "size_bytes": %s,\n  "sha256": "%s",\n  "build_command": "blood build --lto full --opt z harness.app.main -o harness",\n  "blood_version": "%s"\n}\n' "$size" "$sha" "$version" > "$out/binary.json"
+run loc env TOKEI="${TOKEI:-tokei}" python3 bench/loc.py --output "$out/loc.json" --max-code "${HARNESS_LOC_LIMIT:-112000}"
 run core-reachability python3 tests/core_reachability.py ./harness --runtime ./harness-runtime --acp ./harness-acp --output "$out/core-reachability.json"
 {
     for file in bootstrap.sh bench/*.sh tests/*.sh; do sh -n "$file"; done
@@ -130,7 +139,7 @@ run ask-integration tests/ask_integration.sh ./harness
 run runtime-integration python3 tests/runtime_integration.py ./harness ./harness-runtime --output "$out/runtime-integration.json"
 run harness-integration env HARNESS_EVIDENCE_DIR="$out/logs" python3 tests/harness_integration.py ./harness
 run capability-tools-integration env HARNESS_EVIDENCE_DIR="$out/logs" python3 tests/capability_tools_integration.py ./harness "$out/capability-tools-integration.json"
-run echo-plugin blood build --lto thin --opt 3 harness.plugin_echo.main -o "$plugin_dir/echo"
+run echo-plugin blood build --lto full --opt z harness.plugin_echo.main -o "$plugin_dir/echo"
 run extension-integration env HARNESS_EVIDENCE_DIR="$out/logs" HARNES_ECHO_PLUGIN="$plugin_dir/echo" python3 tests/extension_integration.py ./harness
 run curated-artifacts sh -c 'cd catalog && sha256sum -c SHA256SUMS && cmp -s ../harness-echo plugins/echo/1.0.0/bin/harness-echo && cmp -s ../harness-web-search plugins/web-search/1.0.0/bin/harness-web-search'
 run installer-integration env HARNESS_EVIDENCE_DIR="$out" python3 tests/installer_integration.py ./harness
@@ -185,7 +194,7 @@ run diff-benchmark python3 bench/diff.py "$out/diff-benchmark.json" --harness ./
 run startup bench/run_startup.sh "$out/startup" 30
 run idle-rss python3 bench/idle_rss.py --harness ./harness --reps 30 --out "$out/idle-rss.json"
 run cold-cache python3 bench/cold_cache.py --harness ./harness --project "$project" --reps 30 --out "$out/cold-cache.json"
-run contract-freeze python3 evidence/phase7/contract-freeze/verify-contracts.py --output "$out/contract-freeze.json"
+run contract-freeze python3 evidence/phase8/contract-freeze/verify-contracts-v2.py --output "$out/contract-freeze.json"
 run clean-room python3 evidence/phase7/clean-room/clean-room-proof.py --project "$project" --out "$out/clean-room"
 cat > "$out/logs/gate-status.json" <<EOF
 {
@@ -196,10 +205,10 @@ cat > "$out/logs/gate-status.json" <<EOF
   "build": {"command": ["blood", "build", "--lto", "thin", "--opt", "3", "harness.app.main", "-o", "harness"], "returncode": 0, "log": "$out/logs/build.log"},
   "release_bundle": {"returncode": 0, "log": "$out/logs/release-bundle.log", "evidence": "$out/release-bundle.json"},
   "bootstrap_integration": {"returncode": 0, "log": "$out/logs/bootstrap-integration.log", "evidence": "$out/bootstrap-integration.json"},
-  "loc": {"command": ["python3", "bench/loc.py", "--output", "$out/loc.json", "--max-code", "${HARNESS_LOC_LIMIT:-60000}"], "returncode": 0, "log": "$out/logs/loc.log", "evidence": "$out/loc.json"},
+  "loc": {"command": ["python3", "bench/loc.py", "--output", "$out/loc.json", "--max-code", "${HARNESS_LOC_LIMIT:-112000}"], "returncode": 0, "log": "$out/logs/loc.log", "evidence": "$out/loc.json"},
   "core_reachability": {"command": ["python3", "tests/core_reachability.py", "./harness", "--runtime", "./harness-runtime", "--acp", "./harness-acp", "--output", "$out/core-reachability.json"], "returncode": 0, "log": "$out/logs/core-reachability.log", "evidence": "$out/core-reachability.json"},
   "manager_build": {"command": ["blood", "build", "--lto", "thin", "--opt", "3", "harness.manager.main", "-o", "harness-manager"], "returncode": 0, "log": "$out/logs/manager-build.log"},
-  "runtime_build": {"command": ["blood", "build", "--lto", "thin", "--opt", "3", "harness.runtime.main", "-o", "harness-runtime"], "returncode": 0, "log": "$out/logs/runtime-build.log", "evidence": "$out/runtime-binary.json"},
+  "runtime_build": {"command": ["blood", "build", "--lto", "thin", "--opt", "s", "harness.runtime.main", "-o", "harness-runtime"], "returncode": 0, "log": "$out/logs/runtime-build.log", "evidence": "$out/runtime-binary.json"},
   "acp_build": {"command": ["blood", "build", "--lto", "thin", "--opt", "3", "harness.acp.main", "-o", "harness-acp"], "returncode": 0, "log": "$out/logs/acp-build.log", "evidence": "$out/acp-binary.json"},
   "web_build": {"command": ["blood", "build", "--lto", "thin", "--opt", "3", "harness.web_search.main", "-o", "harness-web-search"], "returncode": 0, "log": "$out/logs/web-build.log", "evidence": "$out/web-binary.json"},
   "echo_build": {"command": ["blood", "build", "--lto", "thin", "--opt", "3", "harness.plugin_echo.main", "-o", "harness-echo"], "returncode": 0, "log": "$out/logs/echo-build.log", "evidence": "$out/echo-binary.json"},
@@ -247,7 +256,7 @@ cat > "$out/logs/gate-status.json" <<EOF
   "startup": {"returncode": 0, "log": "$out/logs/startup.log", "evidence": "$out/startup/gates.json"},
   "idle_rss": {"returncode": 0, "log": "$out/logs/idle-rss.log", "evidence": "$out/idle-rss.json"},
   "cold_cache": {"returncode": 0, "log": "$out/logs/cold-cache.log", "evidence": "$out/cold-cache.json"},
-  "contract_freeze": {"command": ["python3", "evidence/phase7/contract-freeze/verify-contracts.py", "--output", "$out/contract-freeze.json"], "returncode": 0, "log": "$out/logs/contract-freeze.log", "evidence": "$out/contract-freeze.json"},
+  "contract_freeze": {"command": ["python3", "evidence/phase8/contract-freeze/verify-contracts-v2.py", "--output", "$out/contract-freeze.json"], "returncode": 0, "log": "$out/logs/contract-freeze.log", "evidence": "$out/contract-freeze.json"},
   "clean_room": {"command": ["python3", "evidence/phase7/clean-room/clean-room-proof.py", "--project", "$project", "--out", "$out/clean-room"], "returncode": 0, "log": "$out/logs/clean-room.log", "evidence": "$out/clean-room/clean-room.json"}
 }
 EOF

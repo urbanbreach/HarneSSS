@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Hard, output-verified, interleaved A/B search regression gate."""
 import argparse
-import hashlib
 import json
 import math
 import os
@@ -13,6 +12,7 @@ import sys
 import tempfile
 import time
 
+import bench_support
 import cpu_state
 
 PATHS = ("native-direct", "ripgrep-direct", "native-delegated", "ripgrep-delegated",
@@ -32,25 +32,6 @@ class Abort(Exception):
     """An output, execution, or fixture error that must fail the gate."""
 
 
-def percentile(values, fraction):
-    ordered = sorted(values)
-    return ordered[min(len(ordered) - 1, int(len(ordered) * fraction))]
-
-
-def summarize(values):
-    return {
-        "median_ns": statistics.median(values),
-        "p95_ns": percentile(values, 0.95),
-        "min_ns": min(values),
-        "max_ns": max(values),
-        "samples_ns": values,
-    }
-
-
-def sha256(path):
-    return hashlib.sha256(path.read_bytes()).hexdigest()
-
-
 def load_binaries(directory):
     directory = Path(directory).resolve()
     if not directory.is_dir():
@@ -62,64 +43,18 @@ def load_binaries(directory):
         if not path.is_file():
             raise Abort(f"required binary is missing: {path}")
         paths[name] = path
-        hashes[name] = sha256(path)
+        hashes[name] = bench_support.file_sha256(path)
     return paths, hashes
 
 
 def make_fixture(root):
     # Keep this byte-for-byte identical to bench/search.py's fixture.
-    block = ("lorem ipsum dolor sit amet " * 1000) + "\n"
-    for index in range(FILE_COUNT):
-        content = block * 4
-        if index % 16 == 0:
-            content += f"needle-{index} alpha123\n"
-        (root / f"file-{index:03}.txt").write_text(content)
-    files = [path for path in root.iterdir() if path.is_file()]
+    files = bench_support.search_fixture_files(root, FILE_COUNT)
     fixture_bytes = sum(path.stat().st_size for path in files)
     if len(files) != FILE_COUNT or fixture_bytes != FIXTURE_BYTES:
         raise Abort(f"fixture mismatch: files={len(files)} bytes={fixture_bytes}; "
                     f"expected files={FILE_COUNT} bytes={FIXTURE_BYTES}")
     return fixture_bytes
-
-
-def installed_environment(base, root, harness, native, backend):
-    """Copy search.py's installed-config construction for one binary version."""
-    config = root / f"config-{backend}"
-    home = root / f"home-{backend}"
-    state = root / f"state-{backend}"
-    for directory in (config, home, state):
-        directory.mkdir(parents=True)
-    backends = {"search": backend, "find": "native", "json": "native",
-                "pick": "native", "diff": "native", "web-search": "off"}
-    selections = [{"capability": capability, "backend": selected}
-                  for capability, selected in backends.items()]
-    path = config / "harness" / "installer" / "config.json"
-    path.parent.mkdir(parents=True)
-    path.write_text(json.dumps({"format_version": 1, "profile": "recommended",
-                                "selections": selections, "plugins": []}, separators=(",", ":")))
-    path.chmod(0o600)
-    env = base.copy()
-    env.update({"HOME": str(home), "XDG_CONFIG_HOME": str(config), "XDG_STATE_HOME": str(state),
-                "HARNESS_MANAGER": str(harness.parent / "harness-manager"),
-                "HARNESS_NATIVE": str(native)})
-    return env
-
-
-def prepare_environment(base, root, binaries):
-    env = base.copy()
-    for marker in ("HARNESS_MANAGER_DELEGATING", "HARNESS_NATIVE_DELEGATING"):
-        env.pop(marker, None)
-    isolated_home = root / "isolated-home"
-    isolated_config = root / "isolated-config"
-    isolated_state = root / "isolated-state"
-    for directory in (isolated_home, isolated_config, isolated_state):
-        directory.mkdir()
-    env.update({"HOME": str(isolated_home), "XDG_CONFIG_HOME": str(isolated_config),
-                "XDG_STATE_HOME": str(isolated_state), "HARNESS_NATIVE": str(binaries["harness-native"]),
-                "HARNESS_MANAGER": str(binaries["harness-manager"])})
-    installed = {backend: installed_environment(env, root, binaries["harness"], binaries["harness-native"], backend)
-                 for backend in ("native", "ripgrep")}
-    return env, installed
 
 
 def run_path(version, path, pattern, expected, root, binaries, env, installed_envs):
@@ -171,20 +106,6 @@ def paired_ratio_interval(pairs):
     resampled = sorted(statistics.median(ratios[rng.randrange(count)] for _ in range(count))
                        for _ in range(BOOTSTRAP_RESAMPLES))
     return median, resampled[int(0.025 * BOOTSTRAP_RESAMPLES)], resampled[int(0.975 * BOOTSTRAP_RESAMPLES) - 1]
-
-
-def positions_balanced(position_counts, runs):
-    # With fewer rounds than positions, zeroes are unavoidable; balance still
-    # requires the occupied counts to differ by at most one. Full coverage is
-    # required once every position can have been visited.
-    return all(max(counts) - min(counts) <= 1
-               and (runs < len(counts) or min(counts) >= 1)
-               for counts in position_counts)
-
-
-def write_report(path, report):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
 
 
 def main():
@@ -245,7 +166,7 @@ def main():
         report["status"] = "identical-binaries"
         report["gate_passed"] = True
         report["cpu_state"]["after"] = cpu_state.snapshot(file_count=FILE_COUNT)
-        write_report(args.output, report)
+        bench_support.write_report(args.output, report, ensure_ascii=True)
         print(f"status=identical-binaries; all three binary pairs have identical SHA-256; report={args.output}")
         return 0
 
@@ -266,8 +187,9 @@ def main():
             for version, binaries in (("baseline", baseline), ("current", current)):
                 version_root = installed_root / version
                 version_root.mkdir()
-                environments[version], installed_environments[version] = prepare_environment(
-                    base_env, version_root, binaries)
+                environments[version], installed_environments[version] = bench_support.search_environment_set(
+                    base_env, version_root, binaries["harness"], binaries["harness-native"],
+                    binaries["harness-manager"])
 
             entries = [(version, path) for path in PATHS for version in VERSIONS]
             swapped_entries = [(version, path) for path in PATHS for version in reversed(VERSIONS)]
@@ -322,8 +244,8 @@ def main():
 
                 workload = {"paths": {}, "position_counts": position_counts}
                 for path in PATHS:
-                    baseline_summary = summarize(samples["baseline"][path])
-                    current_summary = summarize(samples["current"][path])
+                    baseline_summary = bench_support.summarize_ns(samples["baseline"][path], nearest_p95=True)
+                    current_summary = bench_support.summarize_ns(samples["current"][path], nearest_p95=True)
                     baseline_median = baseline_summary["median_ns"]
                     current_median = current_summary["median_ns"]
                     ratio = current_median / baseline_median
@@ -360,8 +282,9 @@ def main():
                 for verification in [workload["paths"][path]["output_verification"][version] for path in PATHS]
             )
             report["positions_balanced"] = all(
-                positions_balanced([counts for version in VERSIONS
-                                    for counts in workload["position_counts"][version].values()], args.runs)
+                bench_support.positions_balanced(
+                    [counts for version in VERSIONS
+                     for counts in workload["position_counts"][version].values()], args.runs)
                 for workload in report["workloads"].values()
             )
             if not report["all_output_verified"]:
@@ -379,7 +302,7 @@ def main():
         exit_code = 2
     finally:
         report["cpu_state"]["after"] = cpu_state.snapshot(file_count=FILE_COUNT)
-        write_report(args.output, report)
+        bench_support.write_report(args.output, report, ensure_ascii=True)
 
     if report["violations"]:
         print("A/B regression gate violations:", file=sys.stderr)

@@ -13,11 +13,8 @@ Cold page-cache measurement requires root (write to /proc/sys/vm/drop_caches)
 and is recorded as skipped when unprivileged.
 """
 import argparse
-import hashlib
-import importlib.util
 import json
 import os
-import platform
 import shutil
 import statistics
 import subprocess
@@ -26,46 +23,10 @@ import tempfile
 import time
 from pathlib import Path
 
+import bench_support
+
 ROOT = Path(__file__).resolve().parent.parent
 BENCH = ROOT / "bench"
-
-
-def sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with open(path, "rb") as source:
-        for chunk in iter(lambda: source.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-def load_compare(out: Path, runner: Path, harness: Path, ref_root: Path):
-    os.environ["HARNES_RESULTS"] = str(out / "startup")
-    os.environ["HARNES_RUNNER"] = str(runner)
-    os.environ["HARNES_BIN"] = str(harness)
-    os.environ["HARNES_REF_ROOT"] = str(ref_root)
-    spec = importlib.util.spec_from_file_location("harnes_compare", BENCH / "compare.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-def load_bench_module(name: str):
-    spec = importlib.util.spec_from_file_location(f"harnes_{name}", BENCH / f"{name}.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-def ensure_runner(out: Path) -> Path:
-    runner = out / "runner"
-    source = BENCH / "runner.c"
-    runner.parent.mkdir(parents=True, exist_ok=True)
-    if not runner.exists() or runner.stat().st_mtime < source.stat().st_mtime:
-        subprocess.run(
-            ["cc", "-O2", "-Wall", "-Wextra", "-o", str(runner), str(source)],
-            check=True,
-        )
-    return runner
 
 
 def isolated_env(base: Path) -> dict:
@@ -90,30 +51,10 @@ def isolated_env(base: Path) -> dict:
     return env
 
 
-def run_json_lines(cmd, env):
-    proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=120)
-    if proc.returncode != 0:
-        raise RuntimeError(
-            f"command failed ({proc.returncode}): {' '.join(cmd)}\n"
-            f"stderr={proc.stderr.strip()}\nstdout={proc.stdout[:400]}"
-        )
-    return [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
-
-
-def run_json(cmd, env):
-    proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=120)
-    if proc.returncode != 0:
-        raise RuntimeError(
-            f"command failed ({proc.returncode}): {' '.join(cmd)}\n"
-            f"stderr={proc.stderr.strip()}\nstdout={proc.stdout[:400]}"
-        )
-    return json.loads(proc.stdout)
-
-
 def measure_dispatch(harness: Path, env: dict, reps: int = 5):
     rows = []
     for _ in range(reps):
-        row = run_json([str(harness), "dispatch-bench"], env)
+        row = bench_support.run_json([str(harness), "dispatch-bench"], env)
         if row["fixture"] != "native-read" or row["payload_bytes"] != 4 or row["checksum"] != 400:
             raise RuntimeError(f"dispatch-bench invariant broken: {row}")
         rows.append(row)
@@ -137,7 +78,7 @@ def measure_dispatch(harness: Path, env: dict, reps: int = 5):
 def measure_session(harness: Path, env: dict, reps: int = 3):
     fixtures = {}
     for _ in range(reps):
-        for row in run_json_lines([str(harness), "session-bench"], env):
+        for row in bench_support.run_json_lines([str(harness), "session-bench"], env):
             fixtures.setdefault(row["fixture"], []).append(row)
     out = {}
     for name, rows in sorted(fixtures.items()):
@@ -174,16 +115,9 @@ def measure_session(harness: Path, env: dict, reps: int = 3):
 
 def measure_sidecar(out: Path, env: dict, reps: int):
     target = out / "sidecar.json"
-    proc = subprocess.run(
+    bench_support.run_script(
         ["bash", str(BENCH / "run_sidecar.sh"), str(target), str(reps)],
-        env=env,
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
-        timeout=600,
-    )
-    if proc.returncode != 0:
-        raise RuntimeError(f"sidecar measurement failed: {proc.stderr[-400:]}")
+        env, ROOT, timeout=600, label="sidecar measurement")
     data = json.loads(target.read_text())
     return {
         "summary": data["summary"],
@@ -198,28 +132,10 @@ def measure_sidecar(out: Path, env: dict, reps: int):
 def measure_microbench(out: Path, env: dict):
     target = out / "microbench.json"
     target.unlink(missing_ok=True)
-    proc = subprocess.run(
-        [
-            "blood",
-            "--json",
-            "bench",
-            "-k",
-            "bench_",
-            "--samples",
-            "5",
-            "--min-ms",
-            "300",
-            "--save",
-            str(target),
-        ],
-        env=env,
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
-        timeout=900,
-    )
-    if proc.returncode != 0:
-        raise RuntimeError(f"blood bench failed: {proc.stderr[-400:]}{proc.stdout[-400:]}")
+    bench_support.run_script(
+        ["blood", "--json", "bench", "-k", "bench_", "--samples", "5", "--min-ms", "300",
+         "--save", str(target)],
+        env, ROOT, timeout=900, label="blood bench")
     (out / "microbench.json.lock").unlink(missing_ok=True)
     # --save appends one JSON document per run; keep the newest document.
     lines = [line for line in target.read_text().splitlines() if line.strip()]
@@ -272,26 +188,10 @@ def measure_tool_benches(out: Path, env: dict, runs: int, harness: Path):
     results = {}
 
     search_out = out / "search-benchmark.json"
-    proc = subprocess.run(
-        [
-            "python3",
-            str(BENCH / "search.py"),
-            str(search_out),
-            "--harness",
-            str(harness),
-            "--native",
-            str(native),
-            "--runs",
-            str(runs),
-        ],
-        env=env,
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
-        timeout=600,
-    )
-    if proc.returncode != 0:
-        raise RuntimeError(f"search benchmark failed: {proc.stderr[-400:]}{proc.stdout[-400:]}")
+    bench_support.run_script(
+        ["python3", str(BENCH / "search.py"), str(search_out), "--harness", str(harness),
+         "--native", str(native), "--runs", str(runs)],
+        env, ROOT, timeout=600, label="search benchmark")
     search = json.loads(search_out.read_text())
     workloads = {}
     for name, workload in search["workloads"].items():
@@ -319,28 +219,10 @@ def measure_tool_benches(out: Path, env: dict, runs: int, harness: Path):
     }
 
     json_out = out / "json-benchmark.json"
-    proc = subprocess.run(
-        [
-            "python3",
-            str(BENCH / "json_bench.py"),
-            str(json_out),
-            "--harness",
-            str(harness),
-            "--native",
-            str(json_native),
-            "--jq",
-            str(json_jq),
-            "--runs",
-            str(runs),
-        ],
-        env=env,
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
-        timeout=600,
-    )
-    if proc.returncode != 0:
-        raise RuntimeError(f"json benchmark failed: {proc.stderr[-400:]}{proc.stdout[-400:]}")
+    bench_support.run_script(
+        ["python3", str(BENCH / "json_bench.py"), str(json_out), "--harness", str(harness),
+         "--native", str(json_native), "--jq", str(json_jq), "--runs", str(runs)],
+        env, ROOT, timeout=600, label="json benchmark")
     json_data = json.loads(json_out.read_text())
     json_workloads = {}
     for name, workload in json_data["workloads"].items():
@@ -379,7 +261,7 @@ def binary_sizes(compare_mod, out: Path) -> dict:
         if path.is_file():
             size = path.stat().st_size
             data["bytes"] = size
-            data["sha256"] = sha256_file(path)
+            data["sha256"] = bench_support.file_sha256(path)
             if size < 1024:
                 data["note"] = "small launcher wrapper; not the full installed package size"
         tools[name] = data
@@ -389,7 +271,7 @@ def binary_sizes(compare_mod, out: Path) -> dict:
         if path.is_file():
             harness_bins[name] = {
                 "bytes": path.stat().st_size,
-                "sha256": sha256_file(path),
+                "sha256": bench_support.file_sha256(path),
             }
     if "harness" in harness_bins:
         total = sum(entry["bytes"] for entry in harness_bins.values())
@@ -567,6 +449,14 @@ def render_markdown(score: dict) -> str:
                      f"in-process median {s['inprocess_ns_per_call']['median'] / 1000:.3f} µs; "
                      f"sidecar/in-process ratio {s['sidecar_over_inprocess_median']:.2f}x; "
                      f"gate passed: {s['gate_passed']}.")
+    if score.get("features"):
+        lines.append("")
+        lines.append("### Feature latency (built-binary, local fixtures)")
+        lines.append("")
+        lines.append("| feature | median ms | p95 ms | repetitions |")
+        lines.append("|---|---:|---:|---:|")
+        for name, row in score["features"].get("features", {}).items():
+            lines.append(f"| {name} | {row['median_ms']:.2f} | {row['p95_ms']:.2f} | {row['repetitions']} |")
     lines.append("")
     lines.append("## Reproduce")
     lines.append("")
@@ -596,6 +486,7 @@ def main() -> int:
     parser.add_argument("--cold-reps", type=int, default=30)
     parser.add_argument("--skip-idle-rss", action="store_true")
     parser.add_argument("--skip-cold-cache", action="store_true")
+    parser.add_argument("--skip-feature-metrics", action="store_true")
     args = parser.parse_args()
     if args.reps < 3:
         raise SystemExit("--reps must be at least 3")
@@ -605,8 +496,10 @@ def main() -> int:
     harness = Path(args.harness).resolve()
     if not harness.is_file():
         raise SystemExit(f"harness binary not found: {harness}")
-    runner = ensure_runner(out)
-    compare = load_compare(out, runner, harness, Path(args.ref_root))
+    runner = bench_support.build_runner(BENCH / "runner.c", out / "runner")
+    os.environ.update({"HARNES_RESULTS": str(out / "startup"), "HARNES_RUNNER": str(runner),
+                       "HARNES_BIN": str(harness), "HARNES_REF_ROOT": str(Path(args.ref_root))})
+    compare = bench_support.load_module("harnes_compare", BENCH / "compare.py")
 
     missing = [
         f"{name} ({spec['path']})"
@@ -617,28 +510,7 @@ def main() -> int:
         raise SystemExit("missing reference tool binaries: " + ", ".join(missing))
 
     status_fixture = compare.prepare_harness_status()
-    preflight = {}
-    for tool in compare.ALL:
-        for cmd_name in ("version", "help", "status"):
-            tool_args = compare.TOOLS[tool][cmd_name]
-            if tool_args is None:
-                continue
-            proc = subprocess.run(
-                [compare.TOOLS[tool]["path"]] + tool_args,
-                env=compare.make_env(tool),
-                cwd=compare.WORK,
-                capture_output=True,
-                timeout=60,
-            )
-            expected = compare.TOOLS[tool].get("expected", {}).get(cmd_name, 0)
-            preflight[f"{tool}:{cmd_name}"] = {
-                "exit_code": proc.returncode,
-                "expected_exit_code": expected,
-                "stdout_sha256": hashlib.sha256(proc.stdout).hexdigest(),
-                "stdout_bytes": len(proc.stdout),
-                "stderr_sha256": hashlib.sha256(proc.stderr).hexdigest(),
-                "stderr_bytes": len(proc.stderr),
-            }
+    preflight = compare.preflight_tools()
     bad = {k: v for k, v in preflight.items() if v["exit_code"] != v["expected_exit_code"]}
     if bad:
         raise SystemExit(f"unexpected pre-flight exits: {bad}")
@@ -655,14 +527,8 @@ def main() -> int:
             cmd_name, compare.ALL, reps=args.reps, warmup=3, fresh=False,
             seed=seed, preflight=preflight
         )
-        summary[section] = {}
-        for tool in compare.ALL:
-            tool_runs = [r for r in runs if r["tool"] == tool]
-            if tool_runs:
-                summary[section][tool] = compare.summarize(tool_runs)
-        with open(out / "startup" / f"raw-{section}.jsonl", "w") as handle:
-            for run in runs:
-                handle.write(json.dumps(run) + "\n")
+        summary[section] = compare.summarize_by_tool(runs, compare.ALL)
+        bench_support.write_jsonl(out / "startup" / f"raw-{section}.jsonl", runs)
     # HarneSSS status must run before fresh-home repetitions reset the
     # populated private config/lock state.
     runs = compare.bench_command(
@@ -675,9 +541,7 @@ def main() -> int:
         preflight=preflight,
     )
     summary["status_harness_absolute"] = {"harness": compare.summarize(runs)}
-    with open(out / "startup" / "raw-status_harness_absolute.jsonl", "w") as handle:
-        for run in runs:
-            handle.write(json.dumps(run) + "\n")
+    bench_support.write_jsonl(out / "startup" / "raw-status_harness_absolute.jsonl", runs)
     runs = compare.bench_command(
         "version",
         compare.ALL,
@@ -687,14 +551,8 @@ def main() -> int:
         seed=compare.SEEDS["version_fresh_home"],
         preflight=preflight,
     )
-    summary["version_fresh_home"] = {}
-    for tool in compare.ALL:
-        tool_runs = [r for r in runs if r["tool"] == tool]
-        if tool_runs:
-            summary["version_fresh_home"][tool] = compare.summarize(tool_runs)
-    with open(out / "startup" / "raw-version_fresh_home.jsonl", "w") as handle:
-        for run in runs:
-            handle.write(json.dumps(run) + "\n")
+    summary["version_fresh_home"] = compare.summarize_by_tool(runs, compare.ALL)
+    bench_support.write_jsonl(out / "startup" / "raw-version_fresh_home.jsonl", runs)
     (out / "startup/summary.json").write_text(json.dumps(summary, indent=2) + "\n")
 
     gates = {
@@ -725,6 +583,12 @@ def main() -> int:
             feature["microbench"] = measure_microbench(out, tool_env)
         if not args.skip_tool_benches:
             feature.update(measure_tool_benches(out, tool_env, args.tool_runs, harness))
+        if not args.skip_feature_metrics:
+            feature_path = out / "features.json"
+            bench_support.run_script(
+                [sys.executable, str(BENCH / "feature_metrics.py"), str(feature_path), "7"],
+                tool_env, ROOT, timeout=300, label="feature metrics")
+            feature["features"] = json.loads(feature_path.read_text())
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
@@ -740,10 +604,12 @@ def main() -> int:
     ).stdout.strip()
     idle = None
     if not args.skip_idle_rss:
-        idle = load_bench_module("idle_rss").measure(harness, reps=args.idle_reps)
+        idle = bench_support.load_module("harnes_idle_rss", BENCH / "idle_rss.py").measure(
+            harness, reps=args.idle_reps)
     cold_cache = None
     if not args.skip_cold_cache:
-        cold_cache = load_bench_module("cold_cache").measure(harness, ROOT, reps=args.cold_reps)
+        cold_cache = bench_support.load_module("harnes_cold_cache", BENCH / "cold_cache.py").measure(
+            harness, ROOT, reps=args.cold_reps)
     cold = {
         "measured": cold_cache["system_wide_cold"]["measured"] if cold_cache else False,
         "reason": (
@@ -754,12 +620,7 @@ def main() -> int:
     }
     meta = {
         "created_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "host": {
-            "platform": platform.platform(),
-            "machine": platform.machine(),
-            "processor": platform.processor(),
-            "cpu_count": os.cpu_count(),
-        },
+        "host": bench_support.host_info(),
         "blood_version": blood_version,
         "git_commit": git_commit,
         "git_dirty": bool(git_status),
@@ -775,12 +636,12 @@ def main() -> int:
             "measured": cold_cache is not None,
             "method": "posix_fadvise(POSIX_FADV_DONTNEED) on release binaries before each run",
         },
-        "runner_sha256": sha256_file(runner),
-        "runner_source_sha256": sha256_file(BENCH / "runner.c"),
+        "runner_sha256": bench_support.file_sha256(runner),
+        "runner_source_sha256": bench_support.file_sha256(BENCH / "runner.c"),
         "status_fixture": status_fixture,
         "reference_root": str(Path(args.ref_root).resolve()),
         "harness_binaries": {
-            name: {"bytes": (ROOT / name).stat().st_size, "sha256": sha256_file(ROOT / name)}
+            name: {"bytes": (ROOT / name).stat().st_size, "sha256": bench_support.file_sha256(ROOT / name)}
             for name in ("harness", "harness-runtime", "harness-acp", "harness-manager", "harness-native")
             if (ROOT / name).is_file()
         },
@@ -796,6 +657,7 @@ def main() -> int:
         "dispatch": feature["dispatch"],
         "session": feature["session"],
         "sidecar": feature.get("sidecar"),
+        "features": feature.get("features"),
         "idle_rss": idle,
         "cold_cache": cold_cache,
     }

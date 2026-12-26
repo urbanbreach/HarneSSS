@@ -4,22 +4,39 @@
 All services are loopback fixtures. HOME, config, state, and workspace are
 siblings so project-controlled configuration cannot silently disable tools.
 """
-import fcntl
 import hashlib
 import json
 import os
+from functools import partial
 from pathlib import Path
-import pty
-import select
 import signal
-import struct
 import subprocess
 import sys
 import tempfile
-import termios
 import threading
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from harness_support import (
+    DEFAULT_ENV,
+    TuiSession,
+    ask_args,
+    check as support_check,
+    json_lines,
+    pid_running,
+    proc_cmdline,
+    proc_environ,
+    run_process,
+    save_evidence,
+)
+from provider_support import (
+    ProviderHandlerBase,
+    anthropic_final,
+    openai_final,
+    prompt_of,
+    provider_env,
+    start_loopback,
+    tool_opening,
+)
 
 sys.path.insert(0, str(Path(__file__).parent / "fixtures"))
 from web_search_oracle import compact, fake_response, scan_files, validate_request, validate_response
@@ -51,9 +68,7 @@ AUTH.chmod(0o600)
 PROVIDER_SECRET = "provider-canary-secret-91c"
 ENV_CANARY = "environment-canary-64b"
 BASE = {
-    "PATH": "/usr/local/bin:/usr/bin:/bin",
-    "LANG": "C.UTF-8",
-    "LC_ALL": "C.UTF-8",
+    **DEFAULT_ENV,
     "TERM": "xterm-256color",
     "COLORTERM": "truecolor",
     "HOME": str(HOME),
@@ -71,30 +86,15 @@ PLUGIN_MANIFEST = PLUGIN_DIR / "manifest.json"
 PLUGIN_ENTRY = PLUGIN_DIR / "bin" / "harness-web-search"
 CHECKS = []
 CONTROLLED_PIDS = set()
+save = partial(save_evidence, EVIDENCE)
 
 
-def check(name, condition, detail=None):
-    if not condition:
-        raise AssertionError(f"{name}: {detail!r}")
-    CHECKS.append(name)
-    print(f"ok: {name}")
-
-
-def save(name, data):
-    if EVIDENCE:
-        path = Path(EVIDENCE)
-        path.mkdir(parents=True, exist_ok=True)
-        (path / name).write_bytes(data)
+check = partial(support_check, checks=CHECKS)
 
 
 def environment(provider="openai", web_url=None):
     env = dict(BASE)
-    if provider == "anthropic":
-        env.update(HARNESS_PROVIDER="anthropic", HARNESS_ANTHROPIC_BASE_URL=PROVIDER_BASE,
-                   HARNESS_ANTHROPIC_API_KEY=PROVIDER_SECRET, HARNESS_ANTHROPIC_MODEL="test-model")
-    else:
-        env.update(HARNESS_OPENAI_BASE_URL=PROVIDER_BASE, HARNESS_OPENAI_API_KEY=PROVIDER_SECRET,
-                   HARNESS_OPENAI_MODEL="test-model")
+    env.update(provider_env(provider, PROVIDER_BASE, PROVIDER_SECRET))
     if web_url is not None:
         env["HARNESS_WEB_SEARCH_BASE_URL"] = web_url
     return env
@@ -135,8 +135,7 @@ def write_lock(trusted=True, enabled=True):
 
 
 def run_direct(arguments, web_url=None, timeout=15):
-    return subprocess.run([BIN, *map(str, arguments)], cwd=WORKSPACE,
-                          env=direct_environment(web_url), capture_output=True, timeout=timeout)
+    return run_process([BIN, *arguments], cwd=WORKSPACE, env=direct_environment(web_url), timeout=timeout)
 
 
 def install_web_plugin():
@@ -148,122 +147,73 @@ def install_web_plugin():
           and row["extensions"][0]["trusted"] is True and LOCK_PATH.exists())
 
 
-def sse(delta, finish=None):
-    row = {"choices": [{"delta": delta, "finish_reason": finish}]}
-    return b"data: " + compact(row) + b"\n\n"
-
-
-def anth_event(row):
-    return b"data: " + compact(row) + b"\n\n"
-
-
-FINAL = sse({"content": "Done"}, "stop") + b"data: [DONE]\n\n"
-ANTH_FINAL = anth_event({"type": "message_start", "message": {"id": "msg_final"}})
-ANTH_FINAL += anth_event({"type": "content_block_start", "index": 0,
-                          "content_block": {"type": "text", "text": "Done"}})
-ANTH_FINAL += anth_event({"type": "content_block_stop", "index": 0})
-ANTH_FINAL += anth_event({"type": "message_delta", "delta": {"stop_reason": "end_turn"}})
-ANTH_FINAL += anth_event({"type": "message_stop"})
+FINAL = openai_final()
+ANTH_FINAL = anthropic_final()
 
 SPECS = {
-    "cap-search": ("search", {"pattern": "--backend", "limit": 10}),
-    "cap-search-gated": ("search", {"pattern": "--backend", "limit": 10}),
-    "cap-find": ("find", {"pattern": "note", "limit": 10}),
-    "cap-json": ("json", {"file": "data.json", "filter": "."}),
-    "cap-json-slow": ("json", {"file": "large.json", "filter": "."}),
-    "cap-pick": ("pick", {"file": "candidates", "query": "alp", "limit": 2}),
-    "cap-diff": ("diff", {"old": "old.txt", "new": "new.txt"}),
-    "cap-web": ("web_search", {"query": "hello", "limit": 2}),
-    "cap-outside": ("search", {"path": "..", "pattern": "outside"}),
+    "cap-search": ("bgrep", {"pattern": "--backend", "limit": 10}),
+    "cap-search-gated": ("bgrep", {"pattern": "--backend", "limit": 10}),
+    "cap-find": ("bfind", {"pattern": "note", "limit": 10}),
+    "cap-json": ("bjson", {"file": "data.json", "filter": "."}),
+    "cap-json-slow": ("bjson", {"file": "large.json", "filter": "."}),
+    "cap-pick": ("bpick", {"file": "candidates", "query": "alp", "limit": 2}),
+    "cap-diff": ("bdiff", {"old": "old.txt", "new": "new.txt"}),
+    "cap-web": ("bweb", {"query": "hello", "limit": 2}),
+    "cap-outside": ("bgrep", {"path": "..", "pattern": "outside"}),
 }
 PROVIDER_STATE = {"requests": [], "paths": [], "seen": threading.Event(), "release": threading.Event()}
 
 
-def opening(name, arguments, anthropic):
-    raw = json.dumps(arguments, separators=(",", ":"))
-    if not anthropic:
-        return sse({"tool_calls": [{"index": 0, "id": "call_1", "type": "function",
-                                    "function": {"name": name, "arguments": raw}}]}, "tool_calls") + b"data: [DONE]\n\n"
-    out = anth_event({"type": "message_start", "message": {"id": "msg_1"}})
-    out += anth_event({"type": "content_block_start", "index": 0, "content_block": {
-        "type": "tool_use", "id": "call_1", "name": name, "input": {}}})
-    out += anth_event({"type": "content_block_delta", "index": 0, "delta": {
-        "type": "input_json_delta", "partial_json": raw}})
-    out += anth_event({"type": "content_block_stop", "index": 0})
-    out += anth_event({"type": "message_delta", "delta": {"stop_reason": "tool_use"}})
-    return out + anth_event({"type": "message_stop"})
-
-
-class ProviderHandler(BaseHTTPRequestHandler):
-    def log_message(self, *args):
-        pass
+class ProviderHandler(ProviderHandlerBase):
+    secrets = PROVIDER_SECRET
+    require_anthropic_version = True
 
     def do_POST(self):
-        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+        body = self.read_body()
         PROVIDER_STATE["requests"].append(body)
         PROVIDER_STATE["paths"].append(self.path)
         PROVIDER_STATE["seen"].set()
-        anthropic = self.path == "/v1/messages"
-        authorized = ((anthropic and self.headers.get("x-api-key") == PROVIDER_SECRET
-                       and self.headers.get("anthropic-version") == "2023-06-01")
-                      or (not anthropic and self.path == "/v1/chat/completions"
-                          and self.headers.get("Authorization") == "Bearer " + PROVIDER_SECRET))
-        if not authorized:
-            self.send_response(401); self.end_headers(); return
-        messages = body["messages"]
-        if anthropic:
-            latest = max((i for i, message in enumerate(messages)
-                          if message["role"] == "user" and isinstance(message.get("content"), str)), default=-1)
-            prompt = messages[latest].get("content", "") if latest >= 0 else ""
-            has_tool = latest >= 0 and any(message["role"] == "user" and isinstance(message.get("content"), list)
-                           and any(block.get("type") == "tool_result" for block in message["content"])
-                           for message in messages[latest + 1:])
-        else:
-            latest = max((i for i, message in enumerate(messages) if message["role"] == "user"), default=-1)
-            prompt = messages[latest].get("content", "") if latest >= 0 else ""
-            has_tool = latest >= 0 and any(message["role"] == "tool" for message in messages[latest + 1:])
+        anthropic = self.anthropic()
+        if not self.authorized():
+            self.reject(); return
+        prompt, has_tool = prompt_of(body, anthropic)
         if prompt == "cap-search-gated" and not has_tool:
             if not PROVIDER_STATE["release"].wait(10):
-                self.send_response(500); self.end_headers(); return
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream")
-        self.end_headers()
+                self.reject(500); return
         try:
-            if has_tool:
-                self.wfile.write(ANTH_FINAL if anthropic else FINAL)
-            else:
+            payload = ANTH_FINAL if anthropic else FINAL
+            if not has_tool:
                 name, arguments = SPECS[prompt]
-                self.wfile.write(opening(name, arguments, anthropic))
-            self.wfile.flush()
-        except (BrokenPipeError, ConnectionResetError, KeyError):
-            pass
-        self.close_connection = True
+                payload = tool_opening(name, arguments, anthropic)
+        except KeyError:
+            payload = b""
+        self.send_sse_reply(payload)
 
 
-PROVIDER_SERVER = ThreadingHTTPServer(("127.0.0.1", 0), ProviderHandler)
-PROVIDER_SERVER.daemon_threads = True
-PROVIDER_THREAD = threading.Thread(target=PROVIDER_SERVER.serve_forever, daemon=True)
-PROVIDER_THREAD.start()
-PROVIDER_BASE = f"http://127.0.0.1:{PROVIDER_SERVER.server_port}/v1"
+PROVIDER_SERVER, PROVIDER_BASE = start_loopback(ProviderHandler)
 WEB_SERVER = WebServer()
 
 
 def ask(prompt, provider="openai", approve=False, env=None, session=None, timeout=15):
-    args = [BIN, "ask", "--json"]
-    if approve:
-        args.append("--yes")
-    if session is not None:
-        args += ["--session", session]
-    args.append(prompt)
-    return subprocess.run(args, cwd=WORKSPACE, env=env or environment(provider, WEB_SERVER.url),
-                          capture_output=True, timeout=timeout)
+    args = [BIN, *ask_args(prompt, json_output=True, approve=approve, session=session)]
+    return run_process(args, cwd=WORKSPACE, env=env or environment(provider, WEB_SERVER.url), timeout=timeout)
 
 
 def rows(result):
-    return [json.loads(line) for line in result.stdout.splitlines()]
+    return json_lines(result.stdout)
+
+
+def ask_counted(prompt, **kwargs):
+    before = len(PROVIDER_STATE["requests"])
+    return before, ask(prompt, **kwargs)
+
+
+BLOOD_TOOL_NAMES = {"search": "bgrep", "find": "bfind", "json": "bjson", "pick": "bpick",
+                    "diff": "bdiff", "web_search": "bweb"}
 
 
 def tool_content(result, name):
+    name = BLOOD_TOOL_NAMES.get(name, name)
     found = [row["content"] for row in rows(result)
              if row.get("event") == "tool_result" and row.get("name") == name]
     check(f"exactly one {name} tool result", len(found) == 1, rows(result))
@@ -295,131 +245,31 @@ def direct_expected(arguments, web_url=None):
     return result.stdout[:-1].decode()
 
 
-def pid_running(pid):
-    try:
-        text = Path(f"/proc/{int(pid)}/stat").read_text()
-        return text.rsplit(") ", 1)[1].split()[0] != "Z"
-    except (FileNotFoundError, ProcessLookupError, ValueError, IndexError):
-        return False
+def cancel_and_close_tui(tui, captured, kill_label, usable_label, artifact, *, clear_controlled=False):
+    mark = len(tui.out)
+    tui.send(b"\x1b")
+    tui.wait(b"cancelled", mark)
+    tui.wait_idle(mark)
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline and any(pid_running(pid) for pid in captured):
+        time.sleep(.01)
+    check(kill_label, not any(pid_running(pid) for pid in captured),
+          [(pid, proc_cmdline(pid)) for pid in captured if pid_running(pid)])
+    if clear_controlled:
+        CONTROLLED_PIDS.clear()
+    tui.send(b"\x03"); tui.send(b"\x03")
+    check(usable_label, tui.exit() == 0)
+    save(artifact, tui.out)
+    tui.close()
 
 
-def cmdline(pid):
-    try:
-        return [part.decode() for part in Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0") if part]
-    except (FileNotFoundError, ProcessLookupError, UnicodeDecodeError):
-        return []
-
-
-def environ(pid):
-    try:
-        entries = {}
-        for raw in Path(f"/proc/{pid}/environ").read_bytes().split(b"\0"):
-            if raw:
-                key, value = raw.split(b"=", 1)
-                entries[key.decode()] = value.decode()
-        return entries
-    except (FileNotFoundError, ProcessLookupError, UnicodeDecodeError):
-        return {}
-
-
-class Tui:
+class Tui(TuiSession):
     def __init__(self, env):
-        self.pid, self.fd = pty.fork()
-        if self.pid == 0:
-            os.chdir(WORKSPACE)
-            os.execve(BIN, [BIN, "tui"], env)
-        self.out = bytearray()
-        self.status = None
-        self.resize(100, 30)
-        os.set_blocking(self.fd, False)
-
-    def read(self):
-        while select.select([self.fd], [], [], 0)[0]:
-            try:
-                chunk = os.read(self.fd, 65536)
-                if not chunk:
-                    return
-                self.out.extend(chunk)
-            except (BlockingIOError, OSError):
-                return
-
-    def wait(self, marker, after=0, timeout=8):
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            if marker in self.out[after:]:
-                return
-            self.read()
-            if marker in self.out[after:]:
-                return
-            if self.status is not None:
-                break
-            time.sleep(.01)
-        raise AssertionError(f"missing {marker!r}; tail={bytes(self.out[-1000:])!r}")
-
-    def wait_idle(self, after=0, quiet=0.08, timeout=6):
-        deadline = time.monotonic() + timeout
-        last = len(self.out)
-        idle_since = time.monotonic()
-        while time.monotonic() < deadline:
-            self.read()
-            if len(self.out) != last:
-                last = len(self.out)
-                idle_since = time.monotonic()
-            elif time.monotonic() - idle_since >= quiet and last > after:
-                return
-            if self.status is not None:
-                return
-            time.sleep(.01)
-        raise AssertionError(f"TUI did not settle; tail={bytes(self.out[-1000:])!r}")
-
-    def send(self, data):
-        os.write(self.fd, data)
-
-    def resize(self, cols, rows):
-        fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
-
-    def descendants(self):
-        pids = [self.pid]
-        for parent in pids:
-            try:
-                tasks = list(Path(f"/proc/{parent}/task").iterdir())
-            except (FileNotFoundError, ProcessLookupError):
-                continue
-            for task in tasks:
-                try:
-                    children = (task / "children").read_text().split()
-                except (FileNotFoundError, ProcessLookupError):
-                    continue
-                for child in children:
-                    pids.append(int(child))
-        return pids
-
-    def exit(self, timeout=8):
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            self.read()
-            done, status = os.waitpid(self.pid, os.WNOHANG)
-            if done:
-                self.status = status
-                return os.waitstatus_to_exitcode(status)
-            time.sleep(.01)
-        raise AssertionError("TUI did not exit")
-
-    def close(self):
-        if self.status is None:
-            try:
-                os.killpg(self.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            try:
-                self.status = os.waitpid(self.pid, 0)[1]
-            except ChildProcessError:
-                pass
-        os.close(self.fd)
+        super().__init__([BIN, "tui"], WORKSPACE, env, cols=100, rows=30, kill_group=True)
 
 
-EXPECTED_TOOLS = {"read_file", "list_files", "write_file", "shell", "search", "find", "json", "pick", "diff", "web_search"}
-BASE_TOOLS = {"read_file", "list_files", "write_file", "shell"}
+EXPECTED_TOOLS = {"bread", "blist", "bwrite", "bshell", "bgrep", "bfind", "bjson", "bpick", "bdiff", "bweb"}
+BASE_TOOLS = {"bread", "blist", "bwrite", "bshell"}
 DIRECT = {
     "search": ["search", "--workspace", WORKSPACE, "--pattern", "--backend", "--limit", "10", "--yes", "--json"],
     "find": ["find", "--workspace", WORKSPACE, "--pattern", "note", "--limit", "10", "--yes", "--json"],
@@ -439,16 +289,14 @@ try:
 
     for provider in ("openai", "anthropic"):
         for name, prompt in PROMPTS.items():
-            before = len(PROVIDER_STATE["requests"])
-            result = ask(prompt, provider)
+            before, result = ask_counted(prompt, provider=provider)
             assert_done(result, name, expected[name])
             first = PROVIDER_STATE["requests"][before]
             check(f"{provider} {name} advertises exactly the enabled schema set",
                   request_tool_names(first, provider == "anthropic") == EXPECTED_TOOLS)
             check(f"{provider} {name} uses two provider turns", len(PROVIDER_STATE["requests"]) == before + 2)
-        before = len(PROVIDER_STATE["requests"])
         WEB_SERVER.reset(body=compact(fake_response(2)))
-        result = ask("cap-web", provider, approve=True)
+        before, result = ask_counted("cap-web", provider=provider, approve=True)
         content = assert_done(result, "web_search", expected["web_search"], permission=True)
         check(f"{provider} web result is not an extension envelope",
               not ({"version", "id", "ok", "payload", "error"} & set(json.loads(content))))
@@ -463,43 +311,38 @@ try:
         save(f"capability-{provider}.ndjson", result.stdout)
 
     write_config(search="off")
-    before = len(PROVIDER_STATE["requests"])
-    result = ask("cap-search")
+    before, result = ask_counted("cap-search")
     check("off selection disables execution but preserves provider turn",
           result.returncode == 0 and tool_content(result, "search") == "ERROR invalid or disabled tool call"
           and rows(result)[-1]["event"] == "done")
     check("off selection omits only search schema",
-          request_tool_names(PROVIDER_STATE["requests"][before]) == EXPECTED_TOOLS - {"search"})
+          request_tool_names(PROVIDER_STATE["requests"][before]) == EXPECTED_TOOLS - {"bgrep"})
 
     write_config()
     CONFIG_PATH.chmod(0o644)
-    before = len(PROVIDER_STATE["requests"])
-    result = ask("cap-search")
+    before, result = ask_counted("cap-search")
     check("invalid config mode fails closed", tool_content(result, "search") == "ERROR invalid or disabled tool call"
           and request_tool_names(PROVIDER_STATE["requests"][before]) == BASE_TOOLS)
     CONFIG_PATH.chmod(0o600)
     hidden = CONFIG_PATH.with_suffix(".hidden")
     CONFIG_PATH.rename(hidden)
-    before = len(PROVIDER_STATE["requests"])
-    result = ask("cap-search")
+    before, result = ask_counted("cap-search")
     check("missing config fails closed", tool_content(result, "search") == "ERROR invalid or disabled tool call"
           and request_tool_names(PROVIDER_STATE["requests"][before]) == BASE_TOOLS)
     hidden.rename(CONFIG_PATH)
 
     write_lock(trusted=False)
     WEB_SERVER.reset(body=compact(fake_response(2)))
-    before = len(PROVIDER_STATE["requests"])
-    result = ask("cap-web", approve=True)
+    before, result = ask_counted("cap-web", approve=True)
     check("untrusted web lock disables schema and execution",
           tool_content(result, "web_search") == "ERROR invalid or disabled tool call"
-          and request_tool_names(PROVIDER_STATE["requests"][before]) == EXPECTED_TOOLS - {"web_search"}
+          and request_tool_names(PROVIDER_STATE["requests"][before]) == EXPECTED_TOOLS - {"bweb"}
           and not WEB_SERVER.records)
     write_lock()
 
     hostile_home = environment("openai", WEB_SERVER.url)
     hostile_home["HOME"] = str(WORKSPACE / "project-home")
-    before = len(PROVIDER_STATE["requests"])
-    result = ask("cap-search", env=hostile_home)
+    before, result = ask_counted("cap-search", env=hostile_home)
     check("workspace-controlled HOME fails closed before any provider request",
           result.returncode == 1 and len(PROVIDER_STATE["requests"]) == before
           and not any(row.get("event") == "tool_result" for row in rows(result)),
@@ -509,8 +352,7 @@ try:
           result.stderr)
 
     WEB_SERVER.reset(body=compact(fake_response(2)))
-    before = len(PROVIDER_STATE["requests"])
-    denied = ask("cap-web")
+    before, denied = ask_counted("cap-web")
     check("web approval denial exits 3 before network or follow-up",
           denied.returncode == 3 and [row.get("event") for row in rows(denied)] == ["permission"]
           and not WEB_SERVER.records and len(PROVIDER_STATE["requests"]) == before + 1)
@@ -586,8 +428,8 @@ try:
     mark = len(tui.out); tui.send(b"cap-web\r")
     tui.wait(b"approval required", mark); tui.send(b"y")
     WEB_SERVER.wait_request(5)
-    descendants = tui.descendants()
-    commands = {pid: cmdline(pid) for pid in descendants}
+    descendants = tui.descendant_pids()
+    commands = {pid: proc_cmdline(pid) for pid in descendants}
     # P5.4 stage 3 minimal repair (flagged for reviewer): the fixed-sibling
     # capability launcher is now exec'd through its verified descriptor, so its
     # argv[0] is /proc/self/fd/N (the recorded residual) rather than the binary
@@ -609,7 +451,7 @@ try:
     direct_pids = [pid for pid, argv in commands.items() if argv and is_capability_child(pid, argv)]
     check("live capability child has exact fixed argv", len(direct_pids) == 1, commands)
     direct_pid = direct_pids[0]
-    actual_env = environ(direct_pid)
+    actual_env = proc_environ(direct_pid)
     capability_token = actual_env.pop("HARNESS_CAPABILITY_TOKEN", "")
     check("capability token is a random lowercase 128-bit identity",
           len(capability_token) == 32 and all(c in "0123456789abcdef" for c in capability_token), capability_token)
@@ -633,20 +475,12 @@ try:
     check("curl uses fd snapshot rather than original auth pathname",
           bool(curl_argv) and all(str(AUTH) not in argv and WEB_SECRET not in argv for argv in curl_argv), curl_argv)
     captured = [pid for pid in descendants if pid != tui.pid]
-    token_env = {pid: environ(pid).get("HARNESS_CAPABILITY_TOKEN") for pid in captured if cmdline(pid)}
+    token_env = {pid: proc_environ(pid).get("HARNESS_CAPABILITY_TOKEN") for pid in captured if proc_cmdline(pid)}
     check("capability token survives every delegated scrub layer",
           bool(token_env) and all(value == capability_token for value in token_env.values()), token_env)
-    mark = len(tui.out); tui.send(b"\x1b")
-    tui.wait(b"cancelled", mark); tui.wait_idle(mark)
-    deadline = time.monotonic() + 3
-    while time.monotonic() < deadline and any(pid_running(pid) for pid in captured):
-        time.sleep(.01)
-    check("TUI Escape kills the complete capability process tree",
-          not any(pid_running(pid) for pid in captured), [(pid, cmdline(pid)) for pid in captured if pid_running(pid)])
-    tui.send(b"\x03"); tui.send(b"\x03")
-    check("TUI remains usable after capability cancellation", tui.exit() == 0)
-    save("capability-cancellation.ansi", tui.out)
-    tui.close(); tui = None
+    cancel_and_close_tui(tui, captured, "TUI Escape kills the complete capability process tree",
+                         "TUI remains usable after capability cancellation", "capability-cancellation.ansi")
+    tui = None
 
     write_config(json="jq")
     tui = Tui(environment("openai", WEB_SERVER.url))
@@ -658,8 +492,8 @@ try:
     commands = {}
     while time.monotonic() < deadline:
         tui.read()
-        descendants = tui.descendants()
-        commands = {pid: cmdline(pid) for pid in descendants}
+        descendants = tui.descendant_pids()
+        commands = {pid: proc_cmdline(pid) for pid in descendants}
         jq_pids = [pid for pid, argv in commands.items()
                    if argv and Path(argv[0]).name == "jq"]
         if jq_pids:
@@ -670,23 +504,15 @@ try:
     check("classic jq delegate is held for cancellation", len(jq_pids) == 1,
           (commands, bytes(tui.out[-2000:]), PROVIDER_STATE["paths"][-4:]))
     captured = [pid for pid in descendants if pid != tui.pid]
-    token_values = {environ(pid).get("HARNESS_CAPABILITY_TOKEN") for pid in captured if cmdline(pid)}
+    token_values = {proc_environ(pid).get("HARNESS_CAPABILITY_TOKEN") for pid in captured if proc_cmdline(pid)}
     check("classic delegate tree shares one valid capability token",
           len(token_values) == 1 and None not in token_values
           and len(next(iter(token_values))) == 32
           and all(c in "0123456789abcdef" for c in next(iter(token_values))), token_values)
-    mark = len(tui.out); tui.send(b"\x1b")
-    tui.wait(b"cancelled", mark); tui.wait_idle(mark)
-    deadline = time.monotonic() + 3
-    while time.monotonic() < deadline and any(pid_running(pid) for pid in captured):
-        time.sleep(.01)
-    check("TUI Escape kills timed classic delegate process groups",
-          not any(pid_running(pid) for pid in captured), [(pid, cmdline(pid)) for pid in captured if pid_running(pid)])
-    CONTROLLED_PIDS.clear()
-    tui.send(b"\x03"); tui.send(b"\x03")
-    check("TUI remains usable after classic delegate cancellation", tui.exit() == 0)
-    save("capability-classic-cancellation.ansi", tui.out)
-    tui.close(); tui = None
+    cancel_and_close_tui(tui, captured, "TUI Escape kills timed classic delegate process groups",
+                         "TUI remains usable after classic delegate cancellation",
+                         "capability-classic-cancellation.ansi", clear_controlled=True)
+    tui = None
     write_config()
 
     check("all provider requests used expected wire routes",
@@ -710,5 +536,4 @@ finally:
     WEB_SERVER.close()
     PROVIDER_SERVER.shutdown()
     PROVIDER_SERVER.server_close()
-    PROVIDER_THREAD.join(timeout=2)
     TMP.cleanup()

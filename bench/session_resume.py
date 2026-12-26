@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Run and independently verify the built-binary snapshot+tail resume benchmark."""
 
-import hashlib
 import json
 from pathlib import Path
 import subprocess
-import sys
+
+import bench_support
 
 ROOT = Path(__file__).resolve().parent.parent
 GATE_NS = 50_000_000
@@ -18,11 +18,6 @@ SHAPE_FIELDS = (
     "tail_bytes",
     "payload_bytes",
 )
-
-
-def percentile(sorted_values, numerator):
-    rank = (len(sorted_values) * numerator + 99) // 100
-    return sorted_values[rank - 1]
 
 
 def run(binary):
@@ -38,13 +33,7 @@ def run(binary):
 
 
 def validate(row):
-    durations = row["durations_ns"]
-    assert row["iterations"] == len(durations) == 30
-    assert all(value > 0 for value in durations)
-    ordered = sorted(durations)
-    assert row["median_ns"] == ordered[(len(ordered) - 1) // 2]
-    assert row["p95_ns"] == percentile(ordered, 95)
-    assert row["max_ns"] == ordered[-1]
+    bench_support.check_duration_stats(row, 30)
     assert row["p95_ns"] <= GATE_NS, row
     assert 0 < row["log_offset"] < row["log_bytes"], row
     if row["fixture"] == "full":
@@ -64,15 +53,7 @@ def shape(row):
 
 
 def main():
-    if len(sys.argv) > 3:
-        raise SystemExit("usage: bench/session_resume.py [OUTPUT_DIR [BINARY]]")
-    output = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "evidence/phase2/session"
-    binary = Path(sys.argv[2]) if len(sys.argv) > 2 else ROOT / "harness"
-    if not output.is_absolute():
-        output = ROOT / output
-    if not binary.is_absolute():
-        binary = ROOT / binary
-    output.mkdir(parents=True, exist_ok=True)
+    output, binary = bench_support.parse_evidence_args(ROOT / "evidence/phase2/session", ROOT)
     raw, rows = run(binary)
     repeat_raw, repeat_rows = run(binary)
     comparisons = []
@@ -80,30 +61,23 @@ def main():
         assert row["fixture"] == repeat["fixture"]
         assert shape(row) == shape(repeat), (row, repeat)
         comparisons.append({"fixture": row["fixture"], **shape(row)})
-    digest = hashlib.sha256(binary.read_bytes()).hexdigest()
+    digest = bench_support.file_sha256(binary)
     repeat_evidence = {
         "binary_sha256": digest,
         "deterministic_shape": True,
         "fields": list(SHAPE_FIELDS),
         "fixtures": comparisons,
     }
-    summary = {
-        "binary": str(binary),
-        "binary_size_bytes": binary.stat().st_size,
-        "binary_sha256": digest,
-        "command": [str(binary), "session-bench"],
-        "gate": "p95 <= 50 ms; tail rows read less than the prefix; full row reads exactly offset+tail; side row reads a verified blob",
-        "gate_ns": GATE_NS,
-        "passed": True,
-        "deterministic_repeat": True,
-        "fixtures": rows,
-    }
+    summary = bench_support.evidence_summary(
+        binary, "session-bench",
+        "p95 <= 50 ms; tail rows read less than the prefix; full row reads exactly offset+tail; side row reads a verified blob",
+        GATE_NS, digest, fixtures=rows)
     repeat_dir = output / "repeat"
     repeat_dir.mkdir(parents=True, exist_ok=True)
     (output / "raw.jsonl").write_text(raw)
-    (output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+    bench_support.write_json(output / "summary.json", summary)
     (repeat_dir / "raw.jsonl").write_text(repeat_raw)
-    (repeat_dir / "shape-check.json").write_text(json.dumps(repeat_evidence, indent=2) + "\n")
+    bench_support.write_json(repeat_dir / "shape-check.json", repeat_evidence)
     for row in rows:
         print(
             f"ok {row['fixture']}: median={row['median_ns']} ns "

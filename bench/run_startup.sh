@@ -32,7 +32,7 @@ mkdir -p "$ref" "$out"
 # them verbatim in run-metadata.json.
 runner_cc=${CC:-cc}
 runner_cflags="-O2 -Wall -Wextra"
-harness_build_flags="--lto thin --opt 3 harness.app.main"
+harness_build_flags="--lto full --opt z harness.app.main"
 test_cmd="blood test"
 
 # Intentional word splitting of the flag variables.

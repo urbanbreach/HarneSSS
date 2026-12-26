@@ -1,0 +1,142 @@
+#!/usr/bin/env python3
+"""Fresh release-closure audit for the parity manifest and gate evidence.
+
+Usage:
+  python3 tests/parity_closure_audit.py --project . --output evidence/phase17/parity-closure-audit.json
+"""
+import argparse
+import hashlib
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+DEFAULT_PROJECT = HERE.parent
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--project", type=Path, default=DEFAULT_PROJECT)
+    parser.add_argument("--output", type=Path)
+    args = parser.parse_args()
+    project = args.project.resolve()
+    checks = []
+    failures = []
+
+    def check(name, condition, detail=None):
+        if condition:
+            checks.append(name)
+            print(f"ok: {name}")
+        else:
+            failures.append({"name": name, "detail": detail})
+            print(f"FAIL: {name}: {detail!r}")
+
+    manifest = json.loads((project / "docs/parity.json").read_text())
+    rows = manifest.get("rows", [])
+    statuses = {}
+    for row in rows:
+        statuses[row.get("status")] = statuses.get(row.get("status"), 0) + 1
+    check("parity manifest has 130 rows", len(rows) == 130, len(rows))
+    check("every parity row is complete", statuses == {"complete": len(rows)} and len(rows) > 0, statuses)
+    check("every parity row has verification items",
+          all(isinstance(row.get("verification"), list) and len(row["verification"]) > 0 for row in rows),
+          [row.get("id") for row in rows if not row.get("verification")])
+    check("every parity row records notes/evidence",
+          all(isinstance(row.get("notes"), str) and row["notes"].strip() for row in rows),
+          [row.get("id") for row in rows if not row.get("notes")])
+    missing_evidence = []
+    required_evidence = [
+        "evidence/phase17/performance-audit.md",
+        "evidence/phase17/performance/scorecard/scorecard.json",
+        "evidence/phase17/performance/loc.json",
+        "evidence/phase17/performance/optional-components.json",
+        "evidence/phase17/release-acceptance.json",
+        "evidence/phase17/release-gate/logs/gate-status.json",
+        "evidence/phase17/release-gate/release-bundle.json",
+        "evidence/phase17/release-gate/startup/gates.json",
+        "evidence/phase17/release-gate/clean-room/clean-room.json",
+        "evidence/phase17/release-gate/contract-freeze.json",
+        "evidence/phase17/naming-audit.md",
+        "evidence/phase17/fuzz-robustness.md",
+        "evidence/phase17/release-archive.md",
+        "evidence/phase16/arm64-clean-room.json",
+        "evidence/phase16/arm64-release.lock",
+        "evidence/phase16/platform-matrix.json",
+        "evidence/phase16/release-reproducibility.json",
+        "evidence/phase16/clean-room-install.json",
+        "evidence/phase16/platform-and-update.md",
+    ]
+    for rel in required_evidence:
+        if not (project / rel).is_file():
+            missing_evidence.append(rel)
+    check("required phase16/17 evidence files exist", not missing_evidence, missing_evidence)
+
+    parity_md = (project / "docs/parity.md").read_text()
+    check("parity markdown summary reports all complete",
+          "130 rows: 130 `complete`, 0 `in_progress`, and 0 `pending`" in parity_md)
+    check("parity markdown mirrors every row id",
+          all(f"`{row['id']}`" in parity_md for row in rows))
+    check("parity markdown has no pending/in_progress row statuses",
+          "| pending |" not in parity_md and "| in_progress |" not in parity_md)
+
+    contracts = subprocess.run(
+        [sys.executable, str(project / "evidence/phase8/contract-freeze/verify-contracts-v2.py"),
+         "--project", str(project)],
+        capture_output=True, text=True)
+    check("contracts-v2 verifier passes", contracts.returncode == 0, contracts.stdout[-400:] + contracts.stderr[-400:])
+
+    gate = json.loads((project / "evidence/phase17/release-gate/logs/gate-status.json").read_text())
+    bad_gate = [name for name, record in gate.items() if record.get("returncode") != 0]
+    check("release gate records 60 passing entries", len(gate) == 60 and not bad_gate, {"count": len(gate), "bad": bad_gate})
+    startup = json.loads((project / "evidence/phase17/release-gate/startup/gates.json").read_text())
+    check("startup gates pass", startup.get("ok") is True, startup.get("ok"))
+    release_bundle = json.loads((project / "evidence/phase17/release-gate/release-bundle.json").read_text())
+    lock = {}
+    for line in (project / "release.lock").read_text().splitlines():
+        if "=" in line and not line.lstrip().startswith("#"):
+            k, v = line.split("=", 1)
+            lock[k] = v
+    check("release bundle matches release.lock",
+          release_bundle.get("sha256") == lock.get("sha256")
+          and release_bundle.get("archive") == lock.get("archive"),
+          {"bundle": release_bundle, "lock": lock})
+    archive_path = project / "evidence/phase17/release-gate/release" / lock["archive"]
+    check("release archive artifact exists and matches lock digest",
+          archive_path.is_file() and hashlib.sha256(archive_path.read_bytes()).hexdigest() == lock["sha256"],
+          str(archive_path))
+    formula = (project / "scripts/packaging/homebrew/harness.rb").read_text()
+    pkgbuild = (project / "scripts/packaging/aur/PKGBUILD").read_text()
+    check("Homebrew and AUR templates pin final release digest",
+          f'sha256 "{lock["sha256"]}"' in formula and f"sha256sums=('{lock['sha256']}')" in pkgbuild)
+    clean = json.loads((project / "evidence/phase17/release-gate/clean-room/clean-room.json").read_text())
+    check("clean-room proof passes", clean.get("ok") is True and len(clean.get("checks", [])) >= 50,
+          {"ok": clean.get("ok"), "checks": len(clean.get("checks", []))})
+    acceptance = json.loads((project / "evidence/phase17/release-acceptance.json").read_text())
+    check("release acceptance record is present and records local gate plus external CI gap",
+          acceptance.get("release_gate", {}).get("returncode") == 0
+          and acceptance.get("ci_status", {}).get("hosted_ci_run") is False
+          and acceptance.get("publication", {}).get("published_to_github_releases") is False,
+          acceptance.get("ci_status"))
+    report = {
+        "ok": not failures,
+        "rows": len(rows),
+        "statuses": statuses,
+        "checks": checks,
+        "failures": failures,
+        "release_archive": {
+            "path": str(archive_path.relative_to(project)),
+            "sha256": lock["sha256"],
+            "bytes": archive_path.stat().st_size if archive_path.exists() else 0,
+        },
+        "external_gaps": acceptance.get("ci_status", {}),
+    }
+    if args.output:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(json.dumps(report, indent=2) + "\n")
+    print(f"summary: {len(checks)} checks, {len(failures)} failures")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

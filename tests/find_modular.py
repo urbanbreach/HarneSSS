@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
 """Modular reachability and hostile-delegate checks for file discovery."""
 import argparse
-import json
 import os
 from pathlib import Path
 import shutil
-import subprocess
 import sys
 import tempfile
-import time
+
+from harness_support import clean_environment, record_check, run_json as run, write_report, write_stub
 
 
 def main():
@@ -24,26 +23,12 @@ def main():
     native_root = args.native_root.resolve()
     checks = []
 
-    def run(binary, *arguments, env=None, timeout=20):
-        started = time.perf_counter_ns()
-        completed = subprocess.run([str(binary), *map(str, arguments)], capture_output=True,
-                                   env=env, timeout=timeout)
-        wall = time.perf_counter_ns() - started
-        try:
-            payload = json.loads(completed.stdout) if completed.stdout else None
-        except json.JSONDecodeError:
-            payload = {"invalid_stdout": completed.stdout.decode("utf-8", errors="replace")}
-        return completed, payload, wall
-
     def check(name, condition, detail):
-        checks.append({"name": name, "ok": bool(condition), "detail": detail})
-        print(f"{'ok' if condition else 'FAIL'}: {name}")
+        record_check(checks, name, condition, detail)
 
     def clean_env():
-        env = os.environ.copy()
-        for key in ("HARNESS_FIND_NATIVE", "HARNESS_FIND_FD", "HARNESS_FIND_DELEGATING", "HARNESS_STUB_MARKER"):
-            env.pop(key, None)
-        return env
+        return clean_environment(remove=("HARNESS_FIND_NATIVE", "HARNESS_FIND_FD",
+                                         "HARNESS_FIND_DELEGATING", "HARNESS_STUB_MARKER"))
 
     for command in (("--version",), ("--help",), ("status", "--json")):
         core, _, _ = run(harness, *command, env=clean_env())
@@ -65,10 +50,7 @@ def main():
                     "--yes", "--json", *extra]
 
         def stub(name, body, mode=0o755):
-            path = root / name
-            path.write_text("#!/bin/sh\n" + body)
-            path.chmod(mode)
-            return path
+            return write_stub(root, name, body, mode)
 
         def override_env(backend, path):
             env = clean_env()
@@ -206,9 +188,7 @@ def main():
     report = {"harness": str(harness), "helpers": {k: str(v) for k, v in helpers.items()},
               "checks": checks, "passed": sum(c["ok"] for c in checks), "total": len(checks),
               "ok": all(c["ok"] for c in checks)}
-    if args.output:
-        args.output.parent.mkdir(parents=True, exist_ok=True)
-        args.output.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
+    write_report(args.output, report)
     print(f"{report['passed']}/{report['total']} modular find checks passed")
     return 0 if report["ok"] else 1
 

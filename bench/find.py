@@ -1,36 +1,15 @@
 #!/usr/bin/env python3
 """Correctness-checked, interleaved benchmark for direct and delegated find paths."""
-import argparse
 import fnmatch
 import json
 import os
 from pathlib import Path
 import re
-import statistics
-import subprocess
 import tempfile
-import time
+
+import bench_support
 
 PATHS = ("native-direct", "fd-direct", "native-delegated", "fd-delegated")
-
-
-def percentile(values, fraction):
-    ordered = sorted(values)
-    return ordered[min(len(ordered) - 1, int(len(ordered) * fraction))]
-
-
-def summarize(values):
-    return {"median_ns": statistics.median(values), "p95_ns": percentile(values, 0.95),
-            "min_ns": min(values), "max_ns": max(values), "samples_ns": values}
-
-
-def ratio_summary(summary, paths):
-    fastest = min(paths, key=lambda path: summary[path]["median_ns"])
-    fastest_value = summary[fastest]["median_ns"]
-    return {"fastest": fastest, "paths": {path: {
-        "median_ratio_to_fastest": summary[path]["median_ns"] / fastest_value,
-        "within_10_percent": summary[path]["median_ns"] / fastest_value <= 1.10,
-    } for path in paths}}
 
 
 def inventory(root, matcher, ignored):
@@ -55,15 +34,8 @@ def inventory(root, matcher, ignored):
 
 
 def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("output", type=Path)
-    parser.add_argument("--harness", type=Path, default=Path("./harness"))
-    parser.add_argument("--native", type=Path, default=Path("./harness-find"))
-    parser.add_argument("--fd", type=Path, default=Path("./harness-find-fd"))
-    parser.add_argument("--runs", type=int, default=30)
-    args = parser.parse_args()
-    if args.runs < 1:
-        raise SystemExit("--runs must be positive")
+    parser = bench_support.bench_parser({"native": "./harness-find", "fd": "./harness-find-fd"})
+    args = bench_support.parse_interleaved(parser)
     harness, native, fd = args.harness.resolve(), args.native.resolve(), args.fd.resolve()
 
     with tempfile.TemporaryDirectory(prefix="harness-find-bench-") as temporary:
@@ -158,10 +130,7 @@ def main():
             samples = {path: [] for path in PATHS}
             verification = {path: {"runs": 0, "files": 0, "stdout_bytes": 0, "sha256": set()} for path in PATHS}
             for run_index in range(args.runs):
-                rotation = run_index % len(PATHS)
-                order = PATHS[rotation:] + PATHS[:rotation]
-                if run_index % 2:
-                    order = tuple(reversed(order))
+                order = bench_support.interleaved_order(PATHS, run_index)
                 payloads = {}
                 for path in order:
                     direct = path.endswith("-direct")
@@ -172,9 +141,7 @@ def main():
                         command.append("find")
                     command += ["--workspace", str(root), "--pattern", pattern, "--backend", backend,
                                 "--yes", "--json", *extra]
-                    started = time.perf_counter_ns()
-                    completed = subprocess.run(command, capture_output=True, env=env, timeout=90)
-                    elapsed = time.perf_counter_ns() - started
+                    elapsed, completed = bench_support.timed_run(command, env)
                     try:
                         payload = json.loads(completed.stdout)
                     except json.JSONDecodeError:
@@ -185,23 +152,13 @@ def main():
                                          f"actual={str(payload)[:500]!r} stderr={completed.stderr[:500]!r}")
                     payloads[path] = payload
                     samples[path].append(elapsed)
-                    verification[path]["runs"] += 1
+                    bench_support.record_output(verification[path], completed.stdout)
                     verification[path]["files"] += len(payload["files"])
-                    verification[path]["stdout_bytes"] += len(completed.stdout)
-                    import hashlib
-                    verification[path]["sha256"].add(hashlib.sha256(completed.stdout).hexdigest())
-                reference = payloads[order[0]]
-                if any(payloads[path] != reference for path in order[1:]):
-                    raise SystemExit(f"{name} run {run_index} produced different JSON across execution paths")
+                bench_support.require_equal_outputs(payloads, order, f"{name} run {run_index} produced different JSON across execution paths")
                 report["cross_path_comparisons"] += 1
-            summary = {path: summarize(samples[path]) for path in PATHS}
-            for path in PATHS:
-                verification[path]["sha256"] = sorted(verification[path]["sha256"])
-                summary[path]["output_verification"] = verification[path]
-            direct = ratio_summary(summary, ("native-direct", "fd-direct"))
-            delegated = ratio_summary(summary, ("native-delegated", "fd-delegated"))
-            overhead = {backend: summary[f"{backend}-delegated"]["median_ns"] / summary[f"{backend}-direct"]["median_ns"]
-                        for backend in ("native", "fd")}
+            summary = {path: bench_support.summarize_ns(samples[path]) for path in PATHS}
+            bench_support.finalize_verification(summary, verification, PATHS)
+            direct, delegated, overhead = bench_support.backend_comparisons(summary, ("native", "fd"))
             report["workloads"][name] = {
                 "fixture": str(root), "fixture_files": sum(len(files) for _, _, files in os.walk(root)),
                 "fixture_bytes": sum(path.stat().st_size for path in root.rglob("*") if path.is_file()),
@@ -210,31 +167,15 @@ def main():
                 "direct_comparison": direct, "delegated_comparison": delegated,
                 "delegate_median_overhead_ratio": overhead,
             }
-            print(name, {path: round(summary[path]["median_ns"] / 1e6, 3) for path in PATHS})
-            print("  direct", direct["fastest"], {path: round(value["median_ratio_to_fastest"], 3)
-                                                   for path, value in direct["paths"].items()})
-            print("  delegated", delegated["fastest"], {path: round(value["median_ratio_to_fastest"], 3)
-                                                         for path, value in delegated["paths"].items()})
+            bench_support.print_interleaved_workload(name, summary, PATHS, direct, delegated)
             print("  delegate overhead", {path: round(value, 3) for path, value in overhead.items()})
 
-        report["all_output_verified"] = all(
-            path["output_verification"]["runs"] == args.runs and
-            path["output_verification"]["files"] == args.runs * workload["expected_emitted"] and
-            len(path["output_verification"]["sha256"]) == 1
-            for workload in report["workloads"].values() for path in workload["paths"].values())
-        report["expected_cross_path_comparisons"] = args.runs * len(report["workloads"])
-        report["all_comparisons_equal"] = report["cross_path_comparisons"] == report["expected_cross_path_comparisons"]
-        report["direct_within_10_percent"] = all(value["within_10_percent"] for workload in report["workloads"].values()
-                                                 for value in workload["direct_comparison"]["paths"].values())
-        report["delegated_within_10_percent"] = all(value["within_10_percent"] for workload in report["workloads"].values()
-                                                    for value in workload["delegated_comparison"]["paths"].values())
+        bench_support.finalize_workload_report(
+            report, args.runs, count_key="files", expected_key="expected_emitted")
         report["gate_scope"] = "correctness and output identity are gated; timing ratios select the production default and are reported without a parity claim"
         report["comparison_policy"] = "any mismatch raises SystemExit before a report is written; the counter records completed equal comparisons only"
-        args.output.parent.mkdir(parents=True, exist_ok=True)
-        args.output.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
-        print(f"all_output_verified={report['all_output_verified']} comparisons={report['cross_path_comparisons']}/{report['expected_cross_path_comparisons']}")
-        print(f"direct_within_10_percent={report['direct_within_10_percent']} delegated_within_10_percent={report['delegated_within_10_percent']}")
-        return 0 if report["all_output_verified"] and report["all_comparisons_equal"] else 2
+        bench_support.write_report(args.output, report, ensure_ascii=True)
+        return bench_support.finish_interleaved_report(report)
 
 
 if __name__ == "__main__":

@@ -2,14 +2,21 @@
 """Differential conformance for the production native and ripgrep search backends."""
 import argparse
 import hashlib
-import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
-import time
+
+from harness_support import (
+    canonical_json_bytes,
+    error_payload,
+    json_payload,
+    run_process,
+    timed_process,
+    write_report,
+)
 
 BACKENDS = ("native", "ripgrep")
 MAX_OUTPUT_BYTES = 1024 * 1024
@@ -18,19 +25,12 @@ MAX_OUTPUT_BYTES = 1024 * 1024
 def invoke(harness: Path, workspace: Path, pattern: str, backend: str, *extra: str, prefix=()):
     command = [*prefix, str(harness), "search", "--workspace", str(workspace), "--pattern", pattern,
                "--backend", backend, "--json", *extra]
-    started = time.perf_counter_ns()
-    completed = subprocess.run(command, capture_output=True, timeout=20)
-    wall_ns = time.perf_counter_ns() - started
-    stdout = completed.stdout
-    try:
-        decoded = stdout.decode("utf-8")
-        payload = json.loads(decoded) if decoded else None
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        payload = {"invalid_stdout": stdout.decode("utf-8", errors="replace")}
+    code, stdout, stderr, wall_ns = timed_process(command, timeout=20)
+    payload = json_payload(stdout)
     return {
-        "code": completed.returncode,
+        "code": code,
         "payload": payload,
-        "stderr": completed.stderr.decode("utf-8", errors="replace"),
+        "stderr": stderr.decode("utf-8", errors="replace"),
         "stdout_bytes": len(stdout),
         "stdout_sha256": hashlib.sha256(stdout).hexdigest(),
         "wall_ns": wall_ns,
@@ -62,8 +62,7 @@ def evidence_result(result):
 
 
 def canonical_match(path, text):
-    payload = {"matches": [{"path": path, "line": 1, "column": 1, "text": text}], "truncated": False}
-    return json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8") + b"\n"
+    return canonical_json_bytes({"matches": [{"path": path, "line": 1, "column": 1, "text": text}], "truncated": False})
 
 
 def main():
@@ -111,6 +110,10 @@ def main():
             actual = payload.get("matches") if isinstance(payload, dict) else None
             if actual != expected:
                 fail_independent(case, {"backend": backend, "expected": expected, "actual": actual})
+
+    def run_backends(workspace, pattern, *extra, prefix=()):
+        return {backend: invoke(harness, workspace, pattern, backend, *extra, prefix=prefix)
+                for backend in BACKENDS}
 
     with tempfile.TemporaryDirectory(prefix="harness search conformance ") as temporary:
         base = Path(temporary)
@@ -160,7 +163,7 @@ def main():
         for pattern in ("foo12", "foo", "foo[0-9]+", "foo[0-9]+|Foo", "fo+", "foo|Foo", "foo|", "a*",
                         "éfoo", "^", "$", "^$", "foo34$", "\\r$", "\\x0D$", "(?<=foo)bar", "(foo)\\1",
                         "Foo", "does-not-exist"):
-            results = {b: invoke(harness, root, pattern, b, "--yes") for b in BACKENDS}
+            results = run_backends(root, pattern, "--yes")
             record(f"matches {pattern!r}", results, expected_codes={"native": 0, "ripgrep": 0})
             if pattern == "foo12":
                 expect_matches(f"matches {pattern!r}", results, [
@@ -177,7 +180,7 @@ def main():
         }
         for pattern, expected in empty_expectations.items():
             case = f"empty-match iteration {pattern!r}"
-            results = {b: invoke(harness, empty_root, pattern, b, "--yes") for b in BACKENDS}
+            results = run_backends(empty_root, pattern, "--yes")
             record(case, results, expected_codes={"native": 0, "ripgrep": 0})
             expect_matches(case, results, expected)
 
@@ -190,7 +193,7 @@ def main():
         }
         for pattern, columns in unicode_empty_expectations.items():
             case = f"unicode empty-match iteration {pattern!r}"
-            results = {b: invoke(harness, unicode_empty_root, pattern, b, "--yes") for b in BACKENDS}
+            results = run_backends(unicode_empty_root, pattern, "--yes")
             record(case, results, expected_codes={"native": 0, "ripgrep": 0})
             expected = [{"path": "unicode.txt", "line": 1, "column": column, "text": "éfoo42"} for column in columns]
             expect_matches(case, results, expected)
@@ -202,12 +205,12 @@ def main():
         }
         for pattern, expected in utf_expectations.items():
             case = f"per-line UTF-8 filtering {pattern!r}"
-            results = {b: invoke(harness, root, pattern, b, "--yes") for b in BACKENDS}
+            results = run_backends(root, pattern, "--yes")
             record(case, results, expected_codes={"native": 0, "ripgrep": 0})
             expect_matches(case, results, expected)
 
         global_case = "global gitignore exclusion"
-        global_results = {b: invoke(harness, root, "foo104", b, "--yes") for b in BACKENDS}
+        global_results = run_backends(root, "foo104", "--yes")
         record(global_case, global_results, expected_codes={"native": 0, "ripgrep": 0})
         expect_matches(global_case, global_results, [])
 
@@ -221,11 +224,11 @@ def main():
         (ambiguous / "valid.txt").write_text("foo-valid\n")
         write_ambiguous(ambiguous, b"foo-ambiguous\n")
         ambiguous_case = "ambiguous non-UTF-8 path is an error"
-        ambiguous_results = {b: invoke(harness, ambiguous, "foo", b, "--yes") for b in BACKENDS}
+        ambiguous_results = run_backends(ambiguous, "foo", "--yes")
         record(ambiguous_case, ambiguous_results, expected_codes={"native": 2, "ripgrep": 2})
         for backend in BACKENDS:
             payload = ambiguous_results[backend]["payload"]
-            if not isinstance(payload, dict) or "error" not in payload or "matches" in payload:
+            if not error_payload(payload, forbid=("matches",)):
                 fail_independent(ambiguous_case, {"backend": backend, "payload": payload})
 
         nonmatching_ambiguous = base / "nonmatching ambiguous path"
@@ -233,10 +236,10 @@ def main():
         (nonmatching_ambiguous / "valid.txt").write_text("foo-valid\n")
         write_ambiguous(nonmatching_ambiguous, b"nothing\n")
         nonmatching_case = "nonmatching ambiguous path fails closed natively"
-        nonmatching_results = {b: invoke(harness, nonmatching_ambiguous, "foo-valid", b, "--yes") for b in BACKENDS}
+        nonmatching_results = run_backends(nonmatching_ambiguous, "foo-valid", "--yes")
         record(nonmatching_case, nonmatching_results, expected_codes={"native": 2, "ripgrep": 0}, require_equal=False)
         native_payload = nonmatching_results["native"]["payload"]
-        if not isinstance(native_payload, dict) or "error" not in native_payload:
+        if not error_payload(native_payload):
             fail_independent(nonmatching_case, {"backend": "native", "payload": native_payload})
         expected_nonmatching = [{"path": "valid.txt", "line": 1, "column": 1, "text": "foo-valid"}]
         if nonmatching_results["ripgrep"]["payload"].get("matches") != expected_nonmatching:
@@ -252,10 +255,10 @@ def main():
         (ignored_ambiguous / "valid.md").write_text("foo-valid\n")
         write_ambiguous(ignored_ambiguous, b"foo-ignored\n")
         ignored_case = "ignored ambiguous path fails closed natively"
-        ignored_results = {b: invoke(harness, ignored_ambiguous, "foo", b, "--yes") for b in BACKENDS}
+        ignored_results = run_backends(ignored_ambiguous, "foo", "--yes")
         record(ignored_case, ignored_results, expected_codes={"native": 2, "ripgrep": 0}, require_equal=False)
         native_payload = ignored_results["native"]["payload"]
-        if not isinstance(native_payload, dict) or "error" not in native_payload:
+        if not error_payload(native_payload):
             fail_independent(ignored_case, {"backend": "native", "payload": native_payload})
         expected_ignored = [{"path": "valid.md", "line": 1, "column": 1, "text": "foo-valid"}]
         if ignored_results["ripgrep"]["payload"].get("matches") != expected_ignored:
@@ -268,13 +271,13 @@ def main():
         exact_prefix = (b"x\n" * 1000) + exact_payload
         remaining = 1024 * 1024 - len(exact_prefix)
         (exact_root / "exact-limit.txt").write_bytes(exact_prefix + b"x" * (remaining - 1) + b"\n")
-        exact_results = {b: invoke(harness, exact_root, "foo-exact", b, "--yes") for b in BACKENDS}
+        exact_results = run_backends(exact_root, "foo-exact", "--yes")
         record("exact file-size boundary", exact_results, expected_codes={"native": 0, "ripgrep": 0})
         expect_matches("exact file-size boundary", exact_results, [
             {"path": "exact-limit.txt", "line": 1001, "column": 1, "text": "foo-exact"},
         ])
 
-        results = {b: invoke(harness, root, "foo", b, "--yes", "--limit", "1") for b in BACKENDS}
+        results = run_backends(root, "foo", "--yes", "--limit", "1")
         record("match limit and truncation", results, expected_codes={"native": 0, "ripgrep": 0})
         for backend in BACKENDS:
             payload = results[backend]["payload"]
@@ -282,7 +285,7 @@ def main():
                 fail_independent("match limit and truncation", {"backend": backend, "payload": payload})
 
         all_case = "shared file-filter result"
-        all_results = {b: invoke(harness, root, "foo", b, "--yes", "--limit", "512") for b in BACKENDS}
+        all_results = run_backends(root, "foo", "--yes", "--limit", "512")
         record(all_case, all_results, expected_codes={"native": 0, "ripgrep": 0})
         forbidden = (".hidden", "ignored.txt", "gitignored.txt", "global-secret.txt", "binary.bin",
                      "large.txt", "link.txt", "escape", "internal-dir")
@@ -293,7 +296,7 @@ def main():
                 fail_independent(all_case, {"backend": backend, "leaked": leaked})
 
         if shutil.which("prlimit"):
-            limited = {b: invoke(harness, root, "foo", b, "--yes", prefix=("prlimit", "--nofile=17", "--")) for b in BACKENDS}
+            limited = run_backends(root, "foo", "--yes", prefix=("prlimit", "--nofile=17", "--"))
             record("descriptor-limited workers", limited, expected_codes={"native": 0, "ripgrep": 0})
 
         error_cases = [
@@ -306,7 +309,7 @@ def main():
             ("zero timeout", "foo", root, ("--yes", "--timeout-ms", "0"), 2),
         ]
         for name, pattern, workspace, extra, code in error_cases:
-            results = {b: invoke(harness, workspace, pattern, b, *extra) for b in BACKENDS}
+            results = run_backends(workspace, pattern, *extra)
             record(name, results, expected_codes={"native": code, "ripgrep": code})
 
         if not hasattr(os, "geteuid") or os.geteuid() != 0:
@@ -317,7 +320,7 @@ def main():
             secret.write_text("foo-secret\n")
             secret.chmod(0)
             try:
-                unreadable_results = {b: invoke(harness, unreadable, "foo", b, "--yes") for b in BACKENDS}
+                unreadable_results = run_backends(unreadable, "foo", "--yes")
             finally:
                 secret.chmod(0o600)
             record("unreadable file is a normalized operational error", unreadable_results,
@@ -332,12 +335,12 @@ def main():
         boundary = base / "exact output boundary"
         boundary.mkdir()
         (boundary / "boundary.txt").write_text(exact_text + "\n")
-        raw_rg = subprocess.run([
+        raw_rg = run_process([
             "/usr/bin/rg", "--json", "--no-config", "--crlf", "--with-filename", "--line-number",
             "--column", "--color", "never", "--max-filesize", "1048576", "--", "foo", ".",
-        ], cwd=boundary, capture_output=True, timeout=20)
+        ], cwd=boundary, timeout=20)
         boundary_case = "exact output boundary with raw JSON overhead"
-        boundary_results = {b: invoke(harness, boundary, "foo", b, "--yes", "--limit", "512") for b in BACKENDS}
+        boundary_results = run_backends(boundary, "foo", "--yes", "--limit", "512")
         record(boundary_case, boundary_results, expected_codes={"native": 0, "ripgrep": 0})
         if raw_rg.returncode != 0 or len(raw_rg.stdout) <= MAX_OUTPUT_BYTES:
             fail_independent(boundary_case, {"raw_rg_code": raw_rg.returncode, "raw_rg_bytes": len(raw_rg.stdout)})
@@ -354,11 +357,11 @@ def main():
         over_boundary.mkdir()
         (over_boundary / "boundary.txt").write_text(exact_text + "x\n")
         over_case = "one byte over output boundary"
-        over_results = {b: invoke(harness, over_boundary, "foo", b, "--yes", "--limit", "512") for b in BACKENDS}
+        over_results = run_backends(over_boundary, "foo", "--yes", "--limit", "512")
         record(over_case, over_results, expected_codes={"native": 2, "ripgrep": 2})
         for backend in BACKENDS:
             payload = over_results[backend]["payload"]
-            if not isinstance(payload, dict) or "error" not in payload or "matches" in payload:
+            if not error_payload(payload, forbid=("matches",)):
                 fail_independent(over_case, {"backend": backend, "payload": payload})
 
         # Each file is below the 1 MiB per-file ceiling; aggregate JSON exceeds the 1 MiB output ceiling.
@@ -367,7 +370,7 @@ def main():
         line = "foo" + ("x" * 2045) + "\n"
         for file_index in range(6):
             (oversized / f"{file_index}.txt").write_text(line * 100)
-        results = {b: invoke(harness, oversized, "foo", b, "--yes", "--limit", "512") for b in BACKENDS}
+        results = run_backends(oversized, "foo", "--yes", "--limit", "512")
         record("aggregate output byte limit", results, expected_codes={"native": 2, "ripgrep": 2})
 
         # A PCRE budget refusal must be computed by the linear fallback, not reported as a no-match.
@@ -375,7 +378,7 @@ def main():
         regex_budget.mkdir()
         (regex_budget / "long-a.txt").write_text("a" * 100_000 + "\n")
         budget_case = "nested quantifier budget falls back to linear no-match"
-        budget_results = {b: invoke(harness, regex_budget, "(a+)+b", b, "--yes") for b in BACKENDS}
+        budget_results = run_backends(regex_budget, "(a+)+b", "--yes")
         record(budget_case, budget_results, expected_codes={"native": 0, "ripgrep": 0})
         expect_matches(budget_case, budget_results, [])
 
@@ -386,19 +389,19 @@ def main():
         (pcre_only / "long-a.txt").write_text("a" * 50_000 + "\n")
         pcre_pattern = "(b+)" + ("a" * 4000) + r"\1"
         pcre_case = "PCRE-only budget exhaustion is explicit"
-        pcre_results = {b: invoke(harness, pcre_only, pcre_pattern, b, "--yes", "--timeout-ms", "10000") for b in BACKENDS}
+        pcre_results = run_backends(pcre_only, pcre_pattern, "--yes", "--timeout-ms", "10000")
         record(pcre_case, pcre_results, expected_codes={"native": 2}, require_equal=False)
         native_payload = pcre_results["native"]["payload"]
-        if not isinstance(native_payload, dict) or "error" not in native_payload or "matches" in native_payload:
+        if not error_payload(native_payload, forbid=("matches",)):
             fail_independent(pcre_case, {"backend": "native", "payload": native_payload})
 
         # Alternation can distinguish leftmost-first from leftmost-longest. It must never use the
         # linear fallback after a PCRE budget refusal, even when rg finishes under its own limit.
         alternation_case = "ambiguous alternation budget refuses linear fallback"
-        alternation_results = {b: invoke(harness, regex_budget, "(a+)+b|foobar", b, "--yes", "--timeout-ms", "10000") for b in BACKENDS}
+        alternation_results = run_backends(regex_budget, "(a+)+b|foobar", "--yes", "--timeout-ms", "10000")
         record(alternation_case, alternation_results, expected_codes={"native": 2}, require_equal=False)
         native_payload = alternation_results["native"]["payload"]
-        if not isinstance(native_payload, dict) or "error" not in native_payload or "matches" in native_payload:
+        if not error_payload(native_payload, forbid=("matches",)):
             fail_independent(alternation_case, {"backend": "native", "payload": native_payload})
 
         # A deterministic deadline workload: about 24 MB cannot be traversed within 1 ms here.
@@ -408,7 +411,7 @@ def main():
         for file_index in range(24):
             (deadline / f"{file_index}.txt").write_text(block * 10)
         deadline_case = "deadline cancellation"
-        results = {b: invoke(harness, deadline, "zzzz-not-present", b, "--yes", "--timeout-ms", "1") for b in BACKENDS}
+        results = run_backends(deadline, "zzzz-not-present", "--yes", "--timeout-ms", "1")
         record(deadline_case, results, expected_codes={"native": 4, "ripgrep": 4})
         for backend in BACKENDS:
             if results[backend]["wall_ns"] >= 5_000_000_000:
@@ -423,9 +426,7 @@ def main():
         "independent_failure_count": len(independent_failures),
         "records": records,
     }
-    if args.output:
-        args.output.parent.mkdir(parents=True, exist_ok=True)
-        args.output.write_text(json.dumps(evidence, indent=2, sort_keys=True) + "\n")
+    write_report(args.output, evidence)
     print(f"{passed}/{len(records)} search cases passed; independent failures={len(independent_failures)}")
     return 1 if failures or passed != len(records) else 0
 

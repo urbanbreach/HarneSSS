@@ -8,7 +8,7 @@ import subprocess
 
 ROOT = Path(__file__).resolve().parent.parent
 SUFFIXES = {".blood", ".py", ".c", ".sh"}
-EXCLUDED = {"evidence", "target", "node_modules"}
+EXCLUDED = {"evidence", "target", "node_modules", "vendor"}
 
 
 def sources():
@@ -50,6 +50,46 @@ def count_blood(path):
     }
 
 
+def count_other(path, suffix):
+    blanks = code = comments = 0
+    in_c_block = False
+    for line in path.read_text(errors="replace").splitlines():
+        stripped = line.strip()
+        if suffix == ".c" and in_c_block:
+            comments += 1
+            if "*/" in stripped:
+                in_c_block = False
+            continue
+        if not stripped:
+            blanks += 1
+        elif stripped.startswith("#") or stripped.startswith("//"):
+            comments += 1
+        else:
+            code += 1
+        if suffix == ".c" and "/*" in stripped and "*/" not in stripped:
+            in_c_block = True
+    return {
+        "name": str(path.relative_to(ROOT)),
+        "lines": blanks + code + comments,
+        "code": code,
+        "comments": comments,
+        "blanks": blanks,
+    }
+
+
+def fallback_language(files, suffix):
+    reports = [count_other(ROOT / path, suffix) for path in files]
+    return {
+        "files": len(reports),
+        "lines": sum(report["lines"] for report in reports),
+        "code": sum(report["code"] for report in reports),
+        "comments": sum(report["comments"] for report in reports),
+        "blanks": sum(report["blanks"] for report in reports),
+        "reports": reports,
+        "inaccurate": False,
+    }
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--output", required=True)
@@ -69,29 +109,60 @@ def main():
         "blanks": sum(report["blanks"] for report in reports),
         "reports": reports,
     }
-    completed = subprocess.run(
-        [args.tokei, "--output", "json", *other_files],
-        cwd=ROOT,
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    tokei = json.loads(completed.stdout)
-    tokei.pop("Total", None)
-    for language in tokei.values():
-        language["files"] = len(language.get("reports", []))
-        language["lines"] = language["blanks"] + language["code"] + language["comments"]
+    try:
+        completed = subprocess.run(
+            [args.tokei, "--output", "json", *other_files],
+            cwd=ROOT,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        tokei = json.loads(completed.stdout)
+        tokei.pop("Total", None)
+        version = subprocess.check_output([args.tokei, "--version"], text=True).strip()
+        for language in tokei.values():
+            language["files"] = len(language.get("reports", []))
+            language["lines"] = language["blanks"] + language["code"] + language["comments"]
+        methodology = "tokei for C/Python/Shell; bench/loc.py for Blood because tokei 15 has no Blood language definition. Blank, // comment, and code lines are counted; triple-quoted block-string lines remain code."
+    except (FileNotFoundError, subprocess.CalledProcessError, json.JSONDecodeError):
+        tokei = {
+            "C": fallback_language([path for path in files if path.suffix == ".c"], ".c"),
+            "Python": fallback_language([path for path in files if path.suffix == ".py"], ".py"),
+            "Shell": fallback_language([path for path in files if path.suffix == ".sh"], ".sh"),
+        }
+        version = "python fallback (tokei unavailable)"
+        methodology = "python fallback for C/Python/Shell when tokei is unavailable; bench/loc.py for Blood. Blank, comment, and code lines are counted."
     languages = {**tokei, "Blood": blood}
     total = {
         key: sum(language[key] for language in languages.values())
         for key in ("lines", "code", "comments", "blanks")
     }
     total["files"] = sum(language.get("files", len(language.get("reports", []))) for language in languages.values())
-    version = subprocess.check_output([args.tokei, "--version"], text=True).strip()
+    components = {}
+    production = {"files": 0, "lines": 0, "code": 0, "comments": 0, "blanks": 0}
+    tests = {"files": 0, "lines": 0, "code": 0, "comments": 0, "blanks": 0}
+    for language_name, language in languages.items():
+        for report in language.get("reports", []):
+            name = report.get("name", "")
+            stats = report.get("stats", report)
+            if "lines" not in stats:
+                stats = dict(stats)
+                stats["lines"] = stats.get("blanks", 0) + stats.get("code", 0) + stats.get("comments", 0)
+            top = name.split("/", 1)[0] if "/" in name else "(root)"
+            bucket = components.setdefault(top, {"files": 0, "lines": 0, "code": 0, "comments": 0, "blanks": 0})
+            is_test = (name.startswith("tests/") and top == "tests") or name.endswith("_tests.blood") or name.endswith("_tests.py")
+            target = tests if is_test else production
+            for key in ("files", "lines", "code", "comments", "blanks"):
+                value = 1 if key == "files" else stats.get(key, 0)
+                bucket[key] += value
+                target[key] += value
     result = {
-        "methodology": "tokei for C/Python/Shell; bench/loc.py for Blood because tokei 15 has no Blood language definition. Blank, // comment, and code lines are counted; triple-quoted block-string lines remain code.",
+        "methodology": methodology,
         "tokei_version": version,
         "languages": languages,
+        "components": dict(sorted(components.items(), key=lambda item: (-item[1]["code"], item[0]))),
+        "production": production,
+        "tests": tests,
         "total": total,
     }
     if args.max_code is not None:

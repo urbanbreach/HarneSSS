@@ -36,8 +36,17 @@ import subprocess
 import tempfile
 import threading
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+
+from harness_support import check as support_check, clean_environment, isolated_env, run_process
+from provider_support import (
+    ProviderHandlerBase,
+    openai_final,
+    openai_tool_opening,
+    prompt_of,
+    sse,
+    start_loopback,
+)
 
 parser = argparse.ArgumentParser()
 parser.add_argument("launcher", type=Path)
@@ -49,11 +58,7 @@ ACP = args.acp.resolve()
 CHECKS = []
 
 
-def check(name, condition, detail=None):
-    if not condition:
-        raise AssertionError(f"{name}: {detail!r}")
-    CHECKS.append(name)
-    print(f"ok: {name}")
+check = lambda name, condition, detail=None: support_check(name, condition, detail, checks=CHECKS)
 
 
 class RecvTimeout(Exception):
@@ -122,77 +127,50 @@ class AcpClient:
 
 # ---------- scripted loopback provider (tests/harness_integration.py pattern) ----------
 
-def sse(delta, finish=None):
-    row = {"choices": [{"delta": delta, "finish_reason": finish}]}
-    return b"data: " + json.dumps(row, separators=(",", ":")).encode() + b"\n\n"
-
-
 READ_ARGUMENTS = json.dumps({"path": "LICENSE"}, separators=(",", ":"))
 WRITE_ARGUMENTS = json.dumps({"path": "note", "content": "written"}, separators=(",", ":"))
-READ_OPENING = sse({"content": "Reading"}) + sse({"tool_calls": [{"index": 0, "id": "call_1",
-    "type": "function", "function": {"name": "read_file", "arguments": READ_ARGUMENTS}}]},
-    "tool_calls") + b"data: [DONE]\n\n"
-WRITE_OPENING = sse({"tool_calls": [{"index": 0, "id": "call_1", "type": "function",
-    "function": {"name": "write_file", "arguments": WRITE_ARGUMENTS}}]}, "tool_calls") + b"data: [DONE]\n\n"
-FINAL = sse({"content": "Done"}, "stop") + b"data: [DONE]\n\n"
-AGAIN = sse({"content": "Again"}, "stop") + b"data: [DONE]\n\n"
+READ_OPENING = sse({"content": "Reading"}) + openai_tool_opening("read_file", READ_ARGUMENTS)
+WRITE_OPENING = openai_tool_opening("write_file", WRITE_ARGUMENTS)
+FINAL = openai_final()
+AGAIN = openai_final("Again")
 
 PROVIDER = {"release": threading.Event()}
 
 
-class ProviderHandler(BaseHTTPRequestHandler):
+class ProviderHandler(ProviderHandlerBase):
     """Scripts SSE responses off the latest user message; write_file always asks."""
 
-    def log_message(self, *args):
-        pass
-
     def do_POST(self):
-        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream")
-        self.end_headers()
-        messages = body["messages"]
-        latest = max((index for index, row in enumerate(messages) if row["role"] == "user"), default=-1)
-        prompt = messages[latest].get("content", "") if latest >= 0 else ""
-        has_tool = latest >= 0 and any(row["role"] == "tool" for row in messages[latest + 1:])
-        try:
-            if has_tool:
-                self.wfile.write(FINAL)
-            elif prompt == "write":
-                self.wfile.write(WRITE_OPENING)
-            elif prompt == "hold":
-                self.wfile.write(sse({"content": "Reading"}))
-                self.wfile.flush()
+        body = self.read_body()
+        prompt, has_tool = prompt_of(body, False)
+        self.begin_sse()
+        if has_tool:
+            self.write_sse(FINAL)
+        elif prompt == "write":
+            self.write_sse(WRITE_OPENING)
+        elif prompt == "hold":
+            if self.write_sse(sse({"content": "Reading"})):
                 PROVIDER["release"].wait(10)
-                self.wfile.write(FINAL)
-            elif prompt == "follow-up":
-                self.wfile.write(AGAIN)
-            else:
-                self.wfile.write(READ_OPENING)
-            self.wfile.flush()
-        except (BrokenPipeError, ConnectionResetError):
-            pass
-        self.close_connection = True
+                self.write_sse(FINAL)
+        elif prompt == "follow-up":
+            self.write_sse(AGAIN)
+        else:
+            self.write_sse(READ_OPENING)
+        self.end_sse()
 
 
-provider_server = ThreadingHTTPServer(("127.0.0.1", 0), ProviderHandler)
-provider_server.daemon_threads = True
-threading.Thread(target=provider_server.serve_forever, daemon=True).start()
-PROVIDER_BASE = f"http://127.0.0.1:{provider_server.server_port}/v1"
+provider_server, PROVIDER_BASE = start_loopback(ProviderHandler)
 
 
 # ---------- isolated fixtures and shared helpers ----------
 
 def isolated_environment(root, provider=False):
-    env = {key: value for key, value in os.environ.items() if not key.startswith("HARNESS_")}
-    env.update({"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": str(root / "home"),
-                "XDG_CONFIG_HOME": str(root / "config"), "XDG_STATE_HOME": str(root / "state"),
-                "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"})
+    extra = {"PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"}
     if provider:
-        env.update({"HARNESS_OPENAI_BASE_URL": PROVIDER_BASE,
-                    "HARNESS_OPENAI_API_KEY": "test-key",
-                    "HARNESS_OPENAI_MODEL": "test-model"})
-    return env
+        extra.update({"HARNESS_OPENAI_BASE_URL": PROVIDER_BASE,
+                      "HARNESS_OPENAI_API_KEY": "test-key",
+                      "HARNESS_OPENAI_MODEL": "test-model"})
+    return isolated_env(root, base=clean_environment("HARNESS_"), extra=extra)
 
 
 class Fixture:
@@ -211,6 +189,11 @@ class Fixture:
         return AcpClient([*argv] + (["--fake"] if fake else []),
                          isolated_environment(self.root, provider=provider), self.workspace)
 
+    def session(self, argv, *, fake=False, provider=False):
+        client = self.client(argv, fake=fake, provider=provider)
+        initialize(client)
+        return client, open_session(client, self)
+
     def session_log(self, session_id):
         return self.root / "state" / "harness" / "sessions" / session_id / "session.log"
 
@@ -220,13 +203,13 @@ DRIVERS = (("launcher", [str(LAUNCHER), "acp"]), ("direct", [str(ACP), "acp"]))
 INITIALIZE_RESULT = {
     "protocolVersion": 1,
     "agentCapabilities": {"loadSession": True,
-                          "promptCapabilities": {"image": False, "audio": False, "embeddedContext": False},
+                          "promptCapabilities": {"image": True, "audio": False, "embeddedContext": False},
                           "mcpCapabilities": {"http": False, "sse": False}},
     "authMethods": [],
     "agentInfo": {"name": "harness", "version": "0.1.0"},
 }
 INITIALIZE_LINE = (b'{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,'
-                   b'"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":false,'
+                   b'"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true,'
                    b'"audio":false,"embeddedContext":false},"mcpCapabilities":{"http":false,"sse":false}},'
                    b'"authMethods":[],"agentInfo":{"name":"harness","version":"0.1.0"}}}')
 EXPECTED_OPTIONS = [
@@ -237,20 +220,58 @@ EXPECTED_OPTIONS = [
 ]
 
 
+_ANY = object()
+
+
+def send_request(client, ident, method, params=None):
+    message = {"jsonrpc": "2.0", "id": ident, "method": method}
+    if params is not None:
+        message["params"] = params
+    client.send(message)
+
+
+def send_notification(client, method, params=None):
+    message = {"jsonrpc": "2.0", "method": method}
+    if params is not None:
+        message["params"] = params
+    client.send(message)
+
+
+def recv_until(client, ident):
+    frames = []
+    while True:
+        _, message = client.recv()
+        if message.get("id") == ident and "method" not in message:
+            return frames, message
+        frames.append(message)
+
+
+def is_error(message, code, ident=_ANY):
+    return ((ident is _ANY or message.get("id") == ident)
+            and message.get("error", {}).get("code") == code)
+
+
+def session_params(fixture, **extra):
+    return {"cwd": str(fixture.workspace), "mcpServers": [], **extra}
+
+
 def initialize(client, ident=1, version=1):
-    client.send({"jsonrpc": "2.0", "id": ident, "method": "initialize",
-                 "params": {"protocolVersion": version}})
+    send_request(client, ident, "initialize", {"protocolVersion": version})
     return client.recv()
 
 
 def session_new(client, params, ident=2):
-    client.send({"jsonrpc": "2.0", "id": ident, "method": "session/new", "params": params})
+    send_request(client, ident, "session/new", params)
     return client.recv()
 
 
 def prompt(client, session_id, text, ident=3):
-    client.send({"jsonrpc": "2.0", "id": ident, "method": "session/prompt",
-                 "params": {"sessionId": session_id, "prompt": [{"type": "text", "text": text}]}})
+    send_request(client, ident, "session/prompt",
+                 {"sessionId": session_id, "prompt": [{"type": "text", "text": text}]})
+
+
+def select_option(option):
+    return lambda message: {"outcome": {"outcome": "selected", "optionId": option}}
 
 
 def update_of(message):
@@ -291,7 +312,7 @@ def close_clean(client, driver, label):
 
 
 def open_session(client, fixture, ident=2):
-    _, message = session_new(client, {"cwd": str(fixture.workspace), "mcpServers": []}, ident=ident)
+    _, message = session_new(client, session_params(fixture), ident=ident)
     return message["result"]["sessionId"]
 
 
@@ -305,14 +326,12 @@ def test_initialize_negotiation(driver, argv):
           message.get("id") == 1 and message.get("result") == INITIALIZE_RESULT, message)
     check(f"{driver}: initialize frame is byte-exact compact JSON", line == INITIALIZE_LINE, line)
     _, message = initialize(client, ident=2, version=1)
-    check(f"{driver}: duplicate initialize is -32600",
-          message.get("id") == 2 and message.get("error", {}).get("code") == -32600, message)
+    check(f"{driver}: duplicate initialize is -32600", is_error(message, -32600, 2), message)
     close_clean(client, driver, "initialize client")
     fresh = fixture.client(argv, fake=True)
-    fresh.send({"jsonrpc": "2.0", "id": 5, "method": "initialize", "params": {}})
+    send_request(fresh, 5, "initialize", {})
     _, message = fresh.recv()
-    check(f"{driver}: initialize without protocolVersion is -32602",
-          message.get("id") == 5 and message.get("error", {}).get("code") == -32602, message)
+    check(f"{driver}: initialize without protocolVersion is -32602", is_error(message, -32602, 5), message)
     close_clean(fresh, driver, "initialize params client")
 
     other = Fixture()
@@ -326,13 +345,11 @@ def test_initialize_negotiation(driver, argv):
 def test_pre_initialize_refused(driver, argv):
     fixture = Fixture()
     client = fixture.client(argv, fake=True)
-    _, message = session_new(client, {"cwd": str(fixture.workspace), "mcpServers": []}, ident=1)
-    check(f"{driver}: session/new before initialize is -32600",
-          message.get("id") == 1 and message.get("error", {}).get("code") == -32600, message)
+    _, message = session_new(client, session_params(fixture), ident=1)
+    check(f"{driver}: session/new before initialize is -32600", is_error(message, -32600, 1), message)
     prompt(client, "acp-1", "inspect", ident=2)
     _, message = client.recv()
-    check(f"{driver}: session/prompt before initialize is -32600",
-          message.get("id") == 2 and message.get("error", {}).get("code") == -32600, message)
+    check(f"{driver}: session/prompt before initialize is -32600", is_error(message, -32600, 2), message)
     _, message = initialize(client, ident=3)
     check(f"{driver}: server accepts initialize after pre-initialize refusals",
           message.get("result") == INITIALIZE_RESULT, message)
@@ -353,11 +370,10 @@ def test_malformed_and_batch(driver, argv):
     client.send_raw(b'{"jsonrpc":"2.0","id":1,"method":"initialize"} trailing\n')
     _, message = client.recv()
     check(f"{driver}: trailing garbage after one JSON value is -32700",
-          message.get("id") is None and message.get("error", {}).get("code") == -32700, message)
+          is_error(message, -32700, None), message)
     client.send_raw(b'{"jsonrpc":"1.0","id":1,"method":"initialize"}\n')
     _, message = client.recv()
-    check(f"{driver}: wrong jsonrpc version is -32600",
-          message.get("id") is None and message.get("error", {}).get("code") == -32600, message)
+    check(f"{driver}: wrong jsonrpc version is -32600", is_error(message, -32600, None), message)
     _, message = initialize(client, ident=5)
     check(f"{driver}: server still initializes after malformed input",
           message.get("result") == INITIALIZE_RESULT, message)
@@ -368,19 +384,17 @@ def test_unknown_method_and_notification_silence(driver, argv):
     fixture = Fixture()
     client = fixture.client(argv, fake=True)
     initialize(client)
-    client.send({"jsonrpc": "2.0", "id": 4, "method": "no/such", "params": {}})
+    send_request(client, 4, "no/such", {})
     _, message = client.recv()
-    check(f"{driver}: unknown method is -32601",
-          message.get("id") == 4 and message.get("error", {}).get("code") == -32601, message)
-    client.send({"jsonrpc": "2.0", "method": "initialized"})
-    client.send({"jsonrpc": "2.0", "method": "no/such"})
-    client.send({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": "acp-1"}})
+    check(f"{driver}: unknown method is -32601", is_error(message, -32601, 4), message)
+    send_notification(client, "initialized")
+    send_notification(client, "no/such")
+    send_notification(client, "session/cancel", {"sessionId": "acp-1"})
     client.expect_silence()
     check(f"{driver}: unknown notifications and idle session/cancel produce zero output", True)
-    client.send({"jsonrpc": "2.0", "id": 5, "method": "no/such", "params": {}})
+    send_request(client, 5, "no/such", {})
     _, message = client.recv()
-    check(f"{driver}: server still answers after silent notifications",
-          message.get("id") == 5 and message.get("error", {}).get("code") == -32601, message)
+    check(f"{driver}: server still answers after silent notifications", is_error(message, -32601, 5), message)
     close_clean(client, driver, "notification client")
 
 
@@ -392,10 +406,9 @@ def test_oversized_line(driver, argv):
     line, message = client.recv()
     check(f"{driver}: line over 1 MiB is -32600 with id null",
           line == b'{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid Request"}}', line)
-    client.send({"jsonrpc": "2.0", "id": 9, "method": "no/such", "params": {}})
+    send_request(client, 9, "no/such", {})
     _, message = client.recv()
-    check(f"{driver}: server stays responsive after an oversized line",
-          message.get("id") == 9 and message.get("error", {}).get("code") == -32601, message)
+    check(f"{driver}: server stays responsive after an oversized line", is_error(message, -32601, 9), message)
     close_clean(client, driver, "oversized client")
 
 
@@ -403,73 +416,61 @@ def test_session_new_validation(driver, argv):
     fixture = Fixture()
     client = fixture.client(argv, fake=True)
     initialize(client)
-    line, message = session_new(client, {"cwd": str(fixture.workspace), "mcpServers": []}, ident=7)
+    base = session_params(fixture)
+    line, message = session_new(client, base, ident=7)
     first = message["result"]["sessionId"]
     check(f"{driver}: session/new returns sessionId matching ^acp-\\d+$",
           re.fullmatch(r"acp-\d+", first) is not None, first)
     check(f"{driver}: integer id echo is byte-exact", b'"id":7,' in line, line)
-    line, message = session_new(client, {"cwd": str(fixture.workspace), "mcpServers": []}, ident="abc")
+    line, message = session_new(client, base, ident="abc")
     second = message["result"]["sessionId"]
     check(f"{driver}: string id echo is byte-exact", b'"id":"abc",' in line, line)
     check(f"{driver}: session ids are distinct per session/new",
           re.fullmatch(r"acp-\d+", second) is not None and second != first, (first, second))
     for label, params in [
-        ("non-empty mcpServers", {"cwd": str(fixture.workspace), "mcpServers": [{"name": "x"}]}),
-        ("missing mcpServers", {"cwd": str(fixture.workspace)}),
-        ("systemPrompt", {"cwd": str(fixture.workspace), "mcpServers": [], "systemPrompt": "x"}),
-        ("additionalDirectories", {"cwd": str(fixture.workspace), "mcpServers": [], "additionalDirectories": []}),
-        ("configOptions", {"cwd": str(fixture.workspace), "mcpServers": [], "configOptions": []}),
-        ("relative cwd", {"cwd": "relative", "mcpServers": []}),
+        ("non-empty mcpServers", {**base, "mcpServers": [{"name": "x"}]}),
+        ("missing mcpServers", {"cwd": base["cwd"]}),
+        ("systemPrompt", {**base, "systemPrompt": "x"}),
+        ("additionalDirectories", {**base, "additionalDirectories": []}),
+        ("configOptions", {**base, "configOptions": []}),
+        ("relative cwd", {**base, "cwd": "relative"}),
     ]:
         _, message = session_new(client, params, ident=label)
-        check(f"{driver}: session/new with {label} is -32602",
-              message.get("error", {}).get("code") == -32602, message)
+        check(f"{driver}: session/new with {label} is -32602", is_error(message, -32602), message)
     close_clean(client, driver, "session/new validation client")
 
 
 def test_prompt_param_validation(driver, argv):
     fixture = Fixture()
-    client = fixture.client(argv, fake=True)
-    initialize(client)
-    sid = open_session(client, fixture)
-    client.send({"jsonrpc": "2.0", "id": 3, "method": "session/prompt",
-                 "params": {"sessionId": sid, "prompt": [{"type": "image", "data": "x"}]}})
+    client, sid = fixture.session(argv, fake=True)
+    send_request(client, 3, "session/prompt",
+                 {"sessionId": sid, "prompt": [{"type": "image", "data": "x"}]})
     _, message = client.recv()
-    check(f"{driver}: image prompt block is -32602",
-          message.get("id") == 3 and message.get("error", {}).get("code") == -32602, message)
-    client.send({"jsonrpc": "2.0", "id": 4, "method": "session/prompt",
-                 "params": {"sessionId": sid, "prompt": [{"type": "text", "text": ""}]}})
+    check(f"{driver}: image prompt block is -32602", is_error(message, -32602, 3), message)
+    send_request(client, 4, "session/prompt",
+                 {"sessionId": sid, "prompt": [{"type": "text", "text": ""}]})
     _, message = client.recv()
-    check(f"{driver}: empty text prompt block is -32602",
-          message.get("id") == 4 and message.get("error", {}).get("code") == -32602, message)
+    check(f"{driver}: empty text prompt block is -32602", is_error(message, -32602, 4), message)
     prompt(client, "acp-9", "hi", ident=5)
     _, message = client.recv()
     check(f"{driver}: prompt on unknown session is -32002 with data.sessionId echoed",
-          message.get("error", {}).get("code") == -32002
-          and message.get("error", {}).get("data") == {"sessionId": "acp-9"}, message)
-    client.send({"jsonrpc": "2.0", "id": 6, "method": "session/load",
-                 "params": {"sessionId": "acp-9", "cwd": str(fixture.workspace), "mcpServers": []}})
+          is_error(message, -32002) and message.get("error", {}).get("data") == {"sessionId": "acp-9"}, message)
+    send_request(client, 6, "session/load", {"sessionId": "acp-9", **session_params(fixture)})
     _, message = client.recv()
     check(f"{driver}: load of unknown session is -32002 with data.sessionId echoed",
-          message.get("error", {}).get("code") == -32002
-          and message.get("error", {}).get("data") == {"sessionId": "acp-9"}, message)
+          is_error(message, -32002) and message.get("error", {}).get("data") == {"sessionId": "acp-9"}, message)
     prompt(client, "../x", "hi", ident=7)
     _, message = client.recv()
-    check(f"{driver}: prompt with invalid session id format is -32602",
-          message.get("id") == 7 and message.get("error", {}).get("code") == -32602, message)
-    client.send({"jsonrpc": "2.0", "id": 8, "method": "session/load",
-                 "params": {"sessionId": "../x", "cwd": str(fixture.workspace), "mcpServers": []}})
+    check(f"{driver}: prompt with invalid session id format is -32602", is_error(message, -32602, 7), message)
+    send_request(client, 8, "session/load", {"sessionId": "../x", **session_params(fixture)})
     _, message = client.recv()
-    check(f"{driver}: load with invalid session id format is -32602",
-          message.get("id") == 8 and message.get("error", {}).get("code") == -32602, message)
+    check(f"{driver}: load with invalid session id format is -32602", is_error(message, -32602, 8), message)
     close_clean(client, driver, "prompt validation client")
 
 
 def test_fake_prompt_streaming_order(driver, argv):
     fixture = Fixture()
-    client = fixture.client(argv, fake=True)
-    initialize(client)
-    sid = open_session(client, fixture)
+    client, sid = fixture.session(argv, fake=True)
     updates, requests, others, response = run_prompt(client, sid, "inspect", 3)
     expected = [
         {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "inspect"}},
@@ -491,15 +492,45 @@ def test_fake_prompt_streaming_order(driver, argv):
     close_clean(client, driver, "fake streaming client")
 
 
+def test_fake_prompt_image_blocks(driver, argv):
+    fixture = Fixture()
+    client, sid = fixture.session(argv, fake=True)
+    send_request(client, 7, "session/prompt", {
+        "sessionId": sid, "prompt": [
+            {"type": "text", "text": "look"},
+            {"type": "image", "data": "aGVsbG8=", "mimeType": "image/png"},
+        ],
+    })
+    updates, others, response = [], [], None
+    deadline = time.monotonic() + 15.0
+    while response is None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise RecvTimeout("image prompt did not finish")
+        _, message = client.recv(timeout=remaining)
+        if message.get("method") == "session/update":
+            updates.append(update_of(message))
+        elif message.get("id") == 7:
+            response = message
+        else:
+            others.append(message)
+    check(f"{driver}: image prompt streams user text, image block, and assistant response",
+          updates[:3] == [
+              {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "look"}},
+              {"sessionUpdate": "user_message_chunk",
+               "content": {"type": "image", "data": "aGVsbG8=", "mimeType": "image/png"}},
+              {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Reading"}},
+          ] and not others and response.get("result") == {"stopReason": "end_turn"},
+          (updates, others, response))
+    close_clean(client, driver, "image prompt client")
+
+
 def test_cancel_request_form(driver, argv):
     fixture = Fixture()
-    client = fixture.client(argv, fake=True)
-    initialize(client)
-    sid = open_session(client, fixture)
-    client.send({"jsonrpc": "2.0", "id": 5, "method": "session/cancel", "params": {"sessionId": sid}})
+    client, sid = fixture.session(argv, fake=True)
+    send_request(client, 5, "session/cancel", {"sessionId": sid})
     _, message = client.recv()
-    check(f"{driver}: session/cancel sent as a request is -32600",
-          message.get("id") == 5 and message.get("error", {}).get("code") == -32600, message)
+    check(f"{driver}: session/cancel sent as a request is -32600", is_error(message, -32600, 5), message)
     close_clean(client, driver, "cancel-request client")
 
 
@@ -507,12 +538,8 @@ def test_cancel_request_form(driver, argv):
 
 def test_permission_allow_once(driver, argv):
     fixture = Fixture()
-    client = fixture.client(argv, provider=True)
-    initialize(client)
-    sid = open_session(client, fixture)
-    updates, requests, others, response = run_prompt(
-        client, sid, "write", 3,
-        decide=lambda message: {"outcome": {"outcome": "selected", "optionId": "allow-once"}})
+    client, sid = fixture.session(argv, provider=True)
+    updates, requests, others, response = run_prompt(client, sid, "write", 3, decide=select_option("allow-once"))
     check(f"{driver}: allow_once asks exactly one session/request_permission",
           len(requests) == 1 and re.fullmatch(r"acp-s-\d+", str(requests[0].get("id"))) is not None,
           requests)
@@ -537,12 +564,8 @@ def test_permission_allow_once(driver, argv):
 
 def test_permission_reject_once(driver, argv):
     fixture = Fixture()
-    client = fixture.client(argv, provider=True)
-    initialize(client)
-    sid = open_session(client, fixture)
-    updates, requests, others, response = run_prompt(
-        client, sid, "write", 3,
-        decide=lambda message: {"outcome": {"outcome": "selected", "optionId": "reject-once"}})
+    client, sid = fixture.session(argv, provider=True)
+    updates, requests, others, response = run_prompt(client, sid, "write", 3, decide=select_option("reject-once"))
     # Core tool failures carry the fixed "ERROR " prefix and ACP reports them as
     # failed (app/acp.blood tool_result_frame); a denial is not a completed call.
     denied = [update for _, update in updates if update["sessionUpdate"] == "tool_call_update"]
@@ -560,15 +583,9 @@ def test_permission_reject_once(driver, argv):
     close_clean(client, driver, "reject_once client")
     client = fixture.client(argv, provider=True)
     initialize(client)
-    client.send({"jsonrpc": "2.0", "id": 2, "method": "session/load",
-                 "params": {"sessionId": sid, "cwd": str(fixture.workspace), "mcpServers": []}})
-    replay = []
-    while True:
-        _, message = client.recv()
-        if message.get("method") == "session/update":
-            replay.append(update_of(message))
-        elif message.get("id") == 2:
-            break
+    send_request(client, 2, "session/load", {"sessionId": sid, **session_params(fixture)})
+    frames, _ = recv_until(client, 2)
+    replay = [update_of(message) for message in frames if message.get("method") == "session/update"]
     denied_replay = [update for update in replay if update["sessionUpdate"] == "tool_call_update"]
     check(f"{driver}: session/load replays the denied call as failed before the result",
           len(denied_replay) == 1 and denied_replay[0].get("status") == "failed"
@@ -578,9 +595,7 @@ def test_permission_reject_once(driver, argv):
 
 def test_permission_flat_outcome_rejected(driver, argv):
     fixture = Fixture()
-    client = fixture.client(argv, provider=True)
-    initialize(client)
-    sid = open_session(client, fixture)
+    client, sid = fixture.session(argv, provider=True)
     updates, requests, others, response = run_prompt(
         client, sid, "write", 3,
         decide=lambda message: {"outcome": "selected", "optionId": "allow-once"})
@@ -595,18 +610,12 @@ def test_permission_flat_outcome_rejected(driver, argv):
 
 def test_permission_allow_always(driver, argv):
     fixture = Fixture()
-    client = fixture.client(argv, provider=True)
-    initialize(client)
-    sid = open_session(client, fixture)
-    _, requests, _, response = run_prompt(
-        client, sid, "write", 3,
-        decide=lambda message: {"outcome": {"outcome": "selected", "optionId": "allow-always"}})
+    client, sid = fixture.session(argv, provider=True)
+    _, requests, _, response = run_prompt(client, sid, "write", 3, decide=select_option("allow-always"))
     check(f"{driver}: allow_always asks once and completes the first write",
           len(requests) == 1 and response.get("result") == {"stopReason": "end_turn"},
           (requests, response))
-    updates, requests, others, response = run_prompt(
-        client, sid, "write", 4,
-        decide=lambda message: {"outcome": {"outcome": "selected", "optionId": "allow-once"}})
+    updates, requests, others, response = run_prompt(client, sid, "write", 4, decide=select_option("allow-once"))
     completed = [update for _, update in updates if update["sessionUpdate"] == "tool_call_update"]
     check(f"{driver}: identical second write_file produces NO second session/request_permission",
           not requests and not others and len(completed) == 1
@@ -618,9 +627,7 @@ def test_permission_allow_always(driver, argv):
 
 def test_permission_outcome_cancelled(driver, argv):
     fixture = Fixture()
-    client = fixture.client(argv, provider=True)
-    initialize(client)
-    sid = open_session(client, fixture)
+    client, sid = fixture.session(argv, provider=True)
     updates, requests, others, response = run_prompt(
         client, sid, "write", 3, decide=lambda message: {"outcome": {"outcome": "cancelled"}})
     kinds = [update["sessionUpdate"] for _, update in updates]
@@ -636,9 +643,7 @@ def test_permission_outcome_cancelled(driver, argv):
 
 def test_cancel_mid_turn(driver, argv):
     fixture = Fixture()
-    client = fixture.client(argv, provider=True)
-    initialize(client)
-    sid = open_session(client, fixture)
+    client, sid = fixture.session(argv, provider=True)
     PROVIDER["release"].clear()
     prompt(client, sid, "hold", ident=3)
     _, message = client.recv()
@@ -649,11 +654,8 @@ def test_cancel_mid_turn(driver, argv):
     check(f"{driver}: slow provider streams Reading while the turn is active",
           update_of(message) == {"sessionUpdate": "agent_message_chunk",
                                  "content": {"type": "text", "text": "Reading"}}, message)
-    client.send({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": sid}})
-    while True:
-        _, message = client.recv()
-        if message.get("id") == 3 and "method" not in message:
-            break
+    send_notification(client, "session/cancel", {"sessionId": sid})
+    _, message = recv_until(client, 3)
     check(f"{driver}: session/cancel mid-turn answers stopReason cancelled",
           message.get("result") == {"stopReason": "cancelled"}, message)
     PROVIDER["release"].set()
@@ -662,24 +664,16 @@ def test_cancel_mid_turn(driver, argv):
 
 def test_busy_prompt_during_turn(driver, argv):
     fixture = Fixture()
-    client = fixture.client(argv, provider=True)
-    initialize(client)
-    sid = open_session(client, fixture)
+    client, sid = fixture.session(argv, provider=True)
     PROVIDER["release"].clear()
     prompt(client, sid, "hold", ident=3)
     client.recv()
     prompt(client, sid, "write", ident=99)
-    while True:
-        _, message = client.recv()
-        if message.get("id") == 99 and "method" not in message:
-            break
+    _, message = recv_until(client, 99)
     check(f"{driver}: second session/prompt during an active turn is -32602",
-          message.get("error", {}).get("code") == -32602, message)
-    client.send({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": sid}})
-    while True:
-        _, message = client.recv()
-        if message.get("id") == 3 and "method" not in message:
-            break
+          is_error(message, -32602), message)
+    send_notification(client, "session/cancel", {"sessionId": sid})
+    _, message = recv_until(client, 3)
     check(f"{driver}: the busy turn still ends cancelled after the refusal",
           message.get("result") == {"stopReason": "cancelled"}, message)
     PROVIDER["release"].set()
@@ -688,9 +682,7 @@ def test_busy_prompt_during_turn(driver, argv):
 
 def test_session_load_replay_and_follow_up(driver, argv):
     fixture = Fixture()
-    first = fixture.client(argv, provider=True)
-    initialize(first)
-    sid = open_session(first, fixture)
+    first, sid = fixture.session(argv, provider=True)
     _, requests, _, response = run_prompt(first, sid, "inspect", 3)
     check(f"{driver}: pre-restart prompt completes without permissions",
           not requests and response.get("result") == {"stopReason": "end_turn"}, response)
@@ -699,15 +691,8 @@ def test_session_load_replay_and_follow_up(driver, argv):
     # Restart against the SAME temp XDG_STATE_HOME and load the persisted session.
     second = fixture.client(argv, provider=True)
     initialize(second, ident=10)
-    second.send({"jsonrpc": "2.0", "id": 11, "method": "session/load",
-                 "params": {"sessionId": sid, "cwd": str(fixture.workspace), "mcpServers": []}})
-    frames = []
-    while True:
-        _, message = second.recv()
-        if message.get("id") == 11 and "method" not in message:
-            load_result = message
-            break
-        frames.append(message)
+    send_request(second, 11, "session/load", {"sessionId": sid, **session_params(fixture)})
+    frames, load_result = recv_until(second, 11)
     expected_replay = [
         {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "inspect"}},
         {"sessionUpdate": "tool_call", "toolCallId": "call_1", "title": "read_file", "name": "read_file",
@@ -737,8 +722,8 @@ def test_session_load_replay_and_follow_up(driver, argv):
 def test_trace_equivalence(driver, argv):
     fixture = Fixture()
     env = isolated_environment(fixture.root)
-    cli = subprocess.run([str(LAUNCHER), "ask", "--json", "--fake", "inspect"],
-                         cwd=str(fixture.workspace), env=env, capture_output=True, timeout=20)
+    cli = run_process([LAUNCHER, "ask", "--json", "--fake", "inspect"],
+                      cwd=str(fixture.workspace), env=env, timeout=20)
     rows = [json.loads(line) for line in cli.stdout.splitlines()]
     check(f"{driver}: CLI ask --json --fake emits the reference NDJSON trace",
           cli.returncode == 0 and not cli.stderr and rows == [
@@ -748,9 +733,7 @@ def test_trace_equivalence(driver, argv):
               {"event": "done", "text": "Done"},
           ], (cli.returncode, cli.stdout, cli.stderr))
 
-    client = fixture.client(argv, fake=True)
-    initialize(client)
-    sid = open_session(client, fixture)
+    client, sid = fixture.session(argv, fake=True)
     updates, requests, others, response = run_prompt(client, sid, "inspect", 3)
 
     def normalize_cli(rows):
@@ -788,6 +771,65 @@ def test_trace_equivalence(driver, argv):
     close_clean(client, driver, "trace-equivalence client")
 
 
+def test_v2_negotiation_tree_history(driver, argv):
+    fixture = Fixture()
+    client = fixture.client(argv, fake=True)
+    _, message = initialize(client, ident=1, version=2)
+    result = message.get("result", {})
+    caps = result.get("agentCapabilities", {})
+    check(f"{driver}: initialize v2 negotiates protocolVersion 2 and honest capabilities",
+          result.get("protocolVersion") == 2
+          and caps.get("promptCapabilities", {}).get("image") is True
+          and caps.get("promptCapabilities", {}).get("audio") is False
+          and caps.get("sessionCapabilities") == {"tree": True, "history": True}
+          and caps.get("permissionSources") == ["mcp", "extension"], message)
+    sid = open_session(client, fixture, ident=2)
+    updates, requests, others, response = run_prompt(client, sid, "inspect", 3)
+    check(f"{driver}: v2 prompt keeps v1 update sequence and result",
+          response.get("result") == {"stopReason": "end_turn"} and not requests and not others
+          and updates[0][1].get("sessionUpdate") == "user_message_chunk", (response, updates))
+    send_request(client, 10, "session/tree", {"sessionId": sid})
+    _, tree_msg = client.recv()
+    tree = tree_msg.get("result", {})
+    nodes = tree.get("nodes", [])
+    check(f"{driver}: session/tree returns leaf and structured tree nodes",
+          isinstance(tree.get("leaf"), str) and bool(tree.get("leaf"))
+          and isinstance(nodes, list) and len(nodes) >= 2
+          and all({"id", "parent", "role", "preview", "images"} <= set(node) for node in nodes)
+          and {"user", "assistant"} <= {node["role"] for node in nodes}, tree_msg)
+    send_request(client, 11, "session/history", {"sessionId": sid})
+    _, history_msg = client.recv()
+    history = history_msg.get("result", {}).get("messages", [])
+    check(f"{driver}: session/history returns redacted structured history",
+          isinstance(history, list) and any(row.get("role") == "user" and row.get("text") == "inspect" for row in history)
+          and any(row.get("role") == "assistant" and isinstance(row.get("text"), str) for row in history), history_msg)
+    send_request(client, 12, "session/tree", {"sessionId": "acp-999"})
+    _, missing = client.recv()
+    check(f"{driver}: v2 session/tree unknown id is -32002", is_error(missing, -32002), missing)
+    close_clean(client, driver, "v2 tree/history client")
+
+    v1_fixture = Fixture()
+    v1, v1_sid = v1_fixture.session(argv, fake=True)
+    send_request(v1, 3, "session/tree", {"sessionId": v1_sid})
+    _, v1_msg = v1.recv()
+    check(f"{driver}: v1 clients keep Method not found for session/tree",
+          is_error(v1_msg, -32601), v1_msg)
+    close_clean(v1, driver, "v1 tree compatibility client")
+
+
+def test_system_prompt_flags_argv(label, argv):
+    proc = run_process([*argv, "--fake", "--system-prompt", "ACP-SYSTEM",
+                        "--append-system-prompt=EXTRA", "--no-context-files"],
+                       input=b"", timeout=10)
+    check(f"{label}: ACP system prompt flags accepted",
+          proc.returncode == 0 and proc.stdout == b"" and proc.stderr == b"",
+          (proc.returncode, proc.stdout, proc.stderr))
+    duplicate = run_process([*argv, "--fake", "--system-prompt", "one", "--system-prompt", "two"],
+                            input=b"", timeout=10)
+    check(f"{label}: ACP duplicate system prompt rejected",
+          duplicate.returncode == 2 and b"usage:" in duplicate.stderr, duplicate)
+
+
 def main():
     fake_tests = [
         test_initialize_negotiation,
@@ -798,6 +840,8 @@ def main():
         test_session_new_validation,
         test_prompt_param_validation,
         test_fake_prompt_streaming_order,
+        test_fake_prompt_image_blocks,
+        test_v2_negotiation_tree_history,
         test_cancel_request_form,
     ]
     provider_tests = [
@@ -811,6 +855,7 @@ def main():
         test_session_load_replay_and_follow_up,
     ]
     for label, argv in DRIVERS:
+        test_system_prompt_flags_argv(label, argv)
         for test in fake_tests:
             test(label, argv)
         for test in provider_tests:

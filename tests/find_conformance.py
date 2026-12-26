@@ -7,14 +7,23 @@ fd, core-delegated native, and core-delegated fd.
 """
 import argparse
 import hashlib
-import json
 import os
 from pathlib import Path
 import socket
-import subprocess
 import sys
 import tempfile
-import time
+
+from harness_support import (
+    CaseRecorder,
+    canonical_json_bytes as encoded,
+    clean_environment,
+    conformance_command,
+    error_payload,
+    json_payload,
+    select_paths,
+    timed_process,
+    write_report,
+)
 
 PATHS = ("native-direct", "fd-direct", "native-delegated", "fd-delegated")
 MAX_OUTPUT = 1024 * 1024
@@ -22,10 +31,6 @@ MAX_OUTPUT = 1024 * 1024
 
 def entry(path, kind="file"):
     return {"path": path, "kind": kind}
-
-
-def encoded(payload):
-    return json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8") + b"\n"
 
 
 def scan_all(root, max_depth=None):
@@ -54,33 +59,24 @@ def scan_all(root, max_depth=None):
     return result
 
 
+def failure(result, *, payload=None, limit=None):
+    if payload is None:
+        payload = result["payload"]
+    stderr = result["stderr"].decode("utf-8", errors="replace")
+    if limit is not None:
+        stderr = stderr[:limit]
+    return {"code": result["code"], "payload": payload, "stderr": stderr}
+
+
 def invoke(harness, native, fd, workspace, pattern, backend, path, *extra, env=None,
            json_output=True, timeout=30):
-    direct = path.endswith("-direct")
-    binary = (native if backend == "native" else fd) if direct else harness
-    command = [str(binary)]
-    if not direct:
-        command.append("find")
+    command = conformance_command(path, harness, "find", direct={"native": native, "fd": fd})
     command += ["--workspace", str(workspace), "--pattern", pattern, "--backend", backend]
     if json_output:
         command.append("--json")
     command += list(extra)
-    started = time.perf_counter_ns()
-    try:
-        completed = subprocess.run(command, capture_output=True, env=env, timeout=timeout)
-        code = completed.returncode
-        stdout = completed.stdout
-        stderr = completed.stderr
-    except subprocess.TimeoutExpired as error:
-        code = 124
-        stdout = error.stdout or b""
-        stderr = error.stderr or b""
-    wall_ns = time.perf_counter_ns() - started
-    try:
-        text = stdout.decode("utf-8")
-        payload = json.loads(text) if text else None
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        payload = {"invalid_stdout": stdout.decode("utf-8", errors="replace")}
+    code, stdout, stderr, wall_ns = timed_process(command, env=env, timeout=timeout, timeout_code=124)
+    payload = json_payload(stdout)
     return {"code": code, "payload": payload, "stdout": stdout, "stderr": stderr,
             "stdout_bytes": len(stdout), "stdout_sha256": hashlib.sha256(stdout).hexdigest(),
             "wall_ns": wall_ns, "command": command}
@@ -91,8 +87,7 @@ def evidence_result(result):
     if isinstance(payload, dict) and isinstance(payload.get("files"), list) and len(payload["files"]) > 12:
         payload = {"file_count": len(payload["files"]), "truncated": payload.get("truncated"),
                    "first": payload["files"][0], "last": payload["files"][-1]}
-    return {"code": result["code"], "payload": payload,
-            "stderr": result["stderr"].decode("utf-8", errors="replace")[:1000],
+    return {**failure(result, payload=payload, limit=1000),
             "stdout_bytes": result["stdout_bytes"], "stdout_sha256": result["stdout_sha256"],
             "wall_ns": result["wall_ns"]}
 
@@ -106,11 +101,12 @@ def main():
     parser.add_argument("--stress", action="store_true", help="include 64 MiB collection/raw fixtures")
     args = parser.parse_args()
     harness, native, fd = args.harness.resolve(), args.native.resolve(), args.fd.resolve()
-    records = []
-    failures = []
+    recorder = CaseRecorder(evidence_result)
+    records, failures = recorder.records, recorder.failures
+    record = recorder.record
 
     def run_all(workspace, *extra, pattern="", backend=None, env=None, json_output=True, timeout=30, permitted=True):
-        selected = PATHS if backend is None else tuple(p for p in PATHS if p.startswith(backend + "-"))
+        selected = select_paths(PATHS, backend)
         flags = list(extra)
         if permitted and "--yes" not in flags:
             flags.append("--yes")
@@ -119,15 +115,6 @@ def main():
                              *flags, env=env, json_output=json_output, timeout=timeout)
                 for path in selected}
 
-    def record(case, results, ok, detail=None):
-        item = {"case": case, "ok": bool(ok), "results": {p: evidence_result(r) for p, r in results.items()}}
-        if detail is not None:
-            item["detail"] = detail
-        records.append(item)
-        print(f"{'ok' if item['ok'] else 'FAIL'}: {case}")
-        if not item["ok"]:
-            failures.append(item)
-
     def success(case, results, expected, truncated=False):
         expected_payload = {"files": expected, "truncated": truncated}
         details = {}
@@ -135,8 +122,7 @@ def main():
         for path, result in results.items():
             good &= result["code"] == 0 and result["payload"] == expected_payload
             if result["code"] != 0 or result["payload"] != expected_payload:
-                details[path] = {"code": result["code"], "payload": result["payload"],
-                                 "stderr": result["stderr"].decode("utf-8", errors="replace")}
+                details[path] = failure(result)
         payloads = [r["payload"] for r in results.values()]
         good &= all(payload == payloads[0] for payload in payloads[1:])
         record(case, results, good, details if details else None)
@@ -146,13 +132,12 @@ def main():
         good = True
         for path, result in results.items():
             code_ok = result["code"] == expected_code
-            payload_ok = isinstance(result["payload"], dict) and "error" in result["payload"] and "files" not in result["payload"]
+            payload_ok = error_payload(result["payload"], forbid=("files",))
             if usage_ok and not result["stdout"]:
                 payload_ok = True
             good &= code_ok and payload_ok
             if not (code_ok and payload_ok):
-                details[path] = {"code": result["code"], "payload": result["payload"],
-                                 "stderr": result["stderr"].decode("utf-8", errors="replace")}
+                details[path] = failure(result)
         record(case, results, good, details if details else None)
 
     with tempfile.TemporaryDirectory(prefix="harness find conformance ") as temporary:
@@ -162,12 +147,10 @@ def main():
         global_git = xdg / "git"
         global_git.mkdir(parents=True)
         (global_git / "ignore").write_text("global-secret.txt\n", encoding="utf-8")
-        env = os.environ.copy()
-        env.update({"HOME": str(home), "XDG_CONFIG_HOME": str(xdg), "GIT_CONFIG_NOSYSTEM": "1",
-                    "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"})
-        env.pop("HARNESS_FIND_DELEGATING", None)
-        env.pop("HARNESS_FIND_NATIVE", None)
-        env.pop("HARNESS_FIND_FD", None)
+        env = clean_environment(
+            remove=("HARNESS_FIND_DELEGATING", "HARNESS_FIND_NATIVE", "HARNESS_FIND_FD"),
+            overrides={"HOME": str(home), "XDG_CONFIG_HOME": str(xdg), "GIT_CONFIG_NOSYSTEM": "1",
+                       "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"})
 
         root = base / "workspace with spaces"
         root.mkdir()
@@ -470,9 +453,7 @@ def main():
               "paths": list(PATHS), "stress": args.stress, "checks": records,
               "passed": sum(item["ok"] for item in records), "total": len(records),
               "ok": not failures}
-    if args.output:
-        args.output.parent.mkdir(parents=True, exist_ok=True)
-        args.output.write_text(json.dumps(report, indent=2, sort_keys=True, ensure_ascii=False) + "\n")
+    write_report(args.output, report, ensure_ascii=False)
     print(f"{report['passed']}/{report['total']} find conformance checks passed")
     return 0 if report["ok"] else 1
 

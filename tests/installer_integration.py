@@ -7,7 +7,6 @@ loopback fixture with a fake credential. Curated entry artifacts are Linux
 x86-64 ELF files; no other platform is claimed. All catalog, manifest, artifact,
 config, and tool paths contain spaces on purpose.
 """
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -17,6 +16,16 @@ import subprocess
 import sys
 import tempfile
 import time
+
+from harness_support import (
+    check as support_check,
+    expect,
+    isolated_env,
+    run_process,
+    save_evidence,
+    sha256_hex as sha256_of,
+    write_stub,
+)
 
 sys.path.insert(0, str(Path(__file__).parent / "fixtures"))
 from web_search_oracle import compact, fake_response
@@ -48,39 +57,28 @@ BASE_ENV = {
     "XDG_STATE_HOME": str(ROOT / "state with spaces"),
     "HARNESS_MANAGER": MANAGER,
 }
+def backend(backend_id, kind="tool", tool="", min_version=""):
+    return {"id": backend_id, "kind": kind, "tool": tool, "min_version": min_version}
+
+
 CAPS = [
-    {"id": "search", "backends": [
-        {"id": "native", "kind": "native", "tool": "", "min_version": ""},
-        {"id": "ripgrep", "kind": "tool", "tool": "rg", "min_version": "14.0.0"}]},
-        {"id": "find", "backends": [
-        {"id": "native", "kind": "native", "tool": "", "min_version": ""},
-        {"id": "fd", "kind": "tool", "tool": "fd", "min_version": "10.5.2"}]},
-    {"id": "json", "backends": [
-        {"id": "native", "kind": "native", "tool": "", "min_version": ""},
-        {"id": "jq", "kind": "tool", "tool": "jq", "min_version": "1.8.0"}]},
-    {"id": "pick", "backends": [
-        {"id": "native", "kind": "native", "tool": "", "min_version": ""},
-        {"id": "fzf", "kind": "tool", "tool": "fzf", "min_version": "0.50.0"}]},
-    {"id": "diff", "backends": [
-        {"id": "native", "kind": "native", "tool": "", "min_version": ""},
-        {"id": "git", "kind": "tool", "tool": "git", "min_version": "2.40.0"}]},
-    {"id": "web-search", "backends": [
-        {"id": "off", "kind": "none", "tool": "", "min_version": ""},
-        {"id": "curl", "kind": "tool", "tool": "curl", "min_version": "8.0.0"}]},
+    {"id": "search", "backends": [backend("native", "native"), backend("ripgrep", tool="rg", min_version="14.0.0"), backend("off", "none")]},
+    {"id": "find", "backends": [backend("native", "native"), backend("fd", tool="fd", min_version="10.5.2"), backend("off", "none")]},
+    {"id": "json", "backends": [backend("native", "native"), backend("jq", tool="jq", min_version="1.8.0"), backend("off", "none")]},
+    {"id": "pick", "backends": [backend("native", "native"), backend("fzf", tool="fzf", min_version="0.50.0"), backend("off", "none")]},
+    {"id": "diff", "backends": [backend("native", "native"), backend("git", tool="git", min_version="2.40.0"), backend("off", "none")]},
+    {"id": "web-search", "backends": [backend("off", "none"), backend("curl", tool="curl", min_version="8.0.0")]},
 ]
-for capability in CAPS:
-    if capability["id"] != "web-search":
-        capability["backends"].append({"id": "off", "kind": "none", "tool": "", "min_version": ""})
 
 
-def run_manager(*args, env=None, stdin=b"", cwd=ROOT):
-    return subprocess.run([MANAGER, *map(str, args)], cwd=cwd, env=env or BASE_ENV,
-                          capture_output=True, timeout=40, input=stdin)
+def _runner(binary):
+    def run(*args, env=None, stdin=b"", cwd=ROOT):
+        return run_process([binary, *args], cwd=cwd, env=env or BASE_ENV, timeout=40, input=stdin)
+    return run
 
 
-def run_core(*args, env=None, stdin=b"", cwd=ROOT):
-    return subprocess.run([BIN, *map(str, args)], cwd=cwd, env=env or BASE_ENV,
-                          capture_output=True, timeout=40, input=stdin)
+run_manager = _runner(MANAGER)
+run_core = _runner(BIN)
 
 
 def safe_detail(value):
@@ -91,34 +89,37 @@ def safe_detail(value):
 
 
 def check(name, condition, detail=None):
-    if not condition:
-        raise AssertionError(f"{name}: {safe_detail(detail)}")
-    CHECKS.append(name)
-    print(f"ok: {name}")
+    support_check(name, condition, detail, checks=CHECKS, formatter=safe_detail)
 
 
 def ok(result, code=0):
-    if result.returncode != code:
-        raise AssertionError(safe_detail((result.args, result.returncode, result.stdout, result.stderr)))
+    return expect(result, code, formatter=safe_detail)
+
+
+def outcome(result):
+    return (result.returncode, result.stdout, result.stderr)
+
+
+def plan_of(result, code=0):
+    return json.loads(ok(result, code).stdout)
+
+
+def dry_plan(env, profile="custom", *, code=0, **kwargs):
+    return plan_of(install(env, profile, dry_run=True, **kwargs), code)
+
+
+def doctor_check(label, env, predicate, *, code=1, core=False, extra=()):
+    result = ok((run_core if core else run_manager)("doctor", "--json", *extra, env=env), code)
+    check(label, predicate(result, json.loads(result.stdout)), result.stdout)
     return result
 
 
 def save(name, data):
-    if EVIDENCE:
-        path = Path(EVIDENCE)
-        path.mkdir(parents=True, exist_ok=True)
-        (path / name).write_bytes(data)
-
-
-def sha256_of(path):
-    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    save_evidence(EVIDENCE, name, data)
 
 
 def make_tool(name, line):
-    path = FAKEBIN / name
-    path.write_text("#!/bin/sh\necho '" + line + "'\n")
-    path.chmod(0o755)
-    return path
+    return write_stub(FAKEBIN, name, "echo '" + line + "'\n")
 
 
 def drop_tool(name):
@@ -126,13 +127,11 @@ def drop_tool(name):
 
 
 def install_all_tools():
-    make_tool("rg", "ripgrep 14.1.0")
-    make_tool("fd", "fd 10.5.2")
-    make_tool("stat", "stat (GNU coreutils) 9.12")
-    make_tool("jq", "jq-1.8.2")
-    make_tool("fzf", "0.55.0 (devel)")
-    make_tool("git", "git version 2.56.1")
-    make_tool("curl", "curl 8.23.0 (x86_64-pc-linux-gnu)")
+    tools = {"rg": "ripgrep 14.1.0", "fd": "fd 10.5.2", "stat": "stat (GNU coreutils) 9.12",
+             "jq": "jq-1.8.2", "fzf": "0.55.0 (devel)", "git": "git version 2.56.1",
+             "curl": "curl 8.23.0 (x86_64-pc-linux-gnu)"}
+    for name, line in tools.items():
+        make_tool(name, line)
 
 
 def fresh_env(label):
@@ -144,7 +143,7 @@ def fresh_env(label):
     state = root / "state"
     for directory in (config, home, state):
         directory.mkdir(parents=True, exist_ok=True)
-    return dict(BASE_ENV, HOME=str(home), XDG_CONFIG_HOME=str(config), XDG_STATE_HOME=str(state))
+    return isolated_env(root, config="config home", state="state", base=BASE_ENV)
 
 
 def config_path(env):
@@ -176,17 +175,25 @@ def selections_map(config):
     return {row["capability"]: row["backend"] for row in config["selections"]}
 
 
-def write_config(env, profile, selections, plugins=None):
+def state_bytes(env):
+    return (config_path(env).read_bytes(), lock_path(env).read_bytes())
+
+
+def write_config_bytes(env, data, mode=0o600):
     path = config_path(env)
     path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+    path.chmod(mode)
+
+
+def write_config(env, profile, selections, plugins=None):
     row = {
         "format_version": 1,
         "profile": profile,
         "selections": [{"capability": cap, "backend": backend} for cap, backend in selections],
         "plugins": plugins or [],
     }
-    path.write_text(json.dumps(row, separators=(",", ":")))
-    path.chmod(0o600)
+    write_config_bytes(env, json.dumps(row, separators=(",", ":")).encode())
     return row
 
 
@@ -243,12 +250,22 @@ def artifact_path(row):
     return CATDIR / row["artifact"]
 
 
-def write_catalog(path, plugins):
-    path.write_text(json.dumps({"format_version": 1, "capabilities": CAPS, "plugins": plugins}, separators=(",", ":")))
+def write_catalog(path, plugins, capabilities=None):
+    path.write_text(json.dumps(
+        {"format_version": 1, "capabilities": capabilities or CAPS, "plugins": plugins},
+        separators=(",", ":")))
     return path
 
 
-def install(env, profile="custom", catalog=None, plugins=(), sets=(), extra=(), yes=True, dry_run=False, core=False):
+def make_manager_copy(name):
+    path = ROOT / "manager copies" / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(Path(MANAGER).read_bytes())
+    path.chmod(0o755)
+    return path
+
+
+def install_args(profile="custom", catalog=None, plugins=(), sets=(), extra=(), yes=True, dry_run=False):
     args = ["install", "--json", "--profile", profile]
     if dry_run:
         args.append("--dry-run")
@@ -261,7 +278,17 @@ def install(env, profile="custom", catalog=None, plugins=(), sets=(), extra=(), 
     for selection in sets:
         args.extend(["--set", selection])
     args.extend(extra)
-    return (run_core if core else run_manager)(*args, env=env)
+    return args
+
+
+def install(env, profile="custom", catalog=None, plugins=(), sets=(), extra=(), yes=True, dry_run=False, core=False):
+    return (run_core if core else run_manager)(
+        *install_args(profile, catalog, plugins, sets, extra, yes, dry_run), env=env)
+
+
+def install_plugin_plan(env, row, catalog_name, pin, *, code=0, **kwargs):
+    catalog = write_catalog(CATDIR / catalog_name, [row])
+    return plan_of(install(env, "custom", catalog, (pin,), **kwargs), code)
 
 
 def item(plan, capability):
@@ -288,11 +315,7 @@ def wait_for_prompt(process, timeout=20):
 
 
 def start_interactive(env, catalog, pin, sets=()):
-    args = [MANAGER, "install", "--json", "--profile", "custom", "--catalog", str(catalog)]
-    if pin:
-        args.extend(["--plugin", pin])
-    for selection in sets:
-        args.extend(["--set", selection])
+    args = [MANAGER, *install_args(catalog=catalog, plugins=(pin,) if pin else (), sets=sets, yes=False)]
     process = subprocess.Popen(args, cwd=ROOT, env=env, stdin=subprocess.PIPE,
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     prefix = wait_for_prompt(process)
@@ -335,8 +358,8 @@ try:
     catalog = json.loads(result.stdout)
     core_catalog = ok(run_core("catalog", "--json", cwd=Path("/")))
     check("bare core catalog is independent of caller cwd", json.loads(core_catalog.stdout) == catalog)
-    check("default catalog has six capabilities and two real curated plugins",
-          [c["id"] for c in catalog["capabilities"]] == ["search", "find", "json", "pick", "diff", "web-search"]
+    check("default catalog has eight capabilities and two real curated plugins",
+          [c["id"] for c in catalog["capabilities"]] == ["search", "find", "json", "pick", "diff", "codemode", "mcp", "web-search"]
           and [p["id"] for p in catalog["plugins"]] == ["echo", "web-search"], catalog)
     for plugin in catalog["plugins"]:
         source_manifest = CURATED / plugin["manifest"]
@@ -355,6 +378,7 @@ try:
     check("catalog offers modern backends only",
           [b["id"] for b in catalog["capabilities"][0]["backends"]] == ["native", "ripgrep", "off"]
           and all("off" in [b["id"] for b in capability["backends"]] for capability in catalog["capabilities"])
+          and [b["id"] for b in catalog["capabilities"][5]["backends"]] == ["native", "off"]
           and [b["id"] for b in catalog["capabilities"][-1]["backends"]] == ["off", "curl"])
 
     demo = make_plugin("demo", "1.0.0", b"demo-entry\n")
@@ -389,51 +413,56 @@ try:
 
     # ---- profiles, detection, and dry-run ---------------------------------
     dry_env = fresh_env("profiles")
-    for profile in ("minimal", "recommended", "blood-only", "classic", "custom"):
-        result = ok(install(dry_env, profile, dry_run=True))
-        plan = json.loads(result.stdout)
+    for profile in ("minimal", "recommended", "full-parity", "blood-only", "classic", "custom"):
+        plan = dry_plan(dry_env, profile)
         check(f"{profile} defaults web-search off", item(plan, "web-search")["backend"] == "off"
               and item(plan, "web-search")["status"] == "off", plan["items"])
         check(f"{profile} dry-run does not auto-select curated plugins", plan["plugins"] == [], plan["plugins"])
-    recommended = json.loads(ok(install(dry_env, "recommended", dry_run=True)).stdout)
+    recommended = dry_plan(dry_env, "recommended")
     check("recommended uses measured end-to-end search plus native find/json/pick/diff",
           item(recommended, "search")["backend"] == "ripgrep"
           and item(recommended, "find")["backend"] == "native"
           and all(item(recommended, cap)["backend"] == "native" for cap in ("json", "pick", "diff")), recommended["items"])
-    classic = json.loads(ok(install(dry_env, "classic", dry_run=True)).stdout)
+    classic = dry_plan(dry_env, "classic")
     check("classic uses established modern executables but web remains off",
           item(classic, "find")["backend"] == "fd" and item(classic, "json")["backend"] == "jq"
           and item(classic, "pick")["backend"] == "fzf" and item(classic, "diff")["backend"] == "git"
           and item(classic, "web-search")["backend"] == "off", classic["items"])
     drop_tool("stat")
-    classic_missing_stat = json.loads(ok(install(dry_env, "classic", dry_run=True), 1).stdout)
+    classic_missing_stat = dry_plan(dry_env, "classic", code=1)
     check("classic requires companion stat for fd",
           item(classic_missing_stat, "find")["status"] == "missing"
           and any("stat" in issue for issue in classic_missing_stat["issues"]),
           classic_missing_stat["issues"])
     make_tool("stat", "stat (GNU coreutils) 9.12")
-    blood = json.loads(ok(install(dry_env, "blood-only", dry_run=True)).stdout)
+    blood = dry_plan(dry_env, "blood-only")
     check("blood-only notes are gate-scoped and do not claim parity",
           all(row["backend"] in ("native", "off") for row in blood["items"])
           and any("gate-scoped" in note and "no unmeasured parity" in note for note in blood["notes"]), blood["notes"])
-    fallback = json.loads(ok(install(dry_env, "blood-only", sets=("search=ripgrep",), dry_run=True)).stdout)
+    fallback = dry_plan(dry_env, "blood-only", sets=("search=ripgrep",))
     check("blood-only external fallback is explicit and honest",
           any("external fallback explicitly selected" in note and "parity is not claimed" in note for note in fallback["notes"]), fallback["notes"])
-    custom = json.loads(ok(install(dry_env, "custom", sets=("search=ripgrep",), dry_run=True)).stdout)
+    custom = dry_plan(dry_env, "custom", sets=("search=ripgrep",))
     check("custom selections are independent",
           item(custom, "search")["backend"] == "ripgrep" and item(custom, "find")["backend"] == "native")
-    minimal_tool = json.loads(ok(install(dry_env, "minimal", sets=("search=ripgrep",), dry_run=True), 1).stdout)
+    minimal_tool = dry_plan(dry_env, "minimal", code=1, sets=("search=ripgrep",))
     check("minimal rejects tool backends as non-native",
           item(minimal_tool, "search")["status"] == "profile-denied", minimal_tool["items"])
-    minimal_plugin = json.loads(ok(install(dry_env, "minimal", plugins=("echo@1.0.0",), dry_run=True), 1).stdout)
+    minimal_plugin = dry_plan(dry_env, "minimal", code=1, plugins=("echo@1.0.0",))
     check("minimal rejects optional plugins",
           minimal_plugin["plugins"][0]["status"] == "profile-denied", minimal_plugin["plugins"])
-    unknown = json.loads(ok(install(dry_env, "custom", sets=("unknown=native",), dry_run=True), 1).stdout)
+    alias_tool = ok(run_manager("install", "--dry-run", "--json", "--profile", "custom",
+                                "--tool", "find=native", "--feature", "search=ripgrep", env=dry_env))
+    alias_plan = json.loads(alias_tool.stdout)
+    check("non-interactive --tool and --feature selectors",
+          item(alias_plan, "find")["backend"] == "native"
+          and item(alias_plan, "search")["backend"] == "ripgrep", alias_plan["items"])
+    unknown = dry_plan(dry_env, "custom", code=1, sets=("unknown=native",))
     check("unknown --set capability is an issue",
           any("unknown capability" in issue for issue in unknown["issues"]), unknown["issues"])
-    unknown_backend = json.loads(ok(install(dry_env, "custom", sets=("search=bogus",), dry_run=True), 1).stdout)
+    unknown_backend = dry_plan(dry_env, "custom", code=1, sets=("search=bogus",))
     check("unknown backend remains an issue", not unknown_backend["ok"])
-    denied_web = json.loads(ok(install(dry_env, "custom", sets=("web-search=curl",), dry_run=True), 1).stdout)
+    denied_web = dry_plan(dry_env, "custom", code=1, sets=("web-search=curl",))
     check("custom curl is gated without trusted configuration",
           item(denied_web, "web-search")["status"] == "gated", denied_web["items"])
     check("dry-run writes no installer or extension state",
@@ -443,14 +472,14 @@ try:
     check("recommended does not depend on fd",
           ok(install(dry_env, "recommended", dry_run=True)).returncode == 0)
     drop_tool("rg")
-    recommended_missing = json.loads(ok(install(dry_env, "recommended", dry_run=True), 1).stdout)
-    classic_missing = json.loads(ok(install(dry_env, "classic", dry_run=True), 1).stdout)
+    recommended_missing = dry_plan(dry_env, "recommended", code=1)
+    classic_missing = dry_plan(dry_env, "classic", code=1)
     check("recommended and classic report missing selected ripgrep",
           item(recommended_missing, "search")["status"] == "missing"
           and item(classic_missing, "search")["status"] == "missing")
     make_tool("fd", "fd 10.5.2")
     make_tool("rg", "ripgrep 13.0.0")
-    mismatch = json.loads(ok(install(dry_env, "custom", sets=("search=ripgrep",), dry_run=True), 1).stdout)
+    mismatch = dry_plan(dry_env, "custom", code=1, sets=("search=ripgrep",))
     check("doctor-plan detection reports version mismatch",
           item(mismatch, "search")["status"] == "version-mismatch", mismatch["items"])
     make_tool("rg", "ripgrep 14.1.0")
@@ -459,12 +488,13 @@ try:
     minimal_env = fresh_env("minimal apply")
     ok(install(minimal_env, "minimal"))
     config_file = config_path(minimal_env)
+    minimal_config = read_config(minimal_env)
     check("minimal config is private and formatted for runtime handoff",
           stat.S_IMODE(config_file.stat().st_mode) == 0o600
-          and read_config(minimal_env)["format_version"] == 1
-          and read_config(minimal_env)["profile"] == "minimal"
-          and read_config(minimal_env)["plugins"] == []
-          and selections_map(read_config(minimal_env))["find"] == "native", read_config(minimal_env))
+          and minimal_config["format_version"] == 1
+          and minimal_config["profile"] == "minimal"
+          and minimal_config["plugins"] == []
+          and selections_map(minimal_config)["find"] == "native", minimal_config)
     before = (config_file.stat().st_ino, config_file.read_bytes())
     ok(install(minimal_env, "minimal"))
     after = (config_file.stat().st_ino, config_file.read_bytes())
@@ -479,8 +509,8 @@ try:
 
     # ---- real curated install, discover, call, and idempotence -------------
     plugin_env = fresh_env("curated plugins")
-    installed = ok(install(plugin_env, "custom", plugins=("echo@1.0.0", "web-search@1.0.0")))
-    check("curated multi-plugin install succeeds from a foreign cwd", json.loads(installed.stdout)["ok"] is True)
+    installed_plan = plan_of(install(plugin_env, "custom", plugins=("echo@1.0.0", "web-search@1.0.0")))
+    check("curated multi-plugin install succeeds from a foreign cwd", installed_plan["ok"] is True)
     for pid in ("echo", "web-search"):
         row = lock_row(plugin_env, pid)
         source_manifest = CURATED / f"plugins/{pid}/1.0.0/manifest.json"
@@ -522,22 +552,19 @@ try:
     check("identical curated reinstall preserves every inode and byte", before == after)
 
     echo_v2 = make_plugin("echo", "2.0.0", b"version-two\n")
-    update_catalog = write_catalog(CATDIR / "update.json", [echo_v2])
-    before = (config_path(plugin_env).read_bytes(), lock_path(plugin_env).read_bytes())
-    rejected = json.loads(ok(install(plugin_env, "custom", update_catalog, ("echo@2.0.0",)), 1).stdout)
+    before = state_bytes(plugin_env)
+    rejected = install_plugin_plan(plugin_env, echo_v2, "update.json", "echo@2.0.0", code=1)
     check("installer explicitly rejects updates rather than claiming rollback",
           rejected["plugins"][0]["status"] == "update-rejected"
-          and before == (config_path(plugin_env).read_bytes(), lock_path(plugin_env).read_bytes()), rejected["plugins"])
+          and before == state_bytes(plugin_env), rejected["plugins"])
     echo_conflict = make_plugin("echo", "1.0.0", b"conflicting-content\n")
-    conflict_catalog = write_catalog(CATDIR / "conflict.json", [echo_conflict])
-    rejected = json.loads(ok(install(plugin_env, "custom", conflict_catalog, ("echo@1.0.0",)), 1).stdout)
+    rejected = install_plugin_plan(plugin_env, echo_conflict, "conflict.json", "echo@1.0.0", code=1)
     check("same-version different content remains immutable",
           rejected["plugins"][0]["status"] in ("immutable-conflict", "installed-manifest-mismatch")
-          and before == (config_path(plugin_env).read_bytes(), lock_path(plugin_env).read_bytes()), rejected["plugins"])
+          and before == state_bytes(plugin_env), rejected["plugins"])
 
     # ---- doctor aggregates installer and real extension health -------------
-    healthy = ok(run_core("doctor", "--json", env=plugin_env))
-    report = json.loads(healthy.stdout)
+    report = plan_of(run_core("doctor", "--json", env=plugin_env))
     check("top-level doctor aggregates healthy installer and extension state",
           report["ok"] is True and report["config_present"] is True and report["issues"] == []
           and report["extension_issues"] == [], report)
@@ -545,48 +572,42 @@ try:
     echo_entry = extension_root(plugin_env) / "echo/1.0.0" / echo_manifest_row["entry_point"]
     original_entry = echo_entry.read_bytes()
     echo_entry.write_bytes(b"tampered")
-    before = (config_path(plugin_env).read_bytes(), lock_path(plugin_env).read_bytes())
-    corrupted = ok(run_core("doctor", "--json", env=plugin_env), 1)
-    report = json.loads(corrupted.stdout)
+    before = state_bytes(plugin_env)
+    report = plan_of(run_core("doctor", "--json", env=plugin_env), 1)
     check("doctor reports entry hash damage without repairing it",
           report["extension_issues"] and any("SHA-256" in issue for issue in report["issues"])
           and echo_entry.read_bytes() == b"tampered"
-          and before == (config_path(plugin_env).read_bytes(), lock_path(plugin_env).read_bytes()), report)
+          and before == state_bytes(plugin_env), report)
     echo_entry.write_bytes(original_entry)
     echo_manifest = extension_root(plugin_env) / "echo/1.0.0/manifest.json"
     original_manifest = echo_manifest.read_bytes()
     echo_manifest.chmod(0o644)
-    permission = ok(run_manager("doctor", "--json", env=plugin_env), 1)
-    permission_report = json.loads(permission.stdout)
-    check("doctor reports installed manifest permission tamper once without changing it",
-          sum("0600" in issue for issue in permission_report["issues"]) == 1
-          and not any("no verified installer manifest pin" in note for note in permission_report["notes"])
-          and stat.S_IMODE(echo_manifest.stat().st_mode) == 0o644, permission.stdout)
+    doctor_check("doctor reports installed manifest permission tamper once without changing it", plugin_env,
+                 lambda result, report: sum("0600" in issue for issue in report["issues"]) == 1
+                 and not any("no verified installer manifest pin" in note for note in report["notes"])
+                 and stat.S_IMODE(echo_manifest.stat().st_mode) == 0o644)
     echo_manifest.chmod(0o600)
     echo_manifest.write_bytes(b"{}\n")
-    malformed = ok(run_manager("doctor", "--json", env=plugin_env), 1)
-    check("doctor reports exact installed manifest byte tamper",
-          any("manifest" in issue for issue in json.loads(malformed.stdout)["issues"]), malformed.stdout)
+    doctor_check("doctor reports exact installed manifest byte tamper", plugin_env,
+                 lambda result, report: any("manifest" in issue for issue in report["issues"]))
     echo_manifest.write_bytes(original_manifest)
     ok(run_manager("doctor", "--json", env=plugin_env))
 
     tool_env = fresh_env("doctor tools")
     ok(install(tool_env, "classic"))
     drop_tool("rg")
-    missing = ok(run_manager("doctor", "--json", env=tool_env), 1)
-    check("doctor reports a missing selected tool",
-          any("rg" in issue and "missing" in issue for issue in json.loads(missing.stdout)["issues"]), missing.stdout)
+    doctor_check("doctor reports a missing selected tool", tool_env,
+                 lambda result, report: any("rg" in issue and "missing" in issue for issue in report["issues"]))
     make_tool("rg", "ripgrep 13.0.0")
-    mismatch = ok(run_manager("doctor", "--json", env=tool_env), 1)
-    check("doctor reports selected tool version mismatch",
-          any("requires >= 14.0.0" in issue for issue in json.loads(mismatch.stdout)["issues"]), mismatch.stdout)
+    doctor_check("doctor reports selected tool version mismatch", tool_env,
+                 lambda result, report: any("requires >= 14.0.0" in issue for issue in report["issues"]))
     make_tool("rg", "ripgrep 14.1.0")
     config_path(tool_env).chmod(0o644)
-    mode = ok(run_manager("doctor", "--json", env=tool_env), 1)
-    check("doctor reports non-private config mode", any("0600" in issue for issue in json.loads(mode.stdout)["issues"]))
+    doctor_check("doctor reports non-private config mode", tool_env,
+                 lambda result, report: any("0600" in issue for issue in report["issues"]))
     config_path(tool_env).chmod(0o600)
     fresh = fresh_env("fresh doctor")
-    report = json.loads(ok(run_manager("doctor", "--json", env=fresh)).stdout)
+    report = plan_of(run_manager("doctor", "--json", env=fresh))
     check("fresh doctor is read-only and reports no config",
           report["ok"] is True and report["config_present"] is False and report["notes"]
           and not config_path(fresh).exists() and not lock_path(fresh).exists(), report)
@@ -602,7 +623,7 @@ try:
                     HARNESS_WEB_SEARCH_AUTH_FILE=str(auth))
     auth.chmod(0o644)
     for label, env in (("missing both", web_denied_env), ("base only", base_only), ("auth only", auth_only), ("bad auth mode", bad_mode)):
-        result = json.loads(ok(install(env, "custom", sets=("web-search=curl",), dry_run=True), 1).stdout)
+        result = dry_plan(env, "custom", code=1, sets=("web-search=curl",))
         check(f"web-search remains gated: {label}", item(result, "web-search")["status"] == "gated", result["items"])
     auth.chmod(0o600)
 
@@ -613,7 +634,7 @@ try:
                    HARNESS_WEB_SEARCH_AUTH_FILE=str(auth),
                    HARNESS_WEB_SEARCH_TIMEOUT_MS="2000")
     try:
-        non_custom = json.loads(ok(install(web_env, "recommended", sets=("web-search=curl",), dry_run=True), 1).stdout)
+        non_custom = dry_plan(web_env, "recommended", code=1, sets=("web-search=curl",))
         check("valid configuration does not enable web-search outside Custom",
               item(non_custom, "web-search")["status"] == "gated", non_custom["items"])
         configured = ok(install(web_env, "custom", plugins=("web-search@1.0.0",), sets=("web-search=curl",)))
@@ -667,20 +688,17 @@ try:
     # ---- bad pins, project trust, and no lifecycle execution ---------------
     bad_env = fresh_env("bad pins")
     bad_artifact = make_plugin("badartifact", "1.0.0", b"bad\n", sha_override="0" * 64)
-    bad_artifact_catalog = write_catalog(CATDIR / "bad artifact.json", [bad_artifact])
-    result = json.loads(ok(install(bad_env, "custom", bad_artifact_catalog, ("badartifact@1.0.0",)), 1).stdout)
+    result = install_plugin_plan(bad_env, bad_artifact, "bad artifact.json", "badartifact@1.0.0", code=1)
     check("bad artifact hash is rejected before installation",
           result["plugins"][0]["status"] == "hash-mismatch" and lock_row(bad_env, "badartifact") is None
           and not config_path(bad_env).exists(), result["plugins"])
     bad_manifest = make_plugin("badmanifest", "1.0.0", b"bad-manifest\n", manifest_sha_override="0" * 64)
-    bad_manifest_catalog = write_catalog(CATDIR / "bad manifest.json", [bad_manifest])
-    result = json.loads(ok(install(bad_env, "custom", bad_manifest_catalog, ("badmanifest@1.0.0",)), 1).stdout)
+    result = install_plugin_plan(bad_env, bad_manifest, "bad manifest.json", "badmanifest@1.0.0", code=1)
     check("bad manifest hash is independently rejected",
           result["plugins"][0]["status"] == "manifest-hash-mismatch" and lock_row(bad_env, "badmanifest") is None,
           result["plugins"])
     semantic = make_plugin("semantic", "1.0.0", b"semantic\n", manifest_updates={"sha256": "0" * 64})
-    semantic_catalog = write_catalog(CATDIR / "semantic.json", [semantic])
-    result = json.loads(ok(install(bad_env, "custom", semantic_catalog, ("semantic@1.0.0",)), 1).stdout)
+    result = install_plugin_plan(bad_env, semantic, "semantic.json", "semantic@1.0.0", code=1)
     check("manifest entry pin must match the catalog artifact pin",
           result["plugins"][0]["status"] == "manifest-mismatch" and lock_row(bad_env, "semantic") is None,
           result["plugins"])
@@ -688,7 +706,7 @@ try:
     project_env = fresh_env("project trust")
     project = make_plugin("project", "1.0.0", b"project\n", project=True)
     project_catalog = write_catalog(CATDIR / "project.json", [project])
-    result = json.loads(ok(install(project_env, "custom", project_catalog, ("project@1.0.0",)), 1).stdout)
+    result = plan_of(install(project_env, "custom", project_catalog, ("project@1.0.0",)), 1)
     check("project plugin requires explicit trust",
           result["plugins"][0]["status"] == "untrusted" and lock_row(project_env, "project") is None)
     ok(install(project_env, "custom", project_catalog, ("project@1.0.0",), extra=("--trust-project",)))
@@ -766,8 +784,7 @@ try:
     secret_env = fresh_env("config secret")
     secret_row = write_config(secret_env, "minimal", [("search", "native")])
     secret_row["api_key"] = "config-canary-secret"
-    config_path(secret_env).write_text(json.dumps(secret_row))
-    config_path(secret_env).chmod(0o600)
+    write_config_bytes(secret_env, json.dumps(secret_row).encode())
     result = run_manager("doctor", "--json", env=secret_env)
     check("unknown config credential key is rejected without value leakage",
           result.returncode == 1 and b"config-canary-secret" not in result.stdout + result.stderr,
@@ -780,9 +797,8 @@ try:
         core = run_core(*argv, env=hop_env)
         direct = run_manager(*argv, env=hop_env)
         check(f"top-level hop matches direct manager: {' '.join(argv)}",
-              (core.returncode, core.stdout, core.stderr) == (direct.returncode, direct.stdout, direct.stderr),
-              {"core": [core.returncode, core.stdout, core.stderr],
-               "direct": [direct.returncode, direct.stdout, direct.stderr]})
+              outcome(core) == outcome(direct),
+              {"core": outcome(core), "direct": outcome(direct)})
     unknown_core = run_core("install", "--dry-run", "--json", "--profile", "custom", "--set", "unknown=native", env=hop_env)
     check("unknown capability through core hop reaches installer, not extension prepend",
           unknown_core.returncode == 1 and b"unknown capability" in unknown_core.stdout
@@ -796,8 +812,7 @@ try:
     core_doctor = run_core("extension", "doctor", "--json", env=extension_env)
     direct_doctor = run_manager("extension", "doctor", "--json", env=extension_env)
     check("extension doctor through core hop matches direct explicit route",
-          (core_doctor.returncode, core_doctor.stdout, core_doctor.stderr)
-          == (direct_doctor.returncode, direct_doctor.stdout, direct_doctor.stderr)
+          outcome(core_doctor) == outcome(direct_doctor)
           and core_doctor.returncode == 0, core_doctor.stderr)
 
     # Direct extension installation must confine both identity components.
@@ -817,8 +832,7 @@ try:
               and entry_target.read_bytes() == b"entry-sentinel"
               and manifest_target.read_bytes() == b"manifest-sentinel"
               and read_lock(traversal_env)["extensions"] == [],
-              {"install": [rejected.returncode, rejected.stdout, rejected.stderr],
-               "remove": [removed.returncode, removed.stdout, removed.stderr]})
+              {"install": outcome(rejected), "remove": outcome(removed)})
 
     route_env = fresh_env("all default routes")
     capabilities = ("search", "find", "json", "pick", "diff")
@@ -829,18 +843,15 @@ try:
         check(f"manager defaulting route reaches {capability} CLI error path",
               core.returncode == 3 and direct.returncode == 3
               and b"disabled by the installer profile" in core.stderr
-              and (core.returncode, core.stdout, core.stderr) == (direct.returncode, direct.stdout, direct.stderr),
-              {"core": [core.returncode, core.stdout, core.stderr],
-               "direct": [direct.returncode, direct.stdout, direct.stderr]})
+              and outcome(core) == outcome(direct),
+              {"core": outcome(core), "direct": outcome(direct)})
         bare_core = run_core(capability, env=route_env)
         bare_direct = run_manager(capability, env=route_env)
         check(f"bare configured {capability} reaches the manager instead of silent usage exit",
               bare_core.returncode == 3 and bare_direct.returncode == 3
               and b"disabled by the installer profile" in bare_core.stderr
-              and (bare_core.returncode, bare_core.stdout, bare_core.stderr)
-              == (bare_direct.returncode, bare_direct.stdout, bare_direct.stderr),
-              {"core": [bare_core.returncode, bare_core.stdout, bare_core.stderr],
-               "direct": [bare_direct.returncode, bare_direct.stdout, bare_direct.stderr]})
+              and outcome(bare_core) == outcome(bare_direct),
+              {"core": outcome(bare_core), "direct": outcome(bare_direct)})
 
     delegate_env = fresh_env("default handoff")
     write_config(delegate_env, "custom", [("search", "native")])
@@ -848,9 +859,10 @@ try:
     workspace.mkdir()
     (workspace / "a.txt").write_text("foo\n")
     marker = ROOT / "delegate args with spaces"
-    delegate = ROOT / "delegate stub with spaces"
-    delegate.write_text("#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$HARNESS_STUB_MARKER\"\nprintf '%s\\n' '{\"matches\":[],\"truncated\":false}'\n")
-    delegate.chmod(0o755)
+    delegate = write_stub(
+        ROOT, "delegate stub with spaces",
+        "printf '%s\\n' \"$@\" > \"$HARNESS_STUB_MARKER\"\n"
+        "printf '%s\\n' '{\"matches\":[],\"truncated\":false}'\n")
     delegate_env.update(HARNESS_NATIVE=str(delegate), HARNESS_STUB_MARKER=str(marker))
     base_args = ("search", "--workspace", workspace, "--pattern", "foo", "--yes", "--json")
     injected = ok(run_core(*base_args, env=delegate_env))
@@ -871,7 +883,7 @@ try:
     check("explicit --backend=value is preserved without a second injected value",
           equals.returncode == 0 and json.loads(equals.stdout) == {"matches": [], "truncated": False}
           and lines.count("--backend=native") == 1 and "--backend" not in lines and "ripgrep" not in lines,
-          {"result": [equals.returncode, equals.stdout, equals.stderr], "args": lines})
+          {"result": outcome(equals), "args": lines})
 
     # Recursion fails closed through direct and wrapper manager paths. Real
     # manager paths with spaces or equals work through direct envp spawning.
@@ -879,7 +891,7 @@ try:
     direct_manager = run_manager("--harness-internal-manager-delegate", "catalog", "--json", env=delegated_manager_env)
     check("manager accepts a legitimate hop only with both delegation markers",
           direct_manager.returncode == 0 and json.loads(direct_manager.stdout) == catalog,
-          [direct_manager.returncode, direct_manager.stdout, direct_manager.stderr])
+          outcome(direct_manager))
     inherited_only = run_manager("catalog", "--json", env=delegated_manager_env)
     flag_only = run_manager("--harness-internal-manager-delegate", "catalog", "--json", env=hop_env)
     core_inherited = run_core("--version", env=delegated_manager_env)
@@ -901,39 +913,38 @@ try:
     ):
         recursive_env = dict(hop_env, HARNESS_MANAGER=str(manager_override), **extra)
         if label == "indirect wrapper":
-            manager_override.write_text("#!/bin/sh\nexec \"$HARNESS_REAL_CORE\" \"$@\"\n")
-            manager_override.chmod(0o755)
+            write_stub(manager_override.parent, manager_override.name,
+                       "exec \"$HARNESS_REAL_CORE\" \"$@\"\n")
         recursive = run_core("catalog", "--json", env=recursive_env)
         check(f"manager recursion is refused through {label}",
               recursive.returncode == 2
               and recursive.stderr.count(b"recursive manager delegate refused") == 1,
-              [recursive.returncode, recursive.stdout, recursive.stderr])
-    manager_copy = ROOT / "manager copies" / "harness-manager valid"
-    manager_copy.parent.mkdir(parents=True, exist_ok=True)
-    manager_copy.write_bytes(Path(MANAGER).read_bytes())
-    manager_copy.chmod(0o755)
+              outcome(recursive))
+    manager_copy = make_manager_copy("harness-manager valid")
     copied = run_core("extension", "discover", "--json",
                       env=dict(hop_env, HARNESS_MANAGER=str(manager_copy)))
     check("valid manager path containing spaces preserves argument forwarding",
           copied.returncode == 0 and json.loads(copied.stdout)["extensions"] == [],
-          [copied.returncode, copied.stdout, copied.stderr])
-    equals_manager = ROOT / "manager copies" / "harness-manager=invalid"
-    equals_manager.write_bytes(Path(MANAGER).read_bytes())
-    equals_manager.chmod(0o755)
+          outcome(copied))
+    equals_manager = make_manager_copy("harness-manager=invalid")
     equals_result = run_core("extension", "discover", "--json",
                              env=dict(hop_env, HARNESS_MANAGER=str(equals_manager)))
     check("manager path containing equals preserves argument forwarding",
           equals_result.returncode == 0 and json.loads(equals_result.stdout)["extensions"] == []
           and b"env:" not in equals_result.stderr,
-          [equals_result.returncode, equals_result.stdout, equals_result.stderr])
+          outcome(equals_result))
+    relative_manager = run_core("catalog", "--json", env=dict(hop_env, HARNESS_MANAGER="relative/manager"))
+    check("relative slashed HARNESS_MANAGER fails closed",
+          relative_manager.returncode == 1 and b"absolute path or bare name" in relative_manager.stderr,
+          outcome(relative_manager))
     bare_env = dict(hop_env, HARNESS_MANAGER="harness-manager", PATH=str(PREFIX) + ":/usr/bin:/bin")
     bare_result = run_core("catalog", "--json", env=bare_env)
     check("bare manager name retains PATH lookup",
           bare_result.returncode == 0 and json.loads(bare_result.stdout) == catalog,
-          [bare_result.returncode, bare_result.stdout, bare_result.stderr])
-    truncating_manager = ROOT / "truncating manager"
-    truncating_manager.write_text("#!/bin/sh\n/usr/bin/dd if=/dev/zero bs=1048576 count=17 2>/dev/null\n")
-    truncating_manager.chmod(0o755)
+          outcome(bare_result))
+    truncating_manager = write_stub(
+        ROOT, "truncating manager",
+        "/usr/bin/dd if=/dev/zero bs=1048576 count=17 2>/dev/null\n")
     truncated = run_core("catalog", "--json", env=dict(hop_env, HARNESS_MANAGER=str(truncating_manager)))
     check("delegate output bound suppresses truncated bytes",
           truncated.returncode == 1 and truncated.stdout == b""
@@ -950,8 +961,7 @@ try:
     check("strict runtime config accepts the same valid document as doctor",
           strict_valid_doctor.returncode == 0 and strict_valid_core.returncode == 2
           and b"usage: harness search" in strict_valid_core.stderr
-          and (strict_valid_core.returncode, strict_valid_core.stdout, strict_valid_core.stderr)
-          == (strict_valid_direct.returncode, strict_valid_direct.stdout, strict_valid_direct.stderr),
+          and outcome(strict_valid_core) == outcome(strict_valid_direct),
           [strict_valid_doctor.returncode, strict_valid_core.returncode, strict_valid_core.stderr])
     valid_pin = {"id": "echo", "version": "1.0.0", "sha256": "a" * 64, "manifest_sha256": "b" * 64}
     strict_cases = []
@@ -973,10 +983,9 @@ try:
     strict_case("wrong format version", lambda row: row.update(format_version=2))
     strict_case("non-string selection", lambda row: row["selections"][0].update(backend=1))
     strict_case("missing plugin pin", lambda row: row.update(plugins=[{k: v for k, v in valid_pin.items() if k != "manifest_sha256"}]))
-    strict_case("missing profile", lambda row: row.pop("profile"))
-    strict_case("missing format version", lambda row: row.pop("format_version"))
-    strict_case("missing selections", lambda row: row.pop("selections"))
-    strict_case("missing plugins", lambda row: row.pop("plugins"))
+    for field, label in (("profile", "missing profile"), ("format_version", "missing format version"),
+                         ("selections", "missing selections"), ("plugins", "missing plugins")):
+        strict_case(label, lambda row, field=field: row.pop(field))
     strict_case("string format version", lambda row: row.update(format_version="1"))
     strict_case("float format version", lambda row: row.update(format_version=1.0))
     strict_case("null format version", lambda row: row.update(format_version=None))
@@ -993,19 +1002,15 @@ try:
     oversized["plugins"] = [dict(valid_pin, id=f"plugin-{index}") for index in range(2000)]
     strict_cases.append(("oversized config", json.dumps(oversized, separators=(",", ":")).encode()))
     for label, raw in strict_cases:
-        config_path(strict_env).write_bytes(raw)
-        config_path(strict_env).chmod(0o600)
+        write_config_bytes(strict_env, raw)
         doctor = run_manager("doctor", "--json", env=strict_env)
         core = run_core("search", env=strict_env)
         direct = run_manager("search", env=strict_env)
         check(f"runtime and doctor reject identical strict-config case: {label}",
               doctor.returncode == 1 and core.returncode == 1
               and b"installer defaults are invalid" in core.stderr
-              and (core.returncode, core.stdout, core.stderr)
-              == (direct.returncode, direct.stdout, direct.stderr),
-              {"doctor": [doctor.returncode, doctor.stdout, doctor.stderr],
-               "core": [core.returncode, core.stdout, core.stderr],
-               "direct": [direct.returncode, direct.stdout, direct.stderr]})
+              and outcome(core) == outcome(direct),
+              {"doctor": outcome(doctor), "core": outcome(core), "direct": outcome(direct)})
 
     off_apply_env = fresh_env("installed off capability")
     ok(install(off_apply_env, "custom", sets=("search=off",)))
@@ -1020,10 +1025,8 @@ try:
     off_direct = run_manager("search", env=off_env)
     check("explicit off is schema-valid and consistently disabled",
           off_doctor.returncode == 0 and off_core.returncode == 3 and off_direct.returncode == 3
-          and (off_core.returncode, off_core.stdout, off_core.stderr)
-          == (off_direct.returncode, off_direct.stdout, off_direct.stderr),
-          {"doctor": [off_doctor.returncode, off_doctor.stdout, off_doctor.stderr],
-           "core": [off_core.returncode, off_core.stdout, off_core.stderr]})
+          and outcome(off_core) == outcome(off_direct),
+          {"doctor": outcome(off_doctor), "core": outcome(off_core)})
     write_config(off_env, "custom", [("search", "native")])
     config_path(off_env).chmod(0o644)
     insecure_core = run_core("search", env=off_env)
@@ -1035,8 +1038,7 @@ try:
 
     custom_caps = json.loads(json.dumps(CAPS))
     custom_caps[0]["backends"].append({"id": "rg-fast", "kind": "native", "tool": "", "min_version": ""})
-    custom_catalog = CATDIR / "unsupported runtime catalog.json"
-    custom_catalog.write_text(json.dumps({"format_version": 1, "capabilities": custom_caps, "plugins": []}, separators=(",", ":")))
+    custom_catalog = write_catalog(CATDIR / "unsupported runtime catalog.json", [], custom_caps)
     custom_env = fresh_env("unsupported runtime backend")
     write_config(custom_env, "custom", [("search", "rg-fast")])
     custom_plan = install(custom_env, "custom", custom_catalog, sets=("search=rg-fast",), dry_run=True)
@@ -1047,15 +1049,13 @@ try:
           and b"not supported by the runtime" in custom_plan.stdout
           and b"not supported by the runtime" in custom_doctor.stdout
           and b"installer defaults are invalid" in custom_core.stderr,
-          {"plan": [custom_plan.returncode, custom_plan.stdout, custom_plan.stderr],
-           "doctor": [custom_doctor.returncode, custom_doctor.stdout, custom_doctor.stderr],
-           "core": [custom_core.returncode, custom_core.stdout, custom_core.stderr]})
+          {"plan": outcome(custom_plan), "doctor": outcome(custom_doctor),
+           "core": outcome(custom_core)})
 
     kind_caps = json.loads(json.dumps(CAPS))
     kind_backend = next(row for row in kind_caps[0]["backends"] if row["id"] == "ripgrep")
     kind_backend.update(kind="native", tool="")
-    kind_catalog = CATDIR / "misclassified runtime catalog.json"
-    kind_catalog.write_text(json.dumps({"format_version": 1, "capabilities": kind_caps, "plugins": []}, separators=(",", ":")))
+    kind_catalog = write_catalog(CATDIR / "misclassified runtime catalog.json", [], kind_caps)
     kind_env = fresh_env("misclassified runtime backend")
     write_config(kind_env, "minimal", [("search", "ripgrep")])
     kind_config_before = config_path(kind_env).read_bytes()
@@ -1066,51 +1066,40 @@ try:
           kind_plan.returncode == 1 and kind_doctor.returncode == 1 and kind_core.returncode == 1
           and b"installer defaults are invalid" in kind_core.stderr
           and config_path(kind_env).read_bytes() == kind_config_before,
-          {"plan": [kind_plan.returncode, kind_plan.stdout, kind_plan.stderr],
-           "doctor": [kind_doctor.returncode, kind_doctor.stdout, kind_doctor.stderr],
-           "core": [kind_core.returncode, kind_core.stdout, kind_core.stderr]})
+          {"plan": outcome(kind_plan), "doctor": outcome(kind_doctor),
+           "core": outcome(kind_core)})
 
     # Doctor compares config pins with the selected catalog and inspects every
     # locked manifest, including plugins installed directly without a config.
     plugin_config = read_config(plugin_env)
     echo_pin = next(row for row in plugin_config["plugins"] if row["id"] == "echo")
     echo_pin["manifest_sha256"] = "0" * 64
-    config_path(plugin_env).write_text(json.dumps(plugin_config, separators=(",", ":")))
-    config_path(plugin_env).chmod(0o600)
-    wrong_catalog_pin = run_manager("doctor", "--json", env=plugin_env)
-    check("doctor compares installer plugin pins with the selected catalog",
-          wrong_catalog_pin.returncode == 1
-          and b"selected catalog pins" in wrong_catalog_pin.stdout,
-          [wrong_catalog_pin.returncode, wrong_catalog_pin.stdout, wrong_catalog_pin.stderr])
+    write_config_bytes(plugin_env, json.dumps(plugin_config, separators=(",", ":")).encode())
+    doctor_check("doctor compares installer plugin pins with the selected catalog", plugin_env,
+                 lambda result, report: b"selected catalog pins" in result.stdout)
     empty_catalog = write_catalog(CATDIR / "empty plugin catalog.json", [])
-    absent_catalog = run_manager("doctor", "--json", "--catalog", empty_catalog, env=plugin_env)
-    check("doctor reports config plugins absent from the selected catalog",
-          absent_catalog.returncode == 1 and b"absent from the selected catalog" in absent_catalog.stdout,
-          [absent_catalog.returncode, absent_catalog.stdout, absent_catalog.stderr])
+    doctor_check("doctor reports config plugins absent from the selected catalog", plugin_env,
+                 lambda result, report: b"absent from the selected catalog" in result.stdout,
+                 extra=("--catalog", empty_catalog))
 
     direct_manifest = extension_root(extension_env) / "hop/1.0.0/manifest.json"
     canonical_manifest = direct_manifest.read_bytes()
     noncanonical_manifest = json.dumps(json.loads(canonical_manifest), indent=2).encode()
     direct_manifest.write_bytes(noncanonical_manifest)
-    semantic_report = run_manager("doctor", "--json", env=extension_env)
-    check("doctor handles non-canonical lock-only manifests without fabricated byte pins",
-          semantic_report.returncode == 0 and b"no verified installer manifest pin" in semantic_report.stdout
-          and b"nothing has been installed" not in semantic_report.stdout,
-          [semantic_report.returncode, semantic_report.stdout, semantic_report.stderr])
+    doctor_check(
+        "doctor handles non-canonical lock-only manifests without fabricated byte pins", extension_env,
+        lambda r, report: b"no verified installer manifest pin" in r.stdout
+        and b"nothing has been installed" not in r.stdout, code=0)
     direct_manifest.write_bytes(noncanonical_manifest + b"\n")
-    direct_report = run_manager("doctor", "--json", env=extension_env)
-    check("doctor inspects locked manifests that are absent from installer config",
-          direct_report.returncode == 1 and b"installed manifest is invalid" in direct_report.stdout
-          and direct_manifest.read_bytes() == noncanonical_manifest + b"\n",
-          [direct_report.returncode, direct_report.stdout, direct_report.stderr])
+    doctor_check("doctor inspects locked manifests that are absent from installer config",
+                 extension_env, lambda r, report: b"installed manifest is invalid" in r.stdout
+                 and direct_manifest.read_bytes() == noncanonical_manifest + b"\n")
     direct_manifest.write_bytes(canonical_manifest)
     direct_manifest.chmod(0o600)
     hop_entry = extension_root(extension_env) / "hop/1.0.0" / lock_row(extension_env, "hop")["manifest"]["entry_point"]
     hop_entry.chmod(0o755)
-    mode_report = run_manager("doctor", "--json", env=extension_env)
-    check("doctor checks entry modes for lock-only plugins",
-          mode_report.returncode == 1 and b"installed entry is not a regular 0700 file" in mode_report.stdout,
-          [mode_report.returncode, mode_report.stdout, mode_report.stderr])
+    doctor_check("doctor checks entry modes for lock-only plugins", extension_env,
+                 lambda r, report: b"installed entry is not a regular 0700 file" in r.stdout)
     hop_entry.chmod(0o700)
     ok(run_manager("doctor", "--json", env=extension_env))
 

@@ -2,14 +2,22 @@
 """Independent oracle and four-path conformance for structured diff."""
 import argparse
 from dataclasses import dataclass
-import hashlib
-import json
 import os
 from pathlib import Path
 import random
-import subprocess
 import sys
 import tempfile
+
+from harness_support import (
+    CaseRecorder,
+    canonical_json_bytes,
+    clean_environment,
+    conformance_command,
+    invoke_json,
+    json_evidence as evidence,
+    path_backend,
+    write_report,
+)
 
 PATHS = ("native-direct", "git-direct", "native-delegated", "git-delegated")
 MAX_INPUT = 1024 * 1024
@@ -170,52 +178,27 @@ def expected(old_data, new_data):
         raise Invalid("oracle reverse bytes")
     result = {"operations": operations, "old_final_newline": old.final_newline,
               "new_final_newline": new.final_newline}
-    encoded = json.dumps(result, ensure_ascii=False, separators=(",", ":")).replace("\x7f", "\\u007f")
-    output = encoded.encode("utf-8") + b"\n"
+    output = canonical_json_bytes(result, replace_del=True)
     if len(output) > MAX_OUTPUT:
         raise Invalid("output bytes")
     return output
 
 
 def clean_env():
-    env = os.environ.copy()
-    for key in list(env):
-        if key.startswith("HARNESS_DIFF"):
-            env.pop(key, None)
-    env.pop("HARNESS_TEST_SECRET", None)
-    env["LANG"] = "C.UTF-8"
-    env["LC_ALL"] = "C.UTF-8"
-    return env
+    return clean_environment("HARNESS_DIFF", remove=("HARNESS_TEST_SECRET",),
+                             overrides={"LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"})
 
 
 def invoke(harness, diff, workspace, old, new, backend, path, extra=(), permitted=True,
            json_flag=True, env=None, timeout=30):
-    direct = path.endswith("-direct")
-    command = [str(diff if direct else harness)]
-    if not direct:
-        command.append("diff")
+    command = conformance_command(path, harness, "diff", direct={"native": diff, "git": diff})
     command += ["--workspace", str(workspace), "--old", str(old), "--new", str(new), "--backend", backend]
     if permitted:
         command.append("--yes")
     if json_flag:
         command.append("--json")
     command += list(extra)
-    completed = subprocess.run(command, capture_output=True, env=env or clean_env(), timeout=timeout)
-    try:
-        payload = json.loads(completed.stdout) if completed.stdout else None
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        payload = {"invalid_stdout": completed.stdout.decode("utf-8", errors="replace")}
-    return {"code": completed.returncode, "stdout": completed.stdout, "stderr": completed.stderr,
-            "payload": payload, "command": command, "sha256": hashlib.sha256(completed.stdout).hexdigest()}
-
-
-def evidence(result):
-    payload = result["payload"]
-    if result["stdout"] and len(result["stdout"]) > 4096:
-        payload = {"bytes": len(result["stdout"]), "sha256": result["sha256"]}
-    return {"code": result["code"], "payload": payload,
-            "stderr": result["stderr"].decode("utf-8", errors="replace")[:500],
-            "stdout_bytes": len(result["stdout"]), "stdout_sha256": result["sha256"]}
+    return invoke_json(command, env=env or clean_env(), timeout=timeout)
 
 
 def main():
@@ -225,37 +208,23 @@ def main():
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     harness, diff = args.harness.resolve(), args.diff.resolve()
-    records = []
-    failures = []
+    recorder = CaseRecorder(evidence)
+    records, failures = recorder.records, recorder.failures
+    record, success = recorder.record, recorder.success
     command_count = 0
 
     def run_all(workspace, old, new, extra=(), permitted=True, json_flag=True, selected=PATHS):
         nonlocal command_count
         results = {}
         for path in selected:
-            backend = "native" if path.startswith("native-") else "git"
+            backend = path_backend(path)
             results[path] = invoke(harness, diff, workspace, old, new, backend, path, extra,
                                    permitted, json_flag)
         command_count += len(results)
         return results
 
-    def record(name, results, ok, detail=None):
-        item = {"case": name, "ok": bool(ok), "results": {path: evidence(result) for path, result in results.items()}}
-        if detail is not None:
-            item["detail"] = detail
-        records.append(item)
-        print(f"{'ok' if item['ok'] else 'FAIL'}: {name}")
-        if not item["ok"]:
-            failures.append(item)
-
-    def success(name, results, wanted):
-        good = all(result["code"] == 0 and result["stdout"] == wanted and not result["stderr"]
-                   for result in results.values())
-        good &= len({result["stdout"] for result in results.values()}) == 1
-        record(name, results, good, None if good else {path: evidence(result) for path, result in results.items()})
-
     def error(name, results, code=2, json_flag=True):
-        wanted = (json.dumps({"error": {"kind": MESSAGES[code]}}, separators=(",", ":")) + "\n").encode()
+        wanted = canonical_json_bytes({"error": {"kind": MESSAGES[code]}})
         good = all(result["code"] == code for result in results.values())
         if json_flag:
             good &= all(result["stdout"] == wanted and not result["stderr"] for result in results.values())
@@ -405,9 +374,7 @@ def main():
     report = {"harness": str(harness), "diff": str(diff), "paths": list(PATHS),
               "records": records, "passed": sum(item["ok"] for item in records),
               "total": len(records), "commands": command_count, "ok": not failures}
-    if args.output:
-        args.output.parent.mkdir(parents=True, exist_ok=True)
-        args.output.write_text(json.dumps(report, indent=2, sort_keys=True, ensure_ascii=False) + "\n")
+    write_report(args.output, report, ensure_ascii=False)
     print(f"{report['passed']}/{report['total']} diff conformance cases passed; {command_count} commands")
     return 0 if report["ok"] else 1
 

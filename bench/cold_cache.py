@@ -11,16 +11,15 @@ Python subprocess overhead.
 """
 import argparse
 import ctypes
-import hashlib
 import json
 import os
 import shutil
 import statistics
 import subprocess
-import sys
 import tempfile
-import time
 from pathlib import Path
+
+import bench_support
 
 HERE = Path(__file__).resolve().parent
 DEFAULT_PROJECT = HERE.parent
@@ -41,42 +40,6 @@ BINARIES = (
     "harness-echo",
 )
 POSIX_FADV_DONTNEED = 4
-
-
-def choose_cpu_pin() -> int | None:
-    override = os.environ.get("HARNES_CPU_PIN", "").strip()
-    try:
-        available = sorted(os.sched_getaffinity(0))
-    except (AttributeError, OSError):
-        available = None
-    if override:
-        cpu = int(override)
-        if available is not None and cpu not in available:
-            raise RuntimeError(f"HARNES_CPU_PIN={cpu} is not in the process affinity set")
-        return cpu
-    return available[0] if available else None
-
-
-def sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with open(path, "rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-def isolated_env(root: Path) -> dict:
-    return {
-        "PATH": "/usr/local/bin:/usr/bin:/bin",
-        "HOME": str(root / "home"),
-        "XDG_CONFIG_HOME": str(root / "config"),
-        "XDG_STATE_HOME": str(root / "state"),
-        "XDG_DATA_HOME": str(root / "data"),
-        "XDG_CACHE_HOME": str(root / "cache"),
-        "TMPDIR": str(root / "tmp"),
-        "LANG": "C.UTF-8",
-        "LC_ALL": "C.UTF-8",
-    }
 
 
 def fadvise_dontneed(path: Path) -> bool:
@@ -102,16 +65,14 @@ def system_drop_available() -> tuple[bool, str]:
 
 
 def ensure_runner(project: Path, work: Path) -> Path:
-    runner = work / "runner"
-    subprocess.run(
-        ["cc", "-O2", "-Wall", "-Wextra", "-Werror", "-o", str(runner), str(project / "bench/runner.c")],
-        check=True,
+    return bench_support.build_runner(
+        project / "bench/runner.c", work / "runner",
+        cflags=("-O2", "-Wall", "-Wextra", "-Werror"), force=True,
     )
-    return runner
 
 
 def run_once(runner: Path, harness: Path, args: list[str], root: Path, label: str, pin_cpu: int | None) -> tuple[float, str]:
-    env = isolated_env(root)
+    env = bench_support.isolated_env(root, tmpdir=root / "tmp")
     (root / "workspace").mkdir(exist_ok=True)
     capdir = root / "capture"
     capdir.mkdir(exist_ok=True)
@@ -142,14 +103,8 @@ def run_once(runner: Path, harness: Path, args: list[str], root: Path, label: st
 
 
 def summarize(values: list[float]) -> dict:
-    ordered = sorted(values)
-    return {
-        "min_ms": ordered[0],
-        "median_ms": statistics.median(ordered),
-        "p95_ms": ordered[min(len(ordered) - 1, int(0.95 * len(ordered) + 0.999999) - 1)],
-        "max_ms": ordered[-1],
-        "stdev_ms": statistics.pstdev(ordered) if len(ordered) > 1 else 0.0,
-    }
+    return {**bench_support.summarize_ms(values),
+            "stdev_ms": statistics.pstdev(values) if len(values) > 1 else 0.0}
 
 
 def measure(harness: Path, project: Path, reps: int = 30) -> dict:
@@ -160,7 +115,7 @@ def measure(harness: Path, project: Path, reps: int = 30) -> dict:
         binary_paths.insert(0, harness)
     results = {"warm": {}, "file_scoped_cold": {}}
     system_available, system_reason = system_drop_available()
-    pin_cpu = choose_cpu_pin()
+    pin_cpu = bench_support.choose_cpu_pin(RuntimeError)
     results["cpu_pin"] = pin_cpu
     root = Path(tempfile.mkdtemp(prefix="harness-cold-cache-"))
     try:
@@ -179,7 +134,7 @@ def measure(harness: Path, project: Path, reps: int = 30) -> dict:
                 **summarize(warm),
                 "output_verified": outputs_ok,
                 "warmup_ms": warmup_ms,
-                "output_sha256": hashlib.sha256(expected.encode()).hexdigest(),
+                "output_sha256": bench_support.bytes_sha256(expected.encode()),
             }
             cold = []
             evictions = 0
@@ -248,9 +203,9 @@ def measure(harness: Path, project: Path, reps: int = 30) -> dict:
         "sched_setaffinity to remove migration/frequency noise."
     )
     results["harness"] = str(harness)
-    results["harness_sha256"] = sha256(harness)
+    results["harness_sha256"] = bench_support.file_sha256(harness)
     results["reps"] = reps
-    results["created_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    results["created_utc"] = bench_support.utc_now_z()
     results["uid"] = os.geteuid()
     return results
 
@@ -264,8 +219,7 @@ def main() -> int:
     args = parser.parse_args()
     result = measure(args.harness, args.project, reps=args.reps)
     if args.out:
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(json.dumps(result, indent=2) + "\n")
+        bench_support.write_json(args.out, result)
     print(json.dumps({
         "ok": True,
         "warm": {key: row["median_ms"] for key, row in result["warm"].items()},
@@ -276,8 +230,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    try:
-        sys.exit(main())
-    except Exception as error:  # noqa: BLE001 - CLI failure report
-        print(f"FAILED: {error}", file=sys.stderr)
-        sys.exit(1)
+    bench_support.cli_main(main)

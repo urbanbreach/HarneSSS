@@ -2,17 +2,15 @@
 """Fixed-sibling reachability and fail-closed checks for structured diff."""
 import argparse
 import json
-import os
 from pathlib import Path
 import shlex
 import shutil
-import subprocess
 import sys
 import tempfile
-import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import diff_conformance as contract
+from harness_support import record_check, run_command, write_report, write_stub
 
 
 def main():
@@ -28,15 +26,10 @@ def main():
     def run(binary, arguments, env=None, timeout=20, cwd=None):
         nonlocal command_count
         command_count += 1
-        started = time.perf_counter_ns()
-        completed = subprocess.run([str(binary), *map(str, arguments)], capture_output=True,
-                                   env=env or contract.clean_env(), timeout=timeout, cwd=cwd)
-        wall = time.perf_counter_ns() - started
-        return completed, wall
+        return run_command(binary, *arguments, env=env or contract.clean_env(), timeout=timeout, cwd=cwd)
 
     def check(name, condition, detail):
-        checks.append({"name": name, "ok": bool(condition), "detail": detail})
-        print(f"{'ok' if condition else 'FAIL'}: {name}")
+        record_check(checks, name, condition, detail)
 
     def detail(completed, wall=None):
         value = {"code": completed.returncode,
@@ -121,10 +114,7 @@ def main():
                   detail(spaced))
 
         def stub(name, body, mode=0o755):
-            path = root / name
-            path.write_text("#!/bin/sh\n" + body)
-            path.chmod(mode)
-            return path
+            return write_stub(root, name, body, mode)
 
         hostile = stub("hostile override", f"printf called > {shlex.quote(str(marker))}\nexit 9\n")
         for backend in ("native", "git"):
@@ -149,8 +139,7 @@ def main():
             elif copy_core:
                 shutil.copy2(harness, sibling)
             else:
-                sibling.write_text("#!/bin/sh\n" + body)
-                sibling.chmod(mode)
+                write_stub(folder, "harness-diff", body, mode)
             return folder / "harness"
 
         nonexec_marker = root / "nonexec-called"
@@ -240,9 +229,7 @@ def main():
     report = {"harness": str(harness), "diff": str(diff), "checks": checks,
               "passed": sum(check["ok"] for check in checks), "total": len(checks),
               "commands": command_count, "ok": all(check["ok"] for check in checks)}
-    if args.output:
-        args.output.parent.mkdir(parents=True, exist_ok=True)
-        args.output.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
+    write_report(args.output, report)
     print(f"{report['passed']}/{report['total']} modular diff checks passed; {command_count} commands")
     return 0 if report["ok"] else 1
 

@@ -1,10 +1,17 @@
 #!/usr/bin/env python3
 import argparse
-import json
 import os
 from pathlib import Path
-import subprocess
 import tempfile
+
+from harness_support import (
+    canonical_json_bytes,
+    clean_environment,
+    conformance_command,
+    path_backend,
+    run_process,
+    write_report,
+)
 
 PATHS = ("native-direct", "fzf-direct", "native-delegated", "fzf-delegated")
 
@@ -61,17 +68,15 @@ def matches(candidates, query, case, exact):
 
 def canonical(candidates, indices, limit):
     selected = indices[:limit]
-    payload = {
-        "items": [{"index": i, "text": candidates[i]} for i in selected],
-        "truncated": len(indices) > len(selected),
-    }
     # Dict insertion order is the canonical key order. Blood additionally
     # normalizes DEL, which Python leaves literal with ensure_ascii=False.
-    text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-    return (text.replace("\x7f", "\\u007f") + "\n").encode()
+    return canonical_json_bytes({
+        "items": [{"index": i, "text": candidates[i]} for i in selected],
+        "truncated": len(indices) > len(selected),
+    }, replace_del=True)
 
 
-def success(candidates, query="", case="smart", exact=False, limit=32, json_mode=True):
+def success(candidates, query="", case="smart", exact=False, limit=32):
     indices = matches(candidates, query, case, exact)
     # Success is canonical JSON with or without --json; the flag selects error envelopes.
     return 0, canonical(candidates, indices, limit), b""
@@ -79,7 +84,7 @@ def success(candidates, query="", case="smart", exact=False, limit=32, json_mode
 
 def error(code, kind, json_mode=True):
     if json_mode:
-        return code, json.dumps({"error": {"kind": kind}}, separators=(",", ":")).encode() + b"\n", b""
+        return code, canonical_json_bytes({"error": {"kind": kind}}), b""
     return code, b"", kind.encode() + b"\n"
 
 
@@ -87,20 +92,13 @@ class Suite:
     def __init__(self, args):
         self.args = args
         self.records = []
-        self.env = {k: v for k, v in os.environ.items() if not k.startswith("HARNESS_PICK_")}
-        self.env["LC_ALL"] = "C.UTF-8"
+        self.env = clean_environment("HARNESS_PICK_", overrides={"LC_ALL": "C.UTF-8"})
+        self.harness = args.harness.resolve()
+        self.direct = {"native": args.native.resolve(), "fzf": args.fzf.resolve()}
 
     def command(self, path, root, options):
-        binary = {
-            "native-direct": self.args.native,
-            "fzf-direct": self.args.fzf,
-            "native-delegated": self.args.harness,
-            "fzf-delegated": self.args.harness,
-        }[path]
-        cmd = [str(binary.resolve())]
-        if path.endswith("delegated"):
-            cmd.append("pick")
-        backend = options.get("backend", "fzf" if path.startswith("fzf") else "native")
+        cmd = conformance_command(path, self.harness, "pick", direct=self.direct)
+        backend = options.get("backend", path_backend(path))
         cmd += ["--workspace", str(options.get("workspace", root)), "--file", options.get("file", "items")]
         if "query" in options:
             cmd += ["--query", options["query"]]
@@ -118,7 +116,7 @@ class Suite:
     def run(self, name, root, options, expected, paths=PATHS):
         for path in paths:
             cmd = self.command(path, root, options)
-            proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=self.env, timeout=20)
+            proc = run_process(cmd, env=self.env, timeout=20)
             actual = (proc.returncode, proc.stdout, proc.stderr)
             if actual != expected:
                 raise AssertionError(f"{name} / {path}\ncmd={cmd!r}\nexpected={expected!r}\nactual={actual!r}")
@@ -131,7 +129,8 @@ class Suite:
             raw = options.pop("raw", b"".join(c.encode() + b"\0" for c in candidates))
             (root / "items").write_bytes(raw)
             if expected is None:
-                expected = success(candidates, options.get("query", ""), options.get("case", "smart"), options.get("exact", False), options.get("limit", 32), options.get("json", True))
+                expected = success(candidates, query=options.get("query", ""), case=options.get("case", "smart"),
+                                   exact=options.get("exact", False), limit=options.get("limit", 32))
             self.run(name, root, options, expected)
 
 
@@ -143,6 +142,9 @@ def main():
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     s = Suite(args)
+    invalid = error(2, "Invalid argument")
+    denied = error(3, "Permission denied")
+    io_error = error(1, "I/O error")
 
     s.candidates_case("empty candidate set", [], query="")
     s.candidates_case("empty query preserves input order", ["alpha", "beta", "gamma"], query="")
@@ -183,21 +185,21 @@ def main():
     s.candidates_case("equals in exact query", ["a=b", "ab"], query="=", exact=True)
     s.candidates_case("empty exact query", ["a", "b"], query="", exact=True)
     s.candidates_case("success is canonical without --json", ["alpha", "beta", "alphabet"], query="ap", json=False)
-    s.candidates_case("permission required", ["alpha"], permitted=False, expected=error(3, "Permission denied"))
+    s.candidates_case("permission required", ["alpha"], permitted=False, expected=denied)
     s.candidates_case("permission required text", ["alpha"], permitted=False, json=False, expected=error(3, "Permission denied", False))
-    s.candidates_case("zero limit", ["alpha"], limit=0, expected=error(2, "Invalid argument"))
-    s.candidates_case("excess limit", ["alpha"], limit=513, expected=error(2, "Invalid argument"))
-    s.candidates_case("zero timeout", ["alpha"], timeout=0, expected=error(2, "Invalid argument"))
-    s.candidates_case("excess timeout", ["alpha"], timeout=60001, expected=error(2, "Invalid argument"))
-    s.candidates_case("invalid case", ["alpha"], case="bad", expected=error(2, "Invalid argument"))
-    s.candidates_case("invalid backend", ["alpha"], backend="bad", expected=error(2, "Invalid argument"))
-    s.candidates_case("missing input", [], file="missing", expected=error(1, "I/O error"))
-    s.candidates_case("unterminated input", [], raw=b"alpha", expected=error(2, "Invalid argument"))
-    s.candidates_case("empty record", [], raw=b"alpha\0\0", expected=error(2, "Invalid argument"))
-    s.candidates_case("invalid UTF-8", [], raw=b"\xff\0", expected=error(2, "Invalid argument"))
-    s.candidates_case("too many candidates", [], raw=b"x\0" * 65537, expected=error(2, "Invalid argument"))
-    s.candidates_case("query too long", ["alpha"], query="a" * 4097, expected=error(2, "Invalid argument"))
-    s.candidates_case("directory input", [], file=".", expected=error(2, "Invalid argument"))
+    s.candidates_case("zero limit", ["alpha"], limit=0, expected=invalid)
+    s.candidates_case("excess limit", ["alpha"], limit=513, expected=invalid)
+    s.candidates_case("zero timeout", ["alpha"], timeout=0, expected=invalid)
+    s.candidates_case("excess timeout", ["alpha"], timeout=60001, expected=invalid)
+    s.candidates_case("invalid case", ["alpha"], case="bad", expected=invalid)
+    s.candidates_case("invalid backend", ["alpha"], backend="bad", expected=invalid)
+    s.candidates_case("missing input", [], file="missing", expected=io_error)
+    s.candidates_case("unterminated input", [], raw=b"alpha", expected=invalid)
+    s.candidates_case("empty record", [], raw=b"alpha\0\0", expected=invalid)
+    s.candidates_case("invalid UTF-8", [], raw=b"\xff\0", expected=invalid)
+    s.candidates_case("too many candidates", [], raw=b"x\0" * 65537, expected=invalid)
+    s.candidates_case("query too long", ["alpha"], query="a" * 4097, expected=invalid)
+    s.candidates_case("directory input", [], file=".", expected=invalid)
 
     with tempfile.TemporaryDirectory(prefix="harness-pick-paths-") as tmp:
         base = Path(tmp)
@@ -205,13 +207,13 @@ def main():
         root.mkdir()
         (root / "items").write_bytes(b"alpha\0")
         (base / "outside").write_bytes(b"outside\0")
-        s.run("relative parent escape", root, {"file": "../outside"}, error(3, "Permission denied"))
-        s.run("absolute outside escape", root, {"file": str(base / "outside")}, error(3, "Permission denied"))
+        s.run("relative parent escape", root, {"file": "../outside"}, denied)
+        s.run("absolute outside escape", root, {"file": str(base / "outside")}, denied)
         os.symlink(base / "outside", root / "link")
-        s.run("final component symlink", root, {"file": "link"}, error(3, "Permission denied"))
+        s.run("final component symlink", root, {"file": "link"}, denied)
         os.symlink(base, root / "parent")
-        s.run("parent symlink escape", root, {"file": "parent/outside"}, error(3, "Permission denied"))
-        s.run("relative workspace", root, {"workspace": "relative", "file": "items"}, error(2, "Invalid argument"))
+        s.run("parent symlink escape", root, {"file": "parent/outside"}, denied)
+        s.run("relative workspace", root, {"workspace": "relative", "file": "items"}, invalid)
 
     s.candidates_case("exact input boundary", [], raw=b"a" * (1024 * 1024 - 1) + b"\0", query="zzz")
     # U+023A simple-folds to the three-byte U+2C65. This valid sub-1 MiB snapshot
@@ -219,7 +221,7 @@ def main():
     expanding = "Ⱥ".encode() * 524_287 + b"\0"
     assert len(expanding) == 1024 * 1024 - 1
     s.candidates_case("simple folding may expand prepared bytes", [], raw=expanding, query="zzz")
-    s.candidates_case("over input boundary", [], raw=b"a" * 1024 * 1024 + b"\0", expected=error(2, "Invalid argument"))
+    s.candidates_case("over input boundary", [], raw=b"a" * 1024 * 1024 + b"\0", expected=invalid)
 
     # Build exact 1 MiB canonical outputs independently from the encoder formula.
     fixed = len(canonical([""], [0], 1))
@@ -227,12 +229,11 @@ def main():
     candidate = "\x01" * count + "a" * padding
     assert len(canonical([candidate], [0], 1)) == 1024 * 1024
     s.candidates_case("exact output boundary", [candidate], query="", limit=1)
-    s.candidates_case("over output boundary", [candidate + "a"], query="", limit=1, expected=error(2, "Invalid argument"))
+    s.candidates_case("over output boundary", [candidate + "a"], query="", limit=1, expected=invalid)
 
     report = {"harness": str(args.harness), "native": str(args.native), "fzf": str(args.fzf), "ok": True,
               "passed": len(s.records), "total": len(s.records), "paths": list(PATHS), "records": s.records}
-    if args.output:
-        args.output.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
+    write_report(args.output, report, sort_keys=False, ensure_ascii=False, mkdir=False)
     print(f"{len(s.records)}/{len(s.records)} pick conformance checks passed")
 
 

@@ -23,12 +23,8 @@ repetition count as the main benchmark and measure fresh configuration state
 with a warm page cache (the page cache is never dropped); they are not cold
 page-cache measurements. No model inference is invoked.
 """
-import datetime
-import hashlib
 import json
-import math
 import os
-import platform
 import random
 import shutil
 import statistics
@@ -37,6 +33,8 @@ import sys
 import tempfile
 import time
 import zlib
+
+import bench_support
 
 PROJECT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ROOT = os.environ.get("HARNES_REF_ROOT", "/tmp/harnes-refs")
@@ -145,35 +143,10 @@ def tool_dirs(tool, fresh=False):
     return dirs
 
 
-def choose_cpu_pin():
-    """Choose one available CPU for measured child runs.
-
-    Pinning removes CPU migration/SMT/frequency-scale noise from sub-millisecond
-    startup measurements; every tool in the comparison runs under the same pin.
-    HARNES_CPU_PIN overrides the automatic lowest-available-CPU choice.
-    """
-    override = os.environ.get("HARNES_CPU_PIN", "").strip()
-    available = None
-    try:
-        available = sorted(os.sched_getaffinity(0))
-    except (AttributeError, OSError):
-        available = None
-    if override:
-        try:
-            cpu = int(override)
-        except ValueError as error:
-            raise SystemExit(f"HARNES_CPU_PIN must be an integer: {override!r}") from error
-        if available is not None and cpu not in available:
-            raise SystemExit(f"HARNES_CPU_PIN={cpu} is not in the process affinity set")
-        if cpu < 0:
-            raise SystemExit(f"HARNES_CPU_PIN must be non-negative: {cpu}")
-        return cpu
-    if available:
-        return available[0]
-    return None
-
-
-PIN_CPU = choose_cpu_pin()
+# Pinning removes CPU migration/SMT/frequency-scale noise from sub-millisecond
+# startup measurements; every tool in the comparison runs under the same pin.
+# HARNES_CPU_PIN overrides the automatic lowest-available-CPU choice.
+PIN_CPU = bench_support.choose_cpu_pin(SystemExit, strict=True)
 
 
 def make_env(tool, fresh=False):
@@ -223,8 +196,8 @@ def prepare_harness_status():
     )
     return {
         "state": "populated private installer config and two-extension lock",
-        "config_sha256": file_sha256(os.path.join(config_root, "installer", "config.json")),
-        "lock_sha256": file_sha256(os.path.join(config_root, "extensions", "lock.json")),
+        "config_sha256": bench_support.file_sha256(os.path.join(config_root, "installer", "config.json")),
+        "lock_sha256": bench_support.file_sha256(os.path.join(config_root, "extensions", "lock.json")),
     }
 
 
@@ -291,8 +264,8 @@ def run_once(tool, cmd_name, fresh=False, baseline=None):
             f"capture size mismatch for {tool}:{cmd_name}: runner reported "
             f"stdout={m['stdout_bytes']}B stderr={m['stderr_bytes']}B but read "
             f"stdout={len(out_data)}B stderr={len(err_data)}B")
-    out_sha = hashlib.sha256(out_data).hexdigest()
-    err_sha = hashlib.sha256(err_data).hexdigest()
+    out_sha = bench_support.bytes_sha256(out_data)
+    err_sha = bench_support.bytes_sha256(err_data)
 
     expected_exit = TOOLS[tool].get("expected", {}).get(cmd_name, 0)
     if m["exit_code"] != expected_exit:
@@ -334,14 +307,6 @@ def run_once(tool, cmd_name, fresh=False, baseline=None):
     }
 
 
-def percentile(sorted_vals, p):
-    """Nearest-rank percentile: ceil(p/100 * n) - 1."""
-    if not sorted_vals:
-        return None
-    k = max(0, math.ceil(p / 100.0 * len(sorted_vals)) - 1)
-    return sorted_vals[k]
-
-
 def summarize(runs):
     walls = sorted(r["wall_ms"] for r in runs)
     rss = sorted(r["maxrss_kb"] for r in runs)
@@ -352,14 +317,14 @@ def summarize(runs):
         "wall_ms": {
             "min": walls[0],
             "median": statistics.median(walls),
-            "p95": percentile(walls, 95),
+            "p95": bench_support.nearest_rank_percentile(walls, 95),
             "mean": statistics.mean(walls),
             "max": walls[-1],
             "stdev": statistics.stdev(walls) if n > 1 else 0.0,
         },
         "cpu_ms": {
             "median": statistics.median(cpus),
-            "p95": percentile(cpus, 95),
+            "p95": bench_support.nearest_rank_percentile(cpus, 95),
         },
         "maxrss_kb": {
             "min": rss[0],
@@ -371,6 +336,15 @@ def summarize(runs):
         "page_cache_state": runs[0]["page_cache_state"] if runs else None,
         "fresh_home": runs[0]["fresh_home"] if runs else None,
     }
+
+
+def summarize_by_tool(runs, tools):
+    summary = {}
+    for tool in tools:
+        truns = [run for run in runs if run["tool"] == tool]
+        if truns:
+            summary[tool] = summarize(truns)
+    return summary
 
 
 def startup_gate(name, tools_summary, reps):
@@ -424,12 +398,22 @@ def bench_command(cmd_name, tools, reps, warmup, fresh=False, seed=0, preflight=
     return runs
 
 
-def file_sha256(path):
-    digest = hashlib.sha256()
-    with open(path, "rb") as source:
-        for chunk in iter(lambda: source.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+def preflight_tools():
+    preflight = {}
+    for tool in ALL:
+        for cmd_name in ("version", "help", "status"):
+            args = TOOLS[tool][cmd_name]
+            if args is None:
+                continue
+            expected = TOOLS[tool].get("expected", {}).get(cmd_name, 0)
+            try:
+                preflight[f"{tool}:{cmd_name}"] = bench_support.capture_baseline(
+                    [TOOLS[tool]["path"]] + args, make_env(tool), WORK, expected)
+            except (OSError, subprocess.TimeoutExpired) as error:
+                raise SystemExit(
+                    f"pre-flight failed to execute {tool}:{cmd_name} "
+                    f"({TOOLS[tool]['path']}): {error}")
+    return preflight
 
 
 def main():
@@ -438,31 +422,23 @@ def main():
     reps = int(sys.argv[1]) if len(sys.argv) > 1 else 30
     if reps < 3:
         raise SystemExit("at least 3 repetitions are required")
-    if not os.path.isfile(RUNNER) or not os.access(RUNNER, os.X_OK):
+    if not bench_support.is_executable(RUNNER):
         raise SystemExit(
             f"runner not found or not executable: {RUNNER}; build it via "
             f"bench/run_startup.sh or set HARNES_RUNNER")
-    missing_tools = [
-        f"{name} ({spec['path']})" for name, spec in TOOLS.items()
-        if not os.path.isfile(spec["path"]) or not os.access(spec["path"], os.X_OK)
-    ]
+    missing_tools = bench_support.missing_executables(TOOLS)
     if missing_tools:
         raise SystemExit(
             "missing or non-executable tool binaries: " + ", ".join(missing_tools))
     status_fixture = prepare_harness_status()
     print(f"reps={reps}", flush=True)
     metadata = {
-        "created_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-        "host": {
-            "platform": platform.platform(),
-            "machine": platform.machine(),
-            "processor": platform.processor(),
-            "cpu_count": os.cpu_count(),
-        },
+        "created_utc": bench_support.utc_now_iso(),
+        "host": bench_support.host_info(),
         "blood_version": subprocess.check_output(["blood", "--version"], text=True).strip(),
         "reference_root": ROOT,
         "runner": RUNNER,
-        "runner_sha256": file_sha256(RUNNER),
+        "runner_sha256": bench_support.file_sha256(RUNNER),
         "results": RESULTS,
         "repetitions": reps,
         "fresh_home_repetitions": reps,
@@ -498,45 +474,19 @@ def main():
             name: {
                 "path": spec["path"],
                 "version": spec["version_string"],
-                "sha256": file_sha256(spec["path"]),
+                "sha256": bench_support.file_sha256(spec["path"]),
                 "commands": {key: spec[key] for key in ("version", "help", "status")},
             }
             for name, spec in TOOLS.items()
         },
     }
-    with open(os.path.join(RESULTS, "run-metadata.json"), "w") as f:
-        json.dump(metadata, f, indent=2)
+    bench_support.write_json(os.path.join(RESULTS, "run-metadata.json"), metadata, trailing_newline=False)
 
     # Pre-flight: expected exit codes + output hashes with tripwire proxies set.
     # These hashes are the baseline that every measured run is verified against.
     print("pre-flight...", flush=True)
-    preflight = {}
-    for tool in ALL:
-        for cmd_name in ("version", "help", "status"):
-            args = TOOLS[tool][cmd_name]
-            if args is None:
-                continue
-            env = make_env(tool)
-            try:
-                p = subprocess.run(
-                    [TOOLS[tool]["path"]] + args, env=env, cwd=WORK,
-                    capture_output=True, timeout=60,
-                )
-            except (OSError, subprocess.TimeoutExpired) as e:
-                raise SystemExit(
-                    f"pre-flight failed to execute {tool}:{cmd_name} "
-                    f"({TOOLS[tool]['path']}): {e}")
-            expected = TOOLS[tool].get("expected", {}).get(cmd_name, 0)
-            preflight[f"{tool}:{cmd_name}"] = {
-                "exit_code": p.returncode,
-                "expected_exit_code": expected,
-                "stdout_sha256": hashlib.sha256(p.stdout).hexdigest(),
-                "stdout_bytes": len(p.stdout),
-                "stderr_sha256": hashlib.sha256(p.stderr).hexdigest(),
-                "stderr_bytes": len(p.stderr),
-            }
-    with open(os.path.join(RESULTS, "preflight.json"), "w") as f:
-        json.dump(preflight, f, indent=2)
+    preflight = preflight_tools()
+    bench_support.write_json(os.path.join(RESULTS, "preflight.json"), preflight, trailing_newline=False)
     bad = {
         key: value for key, value in preflight.items()
         if value["exit_code"] != value["expected_exit_code"]
@@ -550,14 +500,8 @@ def main():
         print(f"benchmarking {cmd_name} across {ALL}...", flush=True)
         runs = bench_command(cmd_name, ALL, reps=reps, warmup=3, fresh=False,
                              seed=SEEDS[cmd_name], preflight=preflight)
-        summary[cmd_name] = {}
-        for tool in ALL:
-            truns = [r for r in runs if r["tool"] == tool]
-            if truns:
-                summary[cmd_name][tool] = summarize(truns)
-        with open(os.path.join(RESULTS, f"raw-{cmd_name}.jsonl"), "w") as f:
-            for r in runs:
-                f.write(json.dumps(r) + "\n")
+        summary[cmd_name] = summarize_by_tool(runs, ALL)
+        bench_support.write_jsonl(os.path.join(RESULTS, f"raw-{cmd_name}.jsonl"), runs)
 
     # HarneSSS status is timed only as an absolute measurement. Reference
     # status workloads are not equivalent, so they are validated in pre-flight
@@ -567,9 +511,7 @@ def main():
     runs = bench_command("status", ["harness"], reps=reps, warmup=3, fresh=False,
                          seed=SEEDS["status_harness_absolute"], preflight=preflight)
     summary["status_harness_absolute"] = {"harness": summarize(runs)}
-    with open(os.path.join(RESULTS, "raw-status_harness_absolute.jsonl"), "w") as f:
-        for r in runs:
-            f.write(json.dumps(r) + "\n")
+    bench_support.write_jsonl(os.path.join(RESULTS, "raw-status_harness_absolute.jsonl"), runs)
 
     # Fresh-HOME repetitions use the same count as the main benchmark (30 when
     # reps=30). Each run gets a brand-new HOME/XDG: this measures fresh-config
@@ -578,16 +520,10 @@ def main():
           f"fresh-config, warm page cache)...", flush=True)
     runs = bench_command("version", ALL, reps=reps, warmup=0, fresh=True,
                          seed=SEEDS["version_fresh_home"], preflight=preflight)
-    summary["version_fresh_home"] = {}
-    for tool in ALL:
-        truns = [r for r in runs if r["tool"] == tool]
-        summary["version_fresh_home"][tool] = summarize(truns)
-    with open(os.path.join(RESULTS, "raw-version_fresh_home.jsonl"), "w") as f:
-        for r in runs:
-            f.write(json.dumps(r) + "\n")
+    summary["version_fresh_home"] = summarize_by_tool(runs, ALL)
+    bench_support.write_jsonl(os.path.join(RESULTS, "raw-version_fresh_home.jsonl"), runs)
 
-    with open(os.path.join(RESULTS, "summary.json"), "w") as f:
-        json.dump(summary, f, indent=2)
+    bench_support.write_json(os.path.join(RESULTS, "summary.json"), summary, trailing_newline=False)
 
     gate_records = [
         startup_gate("version", summary["version"], reps),
@@ -600,8 +536,7 @@ def main():
         "method": "C runner wall clock and child max RSS; every run matched pre-flight exit/stdout/stderr; warm page cache",
         "records": gate_records,
     }
-    with open(os.path.join(RESULTS, "gates.json"), "w") as f:
-        json.dump(gate_report, f, indent=2)
+    bench_support.write_json(os.path.join(RESULTS, "gates.json"), gate_report, trailing_newline=False)
 
     for cmd_name, tools_summary in summary.items():
         print(f"\n== {cmd_name} ==")

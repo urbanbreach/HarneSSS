@@ -11,6 +11,8 @@ import statistics
 import subprocess
 import tempfile
 
+import bench_support
+
 WALK_MAX_WORKERS = 32
 
 
@@ -72,16 +74,10 @@ def _rg_threads():
             (root / "trivial.txt").write_text("cpu-state-needle\n")
             for name in ("home", "config", "state", "cache"):
                 (root / name).mkdir()
-            env = {
-                "PATH": "/usr/bin:/bin",
-                "HOME": str(root / "home"),
-                "XDG_CONFIG_HOME": str(root / "config"),
-                "XDG_STATE_HOME": str(root / "state"),
-                "XDG_CACHE_HOME": str(root / "cache"),
-                "TMPDIR": str(root),
-                "LANG": "C.UTF-8",
-                "LC_ALL": "C.UTF-8",
-            }
+            env = bench_support.isolated_env(
+                root, path="/usr/bin:/bin", tmpdir=root,
+                dirs={"HOME": root / "home", "XDG_CONFIG_HOME": root / "config",
+                      "XDG_STATE_HOME": root / "state", "XDG_CACHE_HOME": root / "cache"})
             completed = subprocess.run(
                 ["/usr/bin/rg", "--debug", "--no-config", "cpu-state-needle", "."],
                 cwd=root, env=env, capture_output=True, timeout=10,

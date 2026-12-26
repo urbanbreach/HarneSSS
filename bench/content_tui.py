@@ -5,13 +5,13 @@ Stall added latency is paired 2 s-deadline-stall minus 0.1 s-delay cancellation 
 Samples are (startup resolves, first seconds/resolves/fetches, follow-up seconds/resolves/fetches)."""
 
 import argparse
-import importlib.util
 import json
-import math
 from pathlib import Path
 import statistics
 import sys
 import time
+
+import bench_support
 
 ROOT = Path(__file__).resolve().parent.parent
 FIXTURES = ("empty", "selected-4k", "selected-64k", "nested-agents")
@@ -20,14 +20,12 @@ POSITIONS = ("first", "follow-up")
 
 def load_scaffolding(binary):
     path = ROOT / "tests/content_runtime_integration.py"
-    spec = importlib.util.spec_from_file_location("content_tui_scaffolding", path)
-    module = importlib.util.module_from_spec(spec)
-    sys.argv = [str(path), str(binary)]; spec.loader.exec_module(module)
-    return module
+    return bench_support.load_module("content_tui_scaffolding", path, argv=[str(path), str(binary)])
 
 
 def stats(values):
-    return {"median": statistics.median(values), "p95": sorted(values)[math.ceil(.95 * len(values)) - 1], "samples": values}
+    return {"median": statistics.median(values),
+            "p95": bench_support.nearest_rank_percentile(sorted(values), 95), "samples": values}
 
 
 def measure_turn(m, fixture, repetition):
@@ -112,8 +110,7 @@ def main():
                   "binary": str(args.binary.resolve()), "iterations": args.iterations, "command": command,
                   "samples": {f"{fixture}:{repetition}": sample for (fixture, repetition), sample in samples.items()},
                   "stalled_samples": stalls, "stalled_baseline_samples": baselines, "summary": summary}
-        args.output.parent.mkdir(parents=True, exist_ok=True)
-        args.output.write_text(json.dumps(report, indent=2) + "\n")
+        bench_support.write_json(args.output, report)
         print(json.dumps({"output": str(args.output), "summary": summary}, indent=2))
     finally:
         m.cleanup()

@@ -2,7 +2,6 @@
 """Independent fake and loopback-curl conformance for harness-web-search."""
 import argparse
 import json
-import os
 from pathlib import Path
 import sys
 import tempfile
@@ -11,6 +10,7 @@ sys.path.insert(0, str(Path(__file__).parent / "fixtures"))
 from web_search_oracle import compact, fake_response, scan_files, valid_url, validate_request
 from web_search_server import WebServer
 from web_search_harness import HarnessFixture
+from harness_support import require, write_report
 
 SECRET = "test-secret-key"
 
@@ -25,8 +25,7 @@ def main():
     checks = []
 
     def check(name, condition):
-        if not condition:
-            raise AssertionError(name)
+        require(condition, name)
         checks.append(name)
         print(f"ok: {name}")
 
@@ -38,6 +37,12 @@ def main():
         fixture = HarnessFixture(temporary, args.harness, args.manager, args.sidecar)
         server = WebServer()
         auth = fixture.auth()
+
+        def refused(name, env, code=3, reach_name=None, reach="does not reach backend"):
+            server.reset()
+            error(fixture, fixture.call(curl_request, env=env), code, name)
+            check(f"{reach_name or name} {reach}", not server.records)
+
         try:
             fake_request = {"query": "hello", "limit": 2, "backend": "fake"}
             validate_request(fake_request, compact(fake_request))
@@ -76,9 +81,7 @@ def main():
             server.reset(body=compact(fake_response(2)))
             env = fixture.backend_env(server, auth, extra={"OPENAI_API_KEY": SECRET, "PROVIDER_SECRET": SECRET})
             for value in ("abc", "0", "10001"):
-                server.reset()
-                error(fixture, fixture.call(curl_request, env=fixture.backend_env(server, auth, timeout=value)), 2, f"invalid timeout {value}")
-                check(f"invalid timeout {value} does not reach backend", not server.records)
+                refused(f"invalid timeout {value}", fixture.backend_env(server, auth, timeout=value), 2)
             server.reset(body=compact(fake_response(2)))
             curl = fixture.call(curl_request, env=env)
             curl_value, curl_outer = fixture.canonical(curl)
@@ -113,14 +116,10 @@ def main():
                     check("redirect is not followed", len(server.records) == 1)
 
             for name, path in (("missing auth file", fixture.root / "missing auth"), ("bad auth mode", fixture.auth(text="Authorization: Bearer bad-mode-key\n", mode=0o644, name="bad mode auth")), ("malformed auth file", fixture.auth(text="not-a-header\n", name="malformed auth"))):
-                server.reset()
-                error(fixture, fixture.call(curl_request, env=fixture.backend_env(server, path)), 3, name)
-                check(name + " does not reach backend", not server.records)
+                refused(name, fixture.backend_env(server, path))
             link = fixture.root / "auth symlink"
             link.symlink_to(auth)
-            server.reset()
-            error(fixture, fixture.call(curl_request, env=fixture.backend_env(server, link)), 3, "auth symlink refused")
-            check("auth symlink does not reach backend", not server.records)
+            refused("auth symlink refused", fixture.backend_env(server, link), reach_name="auth symlink")
             actual_parent = fixture.root / "actual auth parent"
             actual_parent.mkdir()
             parent_auth = actual_parent / "parent auth"
@@ -128,22 +127,18 @@ def main():
             parent_auth.chmod(0o600)
             linked_parent = fixture.root / "linked auth parent"
             linked_parent.symlink_to(actual_parent, target_is_directory=True)
-            server.reset()
-            error(fixture, fixture.call(curl_request, env=fixture.backend_env(server, linked_parent / "parent auth")), 3, "auth parent symlink refused")
-            check("auth parent symlink does not reach backend", not server.records)
-            server.reset()
-            error(fixture, fixture.call(curl_request, env=fixture.backend_env("http://example.invalid", auth)), 3, "non-loopback HTTP base URL refused")
-            check("non-loopback HTTP base URL does not reach loopback backend", not server.records)
+            refused("auth parent symlink refused", fixture.backend_env(server, linked_parent / "parent auth"),
+                    reach_name="auth parent symlink")
+            refused("non-loopback HTTP base URL refused", fixture.backend_env("http://example.invalid", auth),
+                    reach_name="non-loopback HTTP base URL", reach="does not reach loopback backend")
             for suffix in ("?x=1", "#fragment", "\\evil"):
-                server.reset()
-                error(fixture, fixture.call(curl_request, env=fixture.backend_env(server.url + suffix, auth)), 3, f"base URL suffix {suffix!r} refused")
-                check(f"base URL suffix {suffix!r} does not reach backend", not server.records)
+                refused(f"base URL suffix {suffix!r} refused", fixture.backend_env(server.url + suffix, auth),
+                        reach_name=f"base URL suffix {suffix!r}")
             check("independent HTTPS and HTTP URL oracle", valid_url("https://example.com/search") and not valid_url("http://example.com/search") and not valid_url("https://example.com/a\\b"))
             check("no secret in temporary files", not scan_files(fixture.root, SECRET, exclude=(auth,)))
         finally:
             server.close()
-    if args.output:
-        args.output.write_text(json.dumps({"ok": True, "checks": checks}, indent=2) + "\n")
+    write_report(args.output, {"ok": True, "checks": checks}, sort_keys=False, mkdir=False)
     print(f"ok: {len(checks)} web-search conformance checks")
 
 

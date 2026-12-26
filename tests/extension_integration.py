@@ -3,6 +3,7 @@ import fcntl
 import hashlib
 import json
 import os
+from functools import partial
 from pathlib import Path
 import signal
 import stat
@@ -11,30 +12,29 @@ import sys
 import tempfile
 import time
 
+from harness_support import expect, isolated_env, run_process, save_evidence
+
 BIN = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else "harness")
 EVIDENCE = os.environ.get("HARNESS_EVIDENCE_DIR")
 TMP = tempfile.TemporaryDirectory(prefix="harnes-extension-cli-", dir="/tmp")
 ROOT = Path(TMP.name)
 CONFIG = ROOT / "config home with spaces"
-ENV = {
-    "PATH": "/usr/local/bin:/usr/bin:/bin",
-    "LANG": "C.UTF-8",
-    "HOME": str(ROOT / "home"),
-    "XDG_CONFIG_HOME": str(CONFIG),
-    "XDG_STATE_HOME": str(ROOT / "state"),
-}
+ENV = isolated_env(ROOT, config="config home with spaces",
+                   base={"PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8"})
 CHECKS = []
+save = partial(save_evidence, EVIDENCE)
 
 
 def run(*args, env=None):
-    return subprocess.run([BIN, *args], cwd=ROOT, env=env or ENV, capture_output=True, timeout=10)
+    return run_process([BIN, *args], cwd=ROOT, env=env or ENV, timeout=10)
 
 
-def save(name, data):
-    if EVIDENCE:
-        path = Path(EVIDENCE)
-        path.mkdir(parents=True, exist_ok=True)
-        (path / name).write_bytes(data)
+def ok(result, code=0):
+    return expect(result, code, formatter=lambda detail: detail)
+
+
+def ext_cmd(action, *args, env=None, code=0):
+    return ok(run("extension", action, *args, "--json", env=env), code)
 
 
 def fixture(extension_id, version, content, project=False, schema=None):
@@ -60,11 +60,6 @@ def fixture(extension_id, version, content, project=False, schema=None):
 
 def lock():
     return json.loads((CONFIG / "harness/extensions/lock.json").read_text())
-
-
-def ok(result, code=0):
-    assert result.returncode == code, (result.args, result.returncode, result.stdout, result.stderr)
-    return result
 
 
 def start(*args, env=None):
@@ -189,7 +184,7 @@ def active_mutation(action):
     content = (Path(__file__).parent / "fixtures/hang_plugin.py").read_text()
     content = content.replace('TEST_MARKER = ""', f'TEST_MARKER = "{marker}"').replace('TEST_RELEASE = ""', f'TEST_RELEASE = "{release}"').encode()
     entry, manifest, _ = fixture(extension_id, "1.0.0", content)
-    ok(run("extension", "install", str(manifest), str(entry), "--json"))
+    ext_cmd("install", manifest, entry)
     guard_path = CONFIG / "harness/extensions/guard.lock"
     assert stat.S_IMODE(guard_path.stat().st_mode) == 0o600
     call = start("extension", "call", extension_id, "echo", "echo", payload, "--json")
@@ -214,7 +209,7 @@ def active_mutation(action):
             assert row["enabled"] is False
             blocked = ok(run("extension", "call", extension_id, "echo", "echo", "blocked", "--json"), 1)
             assert b"disabled or untrusted" in blocked.stderr
-            ok(run("extension", "remove", extension_id, "--json"))
+            ext_cmd("remove", extension_id)
         else:
             assert all(row["manifest"]["id"] != extension_id for row in rows)
             assert not (CONFIG / "harness/extensions" / extension_id).exists()
@@ -240,7 +235,18 @@ try:
     assert json.loads(empty.stdout) == {"format_version": 1, "extensions": []}
     direct = subprocess.run([BIN + "-manager", "discover", "--json"], cwd=ROOT, env=ENV, capture_output=True, timeout=10)
     assert direct.returncode == 0 and json.loads(direct.stdout) == json.loads(empty.stdout)
-    CHECKS.append("delegate failure and direct manager agree with empty discover")
+    top_list = ok(run("list", "--json"))
+    assert json.loads(top_list.stdout) == json.loads(empty.stdout)
+    alias_usage = run("config")
+    canonical_usage = run("extension", "config")
+    assert alias_usage.returncode == canonical_usage.returncode == 2
+    assert alias_usage.stderr == canonical_usage.stderr
+    alias_missing = run("uninstall", "missing", "--json")
+    canonical_missing = run("extension", "remove", "missing", "--json")
+    assert alias_missing.returncode == canonical_missing.returncode == 1
+    assert alias_missing.stderr == canonical_missing.stderr
+    assert run("update").returncode == 2
+    CHECKS.append("delegate failure, direct manager, and top-level extension aliases agree")
 
     # A real manager-spawned non-web entry receives only the fixed minimal
     # environment; inherited provider keys and HARNESS_* paths are scrubbed.
@@ -254,7 +260,7 @@ try:
         OPENAI_API_KEY="scrub-canary",
         HARNESS_RECURSION_MARKER="should-not-leak",
     )
-    ok(run("extension", "install", str(manifest), str(entry), "--json", env=scrub_env))
+    ext_cmd("install", manifest, entry, env=scrub_env)
     process = start("extension", "call", "env-scrub", "echo", "echo", "x", "--json", env=scrub_env)
     try:
         process.communicate(timeout=10)
@@ -268,11 +274,11 @@ try:
     assert "HARNESS_CORE" not in env_text and "HARNESS_RECURSION_MARKER" not in env_text, env_text
     assert "PATH=/usr/bin:/bin" in env_text and "HOME=/nonexistent" in env_text, env_text
     marker.unlink()
-    ok(run("extension", "remove", "env-scrub", "--json"))
+    ext_cmd("remove", "env-scrub")
     CHECKS.append("non-web manager-spawned entries receive the scrubbed environment")
 
     entry_v1, manifest_v1, row_v1 = fixture("echo", "1.0.0", b"version-one")
-    installed = ok(run("extension", "install", str(manifest_v1), str(entry_v1), "--json"))
+    installed = ext_cmd("install", manifest_v1, entry_v1)
     installed_lock = json.loads(installed.stdout)
     assert installed_lock["extensions"][0]["manifest"]["id"] == "echo"
     assert installed_lock["extensions"][0]["enabled"] is True
@@ -285,7 +291,7 @@ try:
     CHECKS.append("install with spaces and private modes")
 
     before = (lock_path.stat().st_ino, entry_path.stat().st_ino, lock_path.read_bytes())
-    ok(run("extension", "install", str(manifest_v1), str(entry_v1), "--json"))
+    ext_cmd("install", manifest_v1, entry_v1)
     after = (lock_path.stat().st_ino, entry_path.stat().st_ino, lock_path.read_bytes())
     assert before == after
     CHECKS.append("identical reinstall preserves inode and bytes")
@@ -302,22 +308,22 @@ try:
     bad_row = dict(row_v2)
     bad_row["sha256"] = "0" * 64
     manifest_v2.write_text(json.dumps(bad_row))
-    ok(run("extension", "update", str(manifest_v2), str(entry_v2), "--json"), 1)
+    ext_cmd("update", manifest_v2, entry_v2, code=1)
     assert lock()["extensions"][0]["manifest"]["version"] == "1.0.0"
     assert entry_path.read_bytes() == b"version-one"
     manifest_v2.write_text(json.dumps(row_v2))
-    ok(run("extension", "update", str(manifest_v2), str(entry_v2), "--json"))
+    ext_cmd("update", manifest_v2, entry_v2)
     assert lock()["extensions"][0]["manifest"]["version"] == "2.0.0"
     assert entry_path.read_bytes() == b"version-one"
     save("extension-lock-v2.json", lock_path.read_bytes())
     CHECKS.append("bad update rolls back and good update preserves old version")
 
     entry_conflict, manifest_conflict, _ = fixture("echo", "2.0.0", b"conflict")
-    ok(run("extension", "update", str(manifest_conflict), str(entry_conflict), "--json"), 1)
+    ext_cmd("update", manifest_conflict, entry_conflict, code=1)
     current_entry = CONFIG / "harness/extensions/echo/2.0.0/bin/plugin binary"
     assert current_entry.read_bytes() == b"version-two"
     missing_entry, missing_manifest, _ = fixture("missing", "1.0.0", b"missing")
-    ok(run("extension", "update", str(missing_manifest), str(missing_entry), "--json"), 1)
+    ext_cmd("update", missing_manifest, missing_entry, code=1)
     CHECKS.append("immutable conflict and missing update are rejected")
 
     # Deterministically replace the source manifest immediately after its first
@@ -325,7 +331,7 @@ try:
     # pathname and install the replacement. The interposer is test-only and is
     # inherited through the real core -> manager delegate boundary.
     swap_v1_entry, swap_v1_manifest, _ = fixture("swap", "1.0.0", b"swap-one")
-    ok(run("extension", "install", str(swap_v1_manifest), str(swap_v1_entry), "--json"))
+    ext_cmd("install", swap_v1_manifest, swap_v1_entry)
     swap_v2_entry, swap_v2_manifest, _ = fixture("swap", "2.0.0", b"swap-two")
     _, swap_v3_manifest, _ = fixture("swap", "3.0.0", b"swap-two")
     swap_v3_bytes = swap_v3_manifest.read_bytes()
@@ -343,8 +349,7 @@ try:
             HARNESS_SWAP_TARGET=str(swap_v2_manifest),
             HARNESS_SWAP_REPLACEMENT=str(swap_v3_manifest),
         )
-        updated = run("extension", "update", str(swap_v2_manifest), str(swap_v2_entry), "--json", env=swap_env)
-        ok(updated)
+        updated = ext_cmd("update", swap_v2_manifest, swap_v2_entry, env=swap_env)
         swap_row = next(row for row in lock()["extensions"] if row["manifest"]["id"] == "swap")
         installed_v2_manifest = CONFIG / "harness/extensions/swap/2.0.0/manifest.json"
         installed_v2_entry = CONFIG / "harness/extensions/swap/2.0.0/bin/plugin binary"
@@ -354,13 +359,13 @@ try:
         assert installed_v2_entry.read_bytes() == b"swap-two"
         assert not (CONFIG / "harness/extensions/swap/3.0.0").exists()
         save("extension-update-snapshot.json", updated.stdout)
-    ok(run("extension", "remove", "swap", "--json"))
+    ext_cmd("remove", "swap")
     CHECKS.append("update installs the identity-checked snapshot across a deterministic pathname swap")
 
     project_entry, project_manifest, _ = fixture("project", "1.0.0", b"project", project=True)
-    ok(run("extension", "install", str(project_manifest), str(project_entry), "--project", "--json"), 1)
+    ext_cmd("install", project_manifest, project_entry, "--project", code=1)
     assert all(row["manifest"]["id"] != "project" for row in lock()["extensions"])
-    ok(run("extension", "install", str(project_manifest), str(project_entry), "--project", "--trust-project", "--json"))
+    ext_cmd("install", project_manifest, project_entry, "--project", "--trust-project")
     project_row = next(row for row in lock()["extensions"] if row["manifest"]["id"] == "project")
     assert project_row["trusted"] is True
     CHECKS.append("project install requires explicit trust")
@@ -369,7 +374,7 @@ try:
     if echo_plugin:
         plugin_bytes = Path(echo_plugin).read_bytes()
         blood_entry, blood_manifest, _ = fixture("bloodecho", "1.0.0", plugin_bytes)
-        ok(run("extension", "install", str(blood_manifest), str(blood_entry), "--json"))
+        ext_cmd("install", blood_manifest, blood_entry)
         called = ok(run("extension", "call", "bloodecho", "echo", "echo", "hello-from-cli", "--json"))
         response = json.loads(called.stdout)
         assert response["version"] == 1 and response["id"] == 1 and response["ok"] is True
@@ -403,25 +408,72 @@ try:
     CHECKS.append("doctor reports without repairing files or lock")
 
     secret_entry, secret_manifest, _ = fixture("secret", "1.0.0", b"secret", schema={"token": {"default": "do-not-store"}})
-    rejected = ok(run("extension", "install", str(secret_manifest), str(secret_entry), "--json"), 1)
+    rejected = ext_cmd("install", secret_manifest, secret_entry, code=1)
     assert b"do-not-store" not in rejected.stdout + rejected.stderr + lock_path.read_bytes()
     root_entry, root_manifest, root_row = fixture("rootsecret", "1.0.0", b"root-secret")
     root_row["token"] = "do-not-store"
     root_manifest.write_text(json.dumps(root_row, separators=(",", ":")))
-    root_rejected = ok(run("extension", "install", str(root_manifest), str(root_entry), "--json"), 1)
+    root_rejected = ext_cmd("install", root_manifest, root_entry, code=1)
     assert b"do-not-store" not in root_rejected.stdout + root_rejected.stderr + lock_path.read_bytes()
     assert all(row["manifest"]["id"] != "rootsecret" for row in lock()["extensions"])
     traversal_entry, traversal_manifest, traversal_row = fixture("traversal", "1.0.0", b"traversal")
     traversal_row["entry_point"] = "../escape"
     traversal_manifest.write_text(json.dumps(traversal_row))
-    ok(run("extension", "install", str(traversal_manifest), str(traversal_entry), "--json"), 1)
+    ext_cmd("install", traversal_manifest, traversal_entry, code=1)
     CHECKS.append("credential schemas and traversal are rejected without leakage")
 
+    config_schema = {
+        "type": "object",
+        "properties": {
+            "base_url": {"type": "string", "minLength": 1, "maxLength": 128},
+            "timeout_ms": {"type": "integer", "minimum": 1, "maximum": 60000},
+            "mode": {"type": "string", "enum": ["a", "b"]},
+            "enabled": {"type": "boolean"},
+        },
+        "required": ["base_url"],
+        "additionalProperties": False,
+    }
+    cfg_entry, cfg_manifest, _ = fixture("cfgtest", "1.0.0", b"cfg-entry", schema=config_schema)
+    ext_cmd("install", cfg_manifest, cfg_entry)
+    schema_out = ok(run("extension", "config", "cfgtest", "--schema")).stdout.decode()
+    assert "base_url string 1..128 required" in schema_out and "mode enum: a|b" in schema_out
+    unset_out = ok(run("extension", "config", "cfgtest")).stdout.decode()
+    assert "base_url=(unset)" in unset_out and "timeout_ms=(unset)" in unset_out
+    set_out = ok(run("extension", "config", "cfgtest", "base_url=http://127.0.0.1:9", "timeout_ms=50", "mode=b", "enabled=true")).stdout.decode()
+    assert "base_url=http://127.0.0.1:9" in set_out and "enabled=true" in set_out
+    cfg_path = CONFIG / "harness/extension-config/cfgtest.json"
+    assert cfg_path.exists() and stat.S_IMODE(cfg_path.stat().st_mode) == 0o600
+    assert stat.S_IMODE(cfg_path.parent.stat().st_mode) == 0o700
+    saved_cfg = cfg_path.read_bytes()
+    cfg_json = json.loads(ok(run("extension", "config", "cfgtest", "--json")).stdout)
+    assert cfg_json["values"]["timeout_ms"] == 50 and cfg_json["fields"][0]["required"] is True
+    rows = ok(run("extension", "config-rows")).stdout.decode()
+    assert "cfgtest\tenabled\tboolean\ttrue\t1\t0\tboolean\t" in rows
+    assert ok(run("extension", "config-cycle", "cfgtest", "enabled")).stdout == b"false\n"
+    assert ok(run("extension", "config-cycle", "cfgtest", "mode")).stdout == b"a\n"
+    assert ok(run("extension", "config-cycle", "cfgtest", "base_url"), 1).stderr
+    before_reject = cfg_path.read_bytes()
+    rejected_cfg = ok(run("extension", "config", "cfgtest", "timeout_ms=999999"), 2)
+    assert rejected_cfg.stderr and cfg_path.read_bytes() == before_reject
+    ok(run("extension", "config", "cfgtest", "--reset"))
+    assert not cfg_path.exists()
+    ok(run("extension", "config", "cfgtest", "timeout_ms=5"), 1)
+    assert not cfg_path.exists()
+    ok(run("extension", "config", "cfgtest", "base_url=http://127.0.0.1:9"))
+    cfg_path.write_text("{bad")
+    corrupt = ok(run("extension", "config", "cfgtest"), 1)
+    assert corrupt.stderr and b"{bad" not in corrupt.stderr
+    rows_invalid = ok(run("extension", "config-rows")).stdout.decode()
+    assert "cfgtest\tinvalid\tinvalid\tinvalid config\t0\t0\t" in rows_invalid
+    ok(run("extension", "config", "cfgtest", "--reset"))
+    ext_cmd("remove", "cfgtest")
+    CHECKS.append("strict plugin config CLI renders validates cycles resets and fails closed")
+
     if echo_plugin:
-        ok(run("extension", "remove", "bloodecho", "--json"))
-    ok(run("extension", "remove", "project", "--json"))
+        ext_cmd("remove", "bloodecho")
+    ext_cmd("remove", "project")
     assert not (CONFIG / "harness/extensions/project").exists()
-    ok(run("extension", "remove", "echo", "--json"))
+    ext_cmd("remove", "echo")
     assert json.loads(ok(run("extension", "discover", "--json")).stdout)["extensions"] == []
     CHECKS.append("remove and final discover")
 

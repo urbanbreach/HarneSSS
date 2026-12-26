@@ -4,11 +4,14 @@ import argparse
 import hashlib
 import json
 import os
+from functools import partial
 from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
+
+from harness_support import check as support_check, clean_environment, run_process
 
 parser = argparse.ArgumentParser()
 parser.add_argument("core", type=Path)
@@ -23,13 +26,7 @@ MARKER = "HARNESS_RUNTIME_DELEGATING"
 ACP_FLAG = "--harness-internal-acp-delegate"
 ACP_MARKER = "HARNESS_ACP_DELEGATING"
 CHECKS = []
-
-
-def check(name, condition, detail=None):
-    if not condition:
-        raise AssertionError(f"{name}: {detail!r}")
-    CHECKS.append(name)
-    print(f"ok: {name}")
+check = partial(support_check, checks=CHECKS)
 
 
 def expected(result):
@@ -51,10 +48,11 @@ with tempfile.TemporaryDirectory(prefix="harness runtime integration ") as tempo
     for directory in (workspace, home, config, state):
         directory.mkdir()
     (workspace / "LICENSE").write_text("MIT\n")
-    base = {key: value for key, value in os.environ.items() if not key.startswith("HARNESS_")}
-    base.update({"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": str(home),
-                 "XDG_CONFIG_HOME": str(config), "XDG_STATE_HOME": str(state),
-                 "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"})
+    base = clean_environment("HARNESS_", overrides={
+        "PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": str(home),
+        "XDG_CONFIG_HOME": str(config), "XDG_STATE_HOME": str(state),
+        "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8",
+    })
 
     def environment(**updates):
         env = base.copy()
@@ -67,13 +65,16 @@ with tempfile.TemporaryDirectory(prefix="harness runtime integration ") as tempo
                     for key, value in updates.items()})
         return env
 
-    def run(binary, arguments, env=None):
-        return subprocess.run([str(binary), *map(str, arguments)], cwd=workspace,
-                              env=env or base, capture_output=True, timeout=10)
+    def run(binary, arguments, env=None, data=None):
+        return run_process([binary, *arguments], cwd=workspace, env=env or base, timeout=10, input=data)
 
-    def run_with_input(binary, arguments, data, env=None):
-        return subprocess.run([str(binary), *map(str, arguments)], cwd=workspace,
-                              env=env or base, input=data, capture_output=True, timeout=10)
+    def run_bytes(argv, env=None):
+        return subprocess.run(argv, cwd=os.fsencode(workspace), env=env or raw_environment(),
+                              capture_output=True, timeout=10)
+
+    def rejects_utf8_argv(result):
+        return (result.returncode == 2 and not result.stdout
+                and result.stderr == b"harness: arguments are not valid UTF-8\n")
 
     def write_json(path, row, mode=0o600):
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -143,7 +144,7 @@ with tempfile.TemporaryDirectory(prefix="harness runtime integration ") as tempo
 
     initialize_line = b'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}\n'
     for label, binary in [("direct unmarked adapter", ACP), ("launcher acp hop", CORE)]:
-        result = run_with_input(binary, ["acp", "--fake"], initialize_line)
+        result = run(binary, ["acp", "--fake"], data=initialize_line)
         rows = result.stdout.splitlines()
         check(f"{label} initialize works over stdio",
               result.returncode == 0 and not result.stderr and len(rows) == 1
@@ -288,40 +289,26 @@ with open(os.environ["CAPTURE"], "w") as out:
 
     invalid_capture = root / "invalid-argv-capture.json"
     invalid_argv_env = raw_environment(HARNESS_RUNTIME=os.fsencode(script), CAPTURE=os.fsencode(invalid_capture))
-    invalid_argv = subprocess.run([os.fsencode(CORE), b"ask", b"--json", b"--fake", b"\xff"],
-                                  cwd=os.fsencode(workspace), env=invalid_argv_env,
-                                  capture_output=True, timeout=10)
+    invalid_argv = run_bytes([os.fsencode(CORE), b"ask", b"--json", b"--fake", b"\xff"], invalid_argv_env)
     check("launcher rejects non-UTF-8 argv instead of rewriting it",
-          invalid_argv.returncode == 2 and not invalid_argv.stdout
-          and invalid_argv.stderr == b"harness: arguments are not valid UTF-8\n"
-          and not invalid_capture.exists(),
+          rejects_utf8_argv(invalid_argv) and not invalid_capture.exists(),
           (invalid_argv.returncode, invalid_argv.stdout, invalid_argv.stderr))
-    direct_invalid = subprocess.run([os.fsencode(RUNTIME), b"ask", b"\xff"],
-                                    cwd=os.fsencode(workspace), env=raw_environment(),
-                                    capture_output=True, timeout=10)
+    direct_invalid = run_bytes([os.fsencode(RUNTIME), b"ask", b"\xff"])
     check("direct runtime also rejects non-UTF-8 argv",
-          direct_invalid.returncode == 2 and not direct_invalid.stdout
-          and direct_invalid.stderr == b"harness: arguments are not valid UTF-8\n",
+          rejects_utf8_argv(direct_invalid),
           (direct_invalid.returncode, direct_invalid.stdout, direct_invalid.stderr))
 
-    acp_invalid = subprocess.run([os.fsencode(CORE), b"acp", b"\xff"],
-                                 cwd=os.fsencode(workspace), env=raw_environment(),
-                                 capture_output=True, timeout=10)
+    acp_invalid = run_bytes([os.fsencode(CORE), b"acp", b"\xff"])
     check("launcher rejects non-UTF-8 argv on the acp path",
-          acp_invalid.returncode == 2 and not acp_invalid.stdout
-          and acp_invalid.stderr == b"harness: arguments are not valid UTF-8\n",
+          rejects_utf8_argv(acp_invalid),
           (acp_invalid.returncode, acp_invalid.stdout, acp_invalid.stderr))
-    direct_acp_invalid = subprocess.run([os.fsencode(ACP), b"acp", b"\xff"],
-                                        cwd=os.fsencode(workspace), env=raw_environment(),
-                                        capture_output=True, timeout=10)
+    direct_acp_invalid = run_bytes([os.fsencode(ACP), b"acp", b"\xff"])
     check("direct acp adapter rejects non-UTF-8 argv",
-          direct_acp_invalid.returncode == 2 and not direct_acp_invalid.stdout
-          and direct_acp_invalid.stderr == b"harness: arguments are not valid UTF-8\n",
+          rejects_utf8_argv(direct_acp_invalid),
           (direct_acp_invalid.returncode, direct_acp_invalid.stdout, direct_acp_invalid.stderr))
 
     invalid_env = raw_environment(HARNESS_RUNTIME=b"/tmp/\xff")
-    invalid = subprocess.run([os.fsencode(CORE), *map(os.fsencode, ask)], cwd=os.fsencode(workspace),
-                             env=invalid_env, capture_output=True, timeout=10)
+    invalid = run_bytes([os.fsencode(CORE), *map(os.fsencode, ask)], invalid_env)
     check("non-UTF-8 runtime override is refused rather than ignored", invalid.returncode == 1)
 
 report = {"ok": True, "checks": CHECKS}

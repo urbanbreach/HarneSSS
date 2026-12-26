@@ -66,7 +66,10 @@ class HarnessFixture:
         if code != 0:
             return None
         row = json.loads(result.stdout)
-        assert set(row) == {"version", "id", "ok", "payload", "error"} and row["version"] == 1 and row["ok"] is True
+        assert set(row) in (
+            {"version", "id", "ok", "payload", "error"},
+            {"version", "id", "ok", "payload", "error", "protocol"},
+        ) and row["version"] == 1 and row["ok"] is True and row.get("protocol", 1) == 1
         return row
 
     def canonical(self, result):

@@ -1,23 +1,15 @@
 #!/usr/bin/env python3
 """Repeated persistent-sidecar versus in-process framing benchmark."""
 import argparse
-import datetime
-import hashlib
 import json
-import math
 import os
 from pathlib import Path
 import platform
 import statistics
-import subprocess
-import time
+
+import bench_support
 
 PAYLOAD = b"benchmark-payload"
-
-
-def percentile(values, percent):
-    ordered = sorted(values)
-    return ordered[max(0, math.ceil(percent / 100 * len(ordered)) - 1)]
 
 
 def summarize(values):
@@ -25,19 +17,11 @@ def summarize(values):
         "n": len(values),
         "min": min(values),
         "median": statistics.median(values),
-        "p95": percentile(values, 95),
+        "p95": bench_support.nearest_rank_percentile(sorted(values), 95),
         "mean": statistics.mean(values),
         "max": max(values),
         "stdev": statistics.stdev(values) if len(values) > 1 else 0.0,
     }
-
-
-def sha256(path):
-    digest = hashlib.sha256()
-    with open(path, "rb") as source:
-        for chunk in iter(lambda: source.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def main():
@@ -53,13 +37,8 @@ def main():
 
     runs = []
     for repetition in range(args.repetitions):
-        started = time.perf_counter_ns()
-        completed = subprocess.run(
-            [args.bench, args.echo, str(args.calls)],
-            capture_output=True,
-            timeout=120,
-        )
-        wall_ns = time.perf_counter_ns() - started
+        wall_ns, completed = bench_support.timed_run(
+            [args.bench, args.echo, str(args.calls)], None, timeout=120)
         if completed.returncode != 0:
             raise RuntimeError(f"sidecar benchmark failed: {completed.stderr.decode()!r}")
         report = json.loads(completed.stdout.decode().strip().splitlines()[-1])
@@ -88,26 +67,24 @@ def main():
         "payload_checksum_verified_runs": len(runs),
         "persistent_pid_verified_runs": len(runs),
         "gate_ns_per_call_p95": 5_000_000,
-        "gate_passed": percentile(sidecar, 95) <= 5_000_000,
+        "gate_passed": bench_support.nearest_rank_percentile(sorted(sidecar), 95) <= 5_000_000,
     }
     if not summary["gate_passed"]:
         raise RuntimeError(f"sidecar p95 gate failed: {summary['sidecar_ns_per_call']}")
     result = {
-        "created_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "created_utc": bench_support.utc_now_iso(),
         "host": {"platform": platform.platform(), "machine": platform.machine(), "cpu_count": os.cpu_count()},
         "build_flags": "blood build --lto thin --opt 3",
         "protocol_api_version": 1,
         "methodology": "Persistent Blood sidecar frame+protocol calls versus equivalent in-process frame+protocol round trips; 10 warmup calls excluded; every payload and PID reuse verified",
-        "echo_sha256": sha256(args.echo),
-        "bench_sha256": sha256(args.bench),
+        "echo_sha256": bench_support.file_sha256(args.echo),
+        "bench_sha256": bench_support.file_sha256(args.bench),
         "calls_per_repetition": args.calls,
         "repetitions": args.repetitions,
         "summary": summary,
         "runs": runs,
     }
-    output = Path(args.output)
-    output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(json.dumps(result, indent=2) + "\n")
+    bench_support.write_json(args.output, result)
     print(json.dumps(summary, indent=2))
 
 

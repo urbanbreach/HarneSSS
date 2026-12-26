@@ -10,23 +10,23 @@ import hashlib
 import json
 from pathlib import Path
 
+# Launcher and ACP keep the 2 MiB ceiling; the heavy image codec is isolated in
+# the uncapped harness-bimg helper so core startup RSS and size stay bounded.
 CORE_LIMIT = 2_097_152
-# Runtime ceiling re-baselined from 2 MiB + 64 KiB to 2 MiB + 640 KiB by the
-# Phase 6 measured decision in docs/decisions.md: the full TUI parity surface
-# (markdown, custom themes, session branches/settings, thinking blocks) measured
-# 2,696,104 bytes with Blood 0.0.23 and cannot fit the old ceiling without
-# deleting the accepted release-polish scope. Launcher and ACP keep CORE_LIMIT.
-# Any further runtime increase needs its own measured recorded decision.
-RUNTIME_LIMIT = 2_818_048
+# Runtime ceiling re-baselined to 3.328 MiB by the full catalog decision.
+RUNTIME_LIMIT = 3_489_792
 REQUIRED = (
-    b"harness/installer/config.json",
+    b"installer/config.json",
     b"--harness-internal-manager-delegate",
     b"HARNESS_MANAGER_DELEGATING=1",
     b"harness-manager output exceeds the delegate limit",
     b"harness.app:harness.app.extension_delegate",
     b"--harness-internal-runtime-delegate",
     b"HARNESS_RUNTIME_DELEGATING",
-    b"harness.app:harness.app.runtime_delegate",
+    # The old runtime_delegate wrapper is inlined into app_main under full LTO;
+    # require the shared launcher and option-splitting bodies it now reaches.
+    b"harness.app:harness.app.launcher_exec",
+    b"harness.app:harness.app.split_runtime_overrides",
     b"harness.app:harness.app.parse_installer_status",
     b"harness.app:harness.app.encode_status",
     # ACP adapter delegation (app/acp_launcher.blood): the launcher carries the
@@ -53,7 +53,7 @@ FORBIDDEN = (
     # shared agent core.
     b"harness.app:harness.app.acp_main",
     b"harness.acp:harness.acp.main",
-    b"harness:harness.agent.Agent.next",
+    b"harness:harness.agent.agent_next_impl",
 )
 RUNTIME_REQUIRED = (
     b"harness.app:harness.app.ui.tui_main",
@@ -62,13 +62,15 @@ RUNTIME_REQUIRED = (
     # A2 resolve_startup_instructions delegates through this shared body.
     b"harness.app:harness.app.resolve_blocks_at_timeout",
     b"harness:harness.agent.outgoing_messages",
-    b"harness.app:harness.app.parse_slash_command",
+    b"harness.app:harness.app.parse_command_at",
     b"harness.app:harness.app.parse_command_args",
     b"harness.app:harness.app.expand_prompt",
     b"harness.app:harness.app.scan_prompt_candidates",
     b"harness.app:harness.app.valid_prompt_id",
-    b"harness.app:harness.app.fetch_prompt",
-    b"harness.app:harness.app.fetch_prompt_timeout",
+    # parse_slash_command and the fetch_prompt wrappers inline under full LTO;
+    # expand_new_input_timeout and decode_content_instructions keep the shipped
+    # slash/prompt-fetch path covered (behavior is asserted by skills integration).
+    b"harness.app:harness.app.expand_new_input_timeout",
     # Stage 2 wired production row/client APIs: the strict row decoder and
     # the fixed-sibling list and scoped-mutation capture bodies. The shared
     # preparation wrapper prepare_new_input_timeout inlines under thin LTO
@@ -139,7 +141,7 @@ RUNTIME_FORBIDDEN = (
 # method; they are reported to the parent instead of weakening the audit.
 ACP_REQUIRED = (
     b"harness.app:harness.app.acp_main",
-    b"harness:harness.agent.Agent.next",
+    b"harness:harness.agent.agent_next_impl",
     b"HARNESS_ACP_DELEGATING",
     b"harness: recursive acp delegate refused",
     b"usage: harness-acp acp [--fake] [--yes]",

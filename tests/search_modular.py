@@ -1,24 +1,16 @@
 #!/usr/bin/env python3
 """Integration checks for core/native reachability roots and delegation."""
 import argparse
-import json
 import os
 from pathlib import Path
-import subprocess
 import sys
 import tempfile
-import time
+
+from harness_support import record_check, run_json, write_report, write_stub
 
 
 def run(binary, *args, env=None):
-    started = time.perf_counter_ns()
-    completed = subprocess.run([str(binary), *args], text=True, capture_output=True, env=env, timeout=20)
-    wall_ns = time.perf_counter_ns() - started
-    try:
-        payload = json.loads(completed.stdout) if completed.stdout else None
-    except json.JSONDecodeError:
-        payload = {"invalid_stdout": completed.stdout}
-    return completed, payload, wall_ns
+    return run_json(binary, *args, env=env, text=True)
 
 
 def canonical_success(payload):
@@ -37,8 +29,7 @@ def main():
     os.environ.pop("HARNESS_NATIVE_DELEGATING", None)
 
     def check(name, condition, detail):
-        checks.append({"name": name, "ok": bool(condition), "detail": detail})
-        print(f"{'ok' if condition else 'FAIL'}: {name}")
+        record_check(checks, name, condition, detail)
 
     for command in (("--version",), ("--help",), ("status", "--json")):
         core, _, _ = run(harness, *command)
@@ -78,9 +69,9 @@ def main():
               [relative.returncode, relative_payload, relative.stderr, relative_env["HARNESS_NATIVE"]])
 
         marker = root / "delegate-called"
-        stub = root / "delegate-stub"
-        stub.write_text("#!/bin/sh\nprintf called > \"$HARNESS_STUB_MARKER\"\nprintf '%s\\n' '{\"matches\":[],\"truncated\":false}'\n")
-        stub.chmod(0o755)
+        stub = write_stub(
+            root, "delegate-stub",
+            "printf called > \"$HARNESS_STUB_MARKER\"\nprintf '%s\\n' '{\"matches\":[],\"truncated\":false}'\n")
         stub_env = os.environ.copy()
         stub_env["HARNESS_NATIVE"] = str(stub)
         stub_env["HARNESS_STUB_MARKER"] = str(marker)
@@ -116,9 +107,9 @@ def main():
                   isinstance(payload, dict) and "error" in payload and "matches" not in payload,
                   [completed.returncode, payload, completed.stderr, marker.exists()])
 
-        sleeping = root / "sleeping-delegate"
-        sleeping.write_text("#!/bin/sh\nprintf started > \"$HARNESS_STUB_MARKER\"\nexec sleep 5\n")
-        sleeping.chmod(0o755)
+        sleeping = write_stub(
+            root, "sleeping-delegate",
+            "printf started > \"$HARNESS_STUB_MARKER\"\nexec sleep 5\n")
         sleep_env = os.environ.copy()
         sleep_env["HARNESS_NATIVE"] = str(sleeping)
         sleep_env["HARNESS_STUB_MARKER"] = str(marker)
@@ -129,9 +120,7 @@ def main():
               isinstance(timed_payload, dict) and "error" in timed_payload,
               [timed.returncode, timed_payload, timed.stderr, wall_ns, marker.exists()])
 
-        oversized = root / "oversized-delegate"
-        oversized.write_text("#!/bin/sh\nhead -c 1048577 /dev/zero | tr '\\000' x\n")
-        oversized.chmod(0o755)
+        oversized = write_stub(root, "oversized-delegate", "head -c 1048577 /dev/zero | tr '\\000' x\n")
         oversized_env = os.environ.copy()
         oversized_env["HARNESS_NATIVE"] = str(oversized)
         large, large_payload, _ = run(harness, *base, "--backend", "native", env=oversized_env)
@@ -139,9 +128,9 @@ def main():
               large.returncode == 2 and isinstance(large_payload, dict) and "error" in large_payload,
               [large.returncode, large_payload, large.stderr])
 
-        nonexecutable = root / "nonexecutable-delegate"
-        nonexecutable.write_text("#!/bin/sh\nprintf '%s\\n' '{\"matches\":[],\"truncated\":false}'\n")
-        nonexecutable.chmod(0o644)
+        nonexecutable = write_stub(
+            root, "nonexecutable-delegate",
+            "printf '%s\\n' '{\"matches\":[],\"truncated\":false}'\n", 0o644)
         nonexecutable_env = os.environ.copy()
         nonexecutable_env["HARNESS_NATIVE"] = str(nonexecutable)
         denied, denied_payload, _ = run(harness, *base, "--backend", "native", env=nonexecutable_env)
@@ -149,9 +138,9 @@ def main():
               denied.returncode == 2 and isinstance(denied_payload, dict) and "error" in denied_payload,
               [denied.returncode, denied_payload, denied.stderr])
 
-        false_truncation = root / "false-truncation-delegate"
-        false_truncation.write_text("#!/bin/sh\nprintf '%s\\n' '{\"matches\":[],\"truncated\":true}'\n")
-        false_truncation.chmod(0o755)
+        false_truncation = write_stub(
+            root, "false-truncation-delegate",
+            "printf '%s\\n' '{\"matches\":[],\"truncated\":true}'\n")
         truncation_env = os.environ.copy()
         truncation_env["HARNESS_NATIVE"] = str(false_truncation)
         truncated, truncated_payload, _ = run(harness, *base, "--backend", "native", env=truncation_env)
@@ -159,9 +148,9 @@ def main():
               truncated.returncode == 2 and isinstance(truncated_payload, dict) and "error" in truncated_payload,
               [truncated.returncode, truncated_payload, truncated.stderr])
 
-        oversized_stderr = root / "oversized-stderr-delegate"
-        oversized_stderr.write_text("#!/bin/sh\nprintf '%s\\n' '{\"matches\":[],\"truncated\":false}'\nhead -c 1048577 /dev/zero | tr '\\000' x >&2\n")
-        oversized_stderr.chmod(0o755)
+        oversized_stderr = write_stub(
+            root, "oversized-stderr-delegate",
+            "printf '%s\\n' '{\"matches\":[],\"truncated\":false}'\nhead -c 1048577 /dev/zero | tr '\\000' x >&2\n")
         stderr_env = os.environ.copy()
         stderr_env["HARNESS_NATIVE"] = str(oversized_stderr)
         large_stderr, stderr_payload, _ = run(harness, *base, "--backend", "native", env=stderr_env)
@@ -169,9 +158,7 @@ def main():
               large_stderr.returncode == 2 and isinstance(stderr_payload, dict) and "error" in stderr_payload,
               [large_stderr.returncode, stderr_payload, len(large_stderr.stderr)])
 
-        garbage = root / "garbage-delegate"
-        garbage.write_text("#!/bin/sh\nprintf 'not-json\\n'\n")
-        garbage.chmod(0o755)
+        garbage = write_stub(root, "garbage-delegate", "printf 'not-json\\n'\n")
         garbage_env = os.environ.copy()
         garbage_env["HARNESS_NATIVE"] = str(garbage)
         invalid, invalid_payload, _ = run(harness, *base, "--backend", "native", env=garbage_env)
@@ -192,9 +179,7 @@ def main():
 
     report = {"harness": str(harness), "native": str(native), "checks": checks,
               "ok": all(item["ok"] for item in checks)}
-    if args.output:
-        args.output.parent.mkdir(parents=True, exist_ok=True)
-        args.output.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
+    write_report(args.output, report)
     print(f"{sum(item['ok'] for item in checks)}/{len(checks)} modular checks passed")
     return 0 if report["ok"] else 1
 
