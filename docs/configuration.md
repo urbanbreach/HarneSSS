@@ -40,6 +40,8 @@ Environment is applied after user + project configuration:
 | `HARNESS_BRANCH_SUMMARY_RESERVE_TOKENS` | Branch-summary byte budget in tokens (64..1000000, ×4 bytes, capped at 32 KiB; default 2048) |
 | `HARNESS_THEME` | Startup TUI theme (`dark`/`light`/`system`/custom); also accepted in user config |
 | `HARNESS_GLYPHS` | TUI glyph mode environment knob (see `app/ui/run.blood`) |
+| `HARNESS_NOTIFICATIONS` | TUI desktop notifications for approval/input prompts and turn completion; `0`/`false`/`off`/`none` disables |
+| `HARNESS_NOTIFICATION_PROTOCOL` | Optional notification override: `osc9`, `osc777`, `osc99`, or disabled values |
 | `HARNESS_MANAGER`, `HARNESS_RUNTIME`, `HARNESS_ACP` | Trusted absolute launcher/delegate overrides used by the launcher; relative paths, invalid UTF-8, missing/non-executable files fail closed |
 | `HARNESS_WEB_SEARCH_BASE_URL`, `HARNESS_WEB_SEARCH_AUTH_FILE`, `HARNESS_WEB_SEARCH_TIMEOUT_MS` | Trusted web-search runtime configuration; only validated values cross into the scrubbed web-search sidecar |
 

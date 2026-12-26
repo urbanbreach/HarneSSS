@@ -78,7 +78,7 @@ def main() -> int:
         print(f"ok: {name}", flush=True)
 
     version = run(["blood", "--version"], project).stdout.strip()
-    record("pinned Blood version matches lane", "0.0.23" in version, version)
+    record("pinned Blood version matches lane", "0.0.24" in version, version)
     check = run(["blood", "check", "--all-errors"], project, timeout=900)
     record("blood check --all-errors passes", check.returncode == 0)
     tests = [str(project / item) for item in lane["tests"]]

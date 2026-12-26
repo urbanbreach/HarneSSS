@@ -104,10 +104,10 @@ through the same session reopen path with fresh instructions.
   edit. The terminal decoder accepts bracketed payloads up to 1 MiB; larger
   payloads drain as an unknown event and never leak keystrokes.
 - Copy writes the internal clipboard and OSC 52 (`ctrl+x`, `/copy [ROW]`, search
-  copy). Under a multiplexer the OSC 52 payload is wrapped; when OSC 52 is
-  unavailable or the payload exceeds 1 MiB, internal copy is retained and
-  `/paste` or `ctrl+v` inserts it. OSC 52 is never emitted inside an
-  unsupported multiplexer pane.
+  copy). Under tmux the payload uses tmux passthrough, and under GNU screen it
+  is chunked to 252-byte DCS frames; when OSC 52 is unavailable or the payload
+  exceeds 1 MiB, internal copy is retained and `/paste` or `ctrl+v` inserts it.
+  OSC 52 is never emitted inside an unsupported multiplexer pane.
 - Suspend and resume use the normal job-control signal path and reopen the
   durable session with current configuration.
 
@@ -144,7 +144,14 @@ from the supported decoder. Inline mode disables mouse press/wheel regions.
 - Set `TERM` and `COLORTERM=truecolor` (or `NO_COLOR=1` to disable color).
 - Terminals must support bracketed paste and OSC 52 for system clipboard;
   otherwise internal copy/paste remains available.
-- Image protocols are auto-detected; override with `HARNESS_IMAGE_PROTOCOL`.
+- Image protocols are auto-detected; auto-detection refuses tmux/screen/Zellij
+  and disabled graphics, and explicit overrides remain available with
+  `HARNESS_IMAGE_PROTOCOL`.
 - Fullscreen mode requires alternate-screen and mouse-reporting support;
   `--regular` works without alternate screen and keeps a bounded inline frame.
 - `HARNESS_GLYPHS` selects glyph coverage when auto-detection is insufficient.
+- Desktop notifications (OSC 9/777/99) fire for approval/input prompts and turn
+  completion when the terminal supports them; disable with
+  `HARNESS_NOTIFICATIONS=off`.
+- Terminals that answer the OSC 7501 query receive working/blocked/done/error
+  program status, and OSC 22 changes the mouse pointer over clickable rows.

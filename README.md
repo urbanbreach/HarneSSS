@@ -17,7 +17,7 @@ The CI matrix and release checks cover **Linux x86-64-v3 only**. Do not deploy o
 
 ## Build from source
 
-Prerequisites: Blood `0.0.23` with its matching std-store, Clang 16+, Python 3, and Linux x86-64-v3. The lockfile `package.lock` pins all Blood source dependencies; see [docs/installation.md](docs/installation.md) for the full setup, pinned CI install, and helper-binary builds.
+Prerequisites: Blood `0.0.24` with its matching std-store, Clang 16+, Python 3, and Linux x86-64-v3. The lockfile `package.lock` pins all Blood source dependencies; see [docs/installation.md](docs/installation.md) for the full setup, pinned CI install, and helper-binary builds.
 
 ```sh
 blood check

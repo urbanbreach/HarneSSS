@@ -148,6 +148,16 @@ blocking input, and performs image validation/decode off the render path. PTY
 measurements and budgets live in `evidence/phase15/tui-performance.md` and
 `evidence/phase15/tui-performance.json`.
 
+## Terminal integration
+
+The TUI uses terminal capability queries to enable optional integrations:
+desktop notifications (OSC 9/777/99) for approval/input prompts and turn
+completion, OSC 7501 program status reports when the terminal answers the
+support query, OSC 22 pointer changes over clickable mouse regions, and
+multiplexer-aware OSC 52 clipboard output (tmux passthrough, GNU screen
+252-byte DCS chunks). Auto-detected image protocols refuse tmux, screen,
+Zellij, and disabled graphics rather than emitting swallowed sequences.
+
 ## Current boundaries
 
 - Interactive drag is covered when a terminal delivers the dropped path as

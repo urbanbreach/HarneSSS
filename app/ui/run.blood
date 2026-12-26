@@ -203,62 +203,6 @@ priv fn inline_query(text: str) -> str {
     completion_query(text)
 }
 
-priv fn base64_byte(value: u32) -> u8 {
-    let normalized = value & 63u32
-    if normalized < 26u32 { return (65u32 + normalized).to_u8() }
-    if normalized < 52u32 { return (71u32 + normalized).to_u8() }
-    if normalized < 62u32 { return (normalized - 4u32).to_u8() }
-    if normalized == 62u32 { 43u8 } else { 47u8 }
-}
-
-priv fn osc52_sequence(text: str) -> str {
-    let bytes = std.bytes.of_str(text)
-    let out = std.bytes.Bytes.with_capacity(((text.len() + 2u64) / 3u64) * 4u64 + 8u64)
-    out.push_str("\u{1b}]52;c;")
-    let index = 0u64
-    while index + 3u64 <= bytes.len() {
-        let a = bytes[index].to_u32()
-        let b = bytes[index + 1u64].to_u32()
-        let c = bytes[index + 2u64].to_u32()
-        out.push_byte(base64_byte(a >> 2u32))
-        out.push_byte(base64_byte(((a & 3u32) << 4u32) | (b >> 4u32)))
-        out.push_byte(base64_byte(((b & 15u32) << 2u32) | (c >> 6u32)))
-        out.push_byte(base64_byte(c))
-        index += 3u64
-    }
-    if index < bytes.len() {
-        let a = bytes[index].to_u32()
-        out.push_byte(base64_byte(a >> 2u32))
-        if index + 1u64 < bytes.len() {
-            let b = bytes[index + 1u64].to_u32()
-            out.push_byte(base64_byte(((a & 3u32) << 4u32) | (b >> 4u32)))
-            out.push_byte(base64_byte((b & 15u32) << 2u32))
-            out.push_byte(61u8)
-        } else {
-            out.push_byte(base64_byte((a & 3u32) << 4u32))
-            out.push_byte(61u8)
-            out.push_byte(61u8)
-        }
-    }
-    out.push_byte(7u8)
-    out.into_str_lossy()
-}
-
-priv fn tmux_wrapped_osc52(sequence: str) -> str {
-    let inner = sequence.replace("\u{1b}", "\u{1b}\u{1b}")
-    let out = "\u{1b}Ptmux;"
-    out.push(inner)
-    out.push("\u{1b}\\")
-    out
-}
-
-priv fn screen_wrapped_osc52(sequence: str) -> str {
-    let out = "\u{1b}P"
-    out.push(sequence)
-    out.push("\u{1b}\\")
-    out
-}
-
 priv fn terminal_caps() -> terminal.Caps needs { std.sys.Env } {
     let tmux = match std.sys.Env.var("TMUX") {
         .Some(value) => value.len > 0u64,
@@ -282,7 +226,116 @@ priv fn terminal_caps() -> terminal.Caps needs { std.sys.Env } {
         has_sty: std.sys.Env.var("STY").is_some(),
         has_zellij: zellij,
         remote,
+        notifications: std.sys.Env.var("HARNESS_NOTIFICATIONS"),
+        notification_protocol: std.sys.Env.var("HARNESS_NOTIFICATION_PROTOCOL"),
     })
+}
+
+priv fn terminal_phase_code(s: ViewState) -> u8 {
+    if s.permission { return 3u8 }
+    if s.elicitation_active { return 4u8 }
+    if s.busy || s.streaming { return 2u8 }
+    if s.turn_outcome == 1u8 { return 5u8 }
+    if s.turn_outcome == 2u8 { return 6u8 }
+    1u8
+}
+
+priv fn terminal_program_status(phase: u8) -> terminal.ProgramStatus {
+    match phase {
+        2u8 => terminal.ProgramStatus { state: .Working, app: .Some("harness"), title: .Some("HarneSSS"), message: .Some("Working") },
+        3u8 => terminal.ProgramStatus { state: .Blocked, kind: .Some(.Permission), app: .Some("harness"), title: .Some("HarneSSS"), message: .Some("Approval required") },
+        4u8 => terminal.ProgramStatus { state: .Blocked, kind: .Some(.Question), app: .Some("harness"), title: .Some("HarneSSS"), message: .Some("Input required") },
+        5u8 => terminal.ProgramStatus { state: .Done, app: .Some("harness"), title: .Some("HarneSSS"), message: .Some("Turn complete") },
+        6u8 => terminal.ProgramStatus { state: .Error, app: .Some("harness"), title: .Some("HarneSSS"), message: .Some("Turn failed") },
+        _ => terminal.ProgramStatus { state: .Idle, app: .Some("harness"), title: .Some("HarneSSS"), message: .Some("Ready") },
+    }
+}
+
+priv fn send_terminal_notification(mut s: ViewState, mut host: terminal.Host, body: str) needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    if !s.caps.has_notifications() { return }
+    s.terminal_notify_id += 1u64
+    let out = std.bytes.Bytes.new()
+    if !terminal.write_notification_with_prefix(mut out, s.caps.notify, s.caps.mux, "harness", .Some("HarneSSS"), body, s.terminal_notify_id) { return }
+    let _ = host.write(out.view_of())
+}
+
+priv fn sync_program_status(mut s: ViewState, mut host: terminal.Host) needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    if !s.caps.program_status { return }
+    let phase = terminal_phase_code(s)
+    if phase == s.terminal_phase { return }
+    let out = std.bytes.Bytes.new()
+    if !terminal.write_program_status(mut out, terminal_program_status(phase)) { return }
+    if host.write(out.view_of()) { s.terminal_phase = phase }
+}
+
+priv fn sync_terminal_integration(mut s: ViewState, mut host: terminal.Host) needs { std.sys.Stdio, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    if s.terminal_mouse_valid {
+        update_mouse_pointer(mut s, s.terminal_mouse_col, s.terminal_mouse_row)
+    } else {
+        clear_mouse_pointer(mut s)
+    }
+    if s.permission && !s.terminal_seen_permission {
+        send_terminal_notification(mut s, mut host, "Approval required")
+    }
+    if s.elicitation_active && !s.terminal_seen_elicitation {
+        send_terminal_notification(mut s, mut host, "Input required")
+    }
+    if s.turn_outcome_seq != s.terminal_seen_turn {
+        s.terminal_seen_turn = s.turn_outcome_seq
+        if s.turn_outcome == 1u8 {
+            send_terminal_notification(mut s, mut host, "Turn complete")
+        } else if s.turn_outcome == 2u8 {
+            send_terminal_notification(mut s, mut host, "Turn failed")
+        }
+    }
+    s.terminal_seen_permission = s.permission
+    s.terminal_seen_elicitation = s.elicitation_active
+    sync_program_status(mut s, mut host)
+}
+
+priv fn resync_terminal_pointer(mut s: ViewState, mut host: terminal.Host) needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    if s.terminal_pointer == 0u8 { return }
+    let out = std.bytes.Bytes.new()
+    terminal.write_mouse_pointer_reset(mut out)
+    let _ = host.write(out.view_of())
+    s.terminal_pointer = 0u8
+}
+
+priv fn apply_caps_event(mut s: ViewState, ev: terminal.Event, rx: [u8]) {
+    let _ = s.caps.apply_event(ev)
+    match ev {
+        .Unknown { span } => {
+            let start = span.off.to_u64()
+            let len = span.len.to_u64()
+            let end = start + len
+            if len > 0u64 && len <= 4096u64 && end <= rx.len() {
+                let _ = s.caps.apply_reply_raw(rx[start..end])
+            }
+        },
+        _ => (),
+    }
+}
+
+priv fn clear_mouse_pointer(mut s: ViewState) needs { std.sys.Stdio } {
+    if s.terminal_pointer != 1u8 { return }
+    let out = std.bytes.Bytes.new()
+    terminal.write_mouse_pointer_reset(mut out)
+    let written: Option<()> = try std.sys.Stdio.write_out(out.view_of())
+    if written.is_some() { s.terminal_pointer = 2u8 }
+}
+
+priv fn update_mouse_pointer(mut s: ViewState, col: u32, row: u32) needs { std.sys.Stdio } {
+    let hot = hit_mouse_region(s.mouse_regions.view_of(), col, row) is .Some(_)
+    let want = if hot { 1u8 } else { 2u8 }
+    if s.terminal_pointer == want { return }
+    let out = std.bytes.Bytes.new()
+    if hot {
+        if !terminal.write_mouse_pointer(mut out, "pointer") { return }
+    } else {
+        terminal.write_mouse_pointer_reset(mut out)
+    }
+    let written: Option<()> = try std.sys.Stdio.write_out(out.view_of())
+    if written.is_some() { s.terminal_pointer = want }
 }
 
 priv fn copy_selection(mut s: ViewState, requested: Option<u64>) needs { std.sys.Stdio } {
@@ -295,19 +348,18 @@ priv fn copy_selection(mut s: ViewState, requested: Option<u64>) needs { std.sys
         s.notice = "copy exceeds 1 MiB; no bytes copied"
         return
     }
-    s.clipboard_text = text.clone()
-    let payload = osc52_sequence(text)
-    let sequence = if s.caps.mux is terminal.Mux.Tmux {
-        tmux_wrapped_osc52(payload)
-    } else if s.caps.mux is terminal.Mux.Screen {
-        screen_wrapped_osc52(payload)
-    } else if s.caps.mux is terminal.Mux.Zellij {
+    s.clipboard_text = text
+    if s.caps.mux is terminal.Mux.Zellij {
         s.notice = "copied internally; OSC52 unavailable in this multiplexer | /paste"
         return
-    } else if s.caps.osc52 {
-        payload
-    } else {
+    }
+    if !s.caps.osc52 && s.caps.mux is terminal.Mux.None {
         s.notice = "copied internally; OSC52 unavailable for this terminal | /paste"
+        return
+    }
+    let sequence = terminal.clip_seq_for(s.clipboard_text, s.caps.mux)
+    if sequence.is_empty() {
+        s.notice = "clipboard write failed; internal copy retained | /paste"
         return
     }
     // The callback runs on the UI thread between runtime flushes, so this
@@ -317,7 +369,7 @@ priv fn copy_selection(mut s: ViewState, requested: Option<u64>) needs { std.sys
         s.notice = "clipboard write failed; internal copy retained | /paste"
         return
     }
-    s.notice = "copied ${text.len()} bytes | /paste internal"
+    s.notice = "copied ${s.clipboard_text.len()} bytes | /paste internal"
 }
 
 priv fn open_command_completions(mut s: ViewState, text: str) -> bool {
@@ -726,7 +778,7 @@ priv fn transcript_for_relative(s: ViewState, relative: str) -> str {
 
 priv fn write_text_atomic(path: str, content: str) -> bool needs { std.sys.Fs } {
     let written: Option<()> = try {
-        std.sys.Fs.write_atomic(path, std.bytes.of_str(content))?
+        std.sys.Fs.write_atomic(path, content)?
         .Some(())
     } catch {
         std.sys.IoError { .. } => .None,
@@ -1458,7 +1510,7 @@ priv fn mcp_menu_action(mut s: ViewState, action: str, name: str) needs { std.sy
             push_row(mut s, .Error, "MCP OAuth sign-in requires an interactive terminal")
             return
         }
-        match mcp_oauth_begin(s.workspace.clone(), name.clone()) {
+        match mcp_oauth_begin(s.workspace, name) {
             .Ok(info) => {
                 s.menu.open(.McpAuth, true)
                 s.menu.mcp_auth_server = info.server.clone()
@@ -1480,7 +1532,7 @@ priv fn mcp_menu_action(mut s: ViewState, action: str, name: str) needs { std.sy
         return
     }
     if action == "exposure-menu" {
-        let current = match mcp_get_exposure(s.workspace.clone(), name.clone()) {
+        let current = match mcp_get_exposure(s.workspace, name) {
             .Some(info) => info.exposure.clone(),
             .None => "direct",
         }
@@ -1490,7 +1542,7 @@ priv fn mcp_menu_action(mut s: ViewState, action: str, name: str) needs { std.sy
     }
     if action.starts_with("set-exposure:") {
         let mode = action[13u64..].clone()
-        if mcp_set_exposure(s.workspace.clone(), name.clone(), mode.clone()) {
+        if mcp_set_exposure(s.workspace, name, mode) {
             s.notice = "MCP exposure ${name} ${mode}"
         } else {
             push_row(mut s, .Error, "MCP exposure update failed for ${name}; run harness doctor")
@@ -1499,7 +1551,7 @@ priv fn mcp_menu_action(mut s: ViewState, action: str, name: str) needs { std.sy
         return
     }
     if action == "oauth-status" {
-        let stdout_opt = harness.app.run_manager_timeout(["mcp", "oauth", "status", name.clone()], 4096u64, 2_000_000_000u64, s.workspace.clone())
+        let stdout_opt = harness.app.run_manager_timeout(["mcp", "oauth", "status", name.clone()], 4096u64, 2_000_000_000u64, s.workspace)
         s.menu.close()
         let .Some(stdout) = stdout_opt else {
             push_row(mut s, .Error, "OAuth status unavailable for ${name}; run harness mcp oauth status ${name}")
@@ -1541,7 +1593,7 @@ priv fn mcp_menu_action(mut s: ViewState, action: str, name: str) needs { std.sy
     }
     let timeout_ns = if action == "tools" || action == "logs" { 5_000_000_000u64 } else { 15_000_000_000u64 }
     let limit = if action == "tools" || action == "logs" { 131_072u64 } else { 4096u64 }
-    let stdout_opt = harness.app.run_manager_timeout(args.view_of(), limit, timeout_ns, s.workspace.clone())
+    let stdout_opt = harness.app.run_manager_timeout(args.view_of(), limit, timeout_ns, s.workspace)
     if action == "tools" || action == "logs" {
         s.menu.close()
         let .Some(stdout) = stdout_opt else {
@@ -1780,7 +1832,7 @@ priv fn menu_key(mut s: ViewState, code: u32, mods: u8, kind: u8, commands: std.
     if s.menu.kind is .McpAuth {
         let server = s.menu.mcp_auth_server.clone()
         if cancel_key(code, mods) {
-            let cancelled = if tui_mcp_is_tty() { mcp_oauth_cancel(s.workspace.clone(), server.clone()) } else { false }
+            let cancelled = if tui_mcp_is_tty() { mcp_oauth_cancel(s.workspace, server) } else { false }
             s.menu.close()
             if cancelled {
                 s.notice = "MCP OAuth sign-in cancelled: ${server}"
@@ -1792,7 +1844,7 @@ priv fn menu_key(mut s: ViewState, code: u32, mods: u8, kind: u8, commands: std.
         if code == terminal.KEY_ENTER {
             let value = s.menu.query.trim().clone()
             if value.is_empty() { return notice_redraw(mut s, "paste the redirect URL or authorization code; esc cancels") }
-            match mcp_oauth_complete(s.workspace.clone(), server.clone(), value) {
+            match mcp_oauth_complete(s.workspace, server, value) {
                 .Ok(info) => {
                     s.menu.close()
                     let scope_note = if info.scope.is_empty() { "" } else { " scope=${info.scope}" }
@@ -2020,7 +2072,7 @@ priv fn elicitation_key(mut s: ViewState, code: u32, mods: u8, kind: u8) -> tui.
 }
 
 priv fn on_event(mut s: ViewState, ev: terminal.Event, rx: [u8], commands: std.sync.Channel<Command>, waker: terminal.Waker) -> tui.Action needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, terminal.TermWakeSys, std.os.Libc } {
-    let _ = s.caps.apply_event(ev)
+    apply_caps_event(mut s, ev, rx)
     match ev {
         terminal.Event.Key { code, mods, kind, .. } => {
             if kind == terminal.KEY_RELEASE { return tui.Action.None }
@@ -2235,7 +2287,7 @@ priv fn on_event(mut s: ViewState, ev: terminal.Event, rx: [u8], commands: std.s
             }
             if off <= rx.len() && len <= rx.len() - off {
                 let text = std.text.from_utf8_lossy(rx[off..off + len])
-                let pasted_images = paste_image_tokens(text.clone())
+                let pasted_images = paste_image_tokens(text)
                 if !pasted_images.is_empty() && !(s.picker.active && !s.picker.inline) {
                     if s.pending_images.len() + pasted_images.len() > harness.provider.MAX_IMAGES_PER_MESSAGE {
                         s.notice = "image attachment limit reached (maximum 16 per message)"
@@ -2249,7 +2301,7 @@ priv fn on_event(mut s: ViewState, ev: terminal.Event, rx: [u8], commands: std.s
                         } else {
                             s.notice = "${count} images attached: ${label} and ${count - 1u64} more"
                         }
-                        let _ = image_preview_submission(mut s, first.clone())
+                        let _ = image_preview_submission(mut s, first)
                     }
                     return tui.Action.Redraw
                 }
@@ -2280,6 +2332,18 @@ priv fn on_event(mut s: ViewState, ev: terminal.Event, rx: [u8], commands: std.s
         },
         terminal.Event.Mouse { kind, button, col, row, .. } => {
             if s.regular_mode { return tui.Action.None }
+            if kind == terminal.MOUSE_LEAVE {
+                s.terminal_mouse_valid = false
+                clear_mouse_pointer(mut s)
+                return tui.Action.None
+            }
+            if kind == terminal.MOUSE_MOVE {
+                s.terminal_mouse_valid = true
+                s.terminal_mouse_col = col
+                s.terminal_mouse_row = row
+                update_mouse_pointer(mut s, col, row)
+                return tui.Action.None
+            }
             if kind == terminal.MOUSE_PRESS && mouse_button_left(button) {
                 match hit_mouse_region_rel(s.mouse_regions.view_of(), col, row) {
                     .Some((target, rel_row)) => {
@@ -2687,7 +2751,7 @@ priv fn prepare_prompt_turn(config: harness.provider.ProviderConfig, workspace: 
             if pending_images.is_empty() && scan_image_mentions(agent_text).is_empty() {
                 return .Ready { blocks, agent_text, ui_redacted_text, images: Vec.new<harness.provider.ImageBlock>() }
             }
-            let prepared_opt = prepare_prompt_images(config, workspace, agent_text.clone(), pending_images.view_of())
+            let prepared_opt = prepare_prompt_images(config, workspace, agent_text, pending_images.view_of())
             let .Some(prepared) = prepared_opt else { return .ImageFailed }
             let redacted = harness.session.redact_text(prepared.text.clone(), secrets)
             .Ready { blocks, agent_text: prepared.text, ui_redacted_text: redacted, images: prepared.blocks }
@@ -2746,13 +2810,13 @@ priv fn worker_turns(move agent: harness.agent.Agent, move store: harness.app.Se
         }
         match move command {
             .Prompt { request_id, raw_text, images } => {
-                let (routed_config, routed_store, route_ok) = route_virtual_turn(active_config.clone(), workspace.clone(), store.clone())
+                let (routed_config, routed_store, route_ok) = route_virtual_turn(active_config, workspace, store)
                 if !route_ok {
                     let _ = emit(events, waker, .Prompt { request_id, outcome: .Error { message: "virtual router resolution failed" } })
                     continue
                 }
                 store = routed_store
-                match prepare_prompt_turn(routed_config.clone(), workspace, raw_text, images, store.secrets(), commands, events, waker, request_id, include_context_files) {
+                match prepare_prompt_turn(routed_config, workspace, raw_text, images, store.secrets(), commands, events, waker, request_id, include_context_files) {
                     .Quit => {
                         harness.agent.Agent.close(move agent)
                         return
@@ -2929,14 +2993,14 @@ priv fn worker(commands: std.sync.Channel<Command>, events: std.sync.Channel<UiE
         }
         match move command {
             .Prompt { request_id, raw_text, images } => {
-                let (routed_config, routed_store, route_ok) = route_virtual_turn(current_config.clone(), workspace.clone(), working_store.clone())
+                let (routed_config, routed_store, route_ok) = route_virtual_turn(current_config, workspace, working_store)
                 if !route_ok {
                     let _ = emit(events, waker, .Prompt { request_id, outcome: .Error { message: "virtual router resolution failed" } })
                     continue
                 }
                 current_config = routed_config
                 working_store = routed_store
-                match prepare_prompt_turn(current_config.clone(), workspace, raw_text, images, working_store.secrets(), commands, events, waker, request_id, include_context_files) {
+                match prepare_prompt_turn(current_config, workspace, raw_text, images, working_store.secrets(), commands, events, waker, request_id, include_context_files) {
                     .Quit => return,
                     .Cancelled => {
                         if !emit(events, waker, .Prompt { request_id, outcome: .Error { message: CANCELLED_MESSAGE.clone() } }) { return }
@@ -3217,7 +3281,7 @@ priv fn clear_editor_temp(path: str) needs { std.sys.Fs } {
 priv fn run_external_editor(workspace: str, initial: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
     let dir = editor_temp_dir()
     let path = std.path.join(dir, "edit-${std.perf.now_ns()}.md")
-    if !harness.tools.atomic_private_write_quiet(path, std.bytes.of_str(initial), 384u32, false, false) { return .None }
+    if !harness.tools.atomic_private_write_quiet(path, initial, 384u32, false, false) { return .None }
     let editor = match std.sys.Env.var("VISUAL") {
         .Some(value) if !value.trim().is_empty() => value.clone(),
         _ => match std.sys.Env.var("EDITOR") {
@@ -3296,11 +3360,11 @@ priv struct CycleOutcome {
 
 priv fn route_virtual_turn(config: harness.provider.ProviderConfig, workspace: str, store: harness.app.SessionStore) -> (harness.provider.ProviderConfig, harness.app.SessionStore, bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
     if harness.app.provider_kind_label(config.clone()) == "fake" { return (config.clone(), store.clone(), true) }
-    if harness.app.configured_virtual_selection(workspace.clone()) is .None { return (config.clone(), store.clone(), true) }
+    if harness.app.configured_virtual_selection(workspace) is .None { return (config.clone(), store.clone(), true) }
     let context = std.sys.Env.var("HARNESS_ROUTER_CONTEXT") ?? ""
     let branch_state = store.router_state()
     let loaded: Option<(harness.provider.ProviderConfig, str)> = try {
-        .Some(harness.app.load_provider_for_turn(workspace.clone(), context, branch_state)?)
+        .Some(harness.app.load_provider_for_turn(workspace, context, branch_state)?)
     } catch {
         std.sys.IoError { .. } => .None,
     }
@@ -3337,7 +3401,7 @@ priv fn image_preview_submission(mut s: ViewState, args_text: str) -> tui.Action
         .Contain
     }
     let token = if trimmed.starts_with("--crop ") { trimmed[7u64..].trim().clone() } else { trimmed.clone() }
-    let (src_opt, status) = load_source(s.workspace.clone(), token.clone())
+    let (src_opt, status) = load_source(s.workspace, token)
     let .Some(src) = src_opt else {
         if status is .Rejected {
             push_row(mut s, .Error, "image rejected: malformed, oversized, or unsupported format")
@@ -3347,7 +3411,7 @@ priv fn image_preview_submission(mut s: ViewState, args_text: str) -> tui.Action
         return tui.Action.Redraw
     }
     let dims = bimg.dimensions(src.bytes.view_of()) ?? { return error_redraw(mut s, "image dimensions unavailable") }
-    let protocol = detect_image_protocol()
+    let protocol = detect_image_protocol(s.caps)
     if protocol is .None { return error_redraw(mut s, "terminal image protocol unavailable (set HARNESS_IMAGE_PROTOCOL=apc|inline|sixel)") }
     let term_cols = if s.width > 4u16 { s.width - 4u16 } else { 1u16 }
     let term_rows = if s.height > 8u16 { s.height - 8u16 } else { 1u16 }
@@ -3375,9 +3439,12 @@ priv fn dispatch_host_events(mut rt: tui.Runtime<UiEvent>, mut state: ViewState,
     for ev in events {
         let routed = rt.route_event(ev)
         let act = match routed {
-            .Some(ix) => match rt.msg_at(ix) {
-                .Some(msg) => on_message_with_queue(mut state, move msg, commands, waker),
-                .None => tui.Action.None,
+            .Some(ix) => {
+                apply_caps_event(mut state, ev, rt.rx.view_of())
+                match rt.msg_at(ix) {
+                    .Some(msg) => on_message_with_queue(mut state, move msg, commands, waker),
+                    .None => tui.Action.None,
+                }
             },
             .None => on_event(mut state, ev, rt.rx.view_of(), commands, waker),
         }
@@ -3392,7 +3459,7 @@ priv fn dispatch_host_events(mut rt: tui.Runtime<UiEvent>, mut state: ViewState,
 
 priv fn poll_elicitation(mut s: ViewState) -> bool needs { std.sys.Env, std.sys.Fs } {
     if !s.busy || s.elicitation_active || s.permission || s.menu.active { return false }
-    match poll_mcp_elicitation(s.elicitation_last_request.clone()) {
+    match poll_mcp_elicitation(s.elicitation_last_request) {
         .Some(prompt) => {
             s.elicitation_active = true
             s.elicitation_request_path = prompt.request_path
@@ -3422,6 +3489,26 @@ priv fn run_tui_host(mut rt: tui.Runtime<UiEvent>, mut state: ViewState, run_con
     let scratch: [u8; 8192] = [0; 8192]
     let status = 0i32
     let quit = false
+    let caps_probe = std.bytes.Bytes.new()
+    terminal.write_caps_probe_extended(mut caps_probe, terminal.ExtendedProbeOptions {
+        probes: true,
+        osc10: false,
+        osc11: false,
+        cursor_position: false,
+        decrqm: false,
+        mouse: false,
+        xtgettcap: false,
+        truecolor: false,
+        xtversion: false,
+        graphics: true,
+        sixel: true,
+        explicit_width: false,
+        notifications: true,
+        program_status: true,
+        kitty: false,
+        da1: false,
+    })
+    let _ = host.write(caps_probe.view_of())
     while !quit {
         let dirty_rx = false
         let drained = 0u64
@@ -3442,6 +3529,7 @@ priv fn run_tui_host(mut rt: tui.Runtime<UiEvent>, mut state: ViewState, run_con
         if dirty_rx { rt.mark_dirty() }
         if poll_elicitation(mut state) { rt.mark_dirty() }
         if quit { break }
+        sync_terminal_integration(mut state, mut host)
         if rt.modes.want != 0u8 {
             if !host.apply(mut rt.modes) {
                 status = 1i32
@@ -3523,6 +3611,13 @@ priv fn run_tui_host(mut rt: tui.Runtime<UiEvent>, mut state: ViewState, run_con
             }
         }
     }
+    resync_terminal_pointer(mut state, mut host)
+    if state.caps.program_status {
+        let clear_status = std.bytes.Bytes.new()
+        if terminal.write_program_status_clear(mut clear_status, .None) {
+            let _ = host.write(clear_status.view_of())
+        }
+    }
     clear_image_output(mut image_output, mut host)
     let hc = terminal.Host.close(move host)
     if hc != 0 { hc } else { status }
@@ -3601,7 +3696,7 @@ priv fn run_tui_cycle(config: harness.provider.ProviderConfig, workspace: str, c
         if block.kind is .Workspace { state.resources_context.push("AGENTS.md") }
     }
     refresh_extension_rows(mut state)
-    let (ext_ui_state, ext_ui_error) = refresh_extension_ui(workspace.clone())
+    let (ext_ui_state, ext_ui_error) = refresh_extension_ui(workspace)
     state.extension_ui = ext_ui_state
     match ext_ui_error {
         .Some(message) => if state.notice.is_empty() { state.notice = message.clone() },

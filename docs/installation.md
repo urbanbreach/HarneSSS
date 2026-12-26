@@ -4,13 +4,13 @@ HarneSSS targets **Linux x86-64-v3 (glibc)** only. Linux arm64, macOS arm64, Win
 
 ## Prerequisites
 
-- **Blood `0.0.23`** and its matching precompiled std-store (the `blood` binary and `std-store/` directory must stay together). `workspace.blood` pins `toolchain: "0.0.23"`; `toolchain.lock` records the pinned `linux-x86_64` release archive digest verified by CI; `package.lock` pins all 10 source dependencies.
+- **Blood `0.0.24`** and its matching precompiled std-store (the `blood` binary and `std-store/` directory must stay together). `workspace.blood` pins `toolchain: "0.0.24"`; `toolchain.lock` records the pinned `linux-x86_64` release archive digest verified by CI; `package.lock` pins all 12 source dependencies.
 - **Clang 16+** (`$BLOOD_CC` may point to a specific compiler) and the system C toolchain/libc required by Blood.
 - **Python 3** (integration tests, benchmark/evidence tooling).
 - Host tools for classic/conformance paths: `rg` (ripgrep ≥ 14), `fd` (≥ 10.5.2), GNU `/usr/bin/stat` (≥ 9.12 for `find` with `fd`), `jq`, `fzf`, `git`, `curl` (≥ 8), and `tokei` for LOC reports. The native core alone does not require `rg`, `fd`, `stat`, `jq`, `fzf`, or `git`.
 - Linux `x86-64-v3` CPU (AVX2/BMI2 etc.), as required by the Blood compiler/runtime.
 
-For CI and reproducible installs, use the pinned Blood release archive and verify `SHA256SUMS.txt` (the workflow in [ci.md](ci.md) does this). `package.lock` pins all 10 Blood source dependencies by URL, commit `f3fc22cb0beab5bef698feaf274a7d472deb61af` (tag `v0.0.23`), and `blake3:` hash; run `blood pkg why NAME` to inspect them.
+For CI and reproducible installs, use the pinned Blood release archive and verify `SHA256SUMS.txt` (the workflow in [ci.md](ci.md) does this). `package.lock` pins all 12 Blood source dependencies by URL, commit `41b020de0f8213cccfbd1d538d937ca0eb4b9c1a` (tag `v0.0.24`), and `blake3:` hash; run `blood pkg why NAME` to inspect them.
 
 ## Build the release binaries
 
@@ -243,9 +243,9 @@ env -i PATH="$PWD:/usr/local/bin:/usr/bin:/bin" \
 
 ## Dependencies and store
 
-- `package.lock` is the source-dependency pin list (10 entries; see [security.md](security.md)).
-- The Blood compiler/std-store (`~/.blood` or the CI-installed directory) is **not** vendored in this repository; `toolchain.lock` pins the official `blood-0.0.23-linux-x86_64.tar.gz` archive SHA-256, CI verifies it against both the release `SHA256SUMS.txt` and `toolchain.lock`, and checks `blood --version`. Local builds must use the same Blood `0.0.23` release archive.
-- Blood `0.0.23` stores workspace caches under the user cache (`~/.cache/blood` or `$BLOOD_CACHE_DIR`) instead of `<repo>/.blood/`; legacy repository-local `.blood/` directories are ignored. Set `BLOOD_DB` if an explicit store location is required.
+- `package.lock` is the source-dependency pin list (12 entries; see [security.md](security.md)).
+- The Blood compiler/std-store (`~/.blood` or the CI-installed directory) is **not** vendored in this repository; `toolchain.lock` pins the official `blood-0.0.24-linux-x86_64.tar.gz` archive SHA-256, CI verifies it against both the release `SHA256SUMS.txt` and `toolchain.lock`, and checks `blood --version`. Local builds must use the same Blood `0.0.24` release archive.
+- Blood `0.0.24` stores workspace caches under the user cache (`~/.cache/blood` or `$BLOOD_CACHE_DIR`) instead of `<repo>/.blood/`; legacy repository-local `.blood/` directories are ignored. Set `BLOOD_DB` if an explicit store location is required.
 - If a fresh environment reports a missing package provenance receipt, run `blood pkg fetch` with the same XDG/store environment used for the build (or use the pinned CI store).
 - Releases are Linux x86-64-v3 only. The release archive and bootstrap downloader are
   SHA-256 pinned by `release.lock` and verify against fixed host `/usr/bin/sha256sum`;

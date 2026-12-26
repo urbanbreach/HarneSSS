@@ -1276,3 +1276,77 @@ lines** (3,020-line headroom); `bench/gates.sh` default, CI/release workflow
 `HARNESS_LOC_LIMIT`, and `docs/benchmarking.md`/`docs/ci.md`/
 `docs/conformance-testing.md` are updated together. Binary caps are unchanged
 (launcher/ACP 2 MiB, runtime 3.328 MiB).
+
+### Blood 0.0.24 upgrade
+
+**Toolchain and dependencies.** Updated from Blood `0.0.23` (`f3fc22cb0bea`) to
+`0.0.24` (`41b020de0f82`). `workspace.blood` pins `toolchain: "0.0.24"`;
+`toolchain.lock` pins `blood-0.0.24-linux-x86_64.tar.gz` SHA-256
+`e17a873659d8efbc8b772a50fdfda5d4caa34918f03d69b7bbc519028aceda94`;
+`package.lock` updates all 12 source dependencies to commit
+`41b020de0f8213cccfbd1d538d937ca0eb4b9c1a` / `refs/tags/v0.0.24`
+(`blood pkg update`) and adds the direct `color` package (`0.1.0`, same commit)
+for `harness.app` (`blood pkg add color`). `.github/workflows/ci.yml` and
+`.github/workflows/release.yml` set `BLOOD_VERSION: 0.0.24`;
+`scripts/packaging/platform-matrix.json`, `scripts/packaging/platform-lane.py`,
+and `tests/platform_matrix_integration.py` pin `0.0.24` and the new archive
+names; active docs and troubleshooting update the version, checksum, tag, and
+dependency count. `blood pkg fetch` verifies 12 dependencies and leaves
+`package.lock` byte-stable.
+
+**Compiler and API adaptations.** `blood rewrite --to 0.0.24 --from 0.0.23`
+previews 0 files (no bundled `.Rename`/`.Replace` rules match this repository).
+Two source fixes were required:
+
+- `app/ui/theme.blood`: Blood 0.0.24 removed the unused `ui.tokens` DTCG/theme
+  layer, including `oklch_to_srgba8` (upstream commit `5ebcbf62`).
+  `parse_oklch_color` keeps its strict three-channel validation and converts
+  via `color.parse_oklch` (`pkg/color/parse.blood`), which uses f64
+  Oklab-to-linear conversion and clamps out-of-gamut channels instead of
+  chroma-bisection gamut mapping. `app/package.blood` adds
+  `Dep { name: "color", source: .Blood }`.
+- `manager/mcp.blood`: stricter 0.0.24 ownership rejects the borrowed-view tuple
+  array in `mcp_config_json` (`view_escapes`); the eight optional OAuth fields
+  are now emitted with direct `mcp_push_json_optional_string` calls.
+
+**Verification.** `blood check --all-errors` (ok), `blood lint` (exit 0),
+`blood test app/ui/theme_tests.blood` (12/12 passed),
+`blood test manager/mcp_oauth_tests.blood` (14/14 passed),
+`python3 tests/platform_matrix_integration.py --project .` (32 checks), and
+`blood build --dev` for `harness.app.main` and `harness.manager.main` (both ok).
+
+### Blood 0.0.24 terminal integration and copy-path improvements
+
+**Terminal protocols.** `app/ui/run.blood` now delegates OSC 52 encoding and
+multiplexer wrapping to `terminal.clip_seq_for` (removing the hand-rolled
+base64/tmux/screen wrappers and fixing GNU screen >252-byte DCS chunking), with
+a screen-mux copy test. The TUI emits terminal desktop notifications (OSC
+9/777/99) for approval/input prompts and turn completion through
+`terminal.write_notification_with_prefix`; `HARNESS_NOTIFICATIONS` and
+`HARNESS_NOTIFICATION_PROTOCOL` map to the terminal capability environment.
+It sends a minimal extended capability probe on startup (Kitty graphics,
+Sixel, notification, and OSC 7501 program-status queries), applies raw decoded
+replies through `Caps.apply_reply_raw`, reports working/blocked/done/error/idle
+status when supported, and uses OSC 22 pointer styles over clickable mouse
+regions (resetting on leave and re-evaluating after redraws).
+
+**Multiplexer-aware images.** `detect_image_protocol` now takes `terminal.Caps`
+and refuses auto-detected image protocols under tmux/screen/Zellij,
+`in_screen`, `graphics_disabled`, or explicit `.Blocks`, while honoring the
+`HARNESS_IMAGE_PROTOCOL` override and the existing iTerm2 inline path.
+
+**Copy reduction.** Owned JSON/render strings use `std.text.into_bytes`
+(zero-copy for heap strings) in extension protocol frames, session batches,
+extension/content/package locks, installer config, and sixel payloads; direct
+`str` arguments replace `std.bytes.of_str` in `write_all`/`write_out`/atomic
+writes, and JSON parsers build cursors directly from borrowed strings.
+`app/ui/theme.blood` reuses `color.parse_hex`.
+
+**Schema and cleanup.** `TuiSettingsDoc`, `SessionMeta`, and `UserConfig` derive
+`std.JsonSchema` with schema accessors; targeted hot-path `needless_clone`
+cleanup reduced lint advice from 2,706 to 2,641 findings (2,456 `needless_clone`).
+
+**Verification.** `blood check --all-errors` (ok), `blood lint` (exit 0),
+full `blood test --timeout 20` (873/873 passed), dev builds of
+`harness.app.main`/`harness.manager.main`/`harness.runtime.main`, and an
+isolated PTY run confirming the OSC 7501 query and `idle` program-status frame.
