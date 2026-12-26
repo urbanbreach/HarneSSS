@@ -11,7 +11,7 @@ HarneSSS has one permission path for agent actions plus separate, explicit trust
 
 ## Project trust
 
-- `.harness/config.json` may set only `model`, `max_turns`, and `timeout_ms` (lowering limits only); it cannot set provider/base_url/API key/approval. `.harness` symlinks are refused.
+- `.harness/config.json` may set only `model` and `timeout_ms` (lowering the timeout only); it cannot set provider/base_url/API key/approval. `.harness` symlinks are refused.
 - **Project plugins**: installing or selecting a project-origin plugin requires explicit `--trust-project` in addition to being pinned; untrusted project entries are reported as `untrusted`/profile-denied. Dependencies must be enabled and trusted at their pinned version.
 - **Project content and AGENTS.md**: project-origin content requires `--project WORKSPACE --trust-project` at install, and runtime resolve/read requires the normalized workspace to be present in the exact workspace trust roots (`harness content trust add WORKSPACE` / `remove`). Symlinked `.git`/paths are skipped/refused; project-origin content is only usable in the workspace whose normalized root matches and remains trusted. Prompt-injection text is data: injected skill/workspace blocks cannot alter capabilities, permissions, or tool approval; kind-2 prompt bodies are not injected on the wire and injected blocks never enter session logs/snapshots.
 - **Project config** cannot grant itself approvals, extensions, or credentials.

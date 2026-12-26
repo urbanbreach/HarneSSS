@@ -18,7 +18,7 @@ Run `blood check`/`blood lint` and the focused suites in [conformance-testing.md
 | `HOME or absolute XDG_CONFIG_HOME is required` / denied state path | Set absolute `HOME` and/or `XDG_CONFIG_HOME`; sessions require `HOME` or absolute `XDG_STATE_HOME`. Relative paths are rejected. |
 | `user configuration must have mode 0600` | `chmod 600 "$XDG_CONFIG_HOME/harness/config.json"`; directories/files must be regular, not symlinks. |
 | `configuration symlinks are refused` / `.harness symlinks are refused` | Replace symlinked config/`.harness` with real files/directories. |
-| `unknown configuration key` | Only the documented keys are accepted. Project config permits `model`, `max_turns`, `timeout_ms` only; provider/base_url/api_key/theme/approval belong in user config or environment. |
+| `unknown configuration key` | Only the documented keys are accepted. Project config permits `model`, `timeout_ms` only; provider/base_url/api_key/theme/approval belong in user config or environment. |
 | `base_url must be an HTTPS URL or loopback HTTP URL without credentials` | Use `https://…` or exact `http://localhost`, `http://127.0.0.1`, or `http://[::1]`; remove userinfo, query, fragment, backslash, or control/whitespace bytes. |
 | `a valid model is required` / API key denied | Provide a single-line `model` and `api_key` (≤4096 bytes); environment values cannot be empty or contain newlines. |
 | `blood ...` fails with missing package provenance receipt | Run `blood pkg fetch` with the same store/XDG environment as the build, or use the CI-installed pinned Blood + store; verify `blood --version` is `0.0.24`. |

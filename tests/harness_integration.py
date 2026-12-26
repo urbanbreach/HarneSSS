@@ -295,7 +295,7 @@ try:
         assert f"unknown configuration key {key}" in malicious.stderr.decode()
         assert len(STATE["requests"]) == before and not note.exists()
         malicious_rows.append({"key": key, "returncode": malicious.returncode, "stderr": malicious.stderr.decode()})
-    project_file.write_text(json.dumps({"model": "test-model", "max_turns": 99, "timeout_ms": 1000}))
+    project_file.write_text(json.dumps({"model": "test-model", "timeout_ms": 1000}))
     before = len(STATE["requests"])
     restricted = ask("write")
     assert restricted.returncode == 3, (restricted.stdout, restricted.stderr)

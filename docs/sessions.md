@@ -36,7 +36,7 @@ $XDG_STATE_HOME/harness/sessions/<name>/
 ## Redaction and recovery semantics
 
 - Provider secrets are read from the protected header file and redacted (exact substring) from stored snapshots/deltas, outgoing model history, NDJSON events, ACP messages, and TUI rendering. Injected content blocks never enter session snapshots/logs.
-- Interrupted/cancelled operations are recorded as `uncertain` where appropriate and **never replayed**. On resume, the current turn budget applies; prior completed tool effects are not re-executed. Uncommitted operation records are reported without execution.
+- Interrupted/cancelled operations are recorded as `uncertain` where appropriate and **never replayed**. On resume, prior completed tool effects are not re-executed. Uncommitted operation records are reported without execution.
 - A session open failure or state mismatch on `--resume` errors out (exit non-zero); it does not silently start a fresh session. `--session` without `--resume` starts/uses the named session as documented by the command path.
 
 ## ACP sessions
@@ -50,7 +50,7 @@ $XDG_STATE_HOME/harness/sessions/<name>/
 
 ## Compaction and long outputs
 
-Tool output is bounded before entering model context (`TOOL_CONTEXT_BYTES` and context budget in `core/agent/agent.blood`): large results are replaced/truncated with explicit notices, while large raw results may live in side files/session records. Session budgets and turn limits (`max_turns`, default 4, max 16) bound runaway loops. The provider stream is bounded per turn (8 MiB total read cap) and per SSE event (1 MiB), including bounded draining after early protocol stop markers.
+Tool output is bounded before entering model context (`TOOL_CONTEXT_BYTES` and context budget in `core/agent/agent.blood`): large results are replaced/truncated with explicit notices, while large raw results may live in side files/session records. Session budgets bound runaway loops. The provider stream is bounded per turn (8 MiB total read cap) and per SSE event (1 MiB), including bounded draining after early protocol stop markers.
 
 ## Inspecting and recovering
 
