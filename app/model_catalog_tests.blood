@@ -1,0 +1,640 @@
+namespace harness.app
+
+priv fn catalog_reject(temp: std.r#test.TempDir, text: str) -> bool needs { std.sys.Env, std.sys.Env.TestControl, std.sys.Fs } {
+    std.sys.Env.Test.set("XDG_CONFIG_HOME", temp.path())
+    write_private_config(temp.join("harness/models.json")?, text) catch { std.sys.IoError { .. } => return false }
+    let ok: Option<Vec<ModelEntry>> = try {
+        .Some(load_custom_models()?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    ok.is_none()
+}
+
+priv fn all_models_option() -> Option<Vec<ModelEntry>> needs { std.sys.Env, std.sys.Fs } {
+    try {
+        .Some(all_models()?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+test "bundled model catalog carries metadata for primary providers" {
+    let rows = bundled_models()
+    assert rows.len() >= 3u64
+    let found = false
+    for row in rows.view_of() {
+        if row.provider == "anthropic" && row.id == "claude-sonnet-5-6" {
+            found = true
+            assert row.context_window == 1_000_000u64
+            assert row.reasoning && row.image_input
+        }
+    }
+    assert found
+}
+
+test "custom models.json adds and overrides catalog metadata without secrets" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/tmp/unused")
+        let temp = config_temp("harness-models")?
+        defer temp.close()?
+        let text = "{\"providers\":{\"openai\":{\"baseUrl\":\"http://127.0.0.1:9999/v1\",\"api\":\"openai-completions\",\"apiKey\":\"secret-value\",\"models\":[{\"id\":\"gpt-5.2\",\"contextWindow\":200000,\"maxTokens\":32000,\"cost\":{\"input\":1.25,\"output\":5}}]},\"local\":{\"baseUrl\":\"http://127.0.0.1:1234/v1\",\"api\":\"openai-completions\",\"models\":[{\"id\":\"my-local\",\"name\":\"My Local\",\"contextWindow\":32768,\"maxTokens\":4096,\"reasoning\":true,\"input\":[\"text\",\"image\"],\"cost\":{\"input\":0.5,\"output\":1.5,\"cacheRead\":0.1,\"cacheWrite\":0.2}}]}}}"
+        write_private_config(temp.join("harness/models.json")?, text)?
+        let all_opt = all_models_option()
+        let .Some(all) = all_opt else {
+            assert false
+            return
+        }
+        let saw_override = false
+        let saw_local = false
+        for entry in all.view_of() {
+            if entry.provider == "openai" && entry.id == "gpt-5.2" {
+                saw_override = true
+                assert entry.source == "models.json"
+                assert entry.context_window == 200_000u64
+                assert entry.input_micros == 1_250_000u64 && entry.output_micros == 5_000_000u64
+            }
+            if entry.provider == "local" && entry.id == "my-local" {
+                saw_local = true
+                assert entry.name == "My Local"
+                assert entry.reasoning && entry.image_input
+                assert entry.cache_read_micros == 100_000u64
+            }
+        }
+        assert saw_override && saw_local
+        let lookup = model_lookup("local", "my-local")
+        assert lookup.is_some()
+        let .Some(entry) = lookup else { assert false; return }
+        let usage = harness.provider.Usage { input: 1_000_000u64, output: 500_000u64, cache_read: 100_000u64, cache_write: 50_000u64, reasoning: 0u64 }
+        assert model_cost_micros(entry, usage) == 1_270_000u64
+    }
+}
+
+test "fuzzy model selection resolves exact aliases suffixes and ambiguity" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let temp = config_home_temp("harness-model-choice")?
+        defer temp.close()?
+        for name in ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "DEEPSEEK_API_KEY"] { std.sys.Env.Test.unset(name) }
+        let exact = resolve_model_choice("gpt-5.2:high", "openai")?
+        let .Some(exact_choice) = exact else { assert false; return }
+        assert exact_choice.provider == "openai" && exact_choice.model == "gpt-5.2"
+        assert exact_choice.thinking is .Some(level) && level == "high"
+        let fuzzy = resolve_model_choice("claude-sonnet-5-6", "anthropic")?
+        let .Some(fuzzy_choice) = fuzzy else { assert false; return }
+        assert fuzzy_choice.provider == "anthropic" && fuzzy_choice.model == "claude-sonnet-5-6"
+        let prefixed = resolve_model_choice("anthropic/claude-opus-5-6", "")?
+        let .Some(prefixed_choice) = prefixed else { assert false; return }
+        assert prefixed_choice.provider == "anthropic" && prefixed_choice.model == "claude-opus-5-6"
+        let literal = resolve_model_choice("custom-model-x:low", "openai")?
+        let .Some(literal_choice) = literal else { assert false; return }
+        assert literal_choice.provider == "openai" && literal_choice.model == "custom-model-x"
+        assert literal_choice.thinking is .Some(low_text) && low_text == "low"
+        let text = "{\"providers\":{\"aaa\":{\"baseUrl\":\"http://127.0.0.1:1/v1\",\"api\":\"openai-completions\",\"models\":[{\"id\":\"shared\",\"name\":\"Shared\"}]},\"bbb\":{\"baseUrl\":\"http://127.0.0.1:2/v1\",\"api\":\"openai-completions\",\"models\":[{\"id\":\"shared\",\"name\":\"Shared\"}]}}}"
+        write_private_config(temp.join("harness/models.json")?, text)?
+        let ambiguous: Option<Option<ModelChoice>> = try {
+            .Some(resolve_model_choice("shared", "")?)
+        } catch {
+            std.sys.IoError { kind, .. } => if kind is std.sys.IoKind.Invalid { .Some(.None) } else { .None },
+        }
+        let .Some(.None) = ambiguous else { assert false; return }
+        let selected = resolve_model_choice("shared", "aaa")?
+        let .Some(selected_choice) = selected else { assert false; return }
+        assert selected_choice.provider == "aaa" && selected_choice.model == "shared"
+    }
+}
+
+test "scoped model patterns resolve globs fuzzy names prefixes and suffixes" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let temp = std.r#test.TempDir.with_prefix("harness-scoped-models")?
+        defer temp.close()?
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", temp.path())
+        std.sys.Env.Test.set("HOME", temp.path())
+        for name in ["OPENAI_API_KEY", "ANTHROPIC_API_KEY"] { std.sys.Env.Test.unset(name) }
+        let scoped = resolve_scoped_models("gpt-5.2-pro, GPT-5.2:high, custom-model-x", "openai")
+        assert scoped.models == ["gpt-5.2-pro", "gpt-5.2", "custom-model-x"]
+        assert scoped.thinking is .Some(level) && level == "high"
+        let question = resolve_scoped_models("gpt-5.2-p?o", "openai")
+        assert question.models == ["gpt-5.2-pro"]
+        let none = resolve_scoped_models("nomatch*", "openai")
+        assert none.models.is_empty()
+        let cross = resolve_scoped_models("claude-*", "openai")
+        assert cross.models.is_empty()
+        let any_provider = resolve_scoped_models("deepseek/deepseek-reasoner,anthropic/claude-sonnet-5-6", "")
+        assert any_provider.models == ["deepseek-reasoner", "claude-sonnet-5-6"]
+    }
+}
+
+test "thinking level maps clamp and sampling params merge by effective level" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let temp = config_home_temp("harness-thinking-map")?
+        defer temp.close()?
+        let text = "{\"providers\":{\"local\":{\"baseUrl\":\"http://127.0.0.1:1/v1\",\"api\":\"openai-completions\",\"apiKey\":\"k\",\"models\":[{\"id\":\"reasoner\",\"reasoning\":true,\"thinkingLevelMap\":{\"minimal\":null,\"xhigh\":\"xHi\",\"max\":null},\"samplingParams\":{\"temperature\":1.0,\"top_p\":0.95},\"samplingParamsByThinkingLevel\":{\"off\":{\"temperature\":0.7},\"high\":{\"top_k\":20}}},{\"id\":\"plain\",\"reasoning\":false,\"samplingParams\":{\"temperature\":0.2}}]}}}"
+        write_private_config(temp.join("harness/models.json")?, text)?
+        let high = resolve_thinking_for("local", "reasoner", "high")
+        assert high.level == "high" && high.provider_value == ""
+        assert high.sampling_params.contains("\"temperature\":1.0")
+        assert high.sampling_params.contains("\"top_p\":0.95")
+        assert high.sampling_params.contains("\"top_k\":20")
+        let xhigh = resolve_thinking_for("local", "reasoner", "xhigh")
+        assert xhigh.level == "xhigh" && xhigh.provider_value == "xHi"
+        assert !xhigh.sampling_params.contains("\"top_k\"")
+        let hidden_max = resolve_thinking_for("local", "reasoner", "max")
+        assert hidden_max.level == "xhigh" && hidden_max.provider_value == "xHi"
+        let hidden_minimal = resolve_thinking_for("local", "reasoner", "minimal")
+        assert hidden_minimal.level == "off"
+        let off = resolve_thinking_for("local", "reasoner", "off")
+        assert off.level == "off" && off.sampling_params.contains("\"temperature\":0.7")
+        assert off.sampling_params.contains("\"top_p\":0.95")
+        let plain = resolve_thinking_for("local", "plain", "high")
+        assert plain.level == "off" && plain.provider_value == ""
+        assert plain.sampling_params.contains("\"temperature\":0.2")
+        assert resolve_thinking_for("local", "reasoner", "high").sampling_params.contains("20")
+        let unknown = resolve_thinking_for("local", "no-such", "xhigh")
+        assert unknown.level == "xhigh" && unknown.provider_value == "" && unknown.sampling_params.is_empty()
+    }
+}
+
+test "custom provider apiKey templates resolve environment and escapes" {
+    provide { std.sys.Env.Test, std.sys.SystemProcess } {
+        std.sys.Env.Test.set("HARNESS_TEST_KEY", "resolved-secret")
+        let resolved = resolve_custom_key("$$HARNESS_TEST_KEY")?
+        assert resolved == "resolved-secret"
+        let open = "$"
+        let braced_input = "${open}{HARNESS_TEST_KEY}"
+        let braced = resolve_custom_key(braced_input)?
+        assert braced == "resolved-secret"
+        let literal = resolve_custom_key("$$$$literal")?
+        assert literal == "$$literal"
+        let missing: Option<str> = try {
+            .Some(resolve_custom_key("$$HARNESS_TEST_MISSING")?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        assert missing.is_none()
+        std.sys.Env.Test.unset("HARNESS_TEST_KEY")
+    }
+}
+
+test "invalid models.json entries fail closed" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let temp = config_temp("harness-models-bad")?
+        defer temp.close()?
+        assert catalog_reject(temp, "{")
+        assert catalog_reject(temp, "{\"providers\":[]}")
+        assert catalog_reject(temp, "{\"providers\":{\"bad id\":{}}}")
+        assert catalog_reject(temp, "{\"providers\":{\"x\":{\"models\":[{\"id\":\"m\",\"maxTokens\":0}]}}}")
+        assert catalog_reject(temp, "{\"providers\":{\"x\":{\"models\":[{\"id\":\"m\",\"maxTokens\":1000,\"contextWindow\":512}]}}}")
+        assert catalog_reject(temp, "{\"providers\":{\"x\":{\"models\":[{\"id\":\"m\"},{\"id\":\"m\"}]}}}")
+        assert catalog_reject(temp, "{\"providers\":{\"x\":{\"models\":[{\"id\":\"m\",\"input\":[\"audio\"]}]}}}")
+        assert catalog_reject(temp, "{\"providers\":{\"x\":{\"models\":[{\"id\":\"m\",\"type\":\"video\"}]}}}")
+        assert catalog_reject(temp, "{\"providers\":{\"x\":{\"models\":[{\"id\":\"m\",\"thinkingLevelMap\":{\"turbo\":\"x\"}}]}}}")
+        assert catalog_reject(temp, "{\"providers\":{\"x\":{\"models\":[{\"id\":\"m\",\"thinkingLevelMap\":{\"high\":2}}]}}}")
+        assert catalog_reject(temp, "{\"providers\":{\"x\":{\"models\":[{\"id\":\"m\",\"samplingParams\":{\"model\":\"x\"}}]}}}")
+        assert catalog_reject(temp, "{\"providers\":{\"x\":{\"models\":[{\"id\":\"m\",\"samplingParamsByThinkingLevel\":{\"turbo\":{}}}]}}}")
+        assert catalog_reject(temp, "{\"providers\":{\"x\":{\"models\":[{\"id\":\"m\",\"inputLimits\":{\"bad\":1}}]}}}")
+        assert catalog_reject(temp, "{\"providers\":{\"x\":{\"models\":[{\"id\":\"m\",\"inputLimits\":{\"images\":{\"resize\":{\"jpegQuality\":101}}}}]}}}")
+        assert catalog_reject(temp, "{\"providers\":{\"x\":{\"models\":[{\"id\":\"m\",\"promptCache\":{\"short\":-1}}]}}}")
+        assert catalog_reject(temp, "{\"providers\":{\"x\":{\"models\":[{\"id\":\"m\",\"promptCache\":{\"forever\":1}}]}}}")
+        assert catalog_reject(temp, "{\"providers\":{\"x\":{\"models\":[{\"id\":\"m\",\"compat\":[]}]}}}")
+    }
+}
+
+test "compat finish reason flag parses strictly with default true" {
+    assert compat_supports_finish_reason("") 
+    assert compat_supports_finish_reason("{}")
+    assert !compat_supports_finish_reason("{\"supportsFinishReason\":false}")
+    assert compat_supports_finish_reason("{\"supportsFinishReason\":true}")
+    assert compat_supports_finish_reason("{\"supportsFinishReason\":\"no\"}")
+    assert compat_supports_finish_reason("not-json")
+}
+
+test "bundled compressed catalog decodes and covers providers" {
+    let payload_opt = bundled_catalog_json()
+    let .Some(payload) = payload_opt else { assert false; return }
+    let parsed = parse_bundled_models_json(payload)
+    let .Some(rows) = parsed else { assert false; return }
+    assert rows.len() == BUNDLED_CATALOG_MODELS
+    assert rows.len() > 1400u64
+    let has_anthropic = false
+    let has_google = false
+    for row in rows.view_of() {
+        if row.provider == "anthropic" { has_anthropic = true }
+        if row.provider == "google" { has_google = true }
+        assert row.source == "bundled"
+    }
+    assert has_anthropic && has_google
+}
+
+
+test "bundled provider catalog exposes subscription auth modes and global providers" {
+    let rows = provider_profiles()
+    assert rows.len() >= 50u64
+    let saw_google = false
+    let saw_minimax_cn = false
+    let saw_mistral = false
+    let saw_oauth = false
+    for row in rows.view_of() {
+        if row.id == "google" { saw_google = row.wire == "google" && row.env_key == "GEMINI_API_KEY" && row.auth_modes.contains("service_account") }
+        if row.id == "minimax-cn" { saw_minimax_cn = row.env_key == "MINIMAX_CN_API_KEY" }
+        if row.id == "mistral" { saw_mistral = row.default_base == "https://api.mistral.ai/v1" }
+        if row.id == "openai" && row.auth_modes.contains("oauth") { saw_oauth = true }
+    }
+    assert saw_google && saw_minimax_cn && saw_mistral && saw_oauth
+}
+
+priv fn virtual_route_rejected(provider: str, id: str, context: str, state: str, thinking: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let outcome: Option<VirtualResolution> = try {
+        .Some(route_virtual_model(provider, id, context, state, thinking)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    outcome.is_none()
+}
+
+priv fn virtual_models_fixture() -> str {
+    "{\"providers\":{\"openai\":{\"baseUrl\":\"http://127.0.0.1:9999/v1\",\"api\":\"openai-completions\",\"models\":[{\"id\":\"auto-prio\",\"type\":\"virtual\",\"router\":{\"strategy\":\"priority\",\"routes\":[{\"provider\":\"openai\",\"id\":\"gpt-5.2\",\"thinking\":\"high\",\"when\":{\"task\":\"code\"}},{\"provider\":\"anthropic\",\"id\":\"claude-sonnet-5-6\",\"thinking\":\"low\",\"when\":{\"task\":\"chat\"}}]}},{\"id\":\"auto-sticky\",\"type\":\"virtual\",\"router\":{\"strategy\":\"sticky\",\"routes\":[{\"provider\":\"openai\",\"id\":\"gpt-5.2\",\"thinking\":\"medium\",\"when\":{\"task\":\"code\"}},{\"provider\":\"anthropic\",\"id\":\"claude-sonnet-5-6\",\"thinking\":\"low\",\"when\":{\"task\":\"code\"}}]}},{\"id\":\"auto-rr\",\"type\":\"virtual\",\"router\":{\"strategy\":\"round-robin\",\"routes\":[{\"provider\":\"openai\",\"id\":\"gpt-5.2\",\"thinking\":\"high\"},{\"provider\":\"anthropic\",\"id\":\"claude-sonnet-5-6\",\"thinking\":\"low\"}]}},{\"id\":\"auto-bad\",\"type\":\"virtual\",\"router\":{\"routes\":[{\"provider\":\"openai\",\"id\":\"missing-model\"}]}}]}}}"
+}
+
+test "package provider and model data load dynamically without secrets" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.os.Libc } {
+        let temp = config_home_temp("harness-package-models")?
+        defer temp.close()?
+        std.sys.Fs.make_dir_all(temp.join("harness/packages/demo/providers")?)?
+        std.sys.Fs.make_dir_all(temp.join("harness/packages/demo/models")?)?
+        write_private_config(temp.join("harness/packages/demo/providers/acme.json")?, "{\"providers\":{\"acme\":{\"baseUrl\":\"http://127.0.0.1:9999/v1\",\"api\":\"openai-completions\",\"models\":[{\"id\":\"m1\",\"contextWindow\":16000,\"maxTokens\":2048}]}}}")?
+        write_private_config(temp.join("harness/packages/demo/models/acme-models.json")?, "{\"models\":[{\"provider\":\"acme\",\"id\":\"m2\",\"name\":\"M2\"}]}")?
+        let custom_opt = custom_provider_config("acme")?
+        let .Some(custom) = custom_opt else { assert false; return }
+        assert custom.base_url == "http://127.0.0.1:9999/v1" && custom.api == "openai-completions"
+        let lookup = model_lookup_type("acme", "m2", "chat")
+        assert lookup is .Some(entry) && entry.source == "package" && entry.name == "M2"
+        let all_opt = all_models_option()
+        let .Some(all) = all_opt else { assert false; return }
+        let saw_provider_model = false
+        let saw_model_list = false
+        for entry in all.view_of() {
+            if entry.provider == "acme" && entry.id == "m1" { saw_provider_model = entry.source == "package" && entry.context_window == 16_000u64 }
+            if entry.provider == "acme" && entry.id == "m2" { saw_model_list = entry.source == "package" }
+        }
+        assert saw_provider_model && saw_model_list
+        write_private_config(temp.join("harness/packages/demo/providers/acme.json")?, "{\"providers\":{\"acme\":{\"baseUrl\":\"http://127.0.0.1:9999/v1\",\"api\":\"openai-completions\",\"apiKey\":\"secret\"}}}")?
+        let rejected = all_models_option()
+        assert rejected.is_none()
+    }
+}
+
+test "extension model discovery cache loads credential-free provider model lists" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.os.Libc } {
+        let temp = config_home_temp("harness-extension-models")?
+        defer temp.close()?
+        std.sys.Fs.make_dir_all(temp.join("harness/extension-models")?)?
+        let catalog_path = temp.join("harness/extension-models/demo.json")?
+        write_private_config(catalog_path.clone(), "{\"providers\":{\"extprov\":{\"baseUrl\":\"http://127.0.0.1:9191/v1\",\"api\":\"openai-completions\"}},\"models\":[{\"provider\":\"extprov\",\"id\":\"ext-model\",\"name\":\"Ext Model\",\"contextWindow\":32000,\"maxTokens\":4096}]}")?
+        let custom_opt = custom_provider_config("extprov")?
+        assert custom_opt is .Some(custom) && custom.base_url == "http://127.0.0.1:9191/v1"
+        let lookup = model_lookup_type("extprov", "ext-model", "chat")
+        assert lookup is .Some(entry) && entry.source == "extension:demo"
+        let all_opt = all_models_option()
+        let .Some(all) = all_opt else { assert false; return }
+        let saw = false
+        for entry in all.view_of() {
+            if entry.provider == "extprov" && entry.id == "ext-model" { saw = entry.source == "extension:demo" && entry.max_tokens == 4096u64 }
+        }
+        assert saw
+        write_private_config(catalog_path.clone(), "{\"providers\":{\"extprov\":{\"baseUrl\":\"http://127.0.0.1:9191/v1\",\"api\":\"openai-completions\",\"apiKey\":\"leak\"}},\"models\":[]}")?
+        let secret_rejected = all_models_option()
+        assert secret_rejected.is_none()
+        write_private_config(catalog_path.clone(), "{\"models\":[")?
+        let malformed_rejected = all_models_option()
+        assert malformed_rejected.is_none()
+        write_private_config(catalog_path.clone(), "{\"providers\":{\"extprov\":{\"baseUrl\":\"http://127.0.0.1:9191/v1\",\"api\":\"openai-completions\"}},\"models\":[{\"provider\":\"extprov\",\"id\":\"ext-model\"}]}")?
+        write_private_config(temp.join("harness/models-cache.json")?, "{\"models\":[{\"provider\":\"cached\",\"id\":\"c1\"}]}")?
+        assert clear_catalog_cache()
+        assert !std.sys.Fs.exists(catalog_path)?
+        assert !std.sys.Fs.exists(temp.join("harness/models-cache.json")?)?
+    }
+}
+
+test "extension provider discovery loads and refreshes models through HNS1" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.os.Libc } {
+        let temp = config_home_temp("harness-ext-discovery")?
+        defer temp.close()?
+        std.sys.Env.Test.unset("HARNESS_PROVIDER")
+        let entry_text = std.sys.Fs.read_text("evidence/phase9/discovery/providers_fixture.py")?
+        let entry_path = temp.join("providers_fixture.py")?
+        write_private_config(entry_path.clone(), entry_text.clone())?
+        let manifest = ExtensionManifest {
+            id: "providers-demo",
+            version: "1.0.0",
+            api_version: 2u64,
+            entry_point: "bin/providers",
+            capabilities: ["providers"],
+            permissions: [],
+            dependencies: [],
+            sha256: extension_sha256(std.bytes.of_str(entry_text.clone()))?,
+            config_schema: std.json.Value.parse("{\"type\":\"object\",\"properties\":{}}") ?? .Null,
+        }
+        let manifest_path = temp.join("manifest.json")?
+        write_private_config(manifest_path.clone(), std.json.encode(manifest))?
+        install_extension(manifest_path, entry_path, false, false)?
+        discover_extension_models("models", false)?
+        let discovered_path = temp.join("harness/extension-models/providers-demo.json")?
+        assert std.sys.Fs.exists(discovered_path.clone())?
+        let custom_opt = custom_provider_config("extprov")?
+        let .Some(custom) = custom_opt else { assert false; return }
+        assert custom.base_url == "http://127.0.0.1:9191/v1" && custom.api == "openai-completions"
+        let ext_model = model_lookup_type("extprov", "ext-model", "chat")
+        let .Some(entry) = ext_model else { assert false; return }
+        assert entry.source == "extension:providers-demo" && entry.context_window == 32_000u64
+        assert model_lookup_type("extprov", "refreshed-model", "chat").is_none()
+        discover_extension_models("refresh-models", false)?
+        let refreshed = model_lookup_type("extprov", "refreshed-model", "chat")
+        let .Some(refreshed_entry) = refreshed else { assert false; return }
+        assert refreshed_entry.source == "extension:providers-demo" && refreshed_entry.context_window == 64_000u64
+        let bad: Option<()> = try {
+            discover_extension_models("bogus", false)?
+            .Some(())
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        assert bad.is_none()
+        assert clear_catalog_cache()
+        assert !std.sys.Fs.exists(discovered_path)?
+    }
+}
+
+test "virtual models parse validate and route decisions per request context" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.os.Libc } {
+        let temp = config_home_temp("harness-virtual-models")?
+        defer temp.close()?
+        write_private_config(temp.join("harness/models.json")?, virtual_models_fixture())?
+        let entry_opt = virtual_model_lookup("openai", "auto-prio")
+        let .Some(entry) = entry_opt else { assert false; return }
+        assert entry.model_type == "virtual" && entry.virtual_routes.len() == 2u64 && entry.router_strategy == "priority"
+        assert entry.virtual_routes[0].provider == "openai" && entry.virtual_routes[0].model == "gpt-5.2"
+        assert entry.virtual_routes[1].provider == "anthropic" && entry.virtual_routes[1].model == "claude-sonnet-5-6"
+        let choice_opt = resolve_model_choice("auto-prio", "openai")?
+        let .Some(choice) = choice_opt else { assert false; return }
+        assert choice.provider == "openai" && choice.model == "auto-prio"
+        let prefixed = resolve_model_choice("openai/auto-rr", "")?
+        let .Some(prefixed_choice) = prefixed else { assert false; return }
+        assert prefixed_choice.provider == "openai" && prefixed_choice.model == "auto-rr"
+
+        let prio_code = route_virtual_model("openai", "auto-prio", "{\"task\":\"code\"}", "", "")?
+        assert prio_code.provider == "openai" && prio_code.model == "gpt-5.2"
+        assert prio_code.thinking == "high" && prio_code.route_index == 0u64
+        assert prio_code.state.contains("\"strategy\":\"priority\"") && prio_code.state.contains("\"current\":\"openai/gpt-5.2\"")
+        let prio_chat = route_virtual_model("openai", "auto-prio", "{\"task\":\"chat\"}", "", "")?
+        assert prio_chat.provider == "anthropic" && prio_chat.model == "claude-sonnet-5-6"
+        assert prio_chat.thinking == "low" && prio_chat.route_index == 1u64
+        let overridden = route_virtual_model("openai", "auto-prio", "{\"task\":\"code\"}", "", "low")?
+        assert overridden.thinking == "low"
+        assert virtual_route_rejected("openai", "auto-prio", "{}", "", "")
+        assert virtual_route_rejected("openai", "auto-bad", "{}", "", "")
+        assert virtual_route_rejected("openai", "missing", "{}", "", "")
+        assert virtual_route_rejected("openai", "auto-prio", "{\"task\":\"code\"}", "", "turbo")
+        assert virtual_route_rejected("openai", "auto-rr", "{}", "not-json", "")
+        assert virtual_route_rejected("openai", "auto-rr", "{}", "{\"version\":1,\"strategy\":\"priority\"}", "")
+
+        let sticky_first = route_virtual_model("openai", "auto-sticky", "{\"task\":\"code\"}", "", "")?
+        assert sticky_first.route_index == 0u64 && sticky_first.provider == "openai"
+        let sticky_second = route_virtual_model("openai", "auto-sticky", "{\"task\":\"code\"}", sticky_first.state.clone(), "")?
+        assert sticky_second.route_index == 0u64 && sticky_second.provider == "openai"
+        let sticky_pinned = route_virtual_model("openai", "auto-sticky", "{\"task\":\"code\"}", "{\"version\":1,\"strategy\":\"sticky\",\"current\":\"anthropic/claude-sonnet-5-6\",\"cursor\":0,\"calls\":1}", "")?
+        assert sticky_pinned.route_index == 1u64 && sticky_pinned.provider == "anthropic"
+
+        let rr_first = route_virtual_model("openai", "auto-rr", "{}", "", "")?
+        assert rr_first.route_index == 0u64 && rr_first.provider == "openai" && rr_first.model == "gpt-5.2"
+        let rr_second = route_virtual_model("openai", "auto-rr", "{}", rr_first.state.clone(), "")?
+        assert rr_second.route_index == 1u64 && rr_second.provider == "anthropic" && rr_second.model == "claude-sonnet-5-6"
+        let rr_third = route_virtual_model("openai", "auto-rr", "{}", rr_second.state.clone(), "")?
+        assert rr_third.route_index == 0u64 && rr_third.provider == "openai"
+        assert rr_third.state.contains("\"calls\":3")
+
+        let message = harness.provider.Message.new(.User, "branch")
+        let tree = Vec.new<harness.session.TreeEntry>()
+        let node = harness.session.tree_node_for(tree.view_of(), "", message.clone())
+        tree.push(node)
+        let state = harness.session.AgentState { messages: [message], turn: 1u64, provider_turn: 0u64, status: .Ready, current: "", max_turns: 4u64, pending: [], uncertain: [], tree, leaf: "n1" }
+        let branch_first = route_virtual_model_in_session(mut state, "openai", "auto-rr", "{}", "")?
+        let branch_second = route_virtual_model_in_session(mut state, "openai", "auto-rr", "{}", "")?
+        assert branch_first.route_index == 0u64 && branch_second.route_index == 1u64
+        let saved_opt = harness.session.active_router_state(state.clone())
+        let .Some(saved) = saved_opt else { assert false; return }
+        assert saved.contains("\"calls\":2") && saved.contains("\"current\":\"anthropic/claude-sonnet-5-6\"")
+    }
+}
+
+test "virtual model router validation rejects malformed definitions" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let temp = config_home_temp("harness-virtual-bad")?
+        defer temp.close()?
+        assert catalog_reject(temp, "{\"providers\":{\"x\":{\"models\":[{\"id\":\"v\",\"type\":\"virtual\"}]}}}")
+        assert catalog_reject(temp, "{\"providers\":{\"x\":{\"models\":[{\"id\":\"v\",\"type\":\"virtual\",\"router\":{\"strategy\":\"random\",\"routes\":[{\"id\":\"m\"}]}}]}}}")
+        assert catalog_reject(temp, "{\"providers\":{\"x\":{\"models\":[{\"id\":\"v\",\"type\":\"virtual\",\"router\":{\"routes\":[]}}]}}}")
+        assert catalog_reject(temp, "{\"providers\":{\"x\":{\"models\":[{\"id\":\"v\",\"type\":\"virtual\",\"router\":{\"routes\":[{\"provider\":\"openai\"}]}}]}}}")
+        assert catalog_reject(temp, "{\"providers\":{\"x\":{\"models\":[{\"id\":\"v\",\"type\":\"virtual\",\"router\":{\"routes\":[{\"id\":\"m\",\"thinking\":\"turbo\"}]}}]}}}")
+        assert catalog_reject(temp, "{\"providers\":{\"x\":{\"models\":[{\"id\":\"v\",\"type\":\"virtual\",\"router\":{\"routes\":[{\"id\":\"m\",\"when\":{\"task\":[\"code\"]}}]}}]}}}")
+        assert catalog_reject(temp, "{\"providers\":{\"x\":{\"models\":[{\"id\":\"v\",\"type\":\"virtual\",\"router\":{\"routes\":[{\"id\":\"m\",\"extra\":1}]}}]}}}")
+        assert catalog_reject(temp, "{\"providers\":{\"x\":{\"models\":[{\"id\":\"v\",\"type\":\"virtual\",\"router\":{\"routes\":[{\"id\":\"m\"}],\"extra\":1}}]}}}")
+        assert catalog_reject(temp, "{\"providers\":{\"x\":{\"models\":[{\"id\":\"c\",\"router\":{\"routes\":[{\"id\":\"m\"}]}}]}}}")
+    }
+}
+
+test "catalog decision and image model APIs enforce model type and image capability" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.os.Libc } {
+        let temp = config_home_temp("harness-catalog-task-models")?
+        defer temp.close()?
+        let text = "{\"providers\":{\"local\":{\"baseUrl\":\"http://127.0.0.1:1234/v1\",\"api\":\"openai-completions\",\"models\":[{\"id\":\"clf-image\",\"type\":\"classifier\",\"input\":[\"text\",\"image\"]},{\"id\":\"clf-text\",\"type\":\"classifier\"},{\"id\":\"image-text\",\"type\":\"image\"},{\"id\":\"image-edit\",\"type\":\"image\",\"input\":[\"text\",\"image\"]}]}}}"
+        write_private_config(temp.join("harness/models.json")?, text)?
+        let question = catalog_decision_question("local", "clf-image", "{\"kind\":\"choice\",\"question\":\"pick\",\"state\":{\"x\":1},\"choices\":[\"a\",\"b\"]}")?
+        assert question.kind == "choice" && question.choices.len() == 2u64
+        let with_image = "{\"kind\":\"bool\",\"question\":\"seen?\",\"state\":{},\"images\":[{\"type\":\"image\",\"data\":\"aGVsbG8=\",\"mimeType\":\"image/png\"}]}"
+        let allowed = catalog_decision_question("local", "clf-image", with_image)?
+        assert allowed.images.len() == 1u64
+        let denied: Option<harness.provider.DecisionQuestion> = try {
+            .Some(catalog_decision_question("local", "clf-text", with_image)?)
+        } catch {
+            std.sys.IoError { path, .. } => {
+                assert path.contains("does not support image input")
+                .None
+            },
+        }
+        assert denied.is_none()
+        let unknown: Option<harness.provider.DecisionQuestion> = try {
+            .Some(catalog_decision_question("local", "missing", "{\"kind\":\"bool\",\"question\":\"q\",\"state\":{}}")?)
+        } catch {
+            std.sys.IoError { path, .. } => {
+                assert path.contains("unknown classifier model local/missing")
+                .None
+            },
+        }
+        assert unknown.is_none()
+        let image_request = catalog_image_request("local", "image-text", "{\"prompt\":\"a fox\",\"aspectRatio\":\"16:9\"}")?
+        assert harness.provider.image_effective_size(image_request.clone()) == "1536x864"
+        let encoded = encode_catalog_image_request("local", "image-text", "{\"prompt\":\"a fox\",\"size\":\"512x512\"}")?
+        assert encoded.contains("\"size\":\"512x512\"") && encoded.contains("\"model\":\"image-text\"")
+        let image_with_input = "{\"prompt\":\"edit\",\"images\":[{\"type\":\"image\",\"data\":\"aGVsbG8=\",\"mimeType\":\"image/png\"}]}"
+        let image_denied: Option<harness.provider.ImageGenerationRequest> = try {
+            .Some(catalog_image_request("local", "image-text", image_with_input.clone())?)
+        } catch {
+            std.sys.IoError { path, .. } => {
+                assert path.contains("does not support input images")
+                .None
+            },
+        }
+        assert image_denied.is_none()
+        let image_allowed = catalog_image_request("local", "image-edit", image_with_input)?
+        assert image_allowed.images.len() == 1u64
+        let wrong_type: Option<harness.provider.ImageGenerationRequest> = try {
+            .Some(catalog_image_request("local", "clf-image", "{\"prompt\":\"p\"}")?)
+        } catch {
+            std.sys.IoError { path, .. } => {
+                assert path.contains("unknown image model local/clf-image")
+                .None
+            },
+        }
+        assert wrong_type.is_none()
+    }
+}
+
+test "models CLI fails closed on unknown providers and exposes type and route actions" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Live, std.os.Libc } {
+        let temp = config_home_temp("harness-models-cli")?
+        defer temp.close()?
+        std.sys.Env.Test.unset("HARNESS_PROVIDER")
+        std.sys.Env.Test.unset("HARNESS_MODEL")
+        write_private_config(temp.join("harness/models.json")?, virtual_models_fixture())?
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let typed = models_main(["models", "--type", "virtual", "--provider", "openai", "--json"])
+        assert typed == 0u8
+        let typed_out = captured_stdout()
+        assert typed_out.contains("\"type\":\"virtual\"") && typed_out.contains("\"router\":") && typed_out.contains("auto-rr")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let bogus = models_main(["models", "--provider", "bogus", "--json"])
+        assert bogus == 1u8 && captured_stderr().contains("unknown provider")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let routed = models_main(["models", "--route", "openai/auto-rr", "--context", "{}", "--json"])
+        assert routed == 0u8
+        let route_out = captured_stdout()
+        assert route_out.contains("\"provider\":\"openai\"") && route_out.contains("\"model\":\"gpt-5.2\"") && route_out.contains("\"routeIndex\":0")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let bad_flags = models_main(["models", "--route", "openai/auto-rr", "--yes"])
+        assert bad_flags == 2u8
+        let bad_type = models_main(["models", "--type", "video"])
+        assert bad_type == 2u8
+    }
+}
+
+test "model overrides merge built-in and custom metadata and reject invalid shapes" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.os.Libc } {
+        let temp = config_temp("harness-model-overrides")?
+        defer temp.close()?
+        write_private_config(temp.join("harness/models.json")?, "{\"providers\":{\"openai\":{\"compat\":{\"supportsFinishReason\":false},\"modelOverrides\":{\"gpt-5.2\":{\"contextWindow\":300000,\"maxTokens\":64000,\"cost\":{\"input\":3.0},\"promptCache\":{\"short\":120,\"long\":7200},\"thinkingLevelMap\":{\"high\":\"max-effort\"},\"samplingParams\":{\"temperature\":0.2},\"compat\":{\"supportsDeveloperRole\":true}},\"unknown-model\":{\"name\":\"Ignored\"}}},\"imgprov\":{\"baseUrl\":\"http://127.0.0.1:1234/v1\",\"api\":\"openai-completions\",\"models\":[{\"id\":\"img\",\"type\":\"image\",\"contextWindow\":8192,\"maxTokens\":4096,\"cost\":{\"input\":1.0,\"output\":2.0}}],\"imageModelOverrides\":{\"img\":{\"cost\":{\"output\":5.0},\"input\":[\"text\",\"image\"]}}}}}")?
+        let all_rows = all_models()?
+        assert all_rows.len() > 0u64
+        let gpt_rows = all_rows.filter { row => row.provider == "openai" && row.id == "gpt-5.2" }
+        assert gpt_rows.len() == 1u64
+        assert gpt_rows[0].context_window == 300000u64
+        let entry_opt = model_lookup("openai", "gpt-5.2")
+        let .Some(entry) = entry_opt else { assert false; return }
+        assert entry.context_window == 300000u64 && entry.max_tokens == 64000u64
+        assert entry.input_micros == 3_000_000u64
+        assert entry.prompt_cache_short == 120u64 && entry.prompt_cache_long == 7200u64
+        assert !compat_supports_finish_reason(entry.compat.clone())
+        assert compat_bool(entry.compat.clone(), "supportsDeveloperRole", false)
+        assert compat_bool(entry.compat.clone(), "supportsFinishReason", true) == false
+        let thinking = resolve_thinking_for("openai", "gpt-5.2", "high")
+        assert thinking.provider_value == "max-effort"
+        assert thinking.sampling_params.contains("\"temperature\":0.2")
+        let image_opt = model_lookup_type("imgprov", "img", "image")
+        let .Some(image) = image_opt else { assert false; return }
+        assert image.context_window == 8192u64 && image.image_input
+        assert image.input_micros == 1_000_000u64 && image.output_micros == 5_000_000u64
+        assert model_lookup_type("imgprov", "unknown", "image").is_none()
+
+        assert catalog_reject(temp, "{\"providers\":{\"x\":{\"modelOverrides\":[]}}}")
+        assert catalog_reject(temp, "{\"providers\":{\"x\":{\"modelOverrides\":{\"m\":{\"bad\":1}}}}}")
+        assert catalog_reject(temp, "{\"providers\":{\"x\":{\"modelOverrides\":{\"m\":{\"maxTokens\":0}}}}}")
+        assert catalog_reject(temp, "{\"providers\":{\"x\":{\"modelOverrides\":{\"m\":{\"promptCache\":{\"short\":-1}}}}}}")
+        assert catalog_reject(temp, "{\"providers\":{\"x\":{\"compat\":[]}}}")
+        assert catalog_reject(temp, "{\"providers\":{\"x\":{\"bogus\":1}}}")
+
+        write_private_config(temp.join("harness/models.json")?, "{\"providers\":{\"meta\":{\"name\":\"Meta\",\"baseUrl\":\"http://127.0.0.1:9/v1\",\"api\":\"openai-responses\",\"apiKey\":\"key\",\"authHeader\":false,\"headers\":{\"X-Tenant\":\"tenant\"},\"compat\":{\"supportsStrictMode\":true},\"models\":[{\"id\":\"m\",\"api\":\"anthropic-messages\",\"baseUrl\":\"http://127.0.0.1:10/v1\",\"headers\":{\"X-Model\":\"model-header\"}}]}}}")?
+        let custom_opt = custom_provider_config("meta")?
+        let .Some(custom) = custom_opt else { assert false; return }
+        assert custom.name == "Meta" && custom.api == "openai-responses" && custom.auth_header is .Some(false)
+        assert compat_bool(custom.compat.clone(), "supportsStrictMode", false)
+        assert custom.header_keys == ["X-Tenant"]
+        let model_opt = model_lookup("meta", "m")
+        let .Some(model) = model_opt else { assert false; return }
+        assert model.api == "anthropic-messages" && model.base_url == "http://127.0.0.1:10/v1"
+        assert model.header_keys == ["X-Model"] && compat_bool(model.compat.clone(), "supportsStrictMode", false)
+        assert catalog_reject(temp, "{\"providers\":{\"bad\":{\"oauth\":\"unknown\"}}}")
+    }
+}
+
+priv fn catalog_spawn(script: str) -> (std.sys.IoChild, u64) needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let cmd = harness.process.command("python3", [script.clone()])
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    let bytes = std.bytes.Bytes.new()
+    let port = try {
+        child.read_stdout_within(mut bytes, 3_000_000_000u64)?
+        let text = bytes.to_str()?.trim()
+        if text.is_empty() { fail std.sys.io(std.sys.IoKind.TimedOut, "fixture port missing") }
+        std.num.parse_u64(text)?
+    } catch {
+        err => {
+            child.abort()
+            fail err
+        }
+    }
+    (child, port)
+}
+
+test "catalog image execution enforces type capability and returns cost" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.os.Libc } {
+        let temp = config_temp("harness-catalog-image")?
+        defer temp.close()?
+        let (child, port) = catalog_spawn("evidence/phase9/image-models/fixture_server.py")?
+        defer child.abort()
+        let base_url = "http://127.0.0.1:${std.text.show(port)}/v1"
+        let models_text = "{\"providers\":{\"local\":{\"baseUrl\":${std.json.encode<str>(base_url.clone())},\"api\":\"openai-completions\",\"models\":[{\"id\":\"img-http\",\"type\":\"image\",\"contextWindow\":8192,\"maxTokens\":4096,\"input\":[\"text\",\"image\"],\"cost\":{\"input\":1.0,\"output\":2.0}},{\"id\":\"img-text\",\"type\":\"image\",\"contextWindow\":8192,\"maxTokens\":4096,\"input\":[\"text\"]}]}}}"
+        write_private_config(temp.join("harness/models.json")?, models_text)?
+        let config = harness.provider.ProviderConfig.openai(move base_url, "", "img-http")
+        config.image_input = true
+        config.pricing_known = true
+        config.input_price_micros = 1_000_000u64
+        config.output_price_micros = 2_000_000u64
+        config.timeout_ns = 5_000_000_000u64
+        let result = run_catalog_image(config.clone(), "local", "img-http", "{\"prompt\":\"a fox\",\"size\":\"512x512\",\"outputFormat\":\"png\"}")?
+        assert result.images.len() == 1u64 && result.images[0].data == "aGVsbG8="
+        assert result.usage.input == 20u64 && result.usage.output == 30u64 && result.cost_micros == 80u64
+        let edit_request = "{\"prompt\":\"edit\",\"size\":\"512x512\",\"images\":[{\"type\":\"image\",\"data\":\"aGVsbG8=\",\"mimeType\":\"image/png\"}]}"
+        let denied = try {
+            let _ = run_catalog_image(config.clone(), "local", "img-text", edit_request)?
+            false
+        } catch {
+            std.sys.IoError { .. } => true,
+        }
+        assert denied
+        let wrong_type = try {
+            let _ = run_catalog_image(config.clone(), "local", "gpt-5.2", "{\"prompt\":\"p\"}")?
+            false
+        } catch {
+            std.sys.IoError { .. } => true,
+        }
+        assert wrong_type
+        let unknown = try {
+            let _ = run_catalog_image(config, "local", "missing", "{\"prompt\":\"p\"}")?
+            false
+        } catch {
+            std.sys.IoError { .. } => true,
+        }
+        assert unknown
+    }
+}

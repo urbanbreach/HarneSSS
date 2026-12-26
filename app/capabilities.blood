@@ -7,7 +7,9 @@ priv fn set_capability(mut caps: harness.tools.Capabilities, capability: str, ba
     if capability == "json" { caps.json = .Some(backend.clone()) }
     if capability == "pick" { caps.pick = .Some(backend.clone()) }
     if capability == "diff" { caps.diff = .Some(backend.clone()) }
+    if capability == "codemode" { caps.codemode = .Some(backend.clone()) }
     if capability == "web-search" { caps.web_search = .Some(backend.clone()) }
+    if capability == "mcp" { caps.mcp = .Some(backend.clone()) }
 }
 
 /// Web-search lock state validated manager-side through the fixed sibling
@@ -110,7 +112,7 @@ priv fn spawn_disabled() -> harness.tools.CapabilitySpawn {
 /// HOME/XDG state is required for installer/lock lookup; workspace-controlled
 /// configuration and all inherited delegation markers are deliberately excluded.
 pub fn capability_spawn_config(workspace: str) -> harness.tools.CapabilitySpawn needs { std.sys.Env } {
-    for name in ["HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "HARNESS_WEB_SEARCH_BASE_URL", "HARNESS_WEB_SEARCH_AUTH_FILE", "HARNESS_WEB_SEARCH_TIMEOUT_MS"] {
+    for name in ["HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "HARNESS_AGENT_DIR", "HARNESS_WEB_SEARCH_BASE_URL", "HARNESS_WEB_SEARCH_AUTH_FILE", "HARNESS_WEB_SEARCH_TIMEOUT_MS"] {
         if !capability_env_valid(name) { return spawn_disabled() }
     }
     let home = capability_env("HOME")
@@ -143,6 +145,14 @@ pub fn capability_spawn_config(workspace: str) -> harness.tools.CapabilitySpawn 
         },
         .None => (),
     }
+    let agent_dir = capability_env("HARNESS_AGENT_DIR")
+    match agent_dir {
+        .Some(value) => {
+            if !safe_spawn_home(workspace, value) { return spawn_disabled() }
+            environment.push("HARNESS_AGENT_DIR=${value}")
+        },
+        .None => (),
+    }
     for name in ["HARNESS_WEB_SEARCH_BASE_URL", "HARNESS_WEB_SEARCH_AUTH_FILE", "HARNESS_WEB_SEARCH_TIMEOUT_MS"] {
         let value = capability_env(name)
         match value {
@@ -158,6 +168,130 @@ pub fn capability_spawn_config(workspace: str) -> harness.tools.CapabilitySpawn 
         return spawn_disabled()
     }
     spawn
+}
+
+pub const MCP_RUNTIME_TOOLS_LIMIT: u64 = 786_432u64
+pub const MCP_DIRECT_WAIT_MS: u64 = 10_000u64
+pub const MCP_INDIRECT_WAIT_MS: u64 = 60_000u64
+
+priv fn mcp_runtime_text_valid(text: str, maximum: u64, allow_empty: bool) -> bool {
+    if !allow_empty && text.is_empty() { return false }
+    if text.len() > maximum || text.contains("\0") || text.contains("\r") || text.contains("\n") { return false }
+    true
+}
+
+priv fn mcp_runtime_tools_inner(text: str) -> Vec<harness.tools.McpTool> fails { std.json.Bad, std.Malformed, std.sys.IoError } {
+    let bytes = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(bytes)
+    if root.kind()? != .Object || root.raw()?.len() != bytes.len() { fail std.sys.io(std.sys.IoKind.Invalid, "MCP runtime tools must be one JSON object") }
+    let seen_root = Vec.new<str>()
+    let root_iter = root
+    loop {
+        let next = root_iter.next_field()?
+        let .Some(field) = next else { break }
+        let key = std.json.key_str(field.key_raw)?
+        if key != "tools" || seen_root.contains(key.clone()) { fail std.sys.io(std.sys.IoKind.Invalid, "MCP runtime tools has an unknown or duplicate key") }
+        seen_root.push(key)
+    }
+    let tools = root.field("tools")?
+    if tools.kind()? != .Array { fail std.sys.io(std.sys.IoKind.Invalid, "MCP runtime tools must be an array") }
+    let out = Vec.new<harness.tools.McpTool>()
+    let iter = tools
+    loop {
+        let next = iter.next_elem()?
+        let .Some(item) = next else { break }
+        if out.len() >= 256u64 { fail std.sys.io(std.sys.IoKind.Invalid, "MCP runtime tools limit exceeded") }
+        if item.kind()? != .Object { fail std.sys.io(std.sys.IoKind.Invalid, "MCP runtime tool must be an object") }
+        let seen = Vec.new<str>()
+        let item_iter = item
+        loop {
+            let next_field = item_iter.next_field()?
+            let .Some(field) = next_field else { break }
+            let key = std.json.key_str(field.key_raw)?
+            let known = key == "exposedName" || key == "server" || key == "tool" || key == "exposure" || key == "annotationHint" || key == "description" || key == "parameters"
+            if !known || seen.contains(key.clone()) { fail std.sys.io(std.sys.IoKind.Invalid, "MCP runtime tool has an unknown or duplicate key") }
+            seen.push(key)
+        }
+        let exposed = item.field("exposedName")?.as_str()?
+        let server = item.field("server")?.as_str()?
+        let tool_name = item.field("tool")?.as_str()?
+        let exposure = item.field("exposure")?.as_str()?
+        let hint = item.field("annotationHint")?.as_str()?
+        let description = item.field("description")?.as_str()?
+        if !exposed.starts_with("mcp__") || exposed.len() > 200u64 { fail std.sys.io(std.sys.IoKind.Invalid, "MCP exposed name is invalid") }
+        for byte in std.bytes.of_str(exposed) {
+            if byte < 0x21u8 || byte > 0x7eu8 { fail std.sys.io(std.sys.IoKind.Invalid, "MCP exposed name is invalid") }
+        }
+        if !mcp_runtime_text_valid(server, 128u64, false) || !mcp_runtime_text_valid(tool_name, 256u64, false) { fail std.sys.io(std.sys.IoKind.Invalid, "MCP tool identity is invalid") }
+        if exposure != "direct" && exposure != "deferred" && exposure != "codemode" && exposure != "hidden" { fail std.sys.io(std.sys.IoKind.Invalid, "MCP exposure is invalid") }
+        if hint != "" && hint != "readOnly" && hint != "destructive" { fail std.sys.io(std.sys.IoKind.Invalid, "MCP annotation hint is invalid") }
+        if description.len() > 4096u64 || description.contains("\0") { fail std.sys.io(std.sys.IoKind.Invalid, "MCP tool description is oversized") }
+        let params_field = item.opt_field("parameters")?
+        let parameters = match params_field {
+            .Some(view) => {
+                let raw = std.text.from_utf8_slice(view.raw()?)?;
+                if raw.len() > 65_536u64 || raw.contains("\0") { fail std.sys.io(std.sys.IoKind.Invalid, "MCP tool schema is oversized") }
+                raw.trim().clone()
+            },
+            .None => "{}",
+        }
+        if !parameters.starts_with("{") || !parameters.ends_with("}") { fail std.sys.io(std.sys.IoKind.Invalid, "MCP tool schema must be an object") }
+        if exposure != "hidden" {
+            out.push(harness.tools.McpTool { exposed_name: exposed, server, tool: tool_name, exposure, annotation_hint: hint, description, parameters })
+        }
+    }
+    out
+}
+
+pub fn parse_runtime_mcp_tools(text: str) -> Option<Vec<harness.tools.McpTool>> {
+    let parsed: Option<Vec<harness.tools.McpTool>> = try {
+        .Some(mcp_runtime_tools_inner(text)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+        std.Malformed { .. } => .None,
+        std.sys.IoError { .. } => .None,
+    }
+    parsed
+}
+
+/// Fetch bounded runtime MCP declarations from the fixed sibling manager.
+/// Failure or malformed output fails closed to an empty tool set.
+pub fn attach_mcp_tools(mut caps: harness.tools.Capabilities, workspace: str, wait_ms: u64) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
+    caps.mcp_tools = []
+    if caps.mcp.is_none() { return }
+    let args = Vec.new<str>()
+    for value in ["mcp", "runtime-tools", "--json", "--wait-ms", "${std.text.show(wait_ms)}"] { args.push(value.clone()) }
+    let budget_ns = if wait_ms > 0u64 { wait_ms * 1_000_000u64 + 2_000_000_000u64 } else { MANAGER_TIMEOUT_NS }
+    let .Some(stdout) = run_manager_timeout(args.view_of(), MCP_RUNTIME_TOOLS_LIMIT, budget_ns, workspace) else { return }
+    let text_opt: Option<str> = try std.text.from_utf8(stdout)
+    let .Some(text) = text_opt else { return }
+    let parsed = parse_runtime_mcp_tools(text.trim())
+    let .Some(tools) = parsed else { return }
+    caps.mcp_tools = tools
+}
+
+pub fn attach_extension_tools(mut caps: harness.tools.Capabilities, workspace: str) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let _ = workspace
+    let tools = harness.app.list_extension_tools()
+    caps.extension_tools = []
+    for tool in tools.view_of() {
+        caps.extension_tools.push(harness.tools.ExtensionTool { exposed_name: tool.exposed_name.clone(), description: tool.description.clone(), parameters: tool.parameters.clone() })
+    }
+}
+
+pub fn load_runtime_capabilities(workspace: str, wait_ms: u64) -> harness.tools.Capabilities needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let spawn = capability_spawn_config(workspace)
+    if !spawn.configured { return harness.tools.Capabilities.disabled() }
+    let caps = load_capabilities()
+    attach_mcp_tools(mut caps, workspace, wait_ms)
+    attach_extension_tools(mut caps, workspace)
+    caps
+}
+
+pub fn attach_runtime_mcp_tools(mut config: harness.provider.ProviderConfig, workspace: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    attach_extension_tools(mut config.capabilities, workspace)
+    if config.capabilities.mcp.is_none() { return }
+    attach_mcp_tools(mut config.capabilities, workspace, MCP_DIRECT_WAIT_MS)
 }
 
 pub fn with_runtime_capabilities(move config: harness.provider.ProviderConfig, workspace: str) -> harness.provider.ProviderConfig needs { std.sys.Env, std.sys.Fs } {

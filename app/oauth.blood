@@ -1,0 +1,1006 @@
+namespace harness.app
+
+/// OAuth 2.0 / OIDC account store and flow helpers. Access tokens live only in
+/// mode-0600 auth.json; provider headers are still generated mode-0600 by the
+/// normal credential path and never expose tokens in argv.
+pub struct OAuthAccount {
+    pub id: str
+    pub access_token: str
+    pub refresh_token: str
+    pub token_type: str
+    pub expires_at: u64
+    pub issuer: str
+    pub token_endpoint: str
+    pub revocation_endpoint: str
+    pub client_id: str
+    pub scope: str
+    pub identity_token_file: str
+    pub audience: str
+}
+
+pub struct OAuthProviderAccounts {
+    pub id: str
+    pub active: str
+    pub accounts: Vec<OAuthAccount>
+}
+
+pub struct OAuthStore {
+    pub version: u64
+    pub providers: Vec<OAuthProviderAccounts>
+}
+
+pub struct OAuthEndpoints {
+    pub authorize_url: str
+    pub token_url: str
+    pub device_url: str
+    pub revoke_url: str
+    pub issuer: str
+}
+
+priv struct OAuthHttp {
+    status: u64
+    body: str
+}
+
+priv struct OAuthTokenResult {
+    access_token: str
+    refresh_token: str
+    token_type: str
+    scope: str
+    expires_at: u64
+}
+
+pub fn oauth_store_path() -> Option<str> needs { std.sys.Env } {
+    config_root_child("auth.json")
+}
+
+priv fn oauth_guard_path() -> Option<str> needs { std.sys.Env } {
+    match oauth_store_path() {
+        .Some(path) => .Some(std.path.join(std.path.parent(path) ?? ".", "auth.lock")),
+        .None => .None,
+    }
+}
+
+priv fn oauth_acquire_guard(mode: std.os.FlockMode) -> Option<std.os.Fd> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let path_opt = oauth_guard_path()
+    let .Some(path) = path_opt else { return .None }
+    let opened: Option<std.os.Fd> = try {
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+        .Some(std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreateNoFollow)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(fd) = opened else { return .None }
+    let failure: Option<std.sys.IoError> = try {
+        let stat = std.sys.Fs.stat_fd(fd)?
+        if !(stat.kind is std.sys.FileKind.File) { fail std.sys.io(std.sys.IoKind.Invalid, path) }
+        harness.tools.fchmod_borrowed(fd.borrow(), 384u32)?
+        std.sys.Fs.lock(fd, mode)?
+        .None
+    } catch {
+        std.sys.IoError { kind, path: error_path } => .Some(std.sys.io(kind, error_path)),
+        std.os.Errno { code } => .Some(std.sys.io_of(code, path)),
+    }
+    match move failure {
+        .Some(_) => {
+            harness.tools.close_fd_safe(move fd)
+            .None
+        },
+        .None => .Some(fd),
+    }
+}
+
+priv fn oauth_release_guard(move fd: std.os.Fd) needs { std.sys.Fs } {
+    harness.tools.close_fd_safe(move fd)
+}
+
+priv fn oauth_valid_id(text: str) -> bool {
+    valid_bounded_ident(text, 64u64, "-_.@")
+}
+
+priv fn oauth_bounded_token(text: str, limit: u64) -> bool {
+    !text.is_empty() && text.len() <= limit && !text.contains("\n") && !text.contains("\r") && !text.contains("\0")
+}
+
+priv fn oauth_store_empty() -> OAuthStore {
+    OAuthStore { version: 1u64, providers: Vec.new<OAuthProviderAccounts>() }
+}
+
+priv fn oauth_allow_fields(cursor: std.json.Cursor, allowed: [str]) -> () fails { std.sys.IoError, std.json.Bad } {
+    harness.tools.strict_fields_unique(cursor, allowed, "unknown auth.json key", "duplicate auth.json key")?
+}
+
+priv fn oauth_decode_string_field(cursor: std.json.Cursor, key: str, limit: u64, required: bool) -> str fails { std.sys.IoError, std.json.Bad } {
+    let value_opt = harness.tools.json_optional_string_nullable(cursor, key)?
+    match move value_opt {
+        .Some(value) => {
+            if value.len() > limit || value.contains("\n") || value.contains("\r") || value.contains("\0") {
+                fail std.sys.io(std.sys.IoKind.Invalid, "auth.json ${key} is invalid")
+            }
+            value
+        },
+        .None => {
+            if required { fail std.sys.io(std.sys.IoKind.Invalid, "auth.json ${key} is required") }
+            ""
+        },
+    }
+}
+
+priv fn oauth_parse_account(cursor: std.json.Cursor) -> OAuthAccount fails { std.sys.IoError, std.json.Bad } {
+    oauth_allow_fields(cursor, ["id", "access_token", "refresh_token", "token_type", "expires_at", "issuer", "token_endpoint", "revocation_endpoint", "client_id", "scope", "identity_token_file", "audience"])?
+    let id = oauth_decode_string_field(cursor, "id", 64u64, true)?
+    if !oauth_valid_id(id) { fail std.sys.io(std.sys.IoKind.Invalid, "auth.json account id is invalid") }
+    let access_token = oauth_decode_string_field(cursor, "access_token", 16_384u64, false)?
+    let refresh_token = oauth_decode_string_field(cursor, "refresh_token", 16_384u64, false)?
+    let token_type = oauth_decode_string_field(cursor, "token_type", 32u64, false)?
+    let issuer = oauth_decode_string_field(cursor, "issuer", 1024u64, false)?
+    let token_endpoint = oauth_decode_string_field(cursor, "token_endpoint", 1024u64, false)?
+    let revocation_endpoint = oauth_decode_string_field(cursor, "revocation_endpoint", 1024u64, false)?
+    let client_id = oauth_decode_string_field(cursor, "client_id", 512u64, false)?
+    let scope = oauth_decode_string_field(cursor, "scope", 4096u64, false)?
+    let identity_token_file = oauth_decode_string_field(cursor, "identity_token_file", 4096u64, false)?
+    let audience = oauth_decode_string_field(cursor, "audience", 1024u64, false)?
+    let expires_at = (harness.tools.json_optional_u64_nullable(cursor, "expires_at")?) ?? 0u64
+    OAuthAccount { id, access_token, refresh_token, token_type: if token_type.is_empty() { "Bearer" } else { token_type }, expires_at, issuer, token_endpoint, revocation_endpoint, client_id, scope, identity_token_file, audience }
+}
+
+priv fn oauth_parse_provider(cursor: std.json.Cursor, id: str) -> OAuthProviderAccounts fails { std.sys.IoError, std.json.Bad } {
+    if !(cursor.kind()? is .Object) { fail std.sys.io(std.sys.IoKind.Invalid, "auth.json provider entry must be an object") }
+    oauth_allow_fields(cursor, ["active", "accounts"])?
+    let active = oauth_decode_string_field(cursor, "active", 64u64, false)?
+    let accounts = Vec.new<OAuthAccount>()
+    let accounts_opt = cursor.get_field("accounts")?
+    let .Some(accounts_cursor) = accounts_opt else { return OAuthProviderAccounts { id: id.clone(), active, accounts } }
+    if !(accounts_cursor.kind()? is .Array) { fail std.sys.io(std.sys.IoKind.Invalid, "auth.json accounts must be an array") }
+    let iter = accounts_cursor
+    loop {
+        let next = iter.next_elem()?
+        let .Some(item) = next else { break }
+        if accounts.len() >= 32u64 { fail std.sys.io(std.sys.IoKind.Invalid, "auth.json accounts limit exceeded") }
+        let account = oauth_parse_account(item)?
+        for existing in accounts.view_of() {
+            if existing.id == account.id { fail std.sys.io(std.sys.IoKind.Invalid, "auth.json duplicate account") }
+        }
+        accounts.push(account)
+    }
+    if !active.is_empty() {
+        let found = for account in accounts.view_of() { if account.id == active { break true } } else { false }
+        if !found { fail std.sys.io(std.sys.IoKind.Invalid, "auth.json active account is missing") }
+    }
+    OAuthProviderAccounts { id: id.clone(), active, accounts }
+}
+
+priv fn oauth_parse_store_text(source_text: str) -> OAuthStore fails { std.sys.IoError, std.json.Bad } {
+    let source = std.bytes.of_str(source_text.trim())
+    let root = json_object_cursor(source.view_of(), "auth.json must be one JSON object")?
+    oauth_allow_fields(root, ["version", "providers"])?
+    let version_opt = harness.tools.json_optional_u64(root, "version")?
+    let .Some(version) = version_opt else { fail std.sys.io(std.sys.IoKind.Invalid, "auth.json version is required") }
+    if version != 1u64 { fail std.sys.io(std.sys.IoKind.Invalid, "unsupported auth.json version") }
+    let providers = Vec.new<OAuthProviderAccounts>()
+    let providers_opt = root.get_field("providers")?
+    let .Some(providers_cursor) = providers_opt else { return OAuthStore { version: 1u64, providers } }
+    if !(providers_cursor.kind()? is .Object) { fail std.sys.io(std.sys.IoKind.Invalid, "auth.json providers must be an object") }
+    let iter = providers_cursor
+    loop {
+        let next = iter.next_field()?
+        let .Some(field) = next else { break }
+        let id = std.json.key_str(field.key_raw)?
+        if !oauth_valid_id(id) { fail std.sys.io(std.sys.IoKind.Invalid, "auth.json provider id is invalid") }
+        if providers.len() >= 32u64 { fail std.sys.io(std.sys.IoKind.Invalid, "auth.json providers limit exceeded") }
+        let parsed = oauth_parse_provider(field.value, id.clone())?
+        providers.push(parsed)
+    }
+    OAuthStore { version: 1u64, providers }
+}
+
+pub fn load_oauth_store() -> OAuthStore needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let path_opt = oauth_store_path()
+    let .Some(path) = path_opt else { return oauth_store_empty() }
+    let stat_opt = checked_regular_stat(path, "auth.json must be a regular non-symlink file", "auth.json must be a regular non-symlink file")?
+    let .Some(stat) = stat_opt else { return oauth_store_empty() }
+    if (stat.mode & 511u16) != 384u16 {
+        fail std.sys.io(std.sys.IoKind.Denied, "auth.json must have mode 0600")
+    }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 1_048_576u64)?
+    let text = decode_utf8_option(bytes.view_of())
+    let .Some(source_text) = text else { fail std.sys.io(std.sys.IoKind.Invalid, "auth.json must be UTF-8") }
+    let parsed: Option<OAuthStore> = try {
+        .Some(oauth_parse_store_text(source_text)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+        std.sys.IoError { kind, path } => fail std.sys.io(kind, path),
+    }
+    let .Some(store) = parsed else { fail std.sys.io(std.sys.IoKind.Invalid, "auth.json is malformed") }
+    store
+}
+
+priv fn oauth_locked_store() -> Option<(std.os.Fd, OAuthStore)> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let guard_opt = oauth_acquire_guard(std.os.FlockMode.Exclusive)
+    let .Some(guard) = guard_opt else { return .None }
+    let loaded: Option<OAuthStore> = try load_oauth_store()
+    let .Some(store) = loaded else {
+        oauth_release_guard(move guard)
+        return .None
+    }
+    .Some((guard, store))
+}
+
+priv fn oauth_json_string(mut out: str, value: str) {
+    out.push(std.json.encode<str>(value))
+}
+
+priv fn oauth_json_pair(mut out: str, key: str, value: str) {
+    out.push(",\"${key}\":")
+    oauth_json_string(mut out, value)
+}
+
+pub fn oauth_store_json(store: OAuthStore) -> str {
+    let out = "{\"version\":1,\"providers\":{"
+    let first = true
+    for provider in store.providers.view_of() {
+        if !first { out.push(",") }
+        first = false
+        oauth_json_string(mut out, provider.id.clone())
+        out.push(":{\"active\":")
+        oauth_json_string(mut out, provider.active.clone())
+        out.push(",\"accounts\":[")
+        let first_account = true
+        for account in provider.accounts.view_of() {
+            if !first_account { out.push(",") }
+            first_account = false
+            out.push("{\"id\":")
+            oauth_json_string(mut out, account.id.clone())
+            oauth_json_pair(mut out, "access_token", account.access_token.clone())
+            oauth_json_pair(mut out, "refresh_token", account.refresh_token.clone())
+            oauth_json_pair(mut out, "token_type", account.token_type.clone())
+            out.push(",\"expires_at\":${std.text.show(account.expires_at)},\"issuer\":")
+            oauth_json_string(mut out, account.issuer.clone())
+            oauth_json_pair(mut out, "token_endpoint", account.token_endpoint.clone())
+            oauth_json_pair(mut out, "revocation_endpoint", account.revocation_endpoint.clone())
+            oauth_json_pair(mut out, "client_id", account.client_id.clone())
+            oauth_json_pair(mut out, "scope", account.scope.clone())
+            oauth_json_pair(mut out, "identity_token_file", account.identity_token_file.clone())
+            oauth_json_pair(mut out, "audience", account.audience.clone())
+            out.push("}")
+        }
+        out.push("]}")
+    }
+    out.push("}}")
+    out
+}
+
+pub fn save_oauth_store(store: OAuthStore) -> bool needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let path_opt = oauth_store_path()
+    let .Some(path) = path_opt else { return false }
+    let dir = std.path.parent(path) ?? return false
+    let payload = oauth_store_json(store)
+    let saved: Option<()> = try {
+        std.sys.Fs.make_dir_all(dir)?
+        let _ = checked_regular_stat(path, "auth.json must be a regular non-symlink file", "auth.json must be a regular non-symlink file")?
+        harness.tools.atomic_private_write(path, std.bytes.of_str(payload), 384u32, false)?
+        .Some(())
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    saved.is_some()
+}
+
+pub fn remove_oauth_store_local() -> bool needs { std.sys.Env, std.sys.Fs } {
+    let path_opt = oauth_store_path()
+    let .Some(path) = path_opt else { return true }
+    let stat_opt: Option<std.sys.Stat> = lstat_optional(path) catch {
+        _ => return false,
+    }
+    let .Some(stat) = stat_opt else { return true }
+    if stat.kind is std.sys.FileKind.Symlink || !(stat.kind is std.sys.FileKind.File) { return false }
+    let removed: Option<()> = try std.sys.Fs.remove(path)
+    removed.is_some()
+}
+
+priv fn oauth_find_provider(store: OAuthStore, id: str) -> Option<u64> {
+    for index in 0..store.providers.len() {
+        if store.providers[index].id == id { return .Some(index) }
+    }
+    .None
+}
+
+priv fn oauth_find_account_index(provider: OAuthProviderAccounts, id: str) -> Option<u64> {
+    for index in 0..provider.accounts.len() {
+        if provider.accounts[index].id == id { return .Some(index) }
+    }
+    .None
+}
+
+priv fn oauth_drop_account(mut store: OAuthStore, pindex: u64, aindex: u64, account_id: str) {
+    let removed: Option<OAuthAccount> = try store.providers[pindex].accounts.remove(aindex)
+    let _ = removed
+    if store.providers[pindex].active == account_id {
+        store.providers[pindex].active = ""
+        if !store.providers[pindex].accounts.is_empty() {
+            store.providers[pindex].active = store.providers[pindex].accounts[0].id.clone()
+        }
+    }
+}
+
+pub fn oauth_active_account(store: OAuthStore, provider_id: str) -> Option<OAuthAccount> {
+    let provider_opt = oauth_find_provider(store, provider_id)
+    let .Some(index) = provider_opt else { return .None }
+    let provider = store.providers[index]
+    if provider.active.is_empty() { return .None }
+    let account_opt = oauth_find_account_index(provider, provider.active)
+    let .Some(account_index) = account_opt else { return .None }
+    .Some(provider.accounts[account_index].clone())
+}
+
+pub fn oauth_store_list_accounts(store: OAuthStore, provider_id: str) -> Vec<OAuthAccount> {
+    let out = Vec.new<OAuthAccount>()
+    let provider_opt = oauth_find_provider(store, provider_id)
+    let .Some(index) = provider_opt else { return out }
+    for account in store.providers[index].accounts.view_of() { out.push(account.clone()) }
+    out
+}
+
+pub fn oauth_set_active_account(provider_id: str, account_id: str) -> bool needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let .Some((guard, store)) = oauth_locked_store() else { return false }
+    defer oauth_release_guard(move guard)
+    let provider_opt = oauth_find_provider(store, provider_id)
+    let .Some(index) = provider_opt else { return false }
+    let found = oauth_find_account_index(store.providers[index], account_id.clone())
+    if found is .None { return false }
+    store.providers[index].active = account_id.clone()
+    save_oauth_store(store)
+}
+
+pub fn oauth_remove_account(provider_id: str, account_id: str) -> bool needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let .Some((guard, store)) = oauth_locked_store() else { return false }
+    defer oauth_release_guard(move guard)
+    let provider_opt = oauth_find_provider(store, provider_id)
+    let .Some(pindex) = provider_opt else { return false }
+    let account_index = oauth_find_account_index(store.providers[pindex], account_id.clone())
+    let .Some(aindex) = account_index else { return false }
+    oauth_drop_account(mut store, pindex, aindex, account_id)
+    save_oauth_store(store)
+}
+
+priv fn oauth_upsert_account(mut store: OAuthStore, provider_id: str, account: OAuthAccount) {
+    let provider_opt = oauth_find_provider(store, provider_id)
+    let .Some(pindex) = provider_opt else { return }
+    let account_index = oauth_find_account_index(store.providers[pindex], account.id.clone())
+    if account_index is .Some(aindex) {
+        store.providers[pindex].accounts[aindex] = account.clone()
+    } else {
+        if store.providers[pindex].accounts.len() >= 32u64 { return }
+        store.providers[pindex].accounts.push(account.clone())
+    }
+    store.providers[pindex].active = account.id.clone()
+}
+
+priv fn oauth_now_secs() -> u64 needs { std.sys.Process } fails { std.sys.IoError } {
+    let command = harness.process.command("/usr/bin/date", ["+%s"])
+    std.sys.timeout(mut command, 5_000_000_000u64)
+    let output = std.sys.run_bytes(command, 128u64)?
+    if output.truncated || output.timed_out || !(output.status is std.sys.Exit.Code { code: 0u8 }) {
+        fail std.sys.io(std.sys.IoKind.Invalid, "wall clock is unavailable")
+    }
+    let text_opt = decode_utf8_option(output.stdout.view_of())
+    let .Some(text) = text_opt else { fail std.sys.io(std.sys.IoKind.Invalid, "wall clock is invalid") }
+    let parsed: Option<u64> = try std.num.parse_u64(text.trim())
+    let .Some(seconds) = parsed else { fail std.sys.io(std.sys.IoKind.Invalid, "wall clock is invalid") }
+    seconds
+}
+
+priv fn oauth_curl_http(move method: str, move url: str, body: Option<str>, content_type: str) -> Option<OAuthHttp> needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.os.Libc } {
+    if !harness.webcontract.valid_url(url, true) { return .None }
+    let temp_path = ""
+    let has_body = body is .Some(_)
+    if has_body {
+        match body {
+            .Some(text) => {
+                let .Some(created) = config_root_child(".oauth-request.tmp") else { return .None }
+                temp_path = created
+                if !harness.tools.write_regular_private_text(temp_path.clone(), text.clone(), "OAuth") { return .None }
+            },
+            .None => (),
+        }
+    }
+    let args = Vec.new<str>()
+    args.push("-i")
+    for arg in ["PATH=/usr/bin:/bin", "HOME=/nonexistent", "LANG=C.UTF-8", "LC_ALL=C.UTF-8", "/usr/bin/curl", "--disable", "--globoff", "--silent", "--show-error", "--noproxy", "127.0.0.1,localhost,::1", "--max-redirs", "0", "--proto", "=https,http", "--max-time", "20", "--max-filesize", "262144", "--write-out", "\\n%{http_code}"] {
+        args.push(arg.clone())
+    }
+    if has_body {
+        args.push("--request")
+        args.push(move method)
+        args.push("--header")
+        args.push("Content-Type: ${content_type}")
+        args.push("--data-binary")
+        args.push("@${temp_path}")
+    }
+    args.push("--url")
+    args.push(url.clone())
+    let cmd = harness.process.command("/usr/bin/env", args.view_of())
+    std.sys.timeout(mut cmd, 25_000_000_000u64)
+    let result: Option<std.sys.BytesOutput> = try std.sys.run_bytes(cmd, 263_168u64)
+    if has_body { harness.tools.remove_quiet(temp_path) }
+    let .Some(output) = result else { return .None }
+    if output.truncated || output.timed_out || !(output.status is std.sys.Exit.Code { code: 0u8 }) { return .None }
+    oauth_parse_curl_output(output.stdout.view_of())
+}
+
+priv fn oauth_parse_curl_output(raw: [u8]) -> Option<OAuthHttp> {
+    let text_opt = decode_utf8_option(raw)
+    let .Some(text) = text_opt else { return .None }
+    let marker_opt: Option<u64> = try text.rfind("\n")
+    let .Some(marker) = marker_opt else { return .None }
+    let status_text = text[marker + 1u64..].trim()
+    let status_opt: Option<u64> = try std.num.parse_u64(status_text)
+    let .Some(status) = status_opt else { return .None }
+    .Some(OAuthHttp { status, body: text[0..marker].clone() })
+}
+
+priv fn oauth_error_code(body: str) -> Option<str> {
+    let .Some(root) = json_value_parse(body) else { return .None }
+    json_value_str(root, "error")
+}
+
+priv fn oauth_parse_token(body: str, now_secs: u64) -> Option<OAuthTokenResult> {
+    let .Some(root) = json_value_parse(body) else { return .None }
+    let .Some(access_token) = json_value_str(root, "access_token") else { return .None }
+    if !oauth_bounded_token(access_token, 16_384u64) { return .None }
+    let refresh_token = json_value_str(root, "refresh_token") ?? ""
+    if !refresh_token.is_empty() && !oauth_bounded_token(refresh_token, 16_384u64) { return .None }
+    let token_type = json_value_str(root, "token_type") ?? "Bearer"
+    if token_type.len() > 32u64 { return .None }
+    let scope = json_value_str(root, "scope") ?? ""
+    if scope.len() > 4096u64 { return .None }
+    let expires_at = match json_value_u64(root, "expires_in") {
+        .Some(seconds) if seconds <= 1_000_000_000u64 => now_secs + seconds,
+        _ => 0u64,
+    }
+    .Some(OAuthTokenResult { access_token, refresh_token, token_type, scope, expires_at })
+}
+
+priv fn oauth_discover_from(body: str, issuer: str) -> Option<OAuthEndpoints> {
+    let .Some(root) = json_value_parse(body) else { return .None }
+    let authorize_opt = json_value_str(root, "authorization_endpoint")
+    let token_opt = json_value_str(root, "token_endpoint")
+    let .Some(authorize_url) = authorize_opt else { return .None }
+    let .Some(token_url) = token_opt else { return .None }
+    if !harness.webcontract.valid_url(authorize_url, true) || !harness.webcontract.valid_url(token_url, true) { return .None }
+    let device_opt = json_value_str(root, "device_authorization_endpoint")
+    let device_url = device_opt ?? ""
+    if !device_url.is_empty() && !harness.webcontract.valid_url(device_url, true) { return .None }
+    let revoke_opt = json_value_str(root, "revocation_endpoint")
+    let revoke_url = revoke_opt ?? ""
+    if !revoke_url.is_empty() && !harness.webcontract.valid_url(revoke_url, true) { return .None }
+    .Some(OAuthEndpoints { authorize_url, token_url, device_url, revoke_url, issuer: issuer.clone() })
+}
+
+pub fn oauth_discover(issuer: str) -> Option<OAuthEndpoints> needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.os.Libc } {
+    if !harness.webcontract.valid_url(issuer, true) { return .None }
+    let base = trim_trailing_slashes(issuer)
+    for suffix in ["/.well-known/oauth-authorization-server", "/.well-known/openid-configuration"] {
+        let response_opt = oauth_curl_http("GET", "${base}${suffix}", .None, "")
+        if response_opt is .Some(response) && response.status == 200u64 {
+            if oauth_discover_from(response.body, base.clone()) is .Some(endpoints) { return .Some(endpoints) }
+        }
+    }
+    .None
+}
+
+
+priv fn oauth_form_add(mut out: str, key: str, value: str) {
+    if !out.is_empty() { out.push("&") }
+    out.push(harness.tools.url_encode(key.clone()))
+    out.push("=")
+    out.push(harness.tools.url_encode(value.clone()))
+}
+
+priv fn oauth_workload_form(subject_token: str, audience: str, client_id: str, scope: str) -> str {
+    let form = ""
+    oauth_form_add(mut form, "grant_type", "urn:ietf:params:oauth:grant-type:token-exchange")
+    oauth_form_add(mut form, "subject_token", subject_token)
+    oauth_form_add(mut form, "subject_token_type", "urn:ietf:params:oauth:token-type:jwt")
+    if !audience.is_empty() { oauth_form_add(mut form, "audience", audience.clone()) }
+    if !client_id.is_empty() { oauth_form_add(mut form, "client_id", client_id.clone()) }
+    if !scope.is_empty() { oauth_form_add(mut form, "scope", scope.clone()) }
+    form
+}
+
+priv fn oauth_account_for_update(store: OAuthStore, provider_id: str, account_id: str) -> Option<OAuthAccount> {
+    let provider_opt = oauth_find_provider(store, provider_id)
+    let .Some(pindex) = provider_opt else { return .None }
+    let provider = store.providers[pindex]
+    let wanted = if account_id.is_empty() { provider.active.clone() } else { account_id.clone() }
+    if wanted.is_empty() { return .None }
+    let aindex = oauth_find_account_index(provider, wanted)
+    let .Some(index) = aindex else { return .None }
+    .Some(provider.accounts[index].clone())
+}
+
+priv fn oauth_read_identity_token(path: str) -> Option<str> needs { std.sys.Fs } {
+    if path.is_empty() || path.len() > 4096u64 || !path.starts_with("/") || path.contains("\0") || path.contains("\n") || path.contains("\r") { return .None }
+    let stat_opt: Option<std.sys.Stat> = lstat_optional(path) catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(stat) = stat_opt else { return .None }
+    if stat.kind is std.sys.FileKind.Symlink || !(stat.kind is std.sys.FileKind.File) { return .None }
+    if (stat.mode & 18u16) != 0u16 { return .None }
+    let bytes_opt: Option<std.bytes.Bytes> = try {
+        .Some(std.sys.Fs.read_regular_bounded_nofollow(path, 65_536u64)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(bytes) = bytes_opt else { return .None }
+    let text_opt = decode_utf8_option(bytes.view_of())
+    let .Some(text) = text_opt else { return .None }
+    let clean = text.trim()
+    if clean.is_empty() || clean.len() > 65_536u64 || clean.contains("\n") || clean.contains("\r") || clean.contains("\0") { return .None }
+    .Some(clean.clone())
+}
+
+pub fn oauth_refresh_provider(provider_id: str, account_id: str, force: bool) -> Option<OAuthAccount> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
+    let .Some((guard, store)) = oauth_locked_store() else { return .None }
+    defer oauth_release_guard(move guard)
+    let account_opt = oauth_account_for_update(store, provider_id.clone(), account_id.clone())
+    let .Some(account) = account_opt else { return .None }
+    let now = oauth_now_secs() ?? return .None
+    if !force && account.expires_at > 0u64 && now + 30u64 < account.expires_at {
+        return .Some(account)
+    }
+    let workload = !account.identity_token_file.is_empty()
+    if account.token_endpoint.is_empty() { return .None }
+    if !workload && (account.refresh_token.is_empty() || account.client_id.is_empty()) { return .None }
+    let form = ""
+    if workload {
+        let subject_opt = oauth_read_identity_token(account.identity_token_file.clone())
+        let .Some(subject_token) = subject_opt else { return .None }
+        form = oauth_workload_form(subject_token, account.audience.clone(), account.client_id.clone(), account.scope.clone())
+    } else {
+        oauth_form_add(mut form, "grant_type", "refresh_token")
+        oauth_form_add(mut form, "refresh_token", account.refresh_token.clone())
+        oauth_form_add(mut form, "client_id", account.client_id.clone())
+        if !account.scope.is_empty() { oauth_form_add(mut form, "scope", account.scope.clone()) }
+    }
+    let response_opt = oauth_curl_http("POST", account.token_endpoint.clone(), .Some(form.clone()), "application/x-www-form-urlencoded")
+    let .Some(response) = response_opt else { return .None }
+    if response.status != 200u64 { return .None }
+    let token_opt = oauth_parse_token(response.body, now)
+    let .Some(token) = token_opt else { return .None }
+    let refreshed = OAuthAccount {
+        id: account.id.clone(),
+        access_token: token.access_token,
+        refresh_token: if token.refresh_token.is_empty() { account.refresh_token.clone() } else { token.refresh_token },
+        token_type: token.token_type,
+        expires_at: token.expires_at,
+        issuer: account.issuer.clone(),
+        token_endpoint: account.token_endpoint.clone(),
+        revocation_endpoint: account.revocation_endpoint.clone(),
+        client_id: account.client_id.clone(),
+        scope: if token.scope.is_empty() { account.scope.clone() } else { token.scope },
+        identity_token_file: account.identity_token_file.clone(),
+        audience: account.audience.clone(),
+    }
+    oauth_upsert_account(mut store, provider_id, refreshed.clone())
+    if !save_oauth_store(store) { return .None }
+    .Some(refreshed)
+}
+
+/// Resolve the active stored OAuth token for a provider, refreshing expired
+/// accounts under an exclusive auth.json lock. None means no stored account;
+/// an expired account that cannot refresh fails closed.
+pub fn oauth_active_token(provider_id: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
+    let store = load_oauth_store()?
+    let account_opt = oauth_active_account(store, provider_id.clone())
+    let .Some(account) = account_opt else { return .None }
+    let now = oauth_now_secs()?
+    if account.expires_at == 0u64 || now + 30u64 < account.expires_at {
+        return .Some(account.access_token.clone())
+    }
+    if account.refresh_token.is_empty() && account.identity_token_file.is_empty() {
+        fail std.sys.io(std.sys.IoKind.Denied, "OAuth token expired; run harness auth oauth login or refresh")
+    }
+    let refreshed_opt = oauth_refresh_provider(provider_id.clone(), account.id.clone(), false)
+    let .Some(refreshed) = refreshed_opt else {
+        fail std.sys.io(std.sys.IoKind.Denied, "OAuth token expired and refresh failed")
+    }
+    .Some(refreshed.access_token.clone())
+}
+
+pub fn oauth_revoke_provider(provider_id: str, account_id: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
+    let .Some((guard, store)) = oauth_locked_store() else { return false }
+    defer oauth_release_guard(move guard)
+    let account_opt = oauth_account_for_update(store, provider_id.clone(), account_id.clone())
+    let .Some(account) = account_opt else { return false }
+    if !account.revocation_endpoint.is_empty() {
+        let token = if !account.refresh_token.is_empty() { account.refresh_token.clone() } else { account.access_token.clone() }
+        let hint = if !account.refresh_token.is_empty() { "refresh_token" } else { "access_token" }
+        let form = ""
+        oauth_form_add(mut form, "token", token)
+        oauth_form_add(mut form, "token_type_hint", hint)
+        if !account.client_id.is_empty() { oauth_form_add(mut form, "client_id", account.client_id.clone()) }
+        let response_opt = oauth_curl_http("POST", account.revocation_endpoint.clone(), .Some(form.clone()), "application/x-www-form-urlencoded")
+        let .Some(response) = response_opt else { return false }
+        if response.status != 200u64 && response.status != 204u64 { return false }
+    }
+    let provider_opt = oauth_find_provider(store, provider_id)
+    let .Some(pindex) = provider_opt else { return false }
+    let account_index = oauth_find_account_index(store.providers[pindex], account.id.clone())
+    let .Some(aindex) = account_index else { return false }
+    oauth_drop_account(mut store, pindex, aindex, account.id.clone())
+    save_oauth_store(store)
+}
+
+priv fn oauth_login_store(provider_id: str, account: OAuthAccount) -> bool needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let .Some((guard, store)) = oauth_locked_store() else { return false }
+    defer oauth_release_guard(move guard)
+    if oauth_find_provider(store, provider_id) is .None {
+        if store.providers.len() >= 32u64 { return false }
+        store.providers.push(OAuthProviderAccounts { id: provider_id.clone(), active: "", accounts: Vec.new<OAuthAccount>() })
+    }
+    oauth_upsert_account(mut store, provider_id, account)
+    save_oauth_store(store)
+}
+
+priv fn oauth_read_stdin_line() -> Option<str> needs { std.sys.Stdio } {
+    let collected = std.bytes.Bytes.new()
+    let scratch = std.bytes.Bytes.new()
+    while collected.len() < 8192u64 {
+        let count_opt: Option<u64> = try {
+            .Some(std.sys.Stdio.read_in(mut scratch)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let .Some(count) = count_opt else { return .None }
+        if count == 0u64 { break }
+        collected.push_bytes(scratch.view_of())
+        scratch.clear()
+        let text_opt = decode_utf8_option(collected.view_of())
+        if text_opt is .Some(text) && (text.contains("\n") || text.contains("\r")) { break }
+    }
+    let decoded: Option<str> = try {
+        .Some(collected.to_str()?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    let .Some(text) = decoded else { return .None }
+    .Some(text.trim().clone())
+}
+
+priv fn oauth_emit(message: str, json: str, json_output: bool) needs { std.sys.Stdio } {
+    let out = if json_output { json } else { message }
+    let written: Option<()> = try {
+        std.sys.Stdio.write_out(std.bytes.of_str("${out}\n").view_of())?
+        .Some(())
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let _ = written
+}
+
+priv fn oauth_print_usage() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: harness auth oauth login PROVIDER [--issuer URL] [--client-id ID] [--scope S] [--redirect-uri URL] [--authorize-url URL] [--token-url URL] [--device-url URL] [--revoke-url URL] [--device] [--workload --token-file PATH --audience AUD] [--open-browser] [--account LABEL] [--json]")
+    std.sys.Stdio.eprintln("       harness auth oauth refresh PROVIDER [--account LABEL] [--json] | revoke PROVIDER [--account LABEL] [--json]")
+    std.sys.Stdio.eprintln("       harness auth oauth accounts [--json] | use PROVIDER ACCOUNT | remove PROVIDER ACCOUNT")
+    2u8
+}
+
+pub fn oauth_main(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc } {
+    if args.len() < 2u64 || args[0] != "oauth" { return oauth_print_usage() }
+    let command = args[1]
+    if command == "accounts" {
+        let json_output = args.len() == 3u64 && args[2] == "--json"
+        if args.len() > 3u64 || (args.len() == 3u64 && !json_output) { return oauth_print_usage() }
+        let store_opt: Option<OAuthStore> = try load_oauth_store()
+        let .Some(store) = store_opt else {
+            std.sys.Stdio.eprintln("auth oauth: auth.json is missing, corrupt, or has unsafe permissions")
+            return 1u8
+        }
+        if json_output {
+            let out = "{\"providers\":["
+            let first = true
+            for provider in store.providers.view_of() {
+                if !first { out.push(",") }
+                first = false
+                out.push("{\"provider\":")
+                oauth_json_string(mut out, provider.id.clone())
+                oauth_json_pair(mut out, "active", provider.active.clone())
+                out.push(",\"accounts\":[")
+                let first_account = true
+                for account in provider.accounts.view_of() {
+                    if !first_account { out.push(",") }
+                    first_account = false
+                    out.push("{\"id\":")
+                    oauth_json_string(mut out, account.id.clone())
+                    out.push(",\"expires_at\":${std.text.show(account.expires_at)}")
+                    oauth_json_pair(mut out, "issuer", account.issuer.clone())
+                    oauth_json_pair(mut out, "scope", account.scope.clone())
+                    out.push(",\"has_refresh\":${if account.refresh_token.is_empty() { "false" } else { "true" }}}")
+                }
+                out.push("]}")
+            }
+            out.push("]}")
+            oauth_emit("", out, true)
+            return 0u8
+        }
+        if store.providers.is_empty() {
+            oauth_emit("no OAuth accounts", "", false)
+            return 0u8
+        }
+        for provider in store.providers.view_of() {
+            for account in provider.accounts.view_of() {
+                let marker = if account.id == provider.active { "*" } else { " " }
+                let expiry = if account.expires_at == 0u64 { "no-expiry" } else { "${account.expires_at}" }
+                oauth_emit("${marker} ${provider.id} ${account.id} expires=${expiry} issuer=${account.issuer}", "", false)
+            }
+        }
+        return 0u8
+    }
+    if command == "use" || command == "remove" {
+        if args.len() != 4u64 { return oauth_print_usage() }
+        let ok = if command == "use" {
+            oauth_set_active_account(args[2].clone(), args[3].clone())
+        } else {
+            oauth_remove_account(args[2].clone(), args[3].clone())
+        }
+        if !ok {
+            std.sys.Stdio.eprintln("auth oauth: ${command} failed; check provider, account, and auth.json permissions")
+            return 1u8
+        }
+        let message = if command == "use" { "active account set to ${args[3]} for ${args[2]}" } else { "account ${args[3]} removed for ${args[2]}" }
+        oauth_emit(message, "{\"ok\":true}", args.len() == 5u64)
+        return 0u8
+    }
+    if command == "refresh" || command == "revoke" {
+        if args.len() < 3u64 { return oauth_print_usage() }
+        let provider = args[2]
+        if !oauth_valid_id(provider) { return oauth_print_usage() }
+        let account = ""
+        let json_output = false
+        let index = 3u64
+        while index < args.len() {
+            let flag = args[index]
+            if flag == "--json" {
+                json_output = true
+                index += 1u64
+            } else if flag == "--account" {
+                if index + 1u64 >= args.len() { return oauth_print_usage() }
+                account = args[index + 1u64].clone()
+                index += 2u64
+            } else {
+                return oauth_print_usage()
+            }
+        }
+        if !account.is_empty() && !oauth_valid_id(account) { return oauth_print_usage() }
+        if command == "refresh" {
+            let refreshed_opt = oauth_refresh_provider(provider.clone(), account.clone(), true)
+            let .Some(refreshed) = refreshed_opt else {
+                std.sys.Stdio.eprintln("auth oauth: refresh failed")
+                return 1u8
+            }
+            oauth_emit("refreshed ${provider} ${refreshed.id}", "{\"ok\":true,\"provider\":${std.json.encode<str>(provider.clone())},\"account\":${std.json.encode<str>(refreshed.id.clone())},\"expires_at\":${std.text.show(refreshed.expires_at)}}", json_output)
+            return 0u8
+        }
+        if !oauth_revoke_provider(provider.clone(), account.clone()) {
+            std.sys.Stdio.eprintln("auth oauth: revoke failed")
+            return 1u8
+        }
+        oauth_emit("revoked ${provider}", "{\"ok\":true,\"provider\":${std.json.encode<str>(provider.clone())}}", json_output)
+        return 0u8
+    }
+    if command != "login" || args.len() < 4u64 { return oauth_print_usage() }
+    let provider = args[2]
+    if !oauth_valid_id(provider) { return oauth_print_usage() }
+    let issuer = ""
+    let client_id = ""
+    let scope = ""
+    let redirect_uri = "http://127.0.0.1/callback"
+    let authorize_url = ""
+    let token_url = ""
+    let device_url = ""
+    let revoke_url = ""
+    let device_flow = false
+    let workload_flow = false
+    let identity_token_file = ""
+    let audience = ""
+    let open_browser = false
+    let json_output = false
+    let account_label = "default"
+    let index = 3u64
+    while index < args.len() {
+        let flag = args[index]
+        if flag == "--device" {
+            device_flow = true
+            index += 1u64
+            continue
+        }
+        if flag == "--workload" {
+            workload_flow = true
+            index += 1u64
+            continue
+        }
+        if flag == "--open-browser" {
+            open_browser = true
+            index += 1u64
+            continue
+        }
+        if flag == "--json" {
+            json_output = true
+            index += 1u64
+            continue
+        }
+        if index + 1u64 >= args.len() { return oauth_print_usage() }
+        let value = args[index + 1u64]
+        if flag == "--issuer" { issuer = value.clone() } else if flag == "--client-id" { client_id = value.clone() } else if flag == "--scope" { scope = value.clone() } else if flag == "--redirect-uri" { redirect_uri = value.clone() } else if flag == "--authorize-url" { authorize_url = value.clone() } else if flag == "--token-url" { token_url = value.clone() } else if flag == "--device-url" { device_url = value.clone() } else if flag == "--revoke-url" { revoke_url = value.clone() } else if flag == "--account" { account_label = value.clone() } else if flag == "--token-file" { identity_token_file = value.clone() } else if flag == "--audience" { audience = value.clone() } else { return oauth_print_usage() }
+        index += 2u64
+    }
+    if !oauth_valid_id(account_label) || client_id.len() > 512u64 { return oauth_print_usage() }
+    if workload_flow && device_flow { return oauth_print_usage() }
+    if workload_flow {
+        if identity_token_file.is_empty() || !identity_token_file.starts_with("/") || identity_token_file.len() > 4096u64 || identity_token_file.contains("\n") || identity_token_file.contains("\r") || identity_token_file.contains("\0") { return oauth_print_usage() }
+        if audience.len() > 1024u64 { return oauth_print_usage() }
+    } else {
+        if identity_token_file.is_empty() && !audience.is_empty() { return oauth_print_usage() }
+    }
+    if !workload_flow && client_id.is_empty() { return oauth_print_usage() }
+    if !issuer.is_empty() && !harness.webcontract.valid_url(issuer, true) { return oauth_print_usage() }
+    let endpoints = OAuthEndpoints { authorize_url: "", token_url: "", device_url: "", revoke_url: "", issuer: issuer.clone() }
+    if !issuer.is_empty() {
+        let discovered = oauth_discover(issuer.clone())
+        let .Some(found) = discovered else {
+            std.sys.Stdio.eprintln("auth oauth: issuer metadata discovery failed")
+            return 1u8
+        }
+        endpoints.authorize_url = found.authorize_url.clone()
+        endpoints.token_url = found.token_url.clone()
+        endpoints.device_url = found.device_url.clone()
+        endpoints.revoke_url = found.revoke_url.clone()
+        endpoints.issuer = issuer.clone()
+    }
+    if !authorize_url.is_empty() { endpoints.authorize_url = authorize_url.clone() }
+    if !token_url.is_empty() { endpoints.token_url = token_url.clone() }
+    if !device_url.is_empty() { endpoints.device_url = device_url.clone() }
+    if !revoke_url.is_empty() { endpoints.revoke_url = revoke_url.clone() }
+    for endpoint in [endpoints.token_url.clone(), endpoints.authorize_url.clone(), endpoints.device_url.clone(), endpoints.revoke_url.clone()] {
+        if !endpoint.is_empty() && !harness.webcontract.valid_url(endpoint, true) { return oauth_print_usage() }
+    }
+    if endpoints.token_url.is_empty() { std.sys.Stdio.eprintln("auth oauth: token endpoint is required"); return 2u8 }
+    let access = ""
+    let refresh = ""
+    let expires_at = 0u64
+    let granted_scope = scope.clone()
+    if workload_flow {
+        let subject_opt = oauth_read_identity_token(identity_token_file.clone())
+        let .Some(subject_token) = subject_opt else { std.sys.Stdio.eprintln("auth oauth: identity token file is missing or unsafe"); return 1u8 }
+        let workload_form = oauth_workload_form(subject_token, audience.clone(), client_id.clone(), scope.clone())
+        let exchange_opt = oauth_curl_http("POST", endpoints.token_url.clone(), .Some(workload_form.clone()), "application/x-www-form-urlencoded")
+        let .Some(exchange) = exchange_opt else { std.sys.Stdio.eprintln("auth oauth: workload token exchange failed"); return 1u8 }
+        if exchange.status != 200u64 { std.sys.Stdio.eprintln("auth oauth: workload token exchange rejected"); return 1u8 }
+        let now = oauth_now_secs() ?? { std.sys.Stdio.eprintln("auth oauth: wall clock unavailable"); return 1u8 }
+        let token_opt = oauth_parse_token(exchange.body, now)
+        let .Some(token) = token_opt else { std.sys.Stdio.eprintln("auth oauth: malformed workload token response"); return 1u8 }
+        access = token.access_token
+        refresh = token.refresh_token
+        expires_at = token.expires_at
+        if !token.scope.is_empty() { granted_scope = token.scope.clone() }
+    } else if device_flow {
+        if endpoints.device_url.is_empty() { std.sys.Stdio.eprintln("auth oauth: device endpoint is required"); return 2u8 }
+        let device_form = ""
+        oauth_form_add(mut device_form, "client_id", client_id.clone())
+        if !scope.is_empty() { oauth_form_add(mut device_form, "scope", scope.clone()) }
+        let device_response_opt = oauth_curl_http("POST", endpoints.device_url.clone(), .Some(device_form.clone()), "application/x-www-form-urlencoded")
+        let .Some(device_response) = device_response_opt else { std.sys.Stdio.eprintln("auth oauth: device authorization request failed"); return 1u8 }
+        if device_response.status != 200u64 { std.sys.Stdio.eprintln("auth oauth: device authorization rejected"); return 1u8 }
+        let .Some(root) = json_value_parse(device_response.body) else { std.sys.Stdio.eprintln("auth oauth: malformed device response"); return 1u8 }
+        let device_code_opt = json_value_str(root, "device_code")
+        let user_code_opt = json_value_str(root, "user_code")
+        let verify_opt = json_value_str(root, "verification_uri")
+        let verify_complete_opt = json_value_str(root, "verification_uri_complete")
+        let .Some(device_code) = device_code_opt else { std.sys.Stdio.eprintln("auth oauth: device response missing device_code"); return 1u8 }
+        let .Some(user_code) = user_code_opt else { std.sys.Stdio.eprintln("auth oauth: device response missing user_code"); return 1u8 }
+        let verification = verify_complete_opt ?? verify_opt ?? ""
+        if verification.is_empty() { std.sys.Stdio.eprintln("auth oauth: device response missing verification URL"); return 1u8 }
+        if !oauth_bounded_token(device_code, 4096u64) || user_code.len() > 256u64 { return 1u8 }
+        let interval = json_value_u64(root, "interval") ?? 5u64
+        if interval > 30u64 { interval = 30u64 }
+        let expires_in = json_value_u64(root, "expires_in") ?? 900u64
+        if expires_in == 0u64 || expires_in > 86_400u64 { expires_in = 900u64 }
+        std.sys.Stdio.eprintln("Open ${verification} and enter code ${user_code}")
+        let started = oauth_now_secs() ?? { std.sys.Stdio.eprintln("auth oauth: wall clock unavailable"); return 1u8 }
+        let deadline = started + expires_in
+        let done = false
+        while !done {
+            let now = oauth_now_secs() ?? break
+            if now >= deadline { std.sys.Stdio.eprintln("auth oauth: device flow timed out"); return 1u8 }
+            let poll_form = ""
+            oauth_form_add(mut poll_form, "grant_type", "urn:ietf:params:oauth:grant-type:device_code")
+            oauth_form_add(mut poll_form, "device_code", device_code.clone())
+            oauth_form_add(mut poll_form, "client_id", client_id.clone())
+            let poll_opt = oauth_curl_http("POST", endpoints.token_url.clone(), .Some(poll_form.clone()), "application/x-www-form-urlencoded")
+            let .Some(poll) = poll_opt else { std.sys.Stdio.eprintln("auth oauth: token polling failed"); return 1u8 }
+            if poll.status == 200u64 {
+                let token_opt = oauth_parse_token(poll.body, now)
+                let .Some(token) = token_opt else { std.sys.Stdio.eprintln("auth oauth: malformed token response"); return 1u8 }
+                access = token.access_token
+                refresh = token.refresh_token
+                expires_at = token.expires_at
+                if !token.scope.is_empty() { granted_scope = token.scope.clone() }
+                done = true
+                break
+            }
+            let error_code = oauth_error_code(poll.body) ?? ""
+            if error_code == "authorization_pending" {
+                ()
+            } else if error_code == "slow_down" {
+                interval = if interval + 5u64 > 30u64 { 30u64 } else { interval + 5u64 }
+            } else {
+                std.sys.Stdio.eprintln("auth oauth: device flow failed (${error_code})")
+                return 1u8
+            }
+            if interval > 0u64 {
+                let sleep_cmd = harness.process.command("/usr/bin/sleep", [std.text.show(interval)])
+                let slept: Option<std.sys.BytesOutput> = try std.sys.run_bytes(sleep_cmd, 1024u64)
+                if slept is .None { break }
+            }
+        }
+        if !done { std.sys.Stdio.eprintln("auth oauth: device flow aborted"); return 1u8 }
+    } else {
+        if endpoints.authorize_url.is_empty() { std.sys.Stdio.eprintln("auth oauth: authorize endpoint is required"); return 2u8 }
+        let verifier = harness.crypto.random_token(32u64) ?? { std.sys.Stdio.eprintln("auth oauth: random source unavailable"); return 1u8 }
+        let state = harness.crypto.random_token(16u64) ?? { std.sys.Stdio.eprintln("auth oauth: random source unavailable"); return 1u8 }
+        let challenge_opt: Option<str> = try harness.crypto.pkce_challenge(verifier.clone())
+        let .Some(challenge) = challenge_opt else { std.sys.Stdio.eprintln("auth oauth: PKCE challenge failed"); return 1u8 }
+        let query = ""
+        oauth_form_add(mut query, "response_type", "code")
+        oauth_form_add(mut query, "client_id", client_id.clone())
+        oauth_form_add(mut query, "redirect_uri", redirect_uri.clone())
+        oauth_form_add(mut query, "state", state.clone())
+        oauth_form_add(mut query, "code_challenge", challenge)
+        oauth_form_add(mut query, "code_challenge_method", "S256")
+        if !scope.is_empty() { oauth_form_add(mut query, "scope", scope.clone()) }
+        let sep = if endpoints.authorize_url.contains("?") { "&" } else { "?" }
+        let authorize_full = "${endpoints.authorize_url}${sep}${query}"
+        std.sys.Stdio.eprintln("Open ${authorize_full}")
+        if open_browser {
+            let browser_cmd = harness.process.command("/usr/bin/xdg-open", [authorize_full.clone()])
+            std.sys.timeout(mut browser_cmd, 5_000_000_000u64)
+            let browser_result: Option<std.sys.BytesOutput> = try std.sys.run_bytes(browser_cmd, 1024u64)
+            let _ = browser_result
+        }
+        std.sys.Stdio.eprintln("Paste the redirect URL:")
+        let pasted_opt = oauth_read_stdin_line()
+        let .Some(pasted) = pasted_opt else { std.sys.Stdio.eprintln("auth oauth: redirect URL is required"); return 2u8 }
+        if pasted.is_empty() || pasted.len() > 8192u64 { std.sys.Stdio.eprintln("auth oauth: redirect URL is invalid"); return 2u8 }
+        let .Some(returned_state) = harness.tools.query_param(pasted.clone(), "state") else { std.sys.Stdio.eprintln("auth oauth: redirect URL is missing state"); return 2u8 }
+        if !harness.crypto.constant_time_eq(std.bytes.of_str(returned_state).view_of(), std.bytes.of_str(state).view_of()) {
+            std.sys.Stdio.eprintln("auth oauth: redirect state mismatch")
+            return 1u8
+        }
+        let .Some(code) = harness.tools.query_param(pasted.clone(), "code") else { std.sys.Stdio.eprintln("auth oauth: redirect URL is missing code"); return 2u8 }
+        if code.is_empty() || code.len() > 4096u64 { std.sys.Stdio.eprintln("auth oauth: authorization code is invalid"); return 2u8 }
+        let token_form = ""
+        oauth_form_add(mut token_form, "grant_type", "authorization_code")
+        oauth_form_add(mut token_form, "code", code)
+        oauth_form_add(mut token_form, "redirect_uri", redirect_uri.clone())
+        oauth_form_add(mut token_form, "client_id", client_id.clone())
+        oauth_form_add(mut token_form, "code_verifier", verifier.clone())
+        let response_opt = oauth_curl_http("POST", endpoints.token_url.clone(), .Some(token_form.clone()), "application/x-www-form-urlencoded")
+        let .Some(response) = response_opt else { std.sys.Stdio.eprintln("auth oauth: token exchange failed"); return 1u8 }
+        if response.status != 200u64 { std.sys.Stdio.eprintln("auth oauth: token exchange rejected"); return 1u8 }
+        let now = oauth_now_secs() ?? { std.sys.Stdio.eprintln("auth oauth: wall clock unavailable"); return 1u8 }
+        let token_opt = oauth_parse_token(response.body, now)
+        let .Some(token) = token_opt else { std.sys.Stdio.eprintln("auth oauth: malformed token response"); return 1u8 }
+        access = token.access_token
+        refresh = token.refresh_token
+        expires_at = token.expires_at
+        if !token.scope.is_empty() { granted_scope = token.scope.clone() }
+    }
+    let account = OAuthAccount { id: account_label.clone(), access_token: access, refresh_token: refresh, token_type: "Bearer", expires_at, issuer: endpoints.issuer.clone(), token_endpoint: endpoints.token_url.clone(), revocation_endpoint: endpoints.revoke_url.clone(), client_id: client_id.clone(), scope: granted_scope.clone(), identity_token_file: identity_token_file.clone(), audience: audience.clone() }
+    if !oauth_login_store(provider.clone(), account) {
+        std.sys.Stdio.eprintln("auth oauth: credential store write failed")
+        return 1u8
+    }
+    oauth_emit("logged in ${provider} ${account_label}", "{\"ok\":true,\"provider\":${std.json.encode<str>(provider.clone())},\"account\":${std.json.encode<str>(account_label.clone())},\"expires_at\":${std.text.show(expires_at)},\"flow\":${if workload_flow { "\"workload\"" } else if device_flow { "\"device\"" } else { "\"pkce\"" }}}", json_output)
+    0u8
+}

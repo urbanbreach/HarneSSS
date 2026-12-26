@@ -19,7 +19,7 @@ priv fn manager_environment(workspace: str) -> Option<Vec<str>> needs { std.sys.
     environment.push("LANG=C.UTF-8")
     environment.push("LC_ALL=C.UTF-8")
     environment.push("TZ=UTC")
-    for name in ["HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME"] {
+    for name in ["HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "HARNESS_AGENT_DIR"] {
         match std.sys.Env.var_bytes(name) {
             .Some(bytes) => {
                 let decoded: Option<str> = try bytes.into_str()
@@ -52,6 +52,105 @@ pub fn run_manager_at_timeout(program: str, args: [str], stdout_limit: u64, time
     }
 }
 
+priv struct ManagerCapture {
+    child: std.sys.IoChild,
+    stdout: std.bytes.Bytes,
+    stderr: std.bytes.Bytes,
+    stdout_eof: bool,
+    stderr_eof: bool,
+}
+
+priv fn ManagerCapture.abort(move capture: ManagerCapture) needs { std.sys.Process } {
+    capture.child.abort()
+}
+
+priv fn ManagerCapture.wait_ready(mut capture: ManagerCapture, deadline: u64, stdout_limit: u64) -> std.sys.Exit needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    loop {
+        let now = std.perf.now_ns()
+        if now >= deadline { fail std.sys.io(std.sys.IoKind.TimedOut, "manager command timed out") }
+        if !capture.stdout_eof {
+            let count = capture.child.read_stdout_within(mut capture.stdout, deadline - now)?
+            if count == 0u64 { capture.stdout_eof = true }
+            if capture.stdout.len() > stdout_limit {
+                fail std.sys.io(std.sys.IoKind.Invalid, "manager command output exceeded its bound")
+            }
+        }
+        if !capture.stderr_eof {
+            let count = capture.child.read_stderr_within(mut capture.stderr, deadline - now)?
+            if count == 0u64 { capture.stderr_eof = true }
+            if capture.stderr.len() > 0u64 {
+                fail std.sys.io(std.sys.IoKind.Invalid, "manager command wrote stderr")
+            }
+        }
+        let exited = capture.child.try_wait()?
+        if capture.stdout_eof && capture.stderr_eof {
+            let .Some(status) = exited else {
+                std.time.sleep(std.time.millis(1))
+                continue
+            }
+            return status
+        }
+        std.time.sleep(std.time.millis(1))
+    }
+}
+
+/// Fixed-manager invocation with bounded stdin bytes (used for raw extension
+/// command arguments so they never enter argv). Same scrubbed environment and
+/// fail-closed capture rules as [[run_manager_at_timeout]].
+pub fn run_manager_with_input_at_timeout(program: str, args: [str], input: [u8], stdout_limit: u64, timeout_ns: u64, workspace: str) -> Option<Vec<u8>> needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if timeout_ns == 0u64 { return .None }
+    let .Some(environment) = manager_environment(workspace) else { return .None }
+    let command = harness.process.command(program, args)
+    command.env = .Some(environment)
+    let options = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Pipe,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        own_group: false,
+        reset_sigpipe: true,
+    }
+    let spawned: Option<std.sys.IoChild> = try {
+        .Some(std.sys.spawn_io(command, options)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(child) = spawned else { return .None }
+    let capture = ManagerCapture {
+        child,
+        stdout: std.bytes.Bytes.new(),
+        stderr: std.bytes.Bytes.new(),
+        stdout_eof: false,
+        stderr_eof: false,
+    }
+    let deadline = std.perf.now_ns() + timeout_ns
+    let ready: std.Result<std.sys.Exit, std.sys.IoError> = try {
+        capture.child.write_all(input)?
+        capture.child.close_stdin()
+        .Ok(capture.wait_ready(deadline, stdout_limit)?)
+    } catch {
+        err => .Err(err),
+    }
+    let status = match move ready {
+        .Ok(status) => status,
+        .Err(_) => {
+            capture.abort()
+            return .None
+        },
+    }
+    let ManagerCapture { child, stdout, .. } = move capture
+    let closed: Option<std.sys.Exit> = try {
+        .Some(child.close_exit()?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(close_status) = closed else { return .None }
+    if close_status != status { return .None }
+    match status {
+        std.sys.Exit.Code { code: 0u8 } => .Some(stdout.into_vec()),
+        _ => .None,
+    }
+}
+
 /// Default-deadline wrapper for startup and capability calls.
 pub fn run_manager_at(program: str, args: [str], stdout_limit: u64, workspace: str) -> Option<Vec<u8>> needs { std.sys.Env, std.sys.Process } {
     run_manager_at_timeout(program, args, stdout_limit, MANAGER_TIMEOUT_NS, workspace)
@@ -66,6 +165,13 @@ pub fn run_manager_at(program: str, args: [str], stdout_limit: u64, workspace: s
 /// descriptor, and FD_CLOEXEC-cleared; the descriptor is held across the spawn
 /// so the child execs "/proc/self/fd/N" (the verified inode) and is released on
 /// every path via close_fd_option.
+pub fn run_manager_with_input_timeout(args: [str], input: [u8], stdout_limit: u64, timeout_ns: u64, workspace: str) -> Option<Vec<u8>> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let resolved = harness.process.fixed_sibling("harness-manager")
+    let .Some((path, held)) = resolved else { return .None }
+    let program = harness.tools.spawn_target(path, held)
+    defer harness.tools.close_fd_option(move held)
+    run_manager_with_input_at_timeout(program, args, input, stdout_limit, timeout_ns, workspace)
+}
 pub fn run_manager_timeout(args: [str], stdout_limit: u64, timeout_ns: u64, workspace: str) -> Option<Vec<u8>> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
     let resolved = harness.process.fixed_sibling("harness-manager")
     let .Some((path, held)) = resolved else { return .None }

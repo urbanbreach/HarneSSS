@@ -1,0 +1,538 @@
+namespace harness.app
+
+priv fn tool_cli_usage() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: harness tool NAME JSON_ARGS [--workspace PATH] [--yes] [--json] | harness tool list [--workspace PATH] [--json]")
+    2u8
+}
+
+priv fn tool_cli_write(text: str, newline: bool) -> bool needs { std.sys.Stdio } {
+    let out = text.clone()
+    if newline && !out.ends_with("\n") { out.push("\n") }
+    let ok: Option<()> = try {
+        std.sys.Stdio.write_out(std.bytes.of_str(out).view_of())?
+        .Some(())
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    ok.is_some()
+}
+
+priv fn extension_has_capability(entry: LockedExtension, capability: str) -> bool {
+    for candidate in entry.manifest.capabilities.view_of() {
+        if candidate == capability { return true }
+    }
+    false
+}
+
+priv fn tool_cli_output(name: str, content: str, uncertain: bool, json: bool) -> u8 needs { std.sys.Stdio } {
+    if json {
+        if name == "codemode" && !content.starts_with("ERROR") {
+            let _ = tool_cli_write(content, true)
+        } else {
+            let payload = "{\"content\":${std.json.encode<str>(content)},\"uncertain\":${if uncertain { "true" } else { "false" }}}"
+            let _ = tool_cli_write(payload, true)
+        }
+    } else {
+        let _ = tool_cli_write(content, false)
+        if !content.ends_with("\n") { let _ = tool_cli_write("", true) }
+    }
+    if content.starts_with("ERROR permission denied") { 3u8 } else if content.starts_with("ERROR") { 1u8 } else { 0u8 }
+}
+
+priv fn tool_cli_extension_output(name: str, content: str, uncertain: bool, structured: str, move images: Vec<harness.provider.ImageBlock>, is_error: bool, json: bool) -> u8 needs { std.sys.Stdio } {
+    if json {
+        let payload = "{\"content\":${std.json.encode<str>(content)},\"uncertain\":${if uncertain { "true" } else { "false" }},\"isError\":${if is_error { "true" } else { "false" }},\"structured\":${std.json.encode<str>(structured)},\"images\":${std.json.encode<Vec<harness.provider.ImageBlock>>(images)}}"
+        let _ = tool_cli_write(payload, true)
+    } else {
+        let _ = tool_cli_write(content, false)
+        if !content.ends_with("\n") { let _ = tool_cli_write("", true) }
+    }
+    if content.starts_with("ERROR permission denied") { 3u8 } else if content.starts_with("ERROR") || is_error { 1u8 } else { 0u8 }
+}
+
+priv fn tool_model_error(message: str, json: bool) -> u8 needs { std.sys.Stdio } {
+    if json {
+        let _ = tool_cli_write("{\"error\":${std.json.encode<str>(message)}}\n", false)
+    } else {
+        let _ = tool_cli_write("ERROR ${message}\n", false)
+    }
+    1u8
+}
+
+priv fn tool_identifier_valid(value: str, maximum: u64) -> bool {
+    if value.len() > maximum { return false }
+    for scalar in value.chars() {
+        if scalar < 0x20u32 || scalar > 0x7eu32 { return false }
+    }
+    true
+}
+
+priv fn tool_args_object_valid(arguments: str) -> bool {
+    let clean = arguments.trim()
+    if clean.len() == 0u64 || clean.len() > 65_536u64 { return false }
+    let bytes = std.bytes.of_str(clean)
+    let checked: Option<bool> = try {
+        let root = std.json.Cursor.new(bytes)
+        .Some(root.kind()? == .Object && root.raw()?.len() == bytes.len())
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    checked ?? false
+}
+
+priv fn tool_list_main(args: [str], start: u64) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let workspace = std.sys.cwd() ?? return 1u8
+    let json = false
+    let index = start
+    while index < args.len() {
+        if args[index] == "--json" {
+            json = true
+            index += 1u64
+        } else if args[index] == "--workspace" {
+            index += 1u64
+            if index >= args.len() { return tool_cli_usage() }
+            workspace = args[index].clone()
+            index += 1u64
+        } else {
+            return tool_cli_usage()
+        }
+    }
+    if !workspace.starts_with("/") { return tool_cli_usage() }
+    let spawn = capability_spawn_config(workspace)
+    let caps = if spawn.configured { load_runtime_capabilities(workspace.clone(), MCP_INDIRECT_WAIT_MS) } else { harness.tools.Capabilities.disabled() }
+    let schemas = harness.tools.schemas_for_catalog(caps)
+    let ext_tools = list_extension_tools()
+    let out = ""
+    if json {
+        out.push("[")
+        let first = true
+        for i in 0..schemas.len() {
+            if !first { out.push(",") }
+            first = false
+            let schema = schemas[i]
+            out.push("{\"name\":${std.json.encode<str>(schema.name)},\"description\":${std.json.encode<str>(schema.description)},\"parameters\":${schema.parameters}}")
+        }
+        for tool in ext_tools.view_of() {
+            if !first { out.push(",") }
+            first = false
+            out.push("{\"name\":${std.json.encode<str>(tool.exposed_name)},\"description\":${std.json.encode<str>(tool.description)},\"parameters\":${tool.parameters},\"idempotent\":${if tool.idempotent { "true" } else { "false" }}}")
+        }
+        out.push("]\n")
+    } else {
+        for schema in schemas.view_of() {
+            out.push("${schema.name}\t${schema.description}\n")
+        }
+        for tool in ext_tools.view_of() {
+            out.push("${tool.exposed_name}\t${tool.description}\n")
+        }
+    }
+    if tool_cli_write(out, false) { 0u8 } else { 1u8 }
+}
+
+priv fn tool_models_main(args: [str], flags_start: u64) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Stdio, std.os.Libc } {
+    if args.len() < 6u64 { return tool_cli_usage() }
+    let operation = args[2]
+    let provider = args[3]
+    let model = args[4]
+    let request_json = args[5]
+    let workspace = std.sys.cwd() ?? return 1u8
+    let json = false
+    let index = flags_start
+    while index < args.len() {
+        if args[index] == "--workspace" {
+            index += 1u64
+            if index >= args.len() { return tool_cli_usage() }
+            workspace = args[index].clone()
+            index += 1u64
+        } else if args[index] == "--json" {
+            json = true
+            index += 1u64
+        } else if args[index] == "--yes" {
+            index += 1u64
+        } else {
+            return tool_cli_usage()
+        }
+    }
+    if !workspace.starts_with("/") { return tool_cli_usage() }
+    if model.is_empty() || request_json.len() > 131_072u64 {
+        return tool_model_error("invalid model request", json)
+    }
+    let config_opt: Option<harness.provider.ProviderConfig> = try {
+        .Some(harness.app.load_provider(workspace.clone())?)
+    } catch {
+        std.sys.IoError { path, .. } => {
+            return tool_model_error("model configuration error: ${path}", json)
+        },
+    }
+    let .Some(config) = config_opt else { return tool_model_error("model configuration is unavailable", json) }
+    let effective_provider = if provider.is_empty() { config.provider_id.clone() } else { provider.clone() }
+    if effective_provider.is_empty() {
+        return tool_model_error("a provider is required", json)
+    }
+    if !config.provider_id.is_empty() && config.provider_id != effective_provider {
+        return tool_model_error("requested provider '${effective_provider}' does not match configured provider '${config.provider_id}'", json)
+    }
+    if operation == "decide" {
+        let result_opt: Option<harness.provider.DecisionResult> = try {
+            .Some(harness.app.run_catalog_decision(config, effective_provider.clone(), model.clone(), request_json.clone())?)
+        } catch {
+            std.sys.IoError { path, .. } => {
+                return tool_model_error(path, json)
+            },
+        }
+        let .Some(result) = result_opt else { return tool_model_error("decision model call failed", json) }
+        let _ = tool_cli_write("${std.json.encode<harness.provider.DecisionResult>(result)}\n", false)
+        return 0u8
+    }
+    if operation == "image" {
+        let result_opt: Option<harness.provider.ImageGenerationResult> = try {
+            .Some(harness.app.run_catalog_image(config, effective_provider.clone(), model.clone(), request_json.clone())?)
+        } catch {
+            std.sys.IoError { path, .. } => {
+                return tool_model_error(path, json)
+            },
+        }
+        let .Some(result) = result_opt else { return tool_model_error("image model call failed", json) }
+        let _ = tool_cli_write("${std.json.encode<harness.provider.ImageGenerationResult>(result)}\n", false)
+        return 0u8
+    }
+    tool_cli_usage()
+}
+
+priv fn tool_extension_helper_main(args: [str], start: u64) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.os.Libc } {
+    if args.len() < start + 1u64 { return tool_cli_usage() }
+    let operation = args[start]
+    if operation == "globals" {
+        let workspace = std.sys.cwd() ?? return 1u8
+        let index = start + 1u64
+        while index < args.len() {
+            if args[index] == "--workspace" {
+                index += 1u64
+                if index >= args.len() { return tool_cli_usage() }
+                workspace = args[index].clone()
+                index += 1u64
+            } else if args[index] == "--json" {
+                index += 1u64
+            } else {
+                return tool_cli_usage()
+            }
+        }
+        if !workspace.starts_with("/") { return tool_cli_usage() }
+        let out = "["
+        let lock_opt: Option<ExtensionLock> = try { .Some(load_lock()?) } catch { std.sys.IoError { .. } => .None }
+        match lock_opt {
+            .Some(lock) => {
+                let first = true
+                for entry in lock.extensions.view_of() {
+                    if !entry.enabled || !entry.trusted || entry.manifest.api_version != 2u64 { continue }
+                    if !extension_has_capability(entry.clone(), "codemode") { continue }
+                    let (resident, response, error) = call_extension_with_permission(entry.manifest.id.clone(), "codemode", "list", "{}", 10_000_000_000u64, false)
+                    match move resident {
+                        .Some(value) => Resident.abort(move value),
+                        .None => (),
+                    }
+                    let _ = error
+                    match move response {
+                        .Some(value) if value.ok => {
+                            let trimmed = value.payload.trim().clone()
+                            if trimmed.starts_with("[") && trimmed.ends_with("]") {
+                                let inner = trimmed[1u64..trimmed.len() - 1u64].clone()
+                                if !inner.trim().is_empty() {
+                                    if !first { out.push(",") }
+                                    out.push(inner)
+                                    first = false
+                                }
+                            }
+                        },
+                        _ => (),
+                    }
+                }
+            },
+            .None => (),
+        }
+        out.push("]")
+        let _ = tool_cli_write("${out}\n", false)
+        return 0u8
+    }
+    if operation == "call" {
+        if args.len() < start + 3u64 { return tool_cli_usage() }
+        let global_name = args[start + 1u64]
+        let args_json = args[start + 2u64]
+        let workspace = std.sys.cwd() ?? return 1u8
+        let json = false
+        let approved = false
+        let index = start + 3u64
+        while index < args.len() {
+            if args[index] == "--workspace" {
+                index += 1u64
+                if index >= args.len() { return tool_cli_usage() }
+                workspace = args[index].clone()
+                index += 1u64
+            } else if args[index] == "--json" {
+                json = true
+                index += 1u64
+            } else if args[index] == "--yes" {
+                approved = true
+                index += 1u64
+            } else {
+                return tool_cli_usage()
+            }
+        }
+        if !workspace.starts_with("/") { return tool_cli_usage() }
+        if global_name.is_empty() || global_name.len() > 128u64 || args_json.len() > 131_072u64 {
+            return tool_model_error("invalid extension global call", json)
+        }
+        let lock_opt: Option<ExtensionLock> = try { .Some(load_lock()?) } catch { std.sys.IoError { .. } => .None }
+        let .Some(lock) = lock_opt else { return tool_model_error("extension lock is unavailable", json) }
+        for entry in lock.extensions.view_of() {
+            if !entry.enabled || !entry.trusted || entry.manifest.api_version != 2u64 { continue }
+            if !extension_has_capability(entry.clone(), "codemode") { continue }
+            let payload = "{\"name\":${std.json.encode<str>(global_name.clone())},\"arguments\":${args_json}}"
+            let (resident, response, error) = call_extension_with_permission(entry.manifest.id.clone(), "codemode", "call", payload, 30_000_000_000u64, approved)
+            match move resident {
+                .Some(value) => Resident.abort(move value),
+                .None => (),
+            }
+            let _ = error
+            match move response {
+                .Some(value) if value.ok => {
+                    let trimmed = value.payload.trim().clone()
+                    if trimmed.is_empty() { return tool_model_error("extension global returned no value", json) }
+                    let _ = tool_cli_write("${trimmed}\n", false)
+                    return 0u8
+                },
+                .Some(_) => continue,
+                .None => continue,
+            }
+        }
+        return tool_model_error("extension global is unavailable", json)
+    }
+    tool_cli_usage()
+}
+
+priv fn tool_hook_before_payload(workspace: str, tool_name: str, args_json: str, call_id: str, idempotency_key: str) -> str {
+    "{\"workspace\":${std.json.encode<str>(workspace.clone())},\"tool\":${std.json.encode<str>(tool_name.clone())},\"arguments\":${args_json},\"callId\":${std.json.encode<str>(call_id.clone())},\"idempotencyKey\":${std.json.encode<str>(idempotency_key.clone())}}"
+}
+
+priv fn tool_hook_after_payload(workspace: str, tool_name: str, args_json: str, content: str, uncertain: bool, call_id: str, idempotency_key: str) -> str {
+    let is_error = content.starts_with("ERROR")
+    "{\"workspace\":${std.json.encode<str>(workspace.clone())},\"tool\":${std.json.encode<str>(tool_name.clone())},\"arguments\":${args_json},\"result\":{\"content\":${std.json.encode<str>(content.clone())},\"uncertain\":${if uncertain { "true" } else { "false" }},\"isError\":${if is_error { "true" } else { "false" }}},\"callId\":${std.json.encode<str>(call_id.clone())},\"idempotencyKey\":${std.json.encode<str>(idempotency_key.clone())}}"
+}
+
+priv fn tool_before_hook(approve: bool, workspace: str, tool_name: str, args_json: str, call_id: str, idempotency_key: str) -> (bool, str, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let payload = tool_hook_before_payload(workspace.clone(), tool_name.clone(), args_json.clone(), call_id.clone(), idempotency_key.clone())
+    let dispatch = harness.app.run_extension_hooks("before_tool_call", payload, approve)
+    if dispatch.decision == "deny" {
+        return (false, args_json.clone(), "extension hook denied: ${dispatch.message}")
+    }
+    if dispatch.decision == "allow" { return (true, args_json.clone(), "") }
+    if dispatch.decision != "modify" {
+        return (false, args_json.clone(), "extension hook denied: invalid before_tool_call decision")
+    }
+    let decoded: Option<harness.extension.HookToolEvent> = try {
+        .Some(std.json.decode<harness.extension.HookToolEvent>(dispatch.payload.clone())?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(modified) = decoded else {
+        return (false, args_json.clone(), "extension hook denied: invalid before_tool_call modification")
+    }
+    if modified.tool != tool_name || modified.callId != call_id || !modified.arguments.is_object() {
+        return (false, args_json.clone(), "extension hook denied: invalid before_tool_call modification")
+    }
+    let encoded = std.json.encode<std.json.Value>(modified.arguments)
+    if encoded.len() > harness.extension.MAX_MESSAGE_BYTES {
+        return (false, args_json.clone(), "extension hook denied: invalid before_tool_call modification")
+    }
+    (true, encoded.clone(), "")
+}
+
+priv fn tool_apply_result_hook(event: str, allow_uncertain_change: bool, approve: bool, workspace: str, tool_name: str, args_json: str, content: str, uncertain: bool, call_id: str, idempotency_key: str) -> (str, bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let payload = tool_hook_after_payload(workspace.clone(), tool_name.clone(), args_json.clone(), content.clone(), uncertain, call_id.clone(), idempotency_key.clone())
+    let dispatch = harness.app.run_extension_hooks(event.clone(), payload, approve)
+    if dispatch.decision == "deny" {
+        return ("ERROR extension hook denied: ${dispatch.message}", uncertain)
+    }
+    if dispatch.decision == "allow" { return (content.clone(), uncertain) }
+    if dispatch.decision != "modify" { return (content.clone(), uncertain) }
+    let decoded: Option<harness.extension.HookToolResultEvent> = try {
+        .Some(std.json.decode<harness.extension.HookToolResultEvent>(dispatch.payload.clone())?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(modified) = decoded else {
+        return ("ERROR extension hook denied: invalid ${event} modification", uncertain)
+    }
+    if modified.tool != tool_name {
+        return ("ERROR extension hook denied: invalid ${event} modification", uncertain)
+    }
+    let next_content = modified.result.content.clone()
+    let next_uncertain = if allow_uncertain_change { modified.result.uncertain } else { uncertain }
+    let final_content = if modified.result.isError && !next_content.starts_with("ERROR") {
+        if next_content.is_empty() { "ERROR hooked tool failure" } else { "ERROR ${next_content}" }
+    } else {
+        next_content.clone()
+    }
+    (final_content, next_uncertain)
+}
+
+priv fn tool_after_hooks(approve: bool, workspace: str, tool_name: str, args_json: str, content: str, uncertain: bool, call_id: str, idempotency_key: str) -> (str, bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let after = tool_apply_result_hook("after_tool_call", true, approve, workspace.clone(), tool_name.clone(), args_json.clone(), content.clone(), uncertain, call_id.clone(), idempotency_key.clone())
+    let (after_content, after_uncertain) = after
+    tool_apply_result_hook("tool_result", false, approve, workspace.clone(), tool_name.clone(), args_json.clone(), after_content.clone(), after_uncertain, call_id.clone(), idempotency_key.clone())
+}
+
+pub fn tool_main(args: [str]) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    if args.len() >= 1u64 && args[0] == "list" {
+        return tool_list_main(args, 1u64)
+    }
+    if args.len() >= 2u64 && args[0] == "tool" && args[1] == "list" {
+        return tool_list_main(args, 2u64)
+    }
+    if args.len() >= 2u64 && args[0] == "tool" && args[1] == "--extensions" {
+        return tool_extension_helper_main(args, 2u64)
+    }
+    if args.len() >= 2u64 && args[0] == "tool" && args[1] == "--models" {
+        return tool_models_main(args, 6u64)
+    }
+    if args.len() < 3u64 { return tool_cli_usage() }
+    let name = args[1].clone()
+    let arguments = args[2].clone()
+    let workspace = std.sys.cwd() ?? return 1u8
+    let approve_all = false
+    let json = false
+    let full_result = false
+    let parent_call = ""
+    let call_id = ""
+    let idempotency_key = ""
+    let index = 3u64
+    while index < args.len() {
+        if args[index] == "--yes" {
+            approve_all = true
+            index += 1u64
+        } else if args[index] == "--json" {
+            json = true
+            index += 1u64
+        } else if args[index] == "--full-result" {
+            full_result = true
+            index += 1u64
+        } else if args[index] == "--parent-call" {
+            index += 1u64
+            if index >= args.len() { return tool_cli_usage() }
+            parent_call = args[index].clone()
+            index += 1u64
+        } else if args[index] == "--call-id" {
+            index += 1u64
+            if index >= args.len() { return tool_cli_usage() }
+            call_id = args[index].clone()
+            index += 1u64
+        } else if args[index] == "--idempotency-key" {
+            index += 1u64
+            if index >= args.len() { return tool_cli_usage() }
+            idempotency_key = args[index].clone()
+            index += 1u64
+        } else if args[index] == "--workspace" {
+            index += 1u64
+            if index >= args.len() { return tool_cli_usage() }
+            workspace = args[index].clone()
+            index += 1u64
+        } else {
+            return tool_cli_usage()
+        }
+    }
+    if !workspace.starts_with("/") { return tool_cli_usage() }
+    if !tool_identifier_valid(call_id.clone(), 256u64) || !tool_identifier_valid(idempotency_key.clone(), 256u64) {
+        return tool_cli_usage()
+    }
+    if !tool_args_object_valid(arguments.clone()) {
+        if json {
+            let _ = tool_cli_write("{\"error\":\"invalid tool arguments\"}", true)
+        } else {
+            let _ = tool_cli_write("ERROR invalid tool arguments", true)
+        }
+        return 2u8
+    }
+    let original_arguments = arguments.clone()
+    let hook_call_id = if call_id.is_empty() { parent_call.clone() } else { call_id.clone() }
+    let before = tool_before_hook(approve_all, workspace.clone(), name.clone(), arguments.clone(), hook_call_id.clone(), idempotency_key.clone())
+    let (allowed, hooked_arguments, deny_message) = before
+    if !allowed {
+        return tool_cli_output(name, "ERROR ${deny_message}", false, json)
+    }
+    arguments = hooked_arguments
+    if name.starts_with("ext__") {
+        let tools = list_extension_tools()
+        let found = extension_tool_spec_lookup(tools.view_of(), name.clone())
+        let .Some(spec) = found else {
+            return tool_model_error("tool ${name} is disabled by configuration", json)
+        }
+        if !approve_all {
+            return tool_cli_output(name, "ERROR permission denied", false, json)
+        }
+        let called = call_extension_tool(spec.extension.clone(), spec.name.clone(), arguments.clone(), approve_all)
+        let (result_opt, error_opt) = called
+        let raw_content = ""
+        let raw_uncertain = false
+        let raw_structured = ""
+        let raw_images = Vec.new<harness.provider.ImageBlock>()
+        let raw_is_error = false
+        match move result_opt {
+            .Some(result) => {
+                raw_structured = result.structured.clone()
+                raw_images = result.images.clone()
+                raw_is_error = result.is_error
+                if result.content.is_empty() && !result.structured.is_empty() {
+                    raw_content = result.structured.clone()
+                } else if !result.structured.is_empty() && !result.content.contains(result.structured.clone()) {
+                    raw_content = "${result.content}\n${result.structured}"
+                } else if result.content.is_empty() {
+                    raw_content = if result.is_error { "ERROR extension tool failed" } else { "" }
+                } else {
+                    raw_content = result.content.clone()
+                }
+            },
+            .None => {
+                let message = match move error_opt {
+                    .Some(value) => value,
+                    .None => "extension tool failed",
+                }
+                raw_content = "ERROR ${message}"
+                raw_is_error = true
+            },
+        }
+        let hooked = tool_after_hooks(approve_all, workspace.clone(), name.clone(), original_arguments.clone(), raw_content, raw_uncertain, hook_call_id.clone(), idempotency_key.clone())
+        let (content, uncertain) = hooked
+        return tool_cli_extension_output(name, content, uncertain, raw_structured, move raw_images, raw_is_error, json)
+    }
+    let spawn = capability_spawn_config(workspace)
+    let caps = if spawn.configured { load_runtime_capabilities(workspace.clone(), MCP_INDIRECT_WAIT_MS) } else { harness.tools.Capabilities.disabled() }
+    let parsed: Option<harness.tools.Action> = try {
+        .Some(harness.tools.parse_action_for_with_options(workspace, name, arguments.clone(), caps, parent_call.clone(), full_result)?)
+    } catch {
+        std.sys.IoError { kind, path } => {
+            let message = if kind is .Invalid { "invalid tool arguments: ${path}" } else { "tool error: ${path}" }
+            if json {
+                let _ = tool_cli_write("{\"error\":${std.json.encode<str>(message)}}", true)
+            } else {
+                let _ = tool_cli_write("ERROR ${message}", true)
+            }
+            return 2u8
+        },
+        std.json.Bad { .. } => {
+            if json {
+                let _ = tool_cli_write("{\"error\":\"invalid tool arguments\"}", true)
+            } else {
+                let _ = tool_cli_write("ERROR invalid tool arguments", true)
+            }
+            return 2u8
+        },
+    }
+    let .Some(action) = parsed else { return 2u8 }
+    let approved = approve_all || !action.ask
+    let completion = harness.tools.run_action_for(workspace, move action, approved, caps, spawn)
+    let raw_content = completion.content
+    let raw_uncertain = completion.uncertain
+    let hooked = tool_after_hooks(approve_all, workspace.clone(), name.clone(), original_arguments.clone(), raw_content, raw_uncertain, hook_call_id.clone(), idempotency_key.clone())
+    let (content, uncertain) = hooked
+    tool_cli_output(name, content, uncertain, json)
+}

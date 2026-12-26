@@ -1,0 +1,230 @@
+namespace harness.app
+
+// Headless JSONL v2 event stream (`--mode json-v2` / `harness json-v2`).
+// A session header is followed by session-shaped events compatible with RPC
+// mode. Legacy `ask --json` remains the v1 event stream.
+
+priv const JV2_MAX_QUEUED: u64 = 16u64
+
+priv fn jv2_usage() -> u8 needs { std.sys.Stdio } {
+    cli_usage("usage: harness --mode json-v2 [FLAGS] PROMPT...")
+}
+
+pub const JV2_HELP: str = """
+usage: harness json-v2 [--mode json-v2] [FLAGS] [--] PROMPT...
+
+Emits a versioned JSONL v2 session header followed by message, thinking,
+tool, usage, retry, compaction, queue, permission, and end events on stdout.
+Flags mirror harness ask: --fake --yes --session --resume --continue
+--session-id --session-dir --no-session --name --thinking --models --tools
+--exclude-tools --no-tools --no-skills --no-prompts --no-extensions
+--no-themes --no-resources --no-context-files --system-prompt
+--append-system-prompt --steer TEXT --follow-up TEXT --offline --verbose
+"""
+
+pub fn json_v2_main(args: [str]) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    if args.len() < 2u64 { return jv2_usage() }
+    let run_flags = CliRunFlags {}
+    let session_opts = CliSessionOptions {}
+    let resources = CliResourceOptions {}
+    let tool_filters = CliToolFilterOptions {}
+    let prompts = CliPromptOptions {}
+    let steering = Vec.new<str>()
+    let follow_up = Vec.new<str>()
+    let start = 1u64
+    loop {
+        if start >= args.len() { break }
+        if args[start] == "--help" || args[start] == "-h" {
+            return cli_help(JV2_HELP)
+        }
+        if args[start] == "--mode" {
+            start += 1u64
+            if start >= args.len() || args[start] != "json-v2" { return jv2_usage() }
+            start += 1u64
+        } else if args[start] == "--mode=json-v2" {
+            start += 1u64
+        } else if is_tool_filter_option(args[start]) {
+            let .Some(next_index) = parse_tool_filter_option(mut tool_filters, args, start) else { return jv2_usage() }
+            start = next_index
+        } else if parse_resource_option(mut resources, args[start]) {
+            start += 1u64
+        } else if is_prompt_option(args[start]) {
+            let .Some(next_index) = parse_prompt_option(mut prompts, args, start) else { return jv2_usage() }
+            start = next_index
+        } else if parse_run_flag(mut run_flags, args[start]) {
+            start += 1u64
+        } else if args[start] == "--" {
+            start += 1u64
+            break
+        } else if is_session_option(args[start]) {
+            let .Some(next_index) = parse_session_option(mut session_opts, args, start, true, false, false, false) else { return jv2_usage() }
+            start = next_index
+        } else if args[start] == "--steer" || args[start] == "--follow-up" {
+            let is_steer = args[start] == "--steer"
+            start += 1u64
+            if start >= args.len() || steering.len() + follow_up.len() >= JV2_MAX_QUEUED { return jv2_usage() }
+            let value = args[start].clone()
+            if value.is_empty() || value.len() > 65_536u64 || value.contains("\0") { return jv2_usage() }
+            if is_steer { steering.push(value) } else { follow_up.push(value) }
+            start += 1u64
+        } else if args[start].starts_with("--steer=") || args[start].starts_with("--follow-up=") {
+            let arg = args[start].clone()
+            let is_steer = arg.starts_with("--steer=")
+            let value = if is_steer { arg[8..].clone() } else { arg[12..].clone() }
+            if steering.len() + follow_up.len() >= JV2_MAX_QUEUED || value.is_empty() || value.len() > 65_536u64 || value.contains("\0") { return jv2_usage() }
+            if is_steer { steering.push(value) } else { follow_up.push(value) }
+            start += 1u64
+        } else {
+            break
+        }
+    }
+    let CliRunFlags { fake, approve_all, resume, continue_latest, no_session } = run_flags
+    let CliSessionOptions { name: session_name, dir: session_dir, display_name, thinking: thinking_override, explicit_session } = session_opts
+    if continue_latest && session_name.is_some() { return jv2_usage() }
+    if no_session && (resume || continue_latest || session_name.is_some()) { return jv2_usage() }
+    if resources.no_tools && !tool_filters.include.is_empty() { return jv2_usage() }
+    let workspace = std.sys.cwd() ?? return 1u8
+    let selection = CliSessionSelection { name: session_name, resume }
+    if !cli_select_session(mut selection, continue_latest, no_session, workspace.clone(), session_dir.clone()) {
+        return 1u8
+    }
+    let CliSessionSelection { name: session_name, resume } = selection
+    if resume && session_name.is_none() && !continue_latest { return jv2_usage() }
+    let prompt_opt = assemble_prompt(args, start, workspace)
+    let .Some(assembled) = prompt_opt else { return jv2_usage() }
+    let prompt = assembled.text
+    let prompt_sources = assembled.images
+    let virtual_mode = harness.app.configured_virtual_selection(workspace.clone()) is .Some(_)
+    let startup = cli_load_provider_config(fake, workspace.clone(), virtual_mode, no_session, session_name.clone(), resume, session_dir.clone())
+    let .Some(start) = startup else { return 1u8 }
+    let routed_state = start.routed_state
+    let config = start.config
+    if cli_finish_provider_config(mut config, thinking_override, prompts, resources, tool_filters, workspace.clone(), session_name.clone(), "json-v2") is .Some(code) {
+        return code
+    }
+    let completed = cli_complete_startup_session(mut config, workspace.clone(), session_name.clone(), resume, session_dir.clone(), display_name.clone(), no_session, virtual_mode, routed_state, resources, move prompt)
+    let .Some(startup_session) = completed else { return 1u8 }
+    let CliStartupSession { secrets, store, resume_state, prompt } = move startup_session
+    let session_id = match session_name.clone() {
+        .Some(label) => label.clone(),
+        .None => "transient",
+    }
+    let header = "{\"type\":\"session\",\"version\":2,\"id\":${std.json.encode<str>(session_id)},\"cwd\":${std.json.encode<str>(workspace)}}\n"
+    let _ = cli_write_line(header)
+    let _ = cli_write_line(cli_queue_update_line(steering.view_of(), follow_up.view_of(), secrets.view_of()))
+    let prompt_images = match prepare_prompt_images(config.clone(), move prompt_sources) {
+        .Some(images) => images,
+        .None => return jv2_usage(),
+    }
+    let (agent, session) = cli_start_agent(config, workspace, prompt, move prompt_images, move resume_state)
+    let mut_store = store
+    let CliStoreInitResult { store: start_store, ok } = cli_initialize_store(move mut_store, agent, resume)
+    if !ok {
+        session.abort()
+        harness.agent.Agent.close(move agent)
+        std.sys.Stdio.eprintln("session initialization failed")
+        return 1u8
+    }
+    mut_store = start_store
+    let _ = cli_write_line(CLI_EVENT_AGENT_START)
+    cli_write_user_turn(prompt, secrets.view_of())
+    let code = 0u8
+    loop {
+        let (next_agent, next_session, event) = harness.agent.Agent.next_with_hooks(agent, session, { event, payload => harness.app.extension_hook_decision(event, payload, approve_all) })
+        agent = next_agent
+        session = next_session
+        mut_store = mut_store.record(agent)
+        let terminal = event is .Done || event is .Error || event is .Cancelled
+        let force = terminal || event is .Permission || event is .ToolResult
+        let (next_store, flushed) = mut_store.flush(agent, force)
+        mut_store = next_store
+        if !flushed {
+            session.abort()
+            harness.agent.Agent.close(move agent)
+            std.sys.Stdio.eprintln("session persistence failed")
+            return 1u8
+        }
+        match event {
+            .Pending => (),
+            .Thinking { delta } => {
+                let _ = cli_write_line(cli_delta_line("thinking_delta", delta, secrets.view_of()))
+            },
+            .Text { delta } => {
+                let _ = cli_write_line(cli_delta_line("text_delta", delta, secrets.view_of()))
+            },
+            .Retry { attempt, message } => {
+                let _ = cli_write_line(cli_retry_line(attempt, message, secrets.view_of()))
+            },
+            .Usage { input, output, cache_read, cache_write } => {
+                let _ = cli_write_line(cli_usage_line(config, input, output, cache_read, cache_write))
+            },
+            .Compaction { reason, summary_upto, changed } => {
+                let _ = cli_write_line(cli_compaction_line(reason, summary_upto, changed, secrets.view_of()))
+            },
+            .Permission { action, .. } => {
+                if approve_all {
+                    agent = harness.agent.Agent.decide(move agent, true)
+                } else {
+                    let _ = cli_write_line(cli_permission_request_line(action, secrets.view_of()))
+                    agent = harness.agent.Agent.decide(move agent, false)
+                    session.abort()
+                    harness.agent.Agent.close(move agent)
+                    return 3u8
+                }
+            },
+            .ToolResult { name, content } => {
+                let _ = cli_write_line(cli_tool_result_line(name, content, secrets.view_of()))
+            },
+            .Done { text } => {
+                let _ = cli_write_line(cli_message_end_line("assistant", text, secrets.view_of()))
+                let _ = cli_write_line(CLI_EVENT_TURN_END)
+                let popped_steering: Option<str> = cli_pop_text(mut steering)
+                let next_prompt: Option<str> = match move popped_steering {
+                    .Some(value) => .Some(value),
+                    .None => cli_pop_text(mut follow_up),
+                }
+                match move next_prompt {
+                    .Some(queued) => {
+                        let _ = cli_write_line(cli_queue_update_line(steering.view_of(), follow_up.view_of(), secrets.view_of()))
+                        let (next_agent, next_session) = harness.agent.Agent.follow_up(move agent, queued.clone(), move session)
+                        agent = next_agent
+                        session = next_session
+                        mut_store = mut_store.record(agent)
+                        let (next_store, flushed) = mut_store.flush(agent, true)
+                        mut_store = next_store
+                        if !flushed {
+                            session.abort()
+                            harness.agent.Agent.close(move agent)
+                            std.sys.Stdio.eprintln("session persistence failed")
+                            return 1u8
+                        }
+                        cli_write_user_turn(queued, secrets.view_of())
+                        continue
+                    },
+                    .None => {
+                        let _ = cli_write_line(CLI_EVENT_AGENT_END)
+                        let _ = cli_write_line(CLI_EVENT_AGENT_SETTLED)
+                    },
+                }
+                break
+            },
+            .Error { message } => {
+                let _ = cli_write_line(cli_error_line(message, secrets.view_of()))
+                let _ = cli_write_line(CLI_EVENT_AGENT_END)
+                let _ = cli_write_line(CLI_EVENT_AGENT_SETTLED)
+                code = 1u8
+                break
+            },
+            .Cancelled => {
+                let _ = cli_write_line(CLI_EVENT_AGENT_SETTLED_ABORTED)
+                code = 130u8
+                break
+            },
+        }
+    }
+    let (next_store, _) = mut_store.flush(agent, true)
+    mut_store = next_store
+    session.abort()
+    harness.agent.Agent.close(move agent)
+    code
+}

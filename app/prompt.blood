@@ -4,11 +4,11 @@ namespace harness.app
 // text, defaults, and expanded text never leave the runtime: the fixed
 // manager only ever receives `content runtime --workspace W --prompt ID
 // --frames`. The accepted argument grammar and substitution behavior follow
-// the reference compatibility contract (parseCommandArgs/substituteArgs) for the supported
-// subset; slice syntax (${@:N}, ${@:N:L}), frontmatter, and argument-hint are
-// deliberately outside this subset and are rejected or ignored as documented
-// below. Every limit failure is a fixed atomic expansion error: no partial
-// output is ever returned.
+// the reference compatibility contract (parseCommandArgs/substituteArgs),
+// including position slicing (${@:N}, ${@:N:L}) and leading Markdown
+// frontmatter (`description`, `argument-hint`). Every limit failure and
+// malformed placeholder/frontmatter is a fixed atomic expansion error: no
+// partial output is ever returned.
 
 pub const MAX_PROMPT_RAW_ARGS_BYTES: u64 = 4_096u64
 pub const MAX_PROMPT_ARGS: u64 = 16u64
@@ -17,6 +17,235 @@ pub const MAX_PROMPT_DEFAULT_BYTES: u64 = 4_096u64
 pub const MAX_PROMPT_CANDIDATES: u64 = 64u64
 pub const MAX_PROMPT_OUTPUT_BYTES: u64 = 65_536u64
 pub const MAX_PROMPT_INDEX: u64 = 16u64
+pub const MAX_PROMPT_FRONTMATTER_BYTES: u64 = 16_384u64
+pub const MAX_PROMPT_DESCRIPTION_BYTES: u64 = 4_096u64
+pub const MAX_PROMPT_ARGUMENT_HINT_BYTES: u64 = 256u64
+pub const MAX_SKILL_FRONTMATTER_BYTES: u64 = 16_384u64
+pub const MAX_SKILL_DESCRIPTION_BYTES: u64 = 1_024u64
+pub const MAX_SKILL_ARGUMENT_HINT_BYTES: u64 = 256u64
+pub const MAX_SKILL_BODY_BYTES: u64 = 65_536u64
+
+pub struct PromptTemplate {
+    pub description: str
+    pub argument_hint: str
+    pub body: str
+}
+
+pub struct SkillTemplate {
+    pub name: str
+    pub description: str
+    pub argument_hint: str
+    pub disable_model_invocation: bool
+    pub user_invocable: bool
+    pub body: str
+}
+
+priv fn prompt_line_span(text: str, start: u64) -> (u64, u64) {
+    let cursor = start
+    let n = text.len()
+    while cursor < n && text.byte(cursor) != 10u8 { cursor += 1u64 }
+    let line_end = if cursor > start && text.byte(cursor - 1u64) == 13u8 { cursor - 1u64 } else { cursor }
+    let after = if cursor < n { cursor + 1u64 } else { cursor }
+    (line_end, after)
+}
+
+priv fn unquote_frontmatter_scalar(value: str) -> Option<str> {
+    let trimmed = value.trim().clone()
+    if trimmed.is_empty() { return .Some(trimmed) }
+    let first = trimmed.byte(0u64)
+    if first != 34u8 && first != 39u8 { return .Some(trimmed) }
+    if trimmed.len() < 2u64 || trimmed.byte(trimmed.len() - 1u64) != first { return .None }
+    .Some(trimmed[1u64..trimmed.len() - 1u64].clone())
+}
+
+priv fn parse_frontmatter_bool(value: str) -> Option<bool> {
+    if value == "true" { return .Some(true) }
+    if value == "false" { return .Some(false) }
+    .None
+}
+
+priv fn valid_skill_metadata(text: str) -> bool {
+    for scalar in text.chars() {
+        let control = scalar < 0x20u32 || (scalar >= 0x7fu32 && scalar <= 0x9fu32)
+        let separator = scalar == 0x85u32 || scalar == 0x2028u32 || scalar == 0x2029u32
+        let bidi = (scalar >= 0x202au32 && scalar <= 0x202eu32) || (scalar >= 0x2066u32 && scalar <= 0x2069u32) || scalar == 0xfeffu32
+        if control || separator || bidi { return false }
+    }
+    true
+}
+
+priv struct FrontmatterPair {
+    key: str
+    value: str
+}
+
+/// Parse one optional or required Markdown frontmatter block into key/value
+/// pairs plus the body. Duplicate known-key policy and per-key validation stay
+/// with the caller; syntax, block scalars, bounds, and quoting are shared.
+priv fn parse_frontmatter(template: str, max_bytes: u64, required: bool) -> Option<(Vec<FrontmatterPair>, str)> {
+    let n = template.len()
+    if n == 0u64 {
+        if required { return .None }
+        return .Some((Vec.new<FrontmatterPair>(), template.clone()))
+    }
+    let (first_end, first_after) = prompt_line_span(template, 0u64)
+    if template[0..first_end].trim() != "---" {
+        if required { return .None }
+        return .Some((Vec.new<FrontmatterPair>(), template.clone()))
+    }
+    if first_after >= n { return .None }
+    let cursor = first_after
+    let close_found = false
+    let close_line_start = 0u64
+    let body_start = 0u64
+    while cursor <= n {
+        if cursor == n { break }
+        let (line_end, after) = prompt_line_span(template, cursor)
+        if template[cursor..line_end].trim() == "---" {
+            close_line_start = cursor
+            body_start = after
+            close_found = true
+            break
+        }
+        cursor = after
+    }
+    if !close_found { return .None }
+    if close_line_start - first_after > max_bytes { return .None }
+    let pairs = Vec.new<FrontmatterPair>()
+    let lines = template[first_after..close_line_start].lines()
+    let index = 0u64
+    while index < lines.len() {
+        let raw = lines[index].clone()
+        let trimmed = raw.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") {
+            index += 1u64
+            continue
+        }
+        if raw.starts_with(" ") || raw.starts_with("\t") { return .None }
+        let colon = try {
+            raw.find(":")?
+        } catch {
+            std.NotFound { .. } => return .None,
+        }
+        let key = raw[0..colon].trim()
+        if key.is_empty() { return .None }
+        for scalar in key.chars() {
+            let ok = (scalar >= 'a' && scalar <= 'z') || (scalar >= 'A' && scalar <= 'Z')
+                || (scalar >= '0' && scalar <= '9') || scalar == '-' || scalar == '_'
+            if !ok { return .None }
+        }
+        let scalar_value = raw[colon + 1u64..].trim().clone()
+        let mut_value = ""
+        let block_style = scalar_value == "|" || scalar_value == "|-" || scalar_value == "|+"
+            || scalar_value == ">" || scalar_value == ">-" || scalar_value == ">+"
+        let next_index = index + 1u64
+        if block_style || scalar_value.is_empty() {
+            let pieces = Vec.new<str>()
+            let scan = next_index
+            while scan < lines.len() {
+                let continuation = lines[scan].clone()
+                if continuation.trim().is_empty() {
+                    scan += 1u64
+                    continue
+                }
+                if !(continuation.starts_with(" ") || continuation.starts_with("\t")) { break }
+                pieces.push(continuation.trim().clone())
+                scan += 1u64
+            }
+            if block_style || !pieces.is_empty() {
+                let separator = if scalar_value == ">" || scalar_value == ">-" || scalar_value == ">+" { " " } else { "\n" }
+                mut_value = std.text.join(pieces, separator)
+                index = scan - 1u64
+            }
+        } else {
+            let .Some(unquoted) = unquote_frontmatter_scalar(scalar_value) else { return .None }
+            mut_value = unquoted
+        }
+        pairs.push(FrontmatterPair { key: key.clone(), value: mut_value })
+        index += 1u64
+    }
+    .Some((pairs, template[body_start..].clone()))
+}
+
+/// Parse optional leading Markdown frontmatter for a prompt template. Supported
+/// metadata keys are `description` and `argument-hint`; unknown keys are
+/// accepted and ignored (including nested indented YAML), while malformed
+/// delimiters, duplicate known keys, and unterminated quoted values fail closed.
+pub fn parse_prompt_template(template: str) -> Option<PromptTemplate> {
+    let .Some((pairs, body)) = parse_frontmatter(template.clone(), MAX_PROMPT_FRONTMATTER_BYTES, false) else { return .None }
+    let description = ""
+    let argument_hint = ""
+    let has_description = false
+    let has_argument_hint = false
+    for pair in pairs.view_of() {
+        if pair.key == "description" {
+            if has_description || pair.value.len() > MAX_PROMPT_DESCRIPTION_BYTES { return .None }
+            description = pair.value.clone()
+            has_description = true
+        } else if pair.key == "argument-hint" {
+            if has_argument_hint || pair.value.len() > MAX_PROMPT_ARGUMENT_HINT_BYTES { return .None }
+            argument_hint = pair.value.clone()
+            has_argument_hint = true
+        }
+    }
+    .Some(PromptTemplate { description, argument_hint, body })
+}
+
+/// Parse a required Markdown frontmatter block for an Agent Skill.
+/// Required keys: `name` (valid lowercase-prompt ID) and `description`.
+/// Optional keys: `argument-hint`, `disable-model-invocation`, and
+/// `user-invocable` (strict booleans). Unknown keys and their nested scalar
+/// blocks are ignored. Malformed delimiters, duplicate known keys, invalid
+/// booleans, and oversized or control-bearing metadata fail closed.
+pub fn parse_skill_template(template: str) -> Option<SkillTemplate> {
+    let .Some((pairs, body)) = parse_frontmatter(template, MAX_SKILL_FRONTMATTER_BYTES, true) else { return .None }
+    if body.len() > MAX_SKILL_BODY_BYTES || body.trim().is_empty() { return .None }
+    for scalar in body.chars() {
+        if scalar == 0u32 { return .None }
+    }
+    let name = ""
+    let description = ""
+    let argument_hint = ""
+    let disable_model_invocation = false
+    let user_invocable = true
+    let has_name = false
+    let has_description = false
+    let has_argument_hint = false
+    let has_disable = false
+    let has_user_invocable = false
+    for pair in pairs.view_of() {
+        if pair.key == "name" {
+            if has_name || !valid_prompt_id(pair.value.clone()) { return .None }
+            name = pair.value.clone()
+            has_name = true
+        } else if pair.key == "description" {
+            let normalized = pair.value.replace("\n", " ").replace("\t", " ")
+            if has_description || normalized.len() > MAX_SKILL_DESCRIPTION_BYTES || normalized.trim().is_empty() {
+                return .None
+            }
+            description = normalized
+            has_description = true
+        } else if pair.key == "argument-hint" {
+            let normalized = pair.value.replace("\n", " ").replace("\t", " ")
+            if has_argument_hint || normalized.len() > MAX_SKILL_ARGUMENT_HINT_BYTES { return .None }
+            argument_hint = normalized
+            has_argument_hint = true
+        } else if pair.key == "disable-model-invocation" {
+            if has_disable { return .None }
+            let .Some(enabled) = parse_frontmatter_bool(pair.value.clone()) else { return .None }
+            disable_model_invocation = enabled
+            has_disable = true
+        } else if pair.key == "user-invocable" {
+            if has_user_invocable { return .None }
+            let .Some(enabled) = parse_frontmatter_bool(pair.value.clone()) else { return .None }
+            user_invocable = enabled
+            has_user_invocable = true
+        }
+    }
+    if !has_name || !has_description { return .None }
+    if !valid_skill_metadata(description) || !valid_skill_metadata(argument_hint) { return .None }
+    .Some(SkillTemplate { name, description, argument_hint, disable_model_invocation, user_invocable, body })
+}
 
 /// Specified Unicode whitespace predicate: ECMAScript JS `\s` plus U+0085.
 /// ASCII 09..0D and 20, 85, A0, 1680, 2000..200A, 2028/2029, 202F, 205F,
@@ -53,22 +282,18 @@ pub enum SlashCommand {
     Command { id: str, args_text: str }
 }
 
-/// Reference expandPromptTemplate command shape ^/([^\s]+)(?:\s+([\s\S]*))?$ with
-/// the specified Unicode whitespace predicate: the name is the first non-whitespace
-/// run after '/', and the argument text is the remainder after the maximal
-/// whitespace run that follows the name (possibly empty).
-pub fn parse_slash_command(input: str) -> SlashCommand {
-    if !input.starts_with("/") { return .Literal }
+/// Parse a command-shaped token beginning at `start`; `.None` means no name.
+pub fn parse_command_at(input: str, start: u64) -> Option<(str, str)> {
     let n = input.len()
-    let name_end = 1u64
+    if start >= n { return .None }
+    let name_end = start
     while name_end < n {
         let decoded = std.text.decode_char(input, name_end)
         if is_prompt_space(decoded.c) { break }
         name_end += decoded.len
     }
-    if name_end == 1u64 { return .Literal }
-    let name = input[1..name_end].clone()
-    if !valid_prompt_id(name) { return .InvalidId }
+    if name_end == start { return .None }
+    let name = input[start..name_end].clone()
     let cursor = name_end
     while cursor < n {
         let decoded = std.text.decode_char(input, cursor)
@@ -76,6 +301,18 @@ pub fn parse_slash_command(input: str) -> SlashCommand {
         cursor += decoded.len
     }
     let args_text = if cursor >= n { "" } else { input[cursor..].clone() }
+    .Some((name, args_text))
+}
+
+/// Reference expandPromptTemplate command shape ^/([^\s]+)(?:\s+([\s\S]*))?$ with
+/// the specified Unicode whitespace predicate: the name is the first non-whitespace
+/// run after '/', and the argument text is the remainder after the maximal
+/// whitespace run that follows the name (possibly empty).
+pub fn parse_slash_command(input: str) -> SlashCommand {
+    if !input.starts_with("/") { return .Literal }
+    let parsed = parse_command_at(input, 1u64)
+    let .Some((name, args_text)) = parsed else { return .Literal }
+    if !valid_prompt_id(name.clone()) { return .InvalidId }
     .Command { id: name, args_text }
 }
 
@@ -167,6 +404,8 @@ priv enum CandidateKind {
     DefaultPositional { index: u64, fallback: str }
     /// ${@:-fallback} or ${ARGUMENTS:-fallback}.
     DefaultAll { fallback: str }
+    /// ${@:start} or ${@:start:count} with 1-based start in 1..16 and count 0..16.
+    Slice { start: u64, count: Option<u64> }
 }
 
 priv struct Candidate {
@@ -261,9 +500,32 @@ priv fn scan_candidate(text: str, at: u64) -> Scan {
                 let .Some((fallback, end)) = scan_default(text, colon + 2u64) else { return .Invalid }
                 return .Found { candidate: Candidate { start: at, end, kind: .DefaultAll { fallback } } }
             }
-            // ${@:N} and ${@:N:L} slicing is outside the subset; any digit
-            // after '${@:' is rejected fail-closed as a slicing attempt.
-            if after >= b"0"[0] && after <= b"9"[0] { return .Invalid }
+            // ${@:N} and ${@:N:L}: N is 1-based (1..16), optional L is
+            // 0..16, both canonical decimal; any committed malformed slice
+            // fails closed.
+            if after >= b"0"[0] && after <= b"9"[0] {
+                let number_start = colon + 1u64
+                let number_end = digit_run_end(text, number_start)
+                let .Some(start) = prompt_index(text, number_start, number_end) else { return .Invalid }
+                if number_end >= n { return .Invalid }
+                let close = text.byte(number_end)
+                if close == b"}"[0] {
+                    return .Found { candidate: Candidate { start: at, end: number_end + 1u64, kind: .Slice { start, count: .None } } }
+                }
+                if close != b":"[0] { return .Invalid }
+                let count_start = number_end + 1u64
+                if count_start >= n { return .Invalid }
+                let count_end = digit_run_end(text, count_start)
+                if count_end == count_start { return .Invalid }
+                if text.byte(count_start) == b"0"[0] && count_end > count_start + 1u64 { return .Invalid }
+                let count = 0u64
+                for cursor in count_start..count_end {
+                    count = count * 10u64 + (text.byte(cursor) - b"0"[0]).to_u64()
+                    if count > MAX_PROMPT_INDEX { return .Invalid }
+                }
+                if count_end >= n || text.byte(count_end) != b"}"[0] { return .Invalid }
+                return .Found { candidate: Candidate { start: at, end: count_end + 1u64, kind: .Slice { start, count: .Some(count) } } }
+            }
             return .Literal
         }
         if kind == b"A"[0] && text[body..].starts_with("ARGUMENTS") {
@@ -329,18 +591,20 @@ priv fn append_bounded(mut out: str, piece: str) -> bool {
 }
 
 /// Substitute the supported placeholder subset into a fetched prompt body.
-/// Supported: $1..$16 (canonical decimal), $@ and $ARGUMENTS (args joined by
-/// one ASCII space), ${N:-fallback} for N=1..16, ${@:-fallback} and
-/// ${ARGUMENTS:-fallback}. Missing supported positionals expand to empty;
-/// missing OR empty values select defaults. Argument and fallback replacement
-/// text is never recursively substituted. Rejected as fixed errors: $0,
-/// indexes over 16, leading-zero indexes, ${@:N} and ${@:N:L} slicing, and
-/// malformed recognized placeholder forms (a committed '${N:-', '${@:-', or
-/// '${ARGUMENTS:-' form that never closes, a default over 4096 bytes or
-/// containing '${', more than 64 candidates, and the argument and output
+/// Leading frontmatter is parsed and stripped first (description/argument-hint;
+/// malformed frontmatter fails closed). Supported placeholders: $1..$16
+/// (canonical decimal), $@ and $ARGUMENTS (args joined by one ASCII space),
+/// ${N:-fallback} for N=1..16, ${@:-fallback}, ${ARGUMENTS:-fallback},
+/// ${@:N} (1-based start, N=1..16), and ${@:N:L} (count L=0..16). Missing
+/// supported positionals expand to empty; missing OR empty values select
+/// defaults. Argument and fallback replacement text is never recursively
+/// substituted. Rejected as fixed errors: $0, indexes over 16, leading-zero
+/// indexes, malformed committed slice/default forms, defaults over 4096 bytes
+/// or containing '${', more than 64 candidates, and the argument and output
 /// bounds). Braced text that never commits to a supported form — ${1},
-/// ${1:x}, ${@}, ${ARGUMENTS}, ${HOME} — stays literal like the reference, as do $name,
-/// $$, and a lone $; ordinary unrelated shell text is never rejected. The result must be non-empty, non-whitespace-only, at
+/// ${1:x}, ${@}, ${@:}, ${@:x}, ${ARGUMENTS}, ${HOME} — stays literal like the
+/// reference, as do $name, $$, and a lone $; ordinary unrelated shell text is
+/// never rejected. The result must be non-empty, non-whitespace-only, at
 /// most 65536 bytes, NUL-free, and its separately computed redacted copy must
 /// also be at most 65536 bytes; the original expanded text is returned for
 /// the existing egress redaction paths.
@@ -349,7 +613,9 @@ pub fn expand_prompt(template: str, args: [str], secrets: [str]) -> Option<str> 
     for arg in args {
         if arg.len() > MAX_PROMPT_ARG_BYTES { return .None }
     }
-    let .Some(candidates) = scan_prompt_candidates(template) else { return .None }
+    let .Some(parsed) = parse_prompt_template(template) else { return .None }
+    let template_body = std.mem.take(mut parsed.body)
+    let .Some(candidates) = scan_prompt_candidates(template_body) else { return .None }
     let args_vec = Vec.new<str>()
     for arg in args {
         args_vec.push(arg.clone())
@@ -359,7 +625,7 @@ pub fn expand_prompt(template: str, args: [str], secrets: [str]) -> Option<str> 
     let cursor = 0u64
     for candidate in move candidates {
         let Candidate { start, end, kind } = move candidate
-        if !append_bounded(mut out, template[cursor..start]) { return .None }
+        if !append_bounded(mut out, template_body[cursor..start]) { return .None }
         let ok = match move kind {
             .Positional { index } => if index <= args.len() {
                 append_bounded(mut out, args[index - 1u64])
@@ -379,11 +645,25 @@ pub fn expand_prompt(template: str, args: [str], secrets: [str]) -> Option<str> 
             } else {
                 append_bounded(mut out, all_args)
             },
+            .Slice { start, count } => {
+                let from = start - 1u64
+                let available = if from >= args.len() { 0u64 } else { args.len() - from }
+                let take = match count {
+                    .Some(limit) => if limit > available { available } else { limit },
+                    .None => available,
+                }
+                let piece = ""
+                for offset in 0..take {
+                    if offset > 0u64 { piece.push(" ") }
+                    piece.push(args[from + offset])
+                }
+                append_bounded(mut out, piece)
+            },
         }
         if !ok { return .None }
         cursor = end
     }
-    if !append_bounded(mut out, template[cursor..]) { return .None }
+    if !append_bounded(mut out, template_body[cursor..]) { return .None }
     if out.is_empty() { return .None }
     let only_space = true
     for scalar in out.chars() {
@@ -408,6 +688,8 @@ pub enum NewInput {
     Literal
     /// A known selected prompt expanded successfully.
     Expanded { text: str }
+    /// An extension command requested direct message injection.
+    Message { text: str }
     /// Known but unavailable prompt, or any fetch/frame failure.
     ContentFailed
     /// Argument, placeholder, or limit failure during expansion.

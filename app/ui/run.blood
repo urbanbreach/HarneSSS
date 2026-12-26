@@ -13,21 +13,27 @@ priv const CONTENT_UNAVAILABLE_MESSAGE: str = "content unavailable; run harness 
 priv const CONTENT_RESOLUTION_FAILED_MESSAGE: str = "harness: content resolution failed; run harness doctor"
 priv const CONTENT_MUTATION_UNCERTAIN_MESSAGE: str = "content mutation uncertain; run harness doctor"
 priv const PROMPT_EXPANSION_FAILED_MESSAGE: str = "harness: prompt expansion failed"
+priv const IMAGE_ATTACHMENT_FAILED_MESSAGE: str = "invalid or oversized image attachment; check inputLimits"
 priv const CANCELLED_MESSAGE: str = "cancelled"
 priv const CONTENT_USAGE_MESSAGE: str = "usage: /content [list|select ID|deselect ID]"
+priv const MCP_MENU_ACTION_PREFIXES: [(str, str); 8] = [
+    ("oauth-status:", "oauth-status"), ("tools:", "tools"), ("logs:", "logs"), ("reconnect:", "reconnect"),
+    ("enable:", "enable"), ("disable:", "disable"), ("logout:", "logout"), ("login:", "login"),
+]
 
 /// Production commands. The old optimistic `Submit` path is retired: every
 /// non-built-in input is a correlated Prompt request, and content operations
 /// are correlated Content requests, each keyed by a nonzero wrapping ID.
 pub enum Command {
-    Prompt { request_id: u64, raw_text: str }
+    Prompt { request_id: u64, raw_text: str, images: Vec<str> }
     Shell { request_id: u64, raw: str, include_context: bool }
     ContentList { request_id: u64 }
     ContentMutation { request_id: u64, content_id: str, select: bool }
     CancelPending { request_id: u64 }
     Model { name: str }
+    Thinking { level: str }
     Decision { approve: bool }
-    Compact
+    Compact { instructions: str }
     Cancel
     Quit
 }
@@ -38,10 +44,8 @@ pub enum Command {
 /// reserved names are intentionally unreachable through TUI slash invocation:
 /// the reserved built-in always wins with zero manager calls.
 priv fn is_reserved_command(name: str) -> bool {
-    for reserved in ["help", "clear", "new", "resume", "name", "compact", "export", "quit", "q", "pick", "plugins", "model", "search", "next", "prev", "copy", "paste", "content", "settings", "theme", "thinking", "hotkeys", "session", "reload", "fork", "clone", "tree", "share", "scoped-models", "login", "logout", "trust", "mcp"] {
-        if name == reserved { return true }
-    }
-    false
+    if name == "changelog" || name == "extui" || name == "image" { return true }
+    harness.app.is_reserved_command_name(name)
 }
 
 priv fn send_command(commands: std.sync.Channel<Command>, waker: terminal.Waker, move command: Command) -> bool needs { terminal.TermWakeSys } {
@@ -50,12 +54,105 @@ priv fn send_command(commands: std.sync.Channel<Command>, waker: terminal.Waker,
     sent
 }
 
-priv fn command_candidates() -> Vec<str> {
-    let out = Vec.new<str>()
-    for info in command_infos() {
-        out.push("/${info.name}")
+priv fn reject_unexpected_args(mut s: ViewState, command: str, args_text: str) -> bool {
+    if args_text.is_empty() { return false }
+    push_row(mut s, .Error, "usage: /${command}")
+    true
+}
+
+priv fn no_arg_builtin(id: str) -> bool {
+    id == "clear" || id == "help" || id == "changelog" || id == "tree" || id == "logout"
+        || id == "mcp" || id == "pick" || id == "paste" || id == "next" || id == "prev"
+}
+
+priv fn reject_busy_state(mut s: ViewState, message: str) -> bool {
+    if !(s.busy || s.permission || s.pending.is_some()) { return false }
+    push_row(mut s, .Error, message.clone())
+    true
+}
+
+priv fn reject_decision_pending(mut s: ViewState) -> bool {
+    if !s.permission { return false }
+    push_row(mut s, .Error, "decision pending; press y or n")
+    true
+}
+
+priv fn reject_permission_busy(mut s: ViewState) -> bool {
+    if !s.permission { return false }
+    push_row(mut s, .Error, INPUT_BUSY_MESSAGE.clone())
+    true
+}
+
+priv fn error_redraw(mut s: ViewState, move message: str) -> tui.Action {
+    push_row(mut s, .Error, move message)
+    tui.Action.Redraw
+}
+
+priv fn notice_redraw(mut s: ViewState, move message: str) -> tui.Action {
+    s.notice = move message
+    tui.Action.Redraw
+}
+
+priv fn durable_exit_action(mut s: ViewState, action_label: str, suspend: bool) -> tui.Action needs { std.sys.Env, std.sys.Fs } {
+    if s.busy || s.permission || s.pending.is_some() {
+        return error_redraw(mut s, "${action_label} unavailable while busy or another request is pending")
     }
-    out
+    if s.session_name.is_empty() || !session_has_log(s.session_name) {
+        return notice_redraw(mut s, "${action_label} requires a durable session; use /new NAME and send a turn first")
+    }
+    if suspend { s.suspend_request = true } else { s.editor_request = true }
+    tui.Action.Quit
+}
+
+priv fn editor_replay(mut s: ViewState, mods: u8) -> tui.Action needs { std.sys.Fs } {
+    let _ = s.input.handle_key(tui.KeyEvent { code: 'z', mods, kind: terminal.KEY_PRESS })
+    s.notice = ""
+    update_completion_from_input(mut s)
+    tui.Action.Redraw
+}
+
+priv fn submit_or_queue(mut s: ViewState, follow_up: bool, commands: std.sync.Channel<Command>, waker: terminal.Waker) -> tui.Action needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, terminal.TermWakeSys, std.os.Libc } {
+    if reject_permission_busy(mut s) { return tui.Action.Redraw }
+    if s.busy || s.pending.is_some() {
+        if !s.pending_images.is_empty() { return error_redraw(mut s, "image attachments unavailable while busy or another request is pending") }
+        let .Some(text) = take_input(mut s) else { return tui.Action.Redraw }
+        return queue_busy_submission(mut s, move text, follow_up, commands, waker)
+    }
+    let .Some(text) = take_input(mut s) else { return tui.Action.Redraw }
+    submission(mut s, move text, commands, waker)
+}
+
+priv fn rendered_choice(description: str, hint: str, fallback: str) -> str {
+    let label = description.trim()
+    let text = if label.is_empty() { fallback.clone() } else { label }
+    let clean_hint = hint.trim()
+    if clean_hint.is_empty() { text } else { "${clean_hint} — ${text}" }
+}
+
+priv fn push_slash_choice(mut candidates: Vec<str>, mut descriptions: Vec<str>, id: str, move rendered: str) {
+    if is_reserved_command(id) { return }
+    let candidate = "/${id}"
+    if candidates.contains(candidate.clone()) { return }
+    candidates.push(candidate)
+    descriptions.push(rendered)
+}
+
+priv fn command_choices(s: ViewState) -> (Vec<str>, Vec<str>) {
+    let candidates = Vec.new<str>()
+    let descriptions = Vec.new<str>()
+    for info in command_infos() {
+        candidates.push("/${info.name}")
+        descriptions.push(info.description.clone())
+    }
+    for command in s.extension_commands.view_of() {
+        let rendered = rendered_choice(command.description, command.argument_hint, "Extension command")
+        push_slash_choice(mut candidates, mut descriptions, command.name, move rendered)
+    }
+    for prompt in s.prompt_commands.view_of() {
+        let rendered = rendered_choice(prompt.description, prompt.argument_hint, "Prompt template")
+        push_slash_choice(mut candidates, mut descriptions, prompt.id, move rendered)
+    }
+    (candidates, descriptions)
 }
 
 priv fn last_separator(text: str) -> Option<u64> {
@@ -223,42 +320,88 @@ priv fn copy_selection(mut s: ViewState, requested: Option<u64>) needs { std.sys
     s.notice = "copied ${text.len()} bytes | /paste internal"
 }
 
-priv fn complete_input(mut s: ViewState) needs { std.sys.Fs } {
-    let text = s.input.text()
-    let query = inline_query(text)
+priv fn open_command_completions(mut s: ViewState, text: str) -> bool {
+    let (candidates, descriptions) = command_choices(s)
     let opened: Option<()> = try {
-        if text.starts_with("/") && !text.contains(" ") {
-            s.picker.open_inline(command_candidates(), command_descriptions(), text.clone(), "commands")?
-        } else {
-            s.picker.open_workspace_files(s.workspace, query, "files")?
-            match mention_info(text) {
-                .Some((at, _)) => {
-                    s.picker.replace_from = at
-                    s.picker.replace_to_end = true
-                },
-                .None => {
-                    s.picker.replace_from = token_start(text)
-                    s.picker.replace_to_end = true
-                },
-            }
-        }
+        s.picker.open_inline(candidates, descriptions, text, "commands")?
         ()
     }
-    if opened.is_none() {
+    opened.is_some()
+}
+
+priv fn open_file_completions(mut s: ViewState, query: str, replace_from: u64) -> bool needs { std.sys.Fs } {
+    let opened: Option<()> = try {
+        s.picker.open_workspace_files(s.workspace, query, "files")?
+        s.picker.replace_from = replace_from
+        s.picker.replace_to_end = true
+        ()
+    }
+    opened.is_some()
+}
+
+priv fn complete_input(mut s: ViewState) needs { std.sys.Fs } {
+    let text = s.input.text()
+    if text.starts_with("/") && !text.contains(" ") {
+        if !open_command_completions(mut s, text) {
+            s.picker.close()
+            s.notice = "completion is unavailable"
+        }
+        return
+    }
+    let query = inline_query(text)
+    let replace_from = match mention_info(text) {
+        .Some((at, _)) => at,
+        .None => token_start(text),
+    }
+    if !open_file_completions(mut s, query, replace_from) {
         s.picker.close()
         s.notice = "completion is unavailable"
     }
 }
 
+priv fn extension_argument_row(s: ViewState, name: str) -> Option<harness.app.ExtensionCommandRow> {
+    for command in s.extension_commands.view_of() {
+        if command.name == name { return .Some(command.clone()) }
+    }
+    .None
+}
+
 priv fn update_completion_from_input(mut s: ViewState) needs { std.sys.Fs } {
     let text = s.input.text()
     if text.starts_with("/") && !text.contains(" ") {
-        let opened: Option<()> = try {
-            s.picker.open_inline(command_candidates(), command_descriptions(), text.clone(), "commands")?
-            ()
-        }
-        if opened.is_none() { s.picker.close() }
+        if !open_command_completions(mut s, text) { s.picker.close() }
         return
+    }
+    if text.starts_with("/") {
+        match harness.app.parse_slash_command(text) {
+            .Command { id, .. } => {
+                let row_opt = extension_argument_row(s, id)
+                if row_opt is .Some(row) {
+                    if !row.completions.is_empty() {
+                        let descriptions = Vec.new<str>()
+                        for _completion in row.completions.view_of() {
+                            descriptions.push("Extension argument")
+                        }
+                        let query = if text.ends_with(" ") { "" } else { completion_query(text) }
+                        let opened: Option<()> = try {
+                            s.picker.open_inline(row.completions, descriptions, query, "arguments")?
+                            ()
+                        }
+                        if opened.is_some() {
+                            s.picker.replace_from = token_start(text)
+                            s.picker.replace_to_end = true
+                            return
+                        }
+                        s.picker.close()
+                        s.notice = "completion is unavailable"
+                        return
+                    }
+                    s.picker.close()
+                    return
+                }
+            },
+            _ => (),
+        }
     }
     match mention_info(text) {
         .Some((at, query)) => {
@@ -266,14 +409,8 @@ priv fn update_completion_from_input(mut s: ViewState) needs { std.sys.Fs } {
             if reused {
                 s.picker.replace_from = at
                 let _filtered: Option<()> = try s.picker.recompute(query)
-            } else {
-                let opened: Option<()> = try {
-                    s.picker.open_workspace_files(s.workspace, query, "files")?
-                    s.picker.replace_from = at
-                    s.picker.replace_to_end = true
-                    ()
-                }
-                if opened.is_none() { s.picker.close() }
+            } else if !open_file_completions(mut s, query, at) {
+                s.picker.close()
             }
         },
         .None => {
@@ -303,17 +440,42 @@ priv fn is_builtin_input(text: str) -> bool {
     }
 }
 
-priv fn resume_queued(mut s: ViewState, commands: std.sync.Channel<Command>, waker: terminal.Waker) -> tui.Action needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, terminal.TermWakeSys, std.os.Libc } {
-    if s.busy || s.permission || s.pending.is_some() { return tui.Action.Redraw }
-    match pop_queued(mut s) {
-        .Some(item) => submission(mut s, move item.text, commands, waker),
-        .None => tui.Action.Redraw,
-    }
+priv fn cancel_key(code: u32, mods: u8) -> bool {
+    let ctrl = (mods & terminal.MOD_CTRL) != 0u8
+    code == terminal.KEY_ESCAPE || (ctrl && (code == 'c' || code == 3u32))
 }
 
-priv fn on_message_with_queue(mut s: ViewState, move event: UiEvent, commands: std.sync.Channel<Command>, waker: terminal.Waker) -> tui.Action needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, terminal.TermWakeSys, std.os.Libc } {
+priv fn resume_queued(mut s: ViewState, commands: std.sync.Channel<Command>, waker: terminal.Waker) -> tui.Action needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, terminal.TermWakeSys, std.os.Libc } {
+    if s.busy || s.permission || s.pending.is_some() { return tui.Action.Redraw }
+    if !s.steering.is_empty() {
+        if s.view.steering_all {
+            let .Some(text) = take_steering_text(mut s) else { return tui.Action.Redraw }
+            return submission(mut s, move text, commands, waker)
+        }
+        let .Some(item) = pop_steering(mut s) else { return tui.Action.Redraw }
+        return submission(mut s, move item.text, commands, waker)
+    }
+    if s.view.follow_up_all {
+        let .Some(text) = take_follow_up_text(mut s) else { return tui.Action.Redraw }
+        return submission(mut s, move text, commands, waker)
+    }
+    let .Some(item) = pop_queued(mut s) else { return tui.Action.Redraw }
+    submission(mut s, move item.text, commands, waker)
+}
+
+priv fn queue_busy_submission(mut s: ViewState, move text: str, follow_up: bool, commands: std.sync.Channel<Command>, waker: terminal.Waker) -> tui.Action needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, terminal.TermWakeSys, std.os.Libc } {
+    if text.starts_with("!") || is_builtin_input(text) { return submission(mut s, move text, commands, waker) }
+    if queue_prompt(mut s, move text, follow_up) {
+        s.notice = if follow_up { "follow-up queued" } else { "steering message queued" }
+    } else {
+        push_row(mut s, .Error, "queue is full")
+    }
+    tui.Action.Redraw
+}
+
+priv fn on_message_with_queue(mut s: ViewState, move event: UiEvent, commands: std.sync.Channel<Command>, waker: terminal.Waker) -> tui.Action needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, terminal.TermWakeSys, std.os.Libc } {
     if !apply_ui_event(mut s, move event) { return tui.Action.None }
-    if !s.busy && !s.permission && s.pending.is_none() && s.queued.len() > 0u64 {
+    if !s.busy && !s.permission && s.pending.is_none() && queued_total(s) > 0u64 {
         return resume_queued(mut s, commands, waker)
     }
     tui.Action.Redraw
@@ -328,12 +490,69 @@ priv fn read_git_branch(workspace: str) -> str needs { std.sys.Fs } {
     ""
 }
 
+priv fn extension_shortcut_conflicts(rows: [harness.app.ExtensionShortcutRow]) -> u64 {
+    let count = 0u64
+    for row in rows {
+        if !row.conflict.is_empty() { count += 1u64 }
+    }
+    count
+}
+
+priv fn extension_shortcut_notice(count: u64) -> str {
+    "extension shortcut conflicts: ${count}; run harness extension shortcuts --rows"
+}
+
+/// Apply one bounded manager extension row bundle to live TUI state. Both
+/// startup and /reload replace cached commands and shortcuts atomically; a
+/// conflict or unavailable manager becomes a bounded notice.
+priv fn apply_extension_rows(mut s: ViewState, move rows: Option<harness.app.ExtensionManifestRows>) {
+    s.extension_commands.clear()
+    s.extension_shortcuts.clear()
+    match move rows {
+        .Some(bundle) => {
+            for row in bundle.commands.view_of() { s.extension_commands.push(row.clone()) }
+            for row in bundle.shortcuts.view_of() { s.extension_shortcuts.push(row.clone()) }
+            let conflicts = extension_shortcut_conflicts(s.extension_shortcuts.view_of())
+            if conflicts > 0u64 {
+                s.notice = extension_shortcut_notice(conflicts)
+            } else if s.notice.starts_with("extension shortcut") {
+                s.notice = ""
+            }
+        },
+        .None => {
+            s.notice = "extension shortcuts unavailable; run harness doctor"
+        },
+    }
+}
+
+priv fn refresh_extension_rows(mut s: ViewState) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
+    let rows = harness.app.extension_manifest_rows_timeout(s.workspace, PLUGIN_MANAGER_TIMEOUT_NS)
+    apply_extension_rows(mut s, move rows)
+}
+
+priv fn extension_shortcut_target(s: ViewState, chord: str) -> Option<harness.app.ExtensionShortcutRow> {
+    for row in s.extension_shortcuts.view_of() {
+        if row.active && row.conflict.is_empty() && row.chord == chord { return .Some(row.clone()) }
+    }
+    .None
+}
+
 priv fn refresh_resources(mut s: ViewState) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
     s.resources_skills.clear()
     s.resources_prompts.clear()
+    s.prompt_commands.clear()
     s.resources_extensions.clear()
     s.resources_themes.clear()
     for name in available_themes(s.workspace) { s.resources_themes.push(name.clone()) }
+    match harness.app.prompt_commands_timeout(s.workspace, harness.app.CONTENT_INTERACTIVE_TIMEOUT_NS) {
+        .Some(commands) => {
+            for row in commands.rows.view_of() {
+                s.prompt_commands.push(row.clone())
+            }
+        },
+        .None => (),
+    }
+    refresh_extension_rows(mut s)
     match harness.app.list_content_rows_timeout(s.workspace, harness.app.CONTENT_INTERACTIVE_TIMEOUT_NS) {
         .Some(list) => {
             for row in list.rows.view_of() {
@@ -367,11 +586,7 @@ priv fn refresh_resources(mut s: ViewState) needs { std.sys.Env, std.sys.Fs, std
 /// .None means the manager is unavailable, failed, or emitted malformed text.
 priv fn plugin_rows_text(workspace: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
     let .Some(stdout) = harness.app.run_manager_timeout(["extension", "discover", "--rows"], MAX_PLUGIN_ROWS_BYTES, PLUGIN_MANAGER_TIMEOUT_NS, workspace) else { return .None }
-    let text: Option<str> = try std.text.from_utf8(stdout)
-    let .Some(text) = text else { return .None }
-    if text.contains("\0") || text.contains("\r") { return .None }
-    if !text.is_empty() && !text.ends_with("\n") { return .None }
-    .Some(text)
+    manager_rows_text(move stdout)
 }
 
 /// Pure formatting over the bounded manager text so behavior stays testable
@@ -408,13 +623,11 @@ priv fn show_plugins(mut s: ViewState) needs { std.sys.Env, std.sys.Fs, std.sys.
 /// uses Command.Prompt with the raw text byte-for-byte. Unknown and invalid
 /// IDs emit the exact original literal through shared A2 behavior in the
 /// worker; nothing here reconstructs literal input from parsed ID/args.
-priv fn prompt_submission(mut s: ViewState, move text: str, commands: std.sync.Channel<Command>, waker: terminal.Waker) -> tui.Action needs { terminal.TermWakeSys } {
-    if s.busy || s.permission || s.pending.is_some() {
-        push_row(mut s, .Error, INPUT_BUSY_MESSAGE.clone())
-        return tui.Action.Redraw
-    }
+priv fn prompt_submission(mut s: ViewState, move text: str, images: Vec<str>, commands: std.sync.Channel<Command>, waker: terminal.Waker) -> tui.Action needs { terminal.TermWakeSys } {
+    if reject_busy_state(mut s, INPUT_BUSY_MESSAGE) { return tui.Action.Redraw }
     let request_id = begin_pending(mut s, .Prompt)
-    if send_command(commands, waker, .Prompt { request_id, raw_text: text }) {
+    if send_command(commands, waker, .Prompt { request_id, raw_text: text, images: images.clone() }) {
+        s.pending_images = Vec.new<str>()
         tui.Action.Redraw
     } else {
         // Command-send failure: clear/reject the just-created pending; no
@@ -456,16 +669,10 @@ priv fn content_mutation_args(args_text: str) -> Option<(bool, str)> {
 /// `/content list`, `/content select ID`, and `/content deselect ID`. Other
 /// forms show the fixed usage row locally with zero manager calls.
 priv fn content_submission(mut s: ViewState, args_text: str, commands: std.sync.Channel<Command>, waker: terminal.Waker) -> tui.Action needs { terminal.TermWakeSys } {
-    if s.busy || s.permission || s.pending.is_some() {
-        push_row(mut s, .Error, INPUT_BUSY_MESSAGE.clone())
-        return tui.Action.Redraw
-    }
+    if reject_busy_state(mut s, INPUT_BUSY_MESSAGE) { return tui.Action.Redraw }
     let listing = args_text.is_empty() || args_text == "list"
     let mutation: Option<(bool, str)> = if listing { .None } else { content_mutation_args(args_text) }
-    if !listing && mutation.is_none() {
-        push_row(mut s, .Error, CONTENT_USAGE_MESSAGE.clone())
-        return tui.Action.Redraw
-    }
+    if !listing && mutation.is_none() { return error_redraw(mut s, CONTENT_USAGE_MESSAGE.clone()) }
     let request_id = begin_pending(mut s, .Content)
     let sent = if listing {
         send_command(commands, waker, .ContentList { request_id })
@@ -486,26 +693,18 @@ priv fn content_submission(mut s: ViewState, args_text: str, commands: std.sync.
 /// malformed argument forms stay local with zero manager calls. Argument text
 /// comes from A2 slash parsing, so command-name boundaries use the specified
 /// Unicode whitespace predicate.
-priv fn request_session_switch(mut s: ViewState, name: str, resume: bool, commands: std.sync.Channel<Command>, waker: terminal.Waker) -> tui.Action needs { std.sys.Env, std.sys.Fs, terminal.TermWakeSys } {
-    if s.busy || s.permission || s.pending.is_some() {
-        push_row(mut s, .Error, "session switch unavailable while busy or another request is pending")
-        return tui.Action.Redraw
-    }
-    if !valid_session_name(name) {
-        push_row(mut s, .Error, "session name must be 1..64 letters, digits, '-' or '_'")
-        return tui.Action.Redraw
-    }
-    if resume && !session_has_log(name) {
-        push_row(mut s, .Error, "session not found: ${name}")
-        return tui.Action.Redraw
-    }
-    if !resume && session_name_exists(name) {
-        push_row(mut s, .Error, "session already exists: ${name} (use /resume ${name})")
-        return tui.Action.Redraw
-    }
+priv fn request_session_switch(mut s: ViewState, name: str, resume: bool, commands: std.sync.Channel<Command>, waker: terminal.Waker) -> tui.Action needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, terminal.TermWakeSys, std.os.Libc } {
+    if reject_busy_state(mut s, "session switch unavailable while busy or another request is pending") { return tui.Action.Redraw }
+    if !valid_session_name(name) { return error_redraw(mut s, "session name must be 1..64 letters, digits, '-' or '_'") }
+    if resume && !session_has_log(name) { return error_redraw(mut s, "session not found: ${name}") }
+    if !resume && session_name_exists(name) { return error_redraw(mut s, "session already exists: ${name} (use /resume ${name})") }
+    let switch_payload = std.json.encode(harness.extension.HookSwitch { from: s.session_name.clone(), to: name.clone() })
+    let switch_hook = harness.app.run_extension_hooks("session_switch", switch_payload, false)
+    if switch_hook.decision == "deny" { return error_redraw(mut s, "session switch denied: ${switch_hook.message}") }
     s.session_switch = true
     s.session_target = name.clone()
     s.session_target_resume = resume
+    s.session_target_leaf = ""
     let _ = send_command(commands, waker, .Quit)
     tui.Action.Quit
 }
@@ -519,26 +718,33 @@ priv fn valid_export_path(relative: str) -> bool {
         || relative.contains("\\") || relative.contains("\0"))
 }
 
-priv fn export_submission(mut s: ViewState, arg_text: str) -> tui.Action needs { std.sys.Fs } {
-    let raw = arg_text.trim()
-    let relative = if raw.is_empty() { "harness-transcript.md" } else { raw.clone() }
-    if !valid_export_path(relative) {
-        push_row(mut s, .Error, "usage: /export [RELATIVE-FILE] (no absolute or '..' paths)")
-        return tui.Action.Redraw
-    }
-    let markdown = transcript_markdown(s)
-    if markdown.len() > MAX_EXPORT_BYTES {
-        push_row(mut s, .Error, "export exceeds 2 MiB")
-        return tui.Action.Redraw
-    }
-    let target = std.path.join(s.workspace, relative)
+priv fn transcript_for_relative(s: ViewState, relative: str) -> str {
+    if relative.ends_with(".jsonl") { transcript_jsonl(s) }
+    else if relative.ends_with(".html") { transcript_html(s) }
+    else { transcript_markdown(s) }
+}
+
+priv fn write_text_atomic(path: str, content: str) -> bool needs { std.sys.Fs } {
     let written: Option<()> = try {
-        std.sys.Fs.write_atomic(target, std.bytes.of_str(markdown))?
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(content))?
         .Some(())
     } catch {
         std.sys.IoError { .. } => .None,
     }
-    if written.is_some() {
+    written.is_some()
+}
+
+priv fn export_submission(mut s: ViewState, arg_text: str) -> tui.Action needs { std.sys.Fs } {
+    let raw = arg_text.trim()
+    if raw.is_empty() {
+        open_export_menu(mut s)
+        return tui.Action.Redraw
+    }
+    let relative = raw.clone()
+    if !valid_export_path(relative) { return error_redraw(mut s, "usage: /export [RELATIVE-FILE] (no absolute or '..' paths)") }
+    let markdown = transcript_for_relative(s, relative)
+    if markdown.len() > MAX_EXPORT_BYTES { return error_redraw(mut s, "export exceeds 2 MiB") }
+    if write_text_atomic(std.path.join(s.workspace, relative), markdown) {
         s.notice = "exported ${markdown.len()} bytes to ${relative}"
     } else {
         push_row(mut s, .Error, "export failed; check the destination path")
@@ -546,83 +752,127 @@ priv fn export_submission(mut s: ViewState, arg_text: str) -> tui.Action needs {
     tui.Action.Redraw
 }
 
-priv fn builtin_submission(mut s: ViewState, id: str, args_text: str, commands: std.sync.Channel<Command>, waker: terminal.Waker) -> tui.Action needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, terminal.TermWakeSys, std.os.Libc } {
+priv fn share_submission(mut s: ViewState, arg_text: str) -> tui.Action needs { std.sys.Env, std.sys.Fs } {
+    let raw = arg_text.trim()
+    if raw.starts_with("http://") || raw.starts_with("https://") { return error_redraw(mut s, "network sharing requires harness share --destination URL --yes") }
+    let relative = if raw.is_empty() { "harness-share.md" } else { raw.clone() }
+    if !valid_export_path(relative) { return error_redraw(mut s, "usage: /share [RELATIVE-FILE] (no absolute or '..' paths)") }
+    let session_label = if s.session_name.is_empty() { "(transient)" } else { s.session_name }
+    let parent = if s.session_name.is_empty() { "" } else { read_branch_parent(s.session_name) }
+    let header = Vec.new<str>()
+    header.push("# HarneSSS share bundle")
+    header.push("")
+    header.push("- session: ${session_label}")
+    if !parent.is_empty() { header.push("- branch: from ${parent}") }
+    header.push("- provider: ${s.provider}")
+    header.push("- model: ${s.model}")
+    header.push("- workspace: ${s.workspace}")
+    header.push("")
+    let body = transcript_for_relative(s, relative)
+    let bundle = std.text.join(header, "\n")
+    bundle.push("\n\n")
+    bundle.push(body)
+    if bundle.len() > MAX_EXPORT_BYTES { return error_redraw(mut s, "share bundle exceeds 2 MiB") }
+    if (bundle.contains("-----BEGIN ") && bundle.contains("PRIVATE KEY-----"))
+        || bundle.contains("Authorization: Bearer ") || bundle.contains("x-api-key: ") { return error_redraw(mut s, "share bundle refused; secret material detected") }
+    if write_text_atomic(std.path.join(s.workspace, relative), bundle) {
+        s.notice = "share bundle written to ${relative} (${bundle.len()} bytes)"
+    } else {
+        push_row(mut s, .Error, "share bundle failed; check the destination path")
+    }
+    tui.Action.Redraw
+}
+
+priv fn reject_unusable_session_name(mut s: ViewState, target: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if !valid_session_name(target) {
+        push_row(mut s, .Error, "session name must be 1..64 letters, digits, '-' or '_'")
+        return true
+    }
+    if session_name_exists(target) {
+        push_row(mut s, .Error, "session already exists: ${target}")
+        return true
+    }
+    false
+}
+
+priv fn builtin_submission(mut s: ViewState, id: str, args_text: str, commands: std.sync.Channel<Command>, waker: terminal.Waker) -> tui.Action needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, terminal.TermWakeSys, std.os.Libc } {
+    if no_arg_builtin(id) && reject_unexpected_args(mut s, id, args_text) { return tui.Action.Redraw }
     if id == "quit" || id == "q" {
-        if !args_text.is_empty() {
-            push_row(mut s, .Error, "usage: /quit")
-            return tui.Action.Redraw
-        }
+        if reject_unexpected_args(mut s, "quit", args_text) { return tui.Action.Redraw }
         let _ = send_command(commands, waker, .Quit)
         return tui.Action.Quit
     }
     if id == "clear" {
-        if !args_text.is_empty() {
-            push_row(mut s, .Error, "usage: /clear")
-            return tui.Action.Redraw
-        }
-        if s.permission {
-            push_row(mut s, .Error, "decision pending; press y or n")
-            return tui.Action.Redraw
-        }
+        if reject_decision_pending(mut s) { return tui.Action.Redraw }
         clear_transcript(mut s)
+        s.pending_images.clear()
+        s.image_emission = .None
+        s.image_generation += 1u64
         return tui.Action.Redraw
     }
     if id == "help" {
-        if !args_text.is_empty() {
-            push_row(mut s, .Error, "usage: /help")
-            return tui.Action.Redraw
-        }
         push_row(mut s, .Status, "/new [NAME] | /resume [NAME] | /name NEW | /fork [NAME] | /clone [NAME] | /tree | /compact | /export [FILE] | /share [FILE] | /search TEXT")
-        push_row(mut s, .Status, "/next | /prev | /copy [ROW] | /paste | /pick | /plugins | /content | /model [NAME] | /scoped-models | /thinking LEVEL | /theme NAME | /settings | /hotkeys | /session")
-        push_row(mut s, .Status, "/login [PROVIDER [MODEL]] | /logout | /trust | /mcp | /reload | /clear | /quit | pgup/pgdn scroll")
-        push_row(mut s, .Status, "enter send | up/down history | shift-enter newline | alt-enter queue | tab complete")
+        push_row(mut s, .Status, "/next | /prev | /copy [ROW] | /paste | /pick | /plugins | /content | /model [NAME] | /scoped-models | /thinking LEVEL | /theme NAME | /settings | /hotkeys | /changelog | /session")
+        push_row(mut s, .Status, "/login [PROVIDER [MODEL]] | /logout | /trust | /mcp | /image PATH | /reload | /clear | /quit | pgup/pgdn scroll")
+        push_row(mut s, .Status, "/prompt FILE [ARGS...] | enter send | up/down history | shift-enter newline | alt-enter queue | tab complete")
+        return tui.Action.Redraw
+    }
+    if id == "changelog" {
+        open_changelog_menu(mut s)
+        return tui.Action.Redraw
+    }
+    if id == "extui" {
+        let parts = split_words(args_text.trim())
+        if parts.len() != 2u64 { return error_redraw(mut s, "usage: /extui EXTENSION KIND") }
+        let extension = parts[0].clone()
+        let kind_name = parts[1].clone()
+        if !harness.app.ui_kind_allowed(kind_name.clone()) { return error_redraw(mut s, "usage: /extui EXTENSION KIND (dialog|picker|notification|widget|header|footer|editor|renderer)") }
+        let (doc_opt, error_opt) = load_component_document(s.workspace.clone(), extension.clone(), kind_name.clone())
+        match doc_opt {
+            .Some(doc) => {
+                if kind_name == "renderer" {
+                    s.extension_ui.renderer_docs.push(doc)
+                    s.notice = "extension renderer loaded: ${extension}"
+                } else {
+                    let focus = doc.focus.clone()
+                    let modal = kind_name == "dialog" || kind_name == "picker"
+                    s.extension_ui.set_document(doc)
+                    if modal {
+                        s.extension_ui.focus = focus
+                    }
+                    s.notice = "extension ${kind_name} loaded: ${extension}"
+                }
+            },
+            .None => {
+                let detail = match error_opt {
+                    .Some(message) => message,
+                    .None => "extension UI render failed",
+                }
+                push_row(mut s, .Error, detail)
+            },
+        }
         return tui.Action.Redraw
     }
     if id == "name" {
         let target = args_text.trim()
-        if target.is_empty() {
-            push_row(mut s, .Error, "usage: /name NAME")
-            return tui.Action.Redraw
-        }
-        if s.busy || s.permission || s.pending.is_some() {
-            push_row(mut s, .Error, "rename unavailable while busy or another request is pending")
-            return tui.Action.Redraw
-        }
-        if s.session_name.is_empty() {
-            push_row(mut s, .Error, "current session is transient; use /new NAME first")
-            return tui.Action.Redraw
-        }
-        if !valid_session_name(target) {
-            push_row(mut s, .Error, "session name must be 1..64 letters, digits, '-' or '_'")
-            return tui.Action.Redraw
-        }
-        if session_name_exists(target) {
-            push_row(mut s, .Error, "session already exists: ${target}")
-            return tui.Action.Redraw
-        }
+        if target.is_empty() { return error_redraw(mut s, "usage: /name NAME") }
+        if reject_busy_state(mut s, "rename unavailable while busy or another request is pending") { return tui.Action.Redraw }
+        if s.session_name.is_empty() { return error_redraw(mut s, "current session is transient; use /new NAME first") }
+        if reject_unusable_session_name(mut s, target) { return tui.Action.Redraw }
         if !session_has_log(s.session_name) {
             // A fresh /new session has no durable directory yet; switching
             // names simply starts the new name on the same empty transcript.
             return request_session_switch(mut s, target.clone(), false, commands, waker)
         }
-        let .Some(old_dir) = session_directory(s.session_name) else {
-            push_row(mut s, .Error, "current session directory is unavailable")
-            return tui.Action.Redraw
-        }
-        let .Some(new_dir) = session_directory(target) else {
-            push_row(mut s, .Error, "target session directory is unavailable")
-            return tui.Action.Redraw
-        }
+        let .Some(old_dir) = session_directory(s.session_name) else { return error_redraw(mut s, "current session directory is unavailable") }
+        let .Some(new_dir) = session_directory(target) else { return error_redraw(mut s, "target session directory is unavailable") }
         let renamed: Option<()> = try {
             std.sys.Fs.rename(old_dir, new_dir)?
             .Some(())
         } catch {
             std.sys.IoError { .. } => .None,
         }
-        if renamed.is_none() {
-            push_row(mut s, .Error, "session rename failed")
-            return tui.Action.Redraw
-        }
+        if renamed.is_none() { return error_redraw(mut s, "session rename failed") }
         return request_session_switch(mut s, target.clone(), true, commands, waker)
     }
     if id == "new" || id == "resume" {
@@ -632,103 +882,37 @@ priv fn builtin_submission(mut s: ViewState, id: str, args_text: str, commands: 
             return request_session_switch(mut s, name, false, commands, waker)
         }
         if arg.is_empty() {
-            if s.busy || s.permission || s.pending.is_some() {
-                push_row(mut s, .Error, "session switch unavailable while busy or another request is pending")
-                return tui.Action.Redraw
-            }
+            if reject_busy_state(mut s, "session switch unavailable while busy or another request is pending") { return tui.Action.Redraw }
             open_resume_menu(mut s)
             return tui.Action.Redraw
         }
         return request_session_switch(mut s, arg.clone(), true, commands, waker)
     }
     if id == "fork" || id == "clone" {
-        if s.busy || s.permission || s.pending.is_some() {
-            push_row(mut s, .Error, "branching unavailable while busy or another request is pending")
-            return tui.Action.Redraw
-        }
-        if s.session_name.is_empty() || !session_has_log(s.session_name) {
-            push_row(mut s, .Error, "current session is not durable yet; send a turn first")
-            return tui.Action.Redraw
-        }
+        if reject_busy_state(mut s, "branching unavailable while busy or another request is pending") { return tui.Action.Redraw }
+        if s.session_name.is_empty() || !session_has_log(s.session_name) { return error_redraw(mut s, "current session is not durable yet; send a turn first") }
         let arg = args_text.trim()
         let target = if arg.is_empty() { "${id}-${std.perf.now_ns()}" } else { arg.clone() }
-        if !valid_session_name(target) {
-            push_row(mut s, .Error, "session name must be 1..64 letters, digits, '-' or '_'")
-            return tui.Action.Redraw
-        }
-        if session_name_exists(target) {
-            push_row(mut s, .Error, "session already exists: ${target}")
-            return tui.Action.Redraw
-        }
+        if reject_unusable_session_name(mut s, target) { return tui.Action.Redraw }
         let source = s.session_name.clone()
-        if !copy_session_tree(source, target.clone(), id) {
-            push_row(mut s, .Error, "branch copy failed; no session was created")
-            return tui.Action.Redraw
-        }
+        if !copy_session_tree(source, target.clone(), id) { return error_redraw(mut s, "branch copy failed; no session was created") }
         return request_session_switch(mut s, target, true, commands, waker)
     }
     if id == "tree" {
-        if !args_text.is_empty() {
-            push_row(mut s, .Error, "usage: /tree")
-            return tui.Action.Redraw
-        }
-        if s.busy || s.permission || s.pending.is_some() {
-            push_row(mut s, .Error, "session switch unavailable while busy or another request is pending")
-            return tui.Action.Redraw
-        }
+        if reject_busy_state(mut s, "session switch unavailable while busy or another request is pending") { return tui.Action.Redraw }
         open_tree_menu(mut s)
         return tui.Action.Redraw
     }
     if id == "share" {
-        let raw = args_text.trim()
-        let relative = if raw.is_empty() { "harness-share.md" } else { raw.clone() }
-        if !valid_export_path(relative) {
-            push_row(mut s, .Error, "usage: /share [RELATIVE-FILE] (no absolute or '..' paths)")
+        if args_text.trim().is_empty() {
+            open_share_menu(mut s)
             return tui.Action.Redraw
         }
-        let session_label = if s.session_name.is_empty() { "(transient)" } else { s.session_name }
-        let parent = if s.session_name.is_empty() { "" } else { read_branch_parent(s.session_name) }
-        let header = Vec.new<str>()
-        header.push("# HarneSSS share bundle")
-        header.push("")
-        header.push("- session: ${session_label}")
-        if !parent.is_empty() { header.push("- branch: from ${parent}") }
-        header.push("- provider: ${s.provider}")
-        header.push("- model: ${s.model}")
-        header.push("- workspace: ${s.workspace}")
-        header.push("")
-        let body = transcript_markdown(s)
-        let bundle = std.text.join(header, "\n")
-        bundle.push("\n\n")
-        bundle.push(body)
-        if bundle.len() > MAX_EXPORT_BYTES {
-            push_row(mut s, .Error, "share bundle exceeds 2 MiB")
-            return tui.Action.Redraw
-        }
-        let target = std.path.join(s.workspace, relative)
-        let written: Option<()> = try {
-            std.sys.Fs.write_atomic(target, std.bytes.of_str(bundle))?
-            .Some(())
-        } catch {
-            std.sys.IoError { .. } => .None,
-        }
-        if written.is_some() {
-            s.notice = "share bundle written to ${relative} (${bundle.len()} bytes)"
-        } else {
-            push_row(mut s, .Error, "share bundle failed; check the destination path")
-        }
-        return tui.Action.Redraw
+        return share_submission(mut s, args_text)
     }
     if id == "compact" {
-        if !args_text.is_empty() {
-            push_row(mut s, .Error, "usage: /compact")
-            return tui.Action.Redraw
-        }
-        if s.busy || s.permission || s.pending.is_some() {
-            push_row(mut s, .Error, "compaction unavailable while busy or another request is pending")
-            return tui.Action.Redraw
-        }
-        if send_command(commands, waker, .Compact) {
+        if reject_busy_state(mut s, "compaction unavailable while busy or another request is pending") { return tui.Action.Redraw }
+        if send_command(commands, waker, .Compact { instructions: args_text.trim().clone() }) {
             s.notice = "compacting..."
         } else {
             push_row(mut s, .Error, "worker unavailable")
@@ -747,91 +931,72 @@ priv fn builtin_submission(mut s: ViewState, id: str, args_text: str, commands: 
         if raw == "clear" {
             s.scoped_models = Vec.new<str>()
             let _ = persist_tui_settings(mut s)
-            s.notice = "scoped models cleared; Ctrl+P cycles model history"
-            return tui.Action.Redraw
+            return notice_redraw(mut s, "scoped models cleared; Ctrl+P cycles model history")
         }
         let op_add = raw.starts_with("add ")
         let op_remove = raw.starts_with("remove ")
-        if !op_add && !op_remove {
-            push_row(mut s, .Error, "usage: /scoped-models [clear|add MODEL|remove MODEL]")
-            return tui.Action.Redraw
-        }
+        if !op_add && !op_remove { return error_redraw(mut s, "usage: /scoped-models [clear|add MODEL|remove MODEL]") }
         let name = raw[if op_add { 4u64 } else { 7u64 }..].trim()
-        if !harness.provider.ProviderConfig.valid_model(name) {
-            push_row(mut s, .Error, "scoped model must be a valid model name")
-            return tui.Action.Redraw
-        }
+        if name.is_empty() || name.contains("\n") || name.contains("\r") { return error_redraw(mut s, "scoped model pattern is invalid") }
+        let resolved = harness.app.resolve_scoped_models(name, s.provider)
         if op_add {
-            if s.scoped_models.contains(name.clone()) {
-                s.notice = "model already scoped: ${name}"
-            } else if s.scoped_models.len() >= 32u64 {
+            if resolved.models.is_empty() { return error_redraw(mut s, "no models match scoped pattern: ${name}") }
+            let added = Vec.new<str>()
+            let full = false
+            for model in resolved.models.view_of() {
+                if s.scoped_models.contains(model.clone()) { continue }
+                if s.scoped_models.len() >= 32u64 { full = true; break }
+                s.scoped_models.push(model.clone())
+                added.push(model.clone())
+            }
+            if added.len() > 0u64 {
+                let _ = persist_tui_settings(mut s)
+                s.notice = "scoped models added: ${std.text.join(added, ", ")}"
+            } else if full {
                 push_row(mut s, .Error, "scoped models are limited to 32 entries")
             } else {
-                s.scoped_models.push(name.clone())
-                let _ = persist_tui_settings(mut s)
-                s.notice = "scoped model added: ${name}"
+                s.notice = "model already scoped: ${name}"
             }
         } else {
+            let targets = resolved.models
+            if targets.is_empty() { targets.push(name.clone()) }
             let filtered = Vec.new<str>()
             for existing in s.scoped_models.view_of() {
-                if existing != name { filtered.push(existing.clone()) }
+                if !targets.contains(existing.clone()) { filtered.push(existing.clone()) }
             }
             if filtered.len() == s.scoped_models.len() {
                 s.notice = "model not in scoped list: ${name}"
             } else {
                 s.scoped_models = filtered
                 let _ = persist_tui_settings(mut s)
-                s.notice = "scoped model removed: ${name}"
+                s.notice = "scoped models removed: ${std.text.join(targets, ", ")}"
             }
         }
         return tui.Action.Redraw
     }
     if id == "login" {
-        if s.busy || s.permission || s.pending.is_some() {
-            push_row(mut s, .Error, "login unavailable while busy or another request is pending")
-            return tui.Action.Redraw
-        }
+        if reject_busy_state(mut s, "login unavailable while busy or another request is pending") { return tui.Action.Redraw }
         let parts = split_words(args_text.trim())
-        if parts.len() > 2u64 {
-            push_row(mut s, .Error, "usage: /login [PROVIDER [MODEL]]")
-            return tui.Action.Redraw
-        }
+        if parts.len() > 2u64 { return error_redraw(mut s, "usage: /login [PROVIDER [MODEL]]") }
         let provider = if parts.len() >= 1u64 { parts[0].clone() } else { s.provider.clone() }
-        if provider != "openai" && provider != "anthropic" {
-            push_row(mut s, .Error, "usage: /login [openai|anthropic] [MODEL]")
-            return tui.Action.Redraw
-        }
+        if harness.app.provider_profile(provider) is .None { return error_redraw(mut s, "usage: /login [PROVIDER [MODEL]] (unsupported provider)") }
         let model = if parts.len() >= 2u64 {
             parts[1].clone()
         } else if provider == s.provider {
             s.model.clone()
-        } else {
-            push_row(mut s, .Error, "usage: /login ${provider} MODEL (model required when switching providers)")
-            return tui.Action.Redraw
-        }
-        if !harness.provider.ProviderConfig.valid_model(model) {
-            push_row(mut s, .Error, "usage: /login [PROVIDER [MODEL]] (valid model required)")
-            return tui.Action.Redraw
-        }
+        } else { return error_redraw(mut s, "usage: /login ${provider} MODEL (model required when switching providers)") }
+        if !harness.provider.ProviderConfig.valid_model(model) { return error_redraw(mut s, "usage: /login [PROVIDER [MODEL]] (valid model required)") }
         open_login_prompt(mut s, provider, model)
         return tui.Action.Redraw
     }
     if id == "logout" {
-        if !args_text.is_empty() {
-            push_row(mut s, .Error, "usage: /logout")
-            return tui.Action.Redraw
-        }
-        if s.busy || s.permission || s.pending.is_some() {
-            push_row(mut s, .Error, "logout unavailable while busy or another request is pending")
-            return tui.Action.Redraw
-        }
+        if reject_busy_state(mut s, "logout unavailable while busy or another request is pending") { return tui.Action.Redraw }
         if harness.app.logout_credentials() {
             std.sys.Stdio.eprintln("saved credentials removed; start HarneSSS again to authenticate")
             let _ = send_command(commands, waker, .Quit)
             return tui.Action.Quit
         }
-        push_row(mut s, .Error, "logout failed; user config or credential header could not be updated")
-        return tui.Action.Redraw
+        return error_redraw(mut s, "logout failed; user config or credential header could not be updated")
     }
     if id == "trust" {
         let raw = args_text.trim()
@@ -862,56 +1027,54 @@ priv fn builtin_submission(mut s: ViewState, id: str, args_text: str, commands: 
             open_trust_menu(mut s, 2u8)
             return tui.Action.Redraw
         }
-        push_row(mut s, .Error, "usage: /trust [add|remove|status]")
-        return tui.Action.Redraw
+        return error_redraw(mut s, "usage: /trust [add|remove|status]")
     }
     if id == "mcp" {
-        if !args_text.is_empty() {
-            push_row(mut s, .Error, "usage: /mcp")
-            return tui.Action.Redraw
-        }
         open_mcp_menu(mut s)
         return tui.Action.Redraw
     }
+    if id == "image" {
+        return image_preview_submission(mut s, args_text)
+    }
     if id == "settings" || id == "hotkeys" || id == "session" || id == "theme" || id == "thinking" || id == "reload" {
-        if s.permission {
-            push_row(mut s, .Error, "decision pending; press y or n")
-            return tui.Action.Redraw
-        }
+        if reject_decision_pending(mut s) { return tui.Action.Redraw }
+        if id != "theme" && id != "thinking" && reject_unexpected_args(mut s, id, args_text) { return tui.Action.Redraw }
         if id == "settings" {
-            if !args_text.is_empty() {
-                push_row(mut s, .Error, "usage: /settings")
-                return tui.Action.Redraw
-            }
             open_settings_menu(mut s)
             return tui.Action.Redraw
         }
         if id == "hotkeys" {
-            if !args_text.is_empty() {
-                push_row(mut s, .Error, "usage: /hotkeys")
-                return tui.Action.Redraw
-            }
             open_hotkeys_menu(mut s)
             return tui.Action.Redraw
         }
         if id == "session" {
-            if !args_text.is_empty() {
-                push_row(mut s, .Error, "usage: /session")
-                return tui.Action.Redraw
-            }
             open_session_menu(mut s)
             return tui.Action.Redraw
         }
         if id == "reload" {
-            if !args_text.is_empty() {
-                push_row(mut s, .Error, "usage: /reload")
-                return tui.Action.Redraw
-            }
+            let reload_payload = std.json.encode(harness.extension.HookReload { reason: "command" })
+            let reload_hook = harness.app.run_extension_hooks("reload", reload_payload, false)
+            if reload_hook.decision == "deny" { return error_redraw(mut s, "reload denied: ${reload_hook.message}") }
             refresh_resources(mut s)
-            if reload_theme(mut s) {
-                s.notice = "resources and theme reloaded"
+            let reloaded = reload_theme(mut s)
+            let base = if reloaded { "resources and theme reloaded; keybindings reloaded" } else { "theme reload failed; resources refreshed; keybindings reloaded" }
+            let (next_bindings, binding_error) = load_keybindings_with_fallback(s.workspace, s.keybindings.clone())
+            s.keybindings = next_bindings
+            let (ext_ui_state, ext_ui_error) = refresh_extension_ui(s.workspace.clone())
+            s.extension_ui = ext_ui_state
+            match ext_ui_error {
+                .Some(message) => if s.notice.is_empty() { s.notice = message.clone() },
+                .None => (),
+            }
+            match binding_error {
+                .Some(message) => return notice_redraw(mut s, "${base}; ${message}"),
+                .None => (),
+            }
+            let conflicts = extension_shortcut_conflicts(s.extension_shortcuts.view_of())
+            if conflicts > 0u64 {
+                s.notice = "${base}; ${extension_shortcut_notice(conflicts)}"
             } else {
-                s.notice = "theme reload failed; resources refreshed"
+                s.notice = base.clone()
             }
             return tui.Action.Redraw
         }
@@ -940,6 +1103,7 @@ priv fn builtin_submission(mut s: ViewState, id: str, args_text: str, commands: 
                 set_thinking_level(mut s, value)
                 s.notice = "thinking ${value.label()}"
                 let _ = persist_tui_settings(mut s)
+                let _ = send_command(commands, waker, .Thinking { level: value.label().clone() })
             },
             .None => {
                 s.notice = "usage: /thinking off|minimal|low|medium|high|xhigh|max"
@@ -948,14 +1112,7 @@ priv fn builtin_submission(mut s: ViewState, id: str, args_text: str, commands: 
         return tui.Action.Redraw
     }
     if id == "pick" {
-        if !args_text.is_empty() {
-            push_row(mut s, .Error, "usage: /pick")
-            return tui.Action.Redraw
-        }
-        if s.busy {
-            push_row(mut s, .Error, "picker unavailable while a turn is busy")
-            return tui.Action.Redraw
-        }
+        if s.busy { return error_redraw(mut s, "picker unavailable while a turn is busy") }
         let opened: Option<()> = try s.picker.open(s.workspace)
         if opened.is_some() {
             s.input.clear()
@@ -965,10 +1122,7 @@ priv fn builtin_submission(mut s: ViewState, id: str, args_text: str, commands: 
         return tui.Action.Redraw
     }
     if id == "plugins" {
-        if s.busy {
-            push_row(mut s, .Error, "plugins unavailable while a turn is busy")
-            return tui.Action.Redraw
-        }
+        if s.busy { return error_redraw(mut s, "plugins unavailable while a turn is busy") }
         if !args_text.is_empty() {
             push_row(mut s, .Error, "usage: /plugins")
             push_row(mut s, .Status, PLUGIN_MUTATION_HINT.clone())
@@ -979,22 +1133,13 @@ priv fn builtin_submission(mut s: ViewState, id: str, args_text: str, commands: 
     }
     if id == "model" {
         if args_text.trim().is_empty() {
-            if s.permission {
-                push_row(mut s, .Error, "decision pending; press y or n")
-                return tui.Action.Redraw
-            }
+            if reject_decision_pending(mut s) { return tui.Action.Redraw }
             open_model_menu(mut s)
             return tui.Action.Redraw
         }
-        if s.busy || s.permission || s.pending.is_some() {
-            push_row(mut s, .Error, "model change unavailable while busy or another request is pending")
-            return tui.Action.Redraw
-        }
+        if reject_busy_state(mut s, "model change unavailable while busy or another request is pending") { return tui.Action.Redraw }
         let args_clean = args_text.trim()
-        if !harness.provider.ProviderConfig.valid_model(args_clean) {
-            s.notice = "usage: /model NAME (1..256 printable ASCII bytes)"
-            return tui.Action.Redraw
-        }
+        if !harness.provider.ProviderConfig.valid_model(args_clean) { return notice_redraw(mut s, "usage: /model NAME (1..256 printable ASCII bytes)") }
         if send_command(commands, waker, .Model { name: args_clean.clone() }) {
             record_model_history(mut s, args_clean)
             s.model = args_clean.clone()
@@ -1005,48 +1150,27 @@ priv fn builtin_submission(mut s: ViewState, id: str, args_text: str, commands: 
         return tui.Action.Redraw
     }
     if id == "search" {
-        if args_text.is_empty() || args_text.len() > MAX_SEARCH_QUERY_BYTES || args_text.contains("\0") {
-            s.notice = "usage: /search TEXT (1..256 bytes)"
-            return tui.Action.Redraw
-        }
+        if args_text.is_empty() || args_text.len() > MAX_SEARCH_QUERY_BYTES || args_text.contains("\0") { return notice_redraw(mut s, "usage: /search TEXT (1..256 bytes)") }
         let count = search_transcript(mut s, args_text)
         s.notice = if count == 0u64 { "no matches" } else { "${count} matches | /next /prev /copy" }
         return tui.Action.Redraw
     }
     if id == "next" || id == "prev" {
-        if !args_text.is_empty() {
-            push_row(mut s, .Error, "usage: /${id}")
-            return tui.Action.Redraw
-        }
-        if !search_step(mut s, id == "next") {
-            s.notice = "no active search matches"
-            return tui.Action.Redraw
-        }
-        s.notice = "match ${s.search_at + 1u64}/${s.search_matches.len()} | /copy"
-        return tui.Action.Redraw
+        if !search_step(mut s, id == "next") { return notice_redraw(mut s, "no active search matches") }
+        return notice_redraw(mut s, "match ${s.search_at + 1u64}/${s.search_matches.len()} | /copy")
     }
     if id == "copy" {
         let requested: Option<u64> = .None
         if !args_text.trim().is_empty() {
             let parsed: Option<u64> = try std.num.parse_u64(args_text.trim())
-            let .Some(row) = parsed else {
-                s.notice = "usage: /copy [ONE-BASED ROW]"
-                return tui.Action.Redraw
-            }
-            if row == 0u64 {
-                s.notice = "usage: /copy [ONE-BASED ROW]"
-                return tui.Action.Redraw
-            }
+            let .Some(row) = parsed else { return notice_redraw(mut s, "usage: /copy [ONE-BASED ROW]") }
+            if row == 0u64 { return notice_redraw(mut s, "usage: /copy [ONE-BASED ROW]") }
             requested = .Some(row - 1u64)
         }
         copy_selection(mut s, requested)
         return tui.Action.Redraw
     }
     if id == "paste" {
-        if !args_text.is_empty() {
-            push_row(mut s, .Error, "usage: /paste")
-            return tui.Action.Redraw
-        }
         if s.clipboard_text.is_empty() {
             s.notice = "internal clipboard is empty"
         } else {
@@ -1064,17 +1188,11 @@ priv fn builtin_submission(mut s: ViewState, id: str, args_text: str, commands: 
 /// Route one submitted input: exact reserved built-ins stay local; every
 /// other input, ordinary or slash, becomes a correlated Prompt request.
 priv fn shell_submission(mut s: ViewState, move text: str, commands: std.sync.Channel<Command>, waker: terminal.Waker) -> tui.Action needs { terminal.TermWakeSys } {
-    if s.busy || s.permission || s.pending.is_some() {
-        push_row(mut s, .Error, INPUT_BUSY_MESSAGE.clone())
-        return tui.Action.Redraw
-    }
+    if reject_busy_state(mut s, INPUT_BUSY_MESSAGE) { return tui.Action.Redraw }
     let include_context = !text.starts_with("!!")
     let raw = if include_context { text[1u64..] } else { text[2u64..] }
     let command_text = raw.trim()
-    if command_text.is_empty() {
-        s.notice = "usage: ! COMMAND"
-        return tui.Action.Redraw
-    }
+    if command_text.is_empty() { return notice_redraw(mut s, "usage: ! COMMAND") }
     let request_id = begin_pending(mut s, .Prompt)
     if send_command(commands, waker, .Shell { request_id, raw: command_text.clone(), include_context }) {
         tui.Action.Redraw
@@ -1085,20 +1203,21 @@ priv fn shell_submission(mut s: ViewState, move text: str, commands: std.sync.Ch
     }
 }
 
-priv fn submission(mut s: ViewState, move text: str, commands: std.sync.Channel<Command>, waker: terminal.Waker) -> tui.Action needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, terminal.TermWakeSys, std.os.Libc } {
+priv fn submission(mut s: ViewState, move text: str, commands: std.sync.Channel<Command>, waker: terminal.Waker) -> tui.Action needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, terminal.TermWakeSys, std.os.Libc } {
     s.notice = ""
     if text.starts_with("!") {
         return shell_submission(mut s, move text, commands, waker)
     }
     let parsed = harness.app.parse_slash_command(text)
+    let pending_images = s.pending_images.clone()
     match move parsed {
-        .Literal => prompt_submission(mut s, move text, commands, waker),
-        .InvalidId => prompt_submission(mut s, move text, commands, waker),
+        .Literal => prompt_submission(mut s, move text, pending_images, commands, waker),
+        .InvalidId => prompt_submission(mut s, move text, pending_images, commands, waker),
         .Command { id, args_text } => {
             if is_reserved_command(id) {
                 builtin_submission(mut s, id, args_text, commands, waker)
             } else {
-                prompt_submission(mut s, move text, commands, waker)
+                prompt_submission(mut s, move text, pending_images, commands, waker)
             }
         },
     }
@@ -1137,9 +1256,8 @@ priv fn picker_insert_selected(mut s: ViewState) -> bool {
     true
 }
 
-priv fn picker_key(mut s: ViewState, code: u32, mods: u8, kind: u8, commands: std.sync.Channel<Command>, waker: terminal.Waker) -> tui.Action needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, terminal.TermWakeSys, std.os.Libc } {
-    let ctrl = (mods & terminal.MOD_CTRL) != 0u8
-    if (ctrl && code == 'c') || code == 3u32 || code == terminal.KEY_ESCAPE {
+priv fn picker_key(mut s: ViewState, code: u32, mods: u8, kind: u8, commands: std.sync.Channel<Command>, waker: terminal.Waker) -> tui.Action needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, terminal.TermWakeSys, std.os.Libc } {
+    if cancel_key(code, mods) || code == 3u32 {
         s.picker.close()
         return tui.Action.Redraw
     }
@@ -1227,6 +1345,22 @@ priv fn split_words(text: str) -> Vec<str> {
     out
 }
 
+priv fn apply_model_scope(mut s: ViewState, patterns: str) needs { std.sys.Env, std.sys.Fs } {
+    let scoped = harness.app.resolve_scoped_models(patterns, s.provider)
+    if scoped.models.is_empty() {
+        s.notice = "no models matched --models scope"
+    } else {
+        s.scoped_models = scoped.models
+        s.notice = "scoped models: ${std.text.join(s.scoped_models, ", ")}"
+    }
+    if scoped.thinking is .Some(level_text) {
+        match ThinkingLevel.parse(level_text) {
+            .Some(level) => s.thinking = level,
+            .None => (),
+        }
+    }
+}
+
 priv fn previous_scoped_model(s: ViewState) -> Option<str> {
     if s.scoped_models.is_empty() { return .None }
     for i in 0..s.scoped_models.len() {
@@ -1244,20 +1378,43 @@ priv fn record_model_history(mut s: ViewState, next_model: str) {
     s.model_history.push(s.model.clone())
 }
 
-priv fn apply_model_selection(mut s: ViewState, name: str, commands: std.sync.Channel<Command>, waker: terminal.Waker) -> bool needs { terminal.TermWakeSys } {
+priv fn apply_model_selection(mut s: ViewState, name: str, commands: std.sync.Channel<Command>, waker: terminal.Waker) -> bool needs { std.sys.Env, std.sys.Fs, terminal.TermWakeSys } {
     let clean = name.trim()
     if !harness.provider.ProviderConfig.valid_model(clean) {
         s.notice = "usage: /model NAME (1..256 printable ASCII bytes)"
         return false
     }
-    if s.busy || s.permission || s.pending.is_some() {
-        push_row(mut s, .Error, "model change unavailable while busy or another request is pending")
+    let resolved: Option<harness.app.ModelChoice> = harness.app.resolve_model_choice(clean, s.provider) catch {
+        std.sys.IoError { .. } => {
+            push_row(mut s, .Error, "ambiguous model selection; pass provider/id")
+            return false
+        },
+    }
+    let .Some(choice) = resolved else {
+        s.notice = "usage: /model NAME (1..256 printable ASCII bytes)"
         return false
     }
-    if send_command(commands, waker, .Model { name: clean.clone() }) {
-        record_model_history(mut s, clean)
-        s.model = clean.clone()
-        push_row(mut s, .Status, "model ${clean} | process local")
+    if !choice.provider.is_empty() && !s.provider.is_empty() && choice.provider != s.provider {
+        push_row(mut s, .Error, "model ${choice.model} belongs to provider ${choice.provider}")
+        return false
+    }
+    if !harness.provider.ProviderConfig.valid_model(choice.model) {
+        s.notice = "usage: /model NAME (1..256 printable ASCII bytes)"
+        return false
+    }
+    if reject_busy_state(mut s, "model change unavailable while busy or another request is pending") { return false }
+    if send_command(commands, waker, .Model { name: choice.model.clone() }) {
+        record_model_history(mut s, choice.model)
+        s.model = choice.model.clone()
+        let thinking_note = ""
+        if choice.thinking is .Some(level_text) {
+            if ThinkingLevel.parse(level_text) is .Some(level) {
+                s.thinking = level
+                let _ = send_command(commands, waker, .Thinking { level: level_text.clone() })
+                thinking_note = " | thinking ${level_text}"
+            }
+        }
+        push_row(mut s, .Status, "model ${choice.model}${thinking_note} | process local")
         true
     } else {
         push_row(mut s, .Error, "worker unavailable")
@@ -1272,6 +1429,18 @@ priv fn menu_preview_selected(mut s: ViewState) needs { std.sys.Env, std.sys.Fs 
     let _ = apply_theme_name(mut s, item.label)
 }
 
+priv fn preview_menu_move(mut s: ViewState, delta: i64) -> tui.Action needs { std.sys.Env, std.sys.Fs } {
+    s.menu.move_selection(delta)
+    menu_preview_selected(mut s)
+    tui.Action.Redraw
+}
+
+priv fn menu_query_changed(mut s: ViewState) -> tui.Action needs { std.sys.Env, std.sys.Fs } {
+    s.menu.recompute()
+    menu_preview_selected(mut s)
+    tui.Action.Redraw
+}
+
 priv fn menu_backspace_query(mut s: ViewState) {
     let at = s.menu.query.len()
     while at > 0u64 {
@@ -1282,25 +1451,163 @@ priv fn menu_backspace_query(mut s: ViewState) {
     s.menu.query = s.menu.query[0..at].clone()
 }
 
-priv fn menu_activate(mut s: ViewState, commands: std.sync.Channel<Command>, waker: terminal.Waker) -> tui.Action needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, terminal.TermWakeSys, std.os.Libc } {
+priv fn mcp_menu_action(mut s: ViewState, action: str, name: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc } {
+    if action == "login" {
+        if !tui_mcp_is_tty() {
+            s.menu.close()
+            push_row(mut s, .Error, "MCP OAuth sign-in requires an interactive terminal")
+            return
+        }
+        match mcp_oauth_begin(s.workspace.clone(), name.clone()) {
+            .Ok(info) => {
+                s.menu.open(.McpAuth, true)
+                s.menu.mcp_auth_server = info.server.clone()
+                s.menu.mcp_auth_url = info.authorization_url.clone()
+                s.menu.mcp_auth_redirect = info.redirect_uri.clone()
+                s.menu.mcp_auth_expires = std.text.show(info.expires_at)
+                s.menu.items = [
+                    MenuItem { id: "mcp:auth:complete", label: "Complete sign-in", value: "paste redirect URL or code", description: "Paste the final redirect URL or authorization code and press enter" },
+                    MenuItem { id: "mcp:auth:cancel", label: "Cancel sign-in", value: "escape", description: "Clear pending OAuth state for this server" },
+                ]
+                s.menu.recompute()
+                s.notice = "MCP OAuth sign-in started: ${name}"
+            },
+            .Err(message) => {
+                s.menu.close()
+                push_row(mut s, .Error, message)
+            },
+        }
+        return
+    }
+    if action == "exposure-menu" {
+        let current = match mcp_get_exposure(s.workspace.clone(), name.clone()) {
+            .Some(info) => info.exposure.clone(),
+            .None => "direct",
+        }
+        s.menu.items = mcp_exposure_menu_items(name, current)
+        s.menu.recompute()
+        return
+    }
+    if action.starts_with("set-exposure:") {
+        let mode = action[13u64..].clone()
+        if mcp_set_exposure(s.workspace.clone(), name.clone(), mode.clone()) {
+            s.notice = "MCP exposure ${name} ${mode}"
+        } else {
+            push_row(mut s, .Error, "MCP exposure update failed for ${name}; run harness doctor")
+        }
+        open_mcp_server_menu(mut s, name)
+        return
+    }
+    if action == "oauth-status" {
+        let stdout_opt = harness.app.run_manager_timeout(["mcp", "oauth", "status", name.clone()], 4096u64, 2_000_000_000u64, s.workspace.clone())
+        s.menu.close()
+        let .Some(stdout) = stdout_opt else {
+            push_row(mut s, .Error, "OAuth status unavailable for ${name}; run harness mcp oauth status ${name}")
+            return
+        }
+        let text_opt: Option<str> = try std.text.from_utf8(stdout)
+        let .Some(text) = text_opt else {
+            push_row(mut s, .Error, "OAuth status returned malformed output")
+            return
+        }
+        if text.len() > 4096u64 || text.contains("\0") {
+            push_row(mut s, .Error, "OAuth status output exceeded its bound")
+            return
+        }
+        let pushed = false
+        for line in text.lines() {
+            if !line.is_empty() {
+                push_row(mut s, .Status, line.clone())
+                pushed = true
+            }
+        }
+        if !pushed { push_row(mut s, .Status, "OAuth status: no stored credential for ${name}") }
+        return
+    }
+    let args = Vec.new<str>()
+    args.push("mcp")
+    if action == "tools" {
+        args.push("tools")
+        args.push(name.clone())
+        args.push("--exposed")
+    } else if action == "logs" {
+        args.push("logs")
+        args.push(name.clone())
+        args.push("--lines")
+        args.push("12")
+    } else {
+        args.push(action.clone())
+        args.push(name.clone())
+    }
+    let timeout_ns = if action == "tools" || action == "logs" { 5_000_000_000u64 } else { 15_000_000_000u64 }
+    let limit = if action == "tools" || action == "logs" { 131_072u64 } else { 4096u64 }
+    let stdout_opt = harness.app.run_manager_timeout(args.view_of(), limit, timeout_ns, s.workspace.clone())
+    if action == "tools" || action == "logs" {
+        s.menu.close()
+        let .Some(stdout) = stdout_opt else {
+            push_row(mut s, .Error, "MCP ${action} unavailable or manager failed; run harness doctor")
+            return
+        }
+        let text_opt: Option<str> = try std.text.from_utf8(stdout)
+        let .Some(text) = text_opt else {
+            push_row(mut s, .Error, "MCP ${action} returned malformed output")
+            return
+        }
+        if text.len() > limit || text.contains("\0") {
+            push_row(mut s, .Error, "MCP ${action} output exceeded its bound")
+            return
+        }
+        for line in text.lines() {
+            if !line.is_empty() { push_row(mut s, .Status, line.clone()) }
+        }
+        return
+    }
+    let ok = stdout_opt is .Some(_)
+    if ok {
+        s.notice = "MCP ${action} ${name}"
+    } else {
+        push_row(mut s, .Error, "MCP ${action} failed for ${name}; run harness mcp logs ${name}")
+    }
+    open_mcp_menu(mut s)
+}
+
+priv fn select_trust_action(mut s: ViewState, action: u8) {
+    s.trust_action = action
+    menu_rebuild_trust(mut s)
+    s.menu.recompute()
+    menu_select_id(mut s, "trust:confirm")
+}
+
+priv fn leave_settings_submenu(mut s: ViewState, back: bool, selected: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
+    if back {
+        open_settings_menu(mut s)
+        menu_select_id(mut s, selected)
+    } else {
+        s.menu.close()
+    }
+}
+
+priv fn mcp_prefix_action(mut s: ViewState, rest: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc } {
+    for entry in MCP_MENU_ACTION_PREFIXES {
+        let prefix = entry.0
+        if rest.starts_with(prefix) {
+            mcp_menu_action(mut s, entry.1, rest[prefix.len()..].clone())
+            return true
+        }
+    }
+    false
+}
+
+priv fn menu_activate(mut s: ViewState, commands: std.sync.Channel<Command>, waker: terminal.Waker) -> tui.Action needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, terminal.TermWakeSys, std.os.Libc } {
     if s.menu.kind is .Login {
         let key = s.menu.query.clone()
         let provider = s.login_provider.clone()
         let model = s.login_model.clone()
         s.menu.close()
         let valid_key = !key.is_empty() && key.len() <= 4096u64 && !key.contains("\n") && !key.contains("\r")
-        if !valid_key {
-            push_row(mut s, .Error, "login failed: API key must be 1..4096 single-line bytes")
-            return tui.Action.Redraw
-        }
-        if !harness.app.save_login(provider, model, key, "") {
-            push_row(mut s, .Error, "login failed; check provider, model, key, and config permissions")
-            return tui.Action.Redraw
-        }
-        if s.session_name.is_empty() || !session_has_log(s.session_name) {
-            s.notice = "credentials saved; restart to apply"
-            return tui.Action.Redraw
-        }
+        if !valid_key { return error_redraw(mut s, "login failed: API key must be 1..4096 single-line bytes") }
+        if !harness.app.save_login(provider, model, key, "") { return error_redraw(mut s, "login failed; check provider, model, key, and config permissions") }
+        if s.session_name.is_empty() || !session_has_log(s.session_name) { return notice_redraw(mut s, "credentials saved; restart to apply") }
         s.provider_reload = true
         let _ = send_command(commands, waker, .Quit)
         return tui.Action.Quit
@@ -1314,7 +1621,12 @@ priv fn menu_activate(mut s: ViewState, commands: std.sync.Channel<Command>, wak
     let .Some(item) = item_opt else { return tui.Action.Redraw }
     match s.menu.kind {
         .Settings => {
-            if item.id == "theme" {
+            if item.id == "plugin-config-reload" {
+                menu_rebuild_settings(mut s)
+                s.menu.recompute()
+                menu_select_id(mut s, "plugin-config-reload")
+                s.notice = "plugin configs reloaded"
+            } else if item.id == "theme" {
                 open_theme_menu(mut s)
                 s.menu.return_to_settings = true
             } else if item.id == "thinking" {
@@ -1330,12 +1642,7 @@ priv fn menu_activate(mut s: ViewState, commands: std.sync.Channel<Command>, wak
             if apply_theme_name(mut s, name) {
                 s.notice = "theme ${name}"
                 let _ = persist_tui_settings(mut s)
-                if back {
-                    open_settings_menu(mut s)
-                    menu_select_id(mut s, "theme")
-                } else {
-                    s.menu.close()
-                }
+                leave_settings_submenu(mut s, back, "theme")
             }
         },
         .Thinking => {
@@ -1344,13 +1651,9 @@ priv fn menu_activate(mut s: ViewState, commands: std.sync.Channel<Command>, wak
                     set_thinking_level(mut s, level)
                     s.notice = "thinking ${level.label()}"
                     let _ = persist_tui_settings(mut s)
+                    let _ = send_command(commands, waker, .Thinking { level: level.label().clone() })
                     let back = s.menu.return_to_settings
-                    if back {
-                        open_settings_menu(mut s)
-                        menu_select_id(mut s, "thinking")
-                    } else {
-                        s.menu.close()
-                    }
+                    leave_settings_submenu(mut s, back, "thinking")
                 },
                 .None => (),
             }
@@ -1381,15 +1684,9 @@ priv fn menu_activate(mut s: ViewState, commands: std.sync.Channel<Command>, wak
         },
         .Trust => {
             if item.id == "trust:add" {
-                s.trust_action = 1u8
-                menu_rebuild_trust(mut s)
-                s.menu.recompute()
-                menu_select_id(mut s, "trust:confirm")
+                select_trust_action(mut s, 1u8)
             } else if item.id == "trust:remove" {
-                s.trust_action = 2u8
-                menu_rebuild_trust(mut s)
-                s.menu.recompute()
-                menu_select_id(mut s, "trust:confirm")
+                select_trust_action(mut s, 2u8)
             } else if item.id == "trust:confirm" {
                 let add = s.trust_action == 1u8
                 s.trust_action = 0u8
@@ -1404,7 +1701,29 @@ priv fn menu_activate(mut s: ViewState, commands: std.sync.Channel<Command>, wak
                 s.menu.close()
             }
         },
-        .Mcp | .Login | .None => {
+        .Mcp => {
+            if item.id.starts_with("mcp:server:") {
+                let name = item.id[11u64..].clone()
+                open_mcp_server_menu(mut s, name)
+            } else if item.id.starts_with("mcp:action:") {
+                let rest = item.id[11u64..].clone()
+                let parts = std.text.split(rest, ":")
+                if rest.starts_with("back:") {
+                    open_mcp_menu(mut s)
+                } else if rest.starts_with("server:") {
+                    open_mcp_server_menu(mut s, rest[7u64..].clone())
+                } else if rest.starts_with("exposure-menu:") {
+                    mcp_menu_action(mut s, "exposure-menu", rest[14u64..].clone())
+                } else if parts.len() == 3u64 && parts[0u64] == "set-exposure" {
+                    mcp_menu_action(mut s, "set-exposure:${parts[1u64]}", parts[2u64].clone())
+                } else if !mcp_prefix_action(mut s, rest) {
+                    s.menu.close()
+                }
+            } else {
+                s.menu.close()
+            }
+        },
+        .McpAuth | .Login | .None | .Changelog | .Hotkeys | .Help | .Session => {
             s.menu.close()
         },
         .Sessions | .Tree => {
@@ -1416,21 +1735,90 @@ priv fn menu_activate(mut s: ViewState, commands: std.sync.Channel<Command>, wak
                 }
                 return request_session_switch(mut s, name, true, commands, waker)
             }
+            if item.id.starts_with("leaf:") {
+                let leaf = item.id[5u64..].clone()
+                if s.session_name.is_empty() || s.busy || s.permission || s.pending.is_some() {
+                    s.menu.close()
+                    return tui.Action.Redraw
+                }
+                s.session_switch = true
+                s.session_target = s.session_name.clone()
+                s.session_target_resume = true
+                s.session_target_leaf = leaf
+                return tui.Action.Quit
+            }
             s.menu.close()
             return tui.Action.Redraw
         },
-        .Hotkeys | .Help | .Session => {
-            s.menu.close()
-            tui.Action.Redraw
+        .Export => {
+            if item.id == "export:hint" {
+                s.menu.close()
+                push_row(mut s, .Error, "usage: /export RELATIVE-FILE (no absolute or '..' paths)")
+            } else if item.id.starts_with("export:") {
+                let relative = item.value.clone()
+                s.menu.close()
+                return export_submission(mut s, relative)
+            }
+        },
+        .Share => {
+            if item.id == "share:hint" {
+                s.menu.close()
+                push_row(mut s, .Error, "network sharing requires harness share --destination URL --yes")
+            } else if item.id.starts_with("share:") {
+                let relative = item.value.clone()
+                s.menu.close()
+                return share_submission(mut s, relative)
+            }
         },
     }
     tui.Action.Redraw
 }
 
-priv fn menu_key(mut s: ViewState, code: u32, mods: u8, kind: u8, commands: std.sync.Channel<Command>, waker: terminal.Waker) -> tui.Action needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, terminal.TermWakeSys, std.os.Libc } {
+priv fn menu_key(mut s: ViewState, code: u32, mods: u8, kind: u8, commands: std.sync.Channel<Command>, waker: terminal.Waker) -> tui.Action needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, terminal.TermWakeSys, std.os.Libc } {
     if kind == terminal.KEY_RELEASE { return tui.Action.None }
     let ctrl = (mods & terminal.MOD_CTRL) != 0u8
-    if code == terminal.KEY_ESCAPE || (ctrl && (code == 'c' || code == 3u32)) {
+    if s.menu.kind is .McpAuth {
+        let server = s.menu.mcp_auth_server.clone()
+        if cancel_key(code, mods) {
+            let cancelled = if tui_mcp_is_tty() { mcp_oauth_cancel(s.workspace.clone(), server.clone()) } else { false }
+            s.menu.close()
+            if cancelled {
+                s.notice = "MCP OAuth sign-in cancelled: ${server}"
+            } else {
+                push_row(mut s, .Error, "MCP OAuth sign-in cancel failed for ${server}; run harness mcp auth cancel ${server}")
+            }
+            return tui.Action.Redraw
+        }
+        if code == terminal.KEY_ENTER {
+            let value = s.menu.query.trim().clone()
+            if value.is_empty() { return notice_redraw(mut s, "paste the redirect URL or authorization code; esc cancels") }
+            match mcp_oauth_complete(s.workspace.clone(), server.clone(), value) {
+                .Ok(info) => {
+                    s.menu.close()
+                    let scope_note = if info.scope.is_empty() { "" } else { " scope=${info.scope}" }
+                    push_row(mut s, .Status, "MCP OAuth authenticated: ${info.server}${scope_note}")
+                },
+                .Err(message) => {
+                    s.menu.close()
+                    push_row(mut s, .Error, message)
+                },
+            }
+            return tui.Action.Redraw
+        }
+        if ctrl && code == 'u' {
+            s.menu.query = ""
+            return tui.Action.Redraw
+        }
+        if code == terminal.KEY_BACKSPACE || code == 127u32 {
+            menu_backspace_query(mut s)
+            return tui.Action.Redraw
+        }
+        if (mods & (terminal.MOD_CTRL | terminal.MOD_ALT)) == 0u8 && code >= 32u32 && code <= 126u32 {
+            if s.menu.query.len() < 4096u64 { s.menu.query.push(std.text.from_scalar(code)) }
+        }
+        return tui.Action.Redraw
+    }
+    if cancel_key(code, mods) {
         let back = s.menu.return_to_settings
         if s.menu.kind is .Themes { menu_restore_theme(mut s) }
         if back {
@@ -1440,25 +1828,47 @@ priv fn menu_key(mut s: ViewState, code: u32, mods: u8, kind: u8, commands: std.
         }
         return tui.Action.Redraw
     }
-    if mods == 0u8 && code == terminal.KEY_UP {
-        s.menu.move_selection(-1i64)
-        menu_preview_selected(mut s)
-        return tui.Action.Redraw
-    }
-    if mods == 0u8 && code == terminal.KEY_DOWN {
-        s.menu.move_selection(1i64)
-        menu_preview_selected(mut s)
-        return tui.Action.Redraw
-    }
-    if code == terminal.KEY_PAGE_UP {
-        s.menu.move_selection(-5i64)
-        menu_preview_selected(mut s)
-        return tui.Action.Redraw
-    }
-    if code == terminal.KEY_PAGE_DOWN {
-        s.menu.move_selection(5i64)
-        menu_preview_selected(mut s)
-        return tui.Action.Redraw
+    if mods == 0u8 && code == terminal.KEY_UP { return preview_menu_move(mut s, -1i64) }
+    if mods == 0u8 && code == terminal.KEY_DOWN { return preview_menu_move(mut s, 1i64) }
+    if code == terminal.KEY_PAGE_UP { return preview_menu_move(mut s, -5i64) }
+    if code == terminal.KEY_PAGE_DOWN { return preview_menu_move(mut s, 5i64) }
+    if (s.menu.kind is .Sessions || s.menu.kind is .Tree) {
+        if ctrl && code == 's' {
+            s.menu.return_to_settings = !s.menu.return_to_settings
+            s.menu.original_theme = ""
+            if s.menu.kind is .Sessions { menu_rebuild_resume(mut s) } else { menu_rebuild_tree(mut s) }
+            s.menu.recompute()
+            s.notice = if s.menu.return_to_settings { "sessions sorted by name descending" } else { "sessions sorted by name ascending" }
+            return tui.Action.Redraw
+        }
+        if (ctrl && code == 'd') || code == terminal.KEY_DELETE {
+            let selected = s.menu.selected_item()
+            match selected {
+                .Some(item) => {
+                    if item.id.starts_with("session:") {
+                        let name = item.id[8u64..].clone()
+                        if name == s.session_name {
+                            s.menu.original_theme = ""
+                            s.notice = "cannot delete the current session; switch sessions first"
+                        } else if s.menu.original_theme == item.id {
+                            s.menu.original_theme = ""
+                            if delete_session(name.clone(), s.session_name) {
+                                s.notice = "deleted session ${name}"
+                                if s.menu.kind is .Sessions { menu_rebuild_resume(mut s) } else { menu_rebuild_tree(mut s) }
+                                s.menu.recompute()
+                            } else {
+                                s.notice = "session delete failed"
+                            }
+                        } else {
+                            s.menu.original_theme = item.id.clone()
+                            s.notice = "press delete again to remove session ${name}"
+                        }
+                    }
+                },
+                .None => (),
+            }
+            return tui.Action.Redraw
+        }
     }
     if code == terminal.KEY_ENTER {
         return menu_activate(mut s, commands, waker)
@@ -1469,15 +1879,11 @@ priv fn menu_key(mut s: ViewState, code: u32, mods: u8, kind: u8, commands: std.
     if s.menu.search {
         if ctrl && code == 'u' {
             s.menu.query = ""
-            s.menu.recompute()
-            menu_preview_selected(mut s)
-            return tui.Action.Redraw
+            return menu_query_changed(mut s)
         }
         if code == terminal.KEY_BACKSPACE {
             menu_backspace_query(mut s)
-            s.menu.recompute()
-            menu_preview_selected(mut s)
-            return tui.Action.Redraw
+            return menu_query_changed(mut s)
         }
         let printable = (mods & (terminal.MOD_CTRL | terminal.MOD_ALT)) == 0u8
             && code >= 32u32 && code <= 0x10FFFFu32
@@ -1488,22 +1894,21 @@ priv fn menu_key(mut s: ViewState, code: u32, mods: u8, kind: u8, commands: std.
         if printable {
             if s.menu.kind is .Login && s.menu.query.len() >= 4096u64 { return tui.Action.Redraw }
             s.menu.query.push(std.text.from_scalar(code))
-            s.menu.recompute()
-            menu_preview_selected(mut s)
-            return tui.Action.Redraw
+            return menu_query_changed(mut s)
         }
     }
     tui.Action.Redraw
 }
 
+priv fn close_search(mut s: ViewState) -> tui.Action {
+    s.search_editing = false
+    s.search_input.clear()
+    tui.Action.Redraw
+}
+
 priv fn search_key(mut s: ViewState, code: u32, mods: u8, kind: u8) -> tui.Action {
     if kind == terminal.KEY_RELEASE { return tui.Action.None }
-    let ctrl = (mods & terminal.MOD_CTRL) != 0u8
-    if code == terminal.KEY_ESCAPE || (ctrl && (code == 'c' || code == 3u32)) {
-        s.search_editing = false
-        s.search_input.clear()
-        return tui.Action.Redraw
-    }
+    if cancel_key(code, mods) { return close_search(mut s) }
     if code == terminal.KEY_ENTER {
         if (mods & terminal.MOD_SHIFT) != 0u8 { let _ = search_step(mut s, false) }
         else { let _ = search_step(mut s, true) }
@@ -1520,75 +1925,134 @@ priv fn search_key(mut s: ViewState, code: u32, mods: u8, kind: u8) -> tui.Actio
             }
             tui.Action.Redraw
         },
-        .Cancel => {
-            s.search_editing = false
-            s.search_input.clear()
-            tui.Action.Redraw
-        },
+        .Cancel => close_search(mut s),
         .None | .Submit => tui.Action.Redraw,
     }
 }
 
-priv fn on_event(mut s: ViewState, ev: terminal.Event, rx: [u8], commands: std.sync.Channel<Command>, waker: terminal.Waker) -> tui.Action needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, terminal.TermWakeSys, std.os.Libc } {
+priv fn permission_decision(mut s: ViewState, approve: bool, commands: std.sync.Channel<Command>, waker: terminal.Waker) -> tui.Action needs { terminal.TermWakeSys } {
+    let sent = send_command(commands, waker, .Decision { approve })
+    if sent {
+        s.permission = false
+        push_row(mut s, .Status, if approve { "approved" } else { "rejected" })
+    } else {
+        push_row(mut s, .Error, "worker unavailable; decision still pending")
+    }
+    tui.Action.Redraw
+}
+
+priv fn interrupt_action(mut s: ViewState, commands: std.sync.Channel<Command>, waker: terminal.Waker) -> tui.Action needs { terminal.TermWakeSys } {
+    if s.busy {
+        s.input.clear()
+        let _ = send_command(commands, waker, .Cancel)
+        return tui.Action.Redraw
+    }
+    if s.pending.is_some() {
+        s.input.clear()
+        let .Some(pending) = s.pending else { return tui.Action.Redraw }
+        let _ = send_command(commands, waker, .CancelPending { request_id: pending.id })
+        return tui.Action.Redraw
+    }
+    if !s.input.is_empty() {
+        s.input.clear()
+        s.ctrl_c_armed = false
+        s.notice = "cleared"
+        return tui.Action.Redraw
+    }
+    if s.ctrl_c_armed {
+        let _ = send_command(commands, waker, .Quit)
+        return tui.Action.Quit
+    }
+    s.ctrl_c_armed = true
+    s.notice = "press ctrl+c again to exit"
+    tui.Action.Redraw
+}
+
+priv fn elicitation_answer(mut s: ViewState, action: str, content: str) -> tui.Action needs { std.sys.Fs, std.os.Libc } {
+    let reply_path = s.elicitation_reply_path.clone()
+    let request_path = s.elicitation_request_path.clone()
+    let ok = mcp_elicitation_reply(reply_path, action.clone(), content)
+    if !ok {
+        s.elicitation_error = "failed to return MCP elicitation response"
+        return tui.Action.Redraw
+    }
+    s.elicitation_last_request = request_path
+    s.elicitation_active = false
+    s.elicitation_input = ""
+    s.elicitation_error = ""
+    push_row(mut s, .Status, "MCP elicitation ${action}")
+    tui.Action.Redraw
+}
+
+priv fn elicitation_key(mut s: ViewState, code: u32, mods: u8, kind: u8) -> tui.Action needs { std.sys.Fs, std.os.Libc } {
+    if kind == terminal.KEY_RELEASE { return tui.Action.None }
+    let ctrl = (mods & terminal.MOD_CTRL) != 0u8
+    if code == terminal.KEY_ESCAPE { return elicitation_answer(mut s, "decline", "{}") }
+    if (ctrl && (code == 'c' || code == 3u32)) { return elicitation_answer(mut s, "cancel", "{}") }
+    if code == terminal.KEY_BACKSPACE || code == 127u32 {
+        if !s.elicitation_input.is_empty() {
+            let cut = s.elicitation_input.len() - 1u64
+            s.elicitation_input = s.elicitation_input[0..cut].clone()
+        }
+        return tui.Action.Redraw
+    }
+    if code == terminal.KEY_ENTER || code == 13u32 {
+        let raw = s.elicitation_input.trim().clone()
+        let content = if raw.is_empty() { "{}" } else { raw.clone() }
+        let parsed: Option<std.json.Value> = try std.json.Value.parse(content.clone())
+        let .Some(root) = parsed else {
+            s.elicitation_error = "content must be a JSON object; edit and retry, or esc to decline"
+            return tui.Action.Redraw
+        }
+        if !root.is_object() {
+            s.elicitation_error = "content must be a JSON object; edit and retry, or esc to decline"
+            return tui.Action.Redraw
+        }
+        return elicitation_answer(mut s, "accept", content)
+    }
+    if mods == 0u8 && code >= 32u32 && code <= 126u32 {
+        if s.elicitation_input.len() < 16_384u64 {
+            s.elicitation_input.push(std.text.from_scalar(code))
+        }
+        s.elicitation_error = ""
+    }
+    tui.Action.Redraw
+}
+
+priv fn on_event(mut s: ViewState, ev: terminal.Event, rx: [u8], commands: std.sync.Channel<Command>, waker: terminal.Waker) -> tui.Action needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, terminal.TermWakeSys, std.os.Libc } {
     let _ = s.caps.apply_event(ev)
     match ev {
         terminal.Event.Key { code, mods, kind, .. } => {
             if kind == terminal.KEY_RELEASE { return tui.Action.None }
+            if s.elicitation_active { return elicitation_key(mut s, code, mods, kind) }
+            if s.extension_ui.active_modal_index() is .Some(_) {
+                match route_extension_modal_key(mut s, code, mods, kind) {
+                    .Some(_) => return tui.Action.Redraw,
+                    .None => (),
+                }
+            }
             if s.menu.active { return menu_key(mut s, code, mods, kind, commands, waker) }
             if s.search_editing { return search_key(mut s, code, mods, kind) }
             if s.picker.active { return picker_key(mut s, code, mods, kind, commands, waker) }
-            let ctrl = (mods & terminal.MOD_CTRL) != 0u8
-            let alt = (mods & terminal.MOD_ALT) != 0u8
-            let shift = (mods & terminal.MOD_SHIFT) != 0u8
-            if ctrl && shift && (code == 'f' || code == 'F') {
+            let key_action = s.keybindings.event_action(code, mods)
+            if key_action_is(key_action, .ToggleSearch) {
                 s.search_editing = true
                 s.search_input.clear()
                 s.notice = ""
                 return tui.Action.Redraw
             }
-            if (ctrl && code == 'c') || code == 3u32 {
-                if s.busy {
-                    s.input.clear()
-                    let _ = send_command(commands, waker, .Cancel)
-                    return tui.Action.Redraw
-                }
-                if s.pending.is_some() {
-                    s.input.clear()
-                    let .Some(pending) = s.pending else { return tui.Action.Redraw }
-                    let _ = send_command(commands, waker, .CancelPending { request_id: pending.id })
-                    return tui.Action.Redraw
-                }
-                if !s.input.is_empty() {
-                    s.input.clear()
-                    s.ctrl_c_armed = false
-                    s.notice = "cleared"
-                    return tui.Action.Redraw
-                }
-                if s.ctrl_c_armed {
-                    let _ = send_command(commands, waker, .Quit)
-                    return tui.Action.Quit
-                }
-                s.ctrl_c_armed = true
-                s.notice = "press ctrl+c again to exit"
-                return tui.Action.Redraw
+            if key_action_is(key_action, .Interrupt) || code == 3u32 {
+                return interrupt_action(mut s, commands, waker)
             }
             s.ctrl_c_armed = false
-            if ctrl && code == 'd' && s.input.is_empty() {
+            if key_action_is(key_action, .Exit) && s.input.is_empty() {
                 let _ = send_command(commands, waker, .Quit)
                 return tui.Action.Quit
             }
             if s.permission && mods == 0u8 && (code == 'y' || code == 'n') {
-                let approve = code == 'y'
-                let sent = send_command(commands, waker, .Decision { approve })
-                if sent {
-                    s.permission = false
-                    push_row(mut s, .Status, if approve { "approved" } else { "rejected" })
-                } else {
-                    push_row(mut s, .Error, "worker unavailable; decision still pending")
-                }
-                return tui.Action.Redraw
+                return permission_decision(mut s, code == 'y', commands, waker)
             }
-            if alt && code == terminal.KEY_UP {
+            if key_action_is(key_action, .EditQueued) {
                 match take_queued_text(mut s) {
                     .Some(text) => {
                         s.input.set_text(text)
@@ -1598,68 +2062,23 @@ priv fn on_event(mut s: ViewState, ev: terminal.Event, rx: [u8], commands: std.s
                 }
                 return tui.Action.Redraw
             }
-            if alt && code == terminal.KEY_ENTER {
-                if s.permission {
-                    push_row(mut s, .Error, INPUT_BUSY_MESSAGE.clone())
-                    return tui.Action.Redraw
-                }
-                if s.busy || s.pending.is_some() {
-                    match take_input(mut s) {
-                        .Some(text) => {
-                            if text.starts_with("!") || is_builtin_input(text) {
-                                return submission(mut s, move text, commands, waker)
-                            }
-                            if queue_prompt(mut s, move text, true) {
-                                s.notice = "follow-up queued"
-                            } else {
-                                push_row(mut s, .Error, "queue is full")
-                            }
-                        },
-                        .None => (),
-                    }
-                    return tui.Action.Redraw
-                }
-                match take_input(mut s) {
-                    .Some(text) => return submission(mut s, move text, commands, waker),
-                    .None => return tui.Action.Redraw,
-                }
-            }
-            if ctrl && (code == 'o' || code == 'O') {
+            if key_action_is(key_action, .QueueFollowUp) { return submit_or_queue(mut s, true, commands, waker) }
+            if key_action_is(key_action, .ToggleTools) {
                 s.tools_expanded = !s.tools_expanded
                 s.startup_expanded = s.tools_expanded
                 if s.startup_expanded { refresh_resources(mut s) }
                 invalidate_render(mut s)
                 return tui.Action.Redraw
             }
-            if ctrl && (code == 't' || code == 'T') {
+            if key_action_is(key_action, .ToggleThinking) {
                 s.view.hide_thinking = !s.view.hide_thinking
                 invalidate_render(mut s)
                 let _ = persist_tui_settings(mut s)
                 return tui.Action.Redraw
             }
-            if ctrl && (code == 'g' || code == 'G') {
-                if s.busy || s.permission || s.pending.is_some() {
-                    push_row(mut s, .Error, "external editor unavailable while busy or another request is pending")
-                } else if s.session_name.is_empty() || !session_has_log(s.session_name) {
-                    s.notice = "external editor requires a durable session; use /new NAME and send a turn first"
-                } else {
-                    s.editor_request = true
-                    return tui.Action.Quit
-                }
-                return tui.Action.Redraw
-            }
-            if ctrl && (code == 'z' || code == 'Z') {
-                if s.busy || s.permission || s.pending.is_some() {
-                    push_row(mut s, .Error, "suspend unavailable while busy or another request is pending")
-                } else if s.session_name.is_empty() || !session_has_log(s.session_name) {
-                    s.notice = "suspend requires a durable session; use /new NAME and send a turn first"
-                } else {
-                    s.suspend_request = true
-                    return tui.Action.Quit
-                }
-                return tui.Action.Redraw
-            }
-            if ctrl && (code == 'k' || code == 'K') {
+            if key_action_is(key_action, .ExternalEditor) { return durable_exit_action(mut s, "external editor", false) }
+            if key_action_is(key_action, .Suspend) { return durable_exit_action(mut s, "suspend", true) }
+            if key_action_is(key_action, .KillLine) {
                 let text = s.input.text()
                 let caret = s.input.caret()
                 if caret < text.len() {
@@ -1678,7 +2097,7 @@ priv fn on_event(mut s: ViewState, ev: terminal.Event, rx: [u8], commands: std.s
                 }
                 return tui.Action.Redraw
             }
-            if ctrl && (code == 'v' || code == 'V') {
+            if key_action_is(key_action, .PasteClipboard) {
                 if s.clipboard_text.is_empty() {
                     s.notice = "clipboard is empty; /copy copies a transcript row"
                 } else {
@@ -1688,10 +2107,9 @@ priv fn on_event(mut s: ViewState, ev: terminal.Event, rx: [u8], commands: std.s
                 }
                 return tui.Action.Redraw
             }
-            if ctrl && (code == 'p' || code == 'P') {
-                if s.permission {
-                    push_row(mut s, .Error, "decision pending; press y or n")
-                } else if !s.scoped_models.is_empty() {
+            if key_action_is(key_action, .CycleModel) {
+                if reject_decision_pending(mut s) { return tui.Action.Redraw }
+                if !s.scoped_models.is_empty() {
                     let next = previous_scoped_model(s)
                     match next {
                         .Some(name) => { let _ = apply_model_selection(mut s, name, commands, waker) },
@@ -1707,50 +2125,61 @@ priv fn on_event(mut s: ViewState, ev: terminal.Event, rx: [u8], commands: std.s
                 }
                 return tui.Action.Redraw
             }
-            if ctrl && (code == 'l' || code == 'L') {
-                if s.permission {
-                    push_row(mut s, .Error, "decision pending; press y or n")
-                } else {
-                    open_model_menu(mut s)
-                }
+            if key_action_is(key_action, .OpenModel) {
+                if !reject_decision_pending(mut s) { open_model_menu(mut s) }
                 return tui.Action.Redraw
             }
-            if ctrl && (code == 'x' || code == 'X') {
+            if key_action_is(key_action, .CopyAssistant) {
                 match last_assistant_row(s) {
                     .Some(row) => copy_selection(mut s, .Some(row)),
                     .None => s.notice = "no assistant message to copy",
                 }
                 return tui.Action.Redraw
             }
-            if shift && code == terminal.KEY_TAB {
+            if key_action_is(key_action, .NextThinking) {
                 let next = ThinkingLevel.next(s.thinking)
                 set_thinking_level(mut s, next)
+                let _ = send_command(commands, waker, .Thinking { level: next.label().clone() })
                 return tui.Action.Redraw
             }
-            if code == terminal.KEY_TAB && mods == 0u8 {
+            if key_action_is(key_action, .Complete) && mods == 0u8 {
                 complete_input(mut s)
                 let _ = picker_insert_selected(mut s)
                 return tui.Action.Redraw
             }
-            if code == terminal.KEY_PAGE_UP {
+            if key_action_is(key_action, .PageUp) {
                 scroll_by(mut s, -page_rows(s))
                 return tui.Action.Redraw
             }
-            if code == terminal.KEY_PAGE_DOWN {
+            if key_action_is(key_action, .PageDown) {
                 scroll_by(mut s, page_rows(s))
                 return tui.Action.Redraw
             }
-            if ctrl && code == terminal.KEY_END {
+            if key_action_is(key_action, .ScrollBottom) {
                 scroll_to_end(mut s)
                 return tui.Action.Redraw
             }
-            if mods == 0u8 && code == terminal.KEY_UP && s.input.is_empty() {
+            if key_action_is(key_action, .HistoryPrevious) && mods == 0u8 && s.input.is_empty() {
                 let _ = history_previous(mut s)
                 return tui.Action.Redraw
             }
-            if mods == 0u8 && code == terminal.KEY_DOWN && s.input.is_empty() {
+            if key_action_is(key_action, .HistoryNext) && mods == 0u8 && s.input.is_empty() {
                 let _ = history_next(mut s)
                 return tui.Action.Redraw
+            }
+            if key_action_is(key_action, .Undo) { return editor_replay(mut s, terminal.MOD_CTRL) }
+            if key_action_is(key_action, .Redo) { return editor_replay(mut s, terminal.MOD_CTRL | terminal.MOD_SHIFT) }
+            if key_action_is(key_action, .Help) {
+                open_hotkeys_menu(mut s)
+                return tui.Action.Redraw
+            }
+            if kind == terminal.KEY_PRESS && !s.permission {
+                if shortcut_chord_from_event(code, mods) is .Some(chord) {
+                    if extension_shortcut_target(s, chord) is .Some(shortcut) {
+                        let text = "/${shortcut.target}"
+                        return submission(mut s, move text, commands, waker)
+                    }
+                }
             }
             let action = s.input.handle_key(tui.KeyEvent { code, mods, kind })
             match action {
@@ -1772,32 +2201,7 @@ priv fn on_event(mut s: ViewState, ev: terminal.Event, rx: [u8], commands: std.s
                     }
                     tui.Action.Redraw
                 },
-                .Submit => {
-                    if s.permission {
-                        push_row(mut s, .Error, INPUT_BUSY_MESSAGE.clone())
-                        return tui.Action.Redraw
-                    }
-                    if s.busy || s.pending.is_some() {
-                        match take_input(mut s) {
-                            .Some(text) => {
-                                if text.starts_with("!") || is_builtin_input(text) {
-                                    return submission(mut s, move text, commands, waker)
-                                }
-                                if queue_prompt(mut s, move text, false) {
-                                    s.notice = "message queued"
-                                } else {
-                                    push_row(mut s, .Error, "queue is full")
-                                }
-                            },
-                            .None => (),
-                        }
-                        return tui.Action.Redraw
-                    }
-                    match take_input(mut s) {
-                        .Some(text) => submission(mut s, move text, commands, waker),
-                        .None => tui.Action.Redraw,
-                    }
-                },
+                .Submit => submit_or_queue(mut s, false, commands, waker),
             }
         },
         terminal.Event.Paste { span } => {
@@ -1806,9 +2210,17 @@ priv fn on_event(mut s: ViewState, ev: terminal.Event, rx: [u8], commands: std.s
             if s.menu.active {
                 if s.menu.search && off <= rx.len() && len <= rx.len() - off {
                     let text = std.text.from_utf8_lossy(rx[off..off + len])
-                    s.menu.query.push(sanitize_rendered_text(text))
-                    s.menu.recompute()
-                    menu_preview_selected(mut s)
+                    if s.menu.kind is .McpAuth {
+                        let clean = sanitize_rendered_text(text)
+                        let room = if s.menu.query.len() < 4096u64 { 4096u64 - s.menu.query.len() } else { 0u64 }
+                        if room > 0u64 {
+                            let cut = if clean.len() <= room { clean.len() } else { clean.floor_char_boundary(room) }
+                            s.menu.query.push(clean[0..cut].clone())
+                        }
+                    } else {
+                        s.menu.query.push(sanitize_rendered_text(text))
+                        return menu_query_changed(mut s)
+                    }
                 }
                 return tui.Action.Redraw
             }
@@ -1823,6 +2235,24 @@ priv fn on_event(mut s: ViewState, ev: terminal.Event, rx: [u8], commands: std.s
             }
             if off <= rx.len() && len <= rx.len() - off {
                 let text = std.text.from_utf8_lossy(rx[off..off + len])
+                let pasted_images = paste_image_tokens(text.clone())
+                if !pasted_images.is_empty() && !(s.picker.active && !s.picker.inline) {
+                    if s.pending_images.len() + pasted_images.len() > harness.provider.MAX_IMAGES_PER_MESSAGE {
+                        s.notice = "image attachment limit reached (maximum 16 per message)"
+                    } else {
+                        let first = pasted_images[0].clone()
+                        let count = pasted_images.len()
+                        for token in pasted_images.view_of() { s.pending_images.push(token.clone()) }
+                        let label = short_image_label(first)
+                        if count == 1u64 {
+                            s.notice = "image attached: ${label}"
+                        } else {
+                            s.notice = "${count} images attached: ${label} and ${count - 1u64} more"
+                        }
+                        let _ = image_preview_submission(mut s, first.clone())
+                    }
+                    return tui.Action.Redraw
+                }
                 let _ = s.input.paste(text)
             }
             if s.picker.active {
@@ -1848,43 +2278,66 @@ priv fn on_event(mut s: ViewState, ev: terminal.Event, rx: [u8], commands: std.s
             }
             tui.Action.None
         },
-        terminal.Event.Mouse { kind, .. } => {
-            if s.menu.active {
-                if kind == terminal.MOUSE_SCROLL_UP {
-                    s.menu.move_selection(-3i64)
-                    menu_preview_selected(mut s)
-                    return tui.Action.Redraw
-                }
-                if kind == terminal.MOUSE_SCROLL_DOWN {
-                    s.menu.move_selection(3i64)
-                    menu_preview_selected(mut s)
-                    return tui.Action.Redraw
+        terminal.Event.Mouse { kind, button, col, row, .. } => {
+            if s.regular_mode { return tui.Action.None }
+            if kind == terminal.MOUSE_PRESS && mouse_button_left(button) {
+                match hit_mouse_region_rel(s.mouse_regions.view_of(), col, row) {
+                    .Some((target, rel_row)) => {
+                        match target {
+                            .MenuRow { pos } => {
+                                if s.menu.active && pos < s.menu.matches.len() {
+                                    s.menu.selected = pos
+                                    menu_preview_selected(mut s)
+                                    return menu_activate(mut s, commands, waker)
+                                }
+                            },
+                            .PickerRow { pos } => {
+                                if s.picker.active && pos < s.picker.matches.len() {
+                                    s.picker.selected = pos
+                                    let _ = picker_insert_selected(mut s)
+                                    return tui.Action.Redraw
+                                }
+                            },
+                            .ScrollbarTrack => {
+                                if !s.menu.active && !s.picker.active {
+                                    let track = 0u16
+                                    for rgn in s.mouse_regions.view_of() {
+                                        if rgn.target is .ScrollbarTrack { track = rgn.h }
+                                    }
+                                    scroll_to_track(mut s, rel_row, track)
+                                    return tui.Action.Redraw
+                                }
+                            },
+                            .PermissionApprove => {
+                                if s.permission { return permission_decision(mut s, true, commands, waker) }
+                            },
+                            .PermissionReject => {
+                                if s.permission { return permission_decision(mut s, false, commands, waker) }
+                            },
+                        }
+                    },
+                    .None => (),
                 }
                 return tui.Action.None
             }
+            let scroll_delta = if kind == terminal.MOUSE_SCROLL_UP { -3i64 } else if kind == terminal.MOUSE_SCROLL_DOWN { 3i64 } else { return tui.Action.None }
+            if s.menu.active { return preview_menu_move(mut s, scroll_delta) }
             if s.picker.active {
-                if kind == terminal.MOUSE_SCROLL_UP {
-                    s.picker.move_selection(-3i64)
-                    return tui.Action.Redraw
-                }
-                if kind == terminal.MOUSE_SCROLL_DOWN {
-                    s.picker.move_selection(3i64)
-                    return tui.Action.Redraw
-                }
-                return tui.Action.None
+                s.picker.move_selection(scroll_delta)
+                return tui.Action.Redraw
             }
-            if kind == terminal.MOUSE_SCROLL_UP {
-                scroll_by(mut s, -3i64)
-                tui.Action.Redraw
-            } else if kind == terminal.MOUSE_SCROLL_DOWN {
-                scroll_by(mut s, 3i64)
-                tui.Action.Redraw
-            } else {
-                tui.Action.None
-            }
+            scroll_by(mut s, scroll_delta)
+            tui.Action.Redraw
         },
         _ => tui.Action.None,
     }
+}
+
+priv fn short_image_label(raw: str) -> str {
+    let clean = sanitize_rendered_text(raw)
+    if clean.len() <= 48u64 { return clean }
+    let cut = clean.floor_char_boundary(48u64)
+    "${clean[0..cut]}…"
 }
 
 priv fn emit(events: std.sync.Channel<UiEvent>, waker: terminal.Waker, move event: UiEvent) -> bool needs { terminal.TermWakeSys } {
@@ -1901,6 +2354,9 @@ priv fn redacted_event(move event: harness.agent.AgentEvent, secrets: [str]) -> 
         .Pending => .Pending,
         .Thinking { delta } => .Thinking { delta: harness.session.redact_text(move delta, secrets) },
         .Text { delta } => .Text { delta: harness.session.redact_text(move delta, secrets) },
+        .Retry { attempt, message } => .Retry { attempt, message: harness.session.redact_text(move message, secrets) },
+        .Usage { input, output, cache_read, cache_write } => .Usage { input, output, cache_read, cache_write },
+        .Compaction { reason, summary_upto, changed } => .Compaction { reason: harness.session.redact_text(move reason, secrets), summary_upto, changed },
         .Permission { id, action } => .Permission { id: harness.session.redact_text(move id, secrets), action: harness.session.redact_text(move action, secrets) },
         .ToolResult { name, content } => .ToolResult { name: harness.session.redact_text(move name, secrets), content: harness.session.redact_text(move content, secrets) },
         .Done { text } => .Done { text: harness.session.redact_text(move text, secrets) },
@@ -1916,7 +2372,7 @@ priv struct ShellToolArgs {
     max_output_bytes: u64
 }
 
-priv fn shell_action_for(workspace: str, command: str) -> Option<harness.tools.Action> needs { std.sys.Fs, std.os.Libc } {
+priv fn shell_action_for(workspace: str, command: str) -> Option<harness.tools.Action> needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
     let args = std.json.encode(ShellToolArgs { command: command.clone(), timeout_ms: 10_000u64, max_output_bytes: 65_536u64 })
     let parsed: Option<harness.tools.Action> = try {
         .Some(harness.tools.parse_action(workspace, "shell", args)?)
@@ -1927,14 +2383,21 @@ priv fn shell_action_for(workspace: str, command: str) -> Option<harness.tools.A
     parsed
 }
 
-priv fn reject_busy_command(move command: Command, events: std.sync.Channel<UiEvent>, waker: terminal.Waker) -> bool needs { terminal.TermWakeSys } {
-    match move command {
-        .Prompt { request_id, .. } => emit(events, waker, .Prompt { request_id, outcome: .Error { message: INPUT_BUSY_MESSAGE.clone() } }),
-        .Shell { request_id, .. } => emit(events, waker, .Prompt { request_id, outcome: .Error { message: INPUT_BUSY_MESSAGE.clone() } }),
-        .ContentList { request_id } => emit(events, waker, .Content { request_id, outcome: .Error { message: INPUT_BUSY_MESSAGE.clone() } }),
-        .ContentMutation { request_id, .. } => emit(events, waker, .Content { request_id, outcome: .Error { message: INPUT_BUSY_MESSAGE.clone() } }),
-        .Compact => emit(events, waker, .Notice { text: "compaction unavailable while busy or another request is pending", error: true }),
-        _ => true,
+priv fn busy_event(command: Command) -> Option<UiEvent> {
+    match command {
+        .Prompt { request_id, .. } => .Some(.Prompt { request_id, outcome: .Error { message: INPUT_BUSY_MESSAGE.clone() } }),
+        .Shell { request_id, .. } => .Some(.Prompt { request_id, outcome: .Error { message: INPUT_BUSY_MESSAGE.clone() } }),
+        .ContentList { request_id } => .Some(.Content { request_id, outcome: .Error { message: INPUT_BUSY_MESSAGE.clone() } }),
+        .ContentMutation { request_id, .. } => .Some(.Content { request_id, outcome: .Error { message: INPUT_BUSY_MESSAGE.clone() } }),
+        .Compact { .. } => .Some(.Notice { text: "compaction unavailable while busy or another request is pending", error: true }),
+        _ => .None,
+    }
+}
+
+priv fn reject_busy_command(command: Command, events: std.sync.Channel<UiEvent>, waker: terminal.Waker) -> bool needs { terminal.TermWakeSys } {
+    match busy_event(command) {
+        .Some(event) => emit(events, waker, move event),
+        .None => true,
     }
 }
 
@@ -1960,6 +2423,11 @@ priv fn handle_shell(request_id: u64, raw: str, include_context: bool, workspace
         } catch {
             std.sync.ChannelClosed {} => return false,
         }
+        let busy = busy_event(command)
+        if busy is .Some(event) {
+            if !emit(events, waker, move event) { return false }
+            continue
+        }
         match move command {
             .Decision { approve } => decision = .Some(approve),
             .Cancel | .CancelPending => {
@@ -1967,22 +2435,7 @@ priv fn handle_shell(request_id: u64, raw: str, include_context: bool, workspace
                 return true
             },
             .Quit => return false,
-            .Model => (),
-            .Prompt { request_id: other, .. } => {
-                if !emit(events, waker, .Prompt { request_id: other, outcome: .Error { message: INPUT_BUSY_MESSAGE.clone() } }) { return false }
-            },
-            .Shell { request_id: other, .. } => {
-                if !emit(events, waker, .Prompt { request_id: other, outcome: .Error { message: INPUT_BUSY_MESSAGE.clone() } }) { return false }
-            },
-            .ContentList { request_id: other } => {
-                if !emit(events, waker, .Content { request_id: other, outcome: .Error { message: INPUT_BUSY_MESSAGE.clone() } }) { return false }
-            },
-            .ContentMutation { request_id: other, .. } => {
-                if !emit(events, waker, .Content { request_id: other, outcome: .Error { message: INPUT_BUSY_MESSAGE.clone() } }) { return false }
-            },
-            .Compact => {
-                if !emit(events, waker, .Notice { text: "compaction unavailable while busy or another request is pending", error: true }) { return false }
-            },
+            _ => (),
         }
     }
     let .Some(approved) = decision else { return true }
@@ -2011,7 +2464,7 @@ priv fn handle_shell(request_id: u64, raw: str, include_context: bool, workspace
                             return false
                         },
                         .Ok(other) => {
-                            if !reject_busy_command(move other, events, waker) {
+                            if !reject_busy_command(other, events, waker) {
                                 session.abort()
                                 return false
                             }
@@ -2046,7 +2499,7 @@ priv fn handle_shell(request_id: u64, raw: str, include_context: bool, workspace
     true
 }
 
-priv fn degrade_session(move agent: harness.agent.Agent, move session: harness.provider.ProviderSession, move store: harness.app.SessionStore, events: std.sync.Channel<UiEvent>, waker: terminal.Waker) -> (harness.agent.Agent, harness.app.SessionStore) needs { std.sys.Process, std.sys.Fs, terminal.TermWakeSys, std.os.Libc } {
+priv fn degrade_session(move agent: harness.agent.Agent, move session: harness.provider.ProviderSession, move store: harness.app.SessionStore, events: std.sync.Channel<UiEvent>, waker: terminal.Waker) -> (harness.agent.Agent, harness.app.SessionStore) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, terminal.TermWakeSys, std.os.Libc } {
     agent = harness.agent.Agent.cancel(move agent)
     let (next_agent, next_session, _) = harness.agent.Agent.next(move agent, move session)
     next_session.abort()
@@ -2054,7 +2507,7 @@ priv fn degrade_session(move agent: harness.agent.Agent, move session: harness.p
     (next_agent, store)
 }
 
-priv fn run_agent(move agent: harness.agent.Agent, move session: harness.provider.ProviderSession, move store: harness.app.SessionStore, commands: std.sync.Channel<Command>, events: std.sync.Channel<UiEvent>, waker: terminal.Waker, active_request: u64) -> (bool, harness.agent.Agent, harness.app.SessionStore) needs { std.sys.Process, std.sys.Fs, terminal.TermWakeSys, std.os.Libc } {
+priv fn run_agent(move agent: harness.agent.Agent, move session: harness.provider.ProviderSession, move store: harness.app.SessionStore, commands: std.sync.Channel<Command>, events: std.sync.Channel<UiEvent>, waker: terminal.Waker, active_request: u64) -> (bool, harness.agent.Agent, harness.app.SessionStore) needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, terminal.TermWakeSys, std.os.Libc } {
     let quit = false
     loop {
         match commands.try_recv() {
@@ -2071,49 +2524,28 @@ priv fn run_agent(move agent: harness.agent.Agent, move session: harness.provide
                     agent = harness.agent.Agent.cancel(move agent)
                 }
             },
-            .Ok(.Prompt { request_id, .. }) => {
-                // The worker boundary rejects correlated Prompt commands as
-                // busy without manager calls; UI checks alone are not the
-                // boundary. Exactly one outcome attempt.
-                if !emit(events, waker, .Prompt { request_id, outcome: .Error { message: INPUT_BUSY_MESSAGE.clone() } }) {
-                    session.abort()
-                    return (true, agent, store)
-                }
-            },
-            .Ok(.Shell { request_id, .. }) => {
-                if !emit(events, waker, .Prompt { request_id, outcome: .Error { message: INPUT_BUSY_MESSAGE.clone() } }) {
-                    session.abort()
-                    return (true, agent, store)
-                }
-            },
-            .Ok(.ContentList { request_id }) => {
-                if !emit(events, waker, .Content { request_id, outcome: .Error { message: INPUT_BUSY_MESSAGE.clone() } }) {
-                    session.abort()
-                    return (true, agent, store)
-                }
-            },
-            .Ok(.ContentMutation { request_id, .. }) => {
-                // Rejected before any spawn, so no mutation can have committed.
-                if !emit(events, waker, .Content { request_id, outcome: .Error { message: INPUT_BUSY_MESSAGE.clone() } }) {
-                    session.abort()
-                    return (true, agent, store)
-                }
-            },
             .Ok(.Model) => (), // The UI sends model changes only while idle.
-            .Ok(.Compact) => {
-                if !emit(events, waker, .Notice { text: "compaction unavailable while busy or another request is pending", error: true }) {
-                    session.abort()
-                    return (true, agent, store)
+            .Ok(.Thinking { level }) => {
+                if harness.provider.ProviderConfig.valid_thinking(level) {
+                    agent = harness.agent.Agent.with_thinking(move agent, move level)
                 }
             },
             .Ok(.Decision { approve }) => agent = harness.agent.Agent.decide(move agent, approve),
+            .Ok(command) => {
+                // Busy commands are rejected without manager calls; exactly
+                // one outcome attempt per correlated request.
+                if !reject_busy_command(command, events, waker) {
+                    session.abort()
+                    return (true, agent, store)
+                }
+            },
             .Err(.Empty) => (),
             .Err(.Closed) => {
                 agent = harness.agent.Agent.cancel(move agent)
                 quit = true
             },
         }
-        let (next_agent, next_session, event) = harness.agent.Agent.next(move agent, move session)
+        let (next_agent, next_session, event) = harness.agent.Agent.next_with_hooks(move agent, move session, { event, payload => harness.app.extension_hook_decision(event, payload, false) })
         agent = next_agent
         session = next_session
         store = store.record(agent)
@@ -2141,15 +2573,23 @@ priv fn run_agent(move agent: harness.agent.Agent, move session: harness.provide
     (quit, agent, store)
 }
 
-priv fn start_initial(move config: harness.provider.ProviderConfig, workspace: str, move text: str, move store: harness.app.SessionStore, move resume_state: Option<harness.session.AgentState>) -> (harness.agent.Agent, harness.provider.ProviderSession, harness.app.SessionStore, bool) needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
+priv fn start_initial(move config: harness.provider.ProviderConfig, workspace: str, move text: str, move images: Vec<harness.provider.ImageBlock>, move store: harness.app.SessionStore, move resume_state: Option<harness.session.AgentState>) -> (harness.agent.Agent, harness.provider.ProviderSession, harness.app.SessionStore, bool) needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
     let resumed = resume_state.is_some()
     let max_turns = config.max_turns
     let (agent, session) = match move resume_state {
         .Some(state) => {
             let restored = harness.agent.Agent.resume(config.clone(), workspace.clone(), state)
-            harness.agent.Agent.follow_up(move restored, move text, harness.provider.ProviderSession.inactive())
+            if images.is_empty() {
+                harness.agent.Agent.follow_up(move restored, move text, harness.provider.ProviderSession.inactive())
+            } else {
+                harness.agent.Agent.follow_up_with_images(move restored, move text, images, harness.provider.ProviderSession.inactive())
+            }
         },
-        .None => (harness.agent.Agent.new(move config, workspace.clone(), move text, max_turns), harness.provider.ProviderSession.inactive()),
+        .None => if images.is_empty() {
+            (harness.agent.Agent.new(move config, workspace.clone(), move text, max_turns), harness.provider.ProviderSession.inactive())
+        } else {
+            (harness.agent.Agent.new_with_images(move config, workspace.clone(), move text, images, max_turns), harness.provider.ProviderSession.inactive())
+        },
     }
     if resumed {
         let recorded = store.record(agent)
@@ -2190,22 +2630,11 @@ priv fn poll_prep(commands: std.sync.Channel<Command>, events: std.sync.Channel<
             .Ok(.CancelPending { request_id: id }) => {
                 if id == request_id { return .Cancelled }
             },
-            .Ok(.Prompt { request_id: other, .. }) => {
-                if !emit(events, waker, .Prompt { request_id: other, outcome: .Error { message: INPUT_BUSY_MESSAGE.clone() } }) { return .Quit }
-            },
-            .Ok(.Shell { request_id: other, .. }) => {
-                if !emit(events, waker, .Prompt { request_id: other, outcome: .Error { message: INPUT_BUSY_MESSAGE.clone() } }) { return .Quit }
-            },
-            .Ok(.ContentList { request_id: other }) => {
-                if !emit(events, waker, .Content { request_id: other, outcome: .Error { message: INPUT_BUSY_MESSAGE.clone() } }) { return .Quit }
-            },
-            .Ok(.ContentMutation { request_id: other, .. }) => {
-                if !emit(events, waker, .Content { request_id: other, outcome: .Error { message: INPUT_BUSY_MESSAGE.clone() } }) { return .Quit }
-            },
-            .Ok(.Model) => (),
-            .Ok(.Decision) => (),
-            .Ok(.Compact) => {
-                if !emit(events, waker, .Notice { text: "compaction unavailable while busy or another request is pending", error: true }) { return .Quit }
+            .Ok(command) => {
+                match busy_event(command) {
+                    .Some(event) => if !emit(events, waker, move event) { return .Quit },
+                    .None => (),
+                }
             },
             .Err(.Empty) => return .None,
             .Err(.Closed) => return .Quit,
@@ -2214,11 +2643,12 @@ priv fn poll_prep(commands: std.sync.Channel<Command>, events: std.sync.Channel<
 }
 
 priv enum PromptPrep {
-    Ready { blocks: Vec<harness.provider.InstructionBlock>, agent_text: str, ui_redacted_text: str }
+    Ready { blocks: Vec<harness.provider.InstructionBlock>, agent_text: str, ui_redacted_text: str, images: Vec<harness.provider.ImageBlock> }
     Cancelled
     RefreshFailed
     ContentFailed
     ExpansionFailed
+    ImageFailed
     Quit
 }
 
@@ -2238,28 +2668,30 @@ priv enum PromptPrep {
 /// and new prompt expansion at the next preparation boundary. It does not
 /// retract the current turn's snapshot or rewrite previously expanded durable
 /// User history.
-priv fn prepare_prompt_turn(workspace: str, raw_text: str, secrets: [str], commands: std.sync.Channel<Command>, events: std.sync.Channel<UiEvent>, waker: terminal.Waker, request_id: u64) -> PromptPrep needs { std.sys.Env, std.sys.Fs, std.sys.Process, terminal.TermWakeSys, std.os.Libc } {
+priv fn prepare_prompt_turn(config: harness.provider.ProviderConfig, workspace: str, raw_text: str, pending_images: Vec<str>, secrets: [str], commands: std.sync.Channel<Command>, events: std.sync.Channel<UiEvent>, waker: terminal.Waker, request_id: u64, include_context_files: bool) -> PromptPrep needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, terminal.TermWakeSys, std.os.Libc } {
     // Cancellation before manager spawn produces correlated cancellation.
-    match poll_prep(commands, events, waker, request_id) {
-        .Quit => return .Quit,
-        .Cancelled => return .Cancelled,
-        .None => (),
-    }
-    let blocks = harness.app.resolve_blocks_timeout(workspace, harness.app.CONTENT_INTERACTIVE_TIMEOUT_NS)
-    match poll_prep(commands, events, waker, request_id) {
-        .Quit => return .Quit,
-        .Cancelled => return .Cancelled,
-        .None => (),
-    }
+    let poll = poll_prep(commands, events, waker, request_id)
+    if poll is .Quit { return .Quit }
+    if poll is .Cancelled { return .Cancelled }
+    let blocks = harness.app.resolve_blocks_timeout_with_context(workspace, harness.app.CONTENT_INTERACTIVE_TIMEOUT_NS, include_context_files)
+    let poll = poll_prep(commands, events, waker, request_id)
+    if poll is .Quit { return .Quit }
+    if poll is .Cancelled { return .Cancelled }
     let .Some(blocks) = blocks else { return .RefreshFailed }
     let prepared = harness.app.prepare_new_input_timeout(raw_text, workspace, secrets, harness.app.CONTENT_INTERACTIVE_TIMEOUT_NS)
-    match poll_prep(commands, events, waker, request_id) {
-        .Quit => return .Quit,
-        .Cancelled => return .Cancelled,
-        .None => (),
-    }
+    let poll = poll_prep(commands, events, waker, request_id)
+    if poll is .Quit { return .Quit }
+    if poll is .Cancelled { return .Cancelled }
     match move prepared {
-        .Ready { agent_text, ui_redacted_text } => .Ready { blocks, agent_text, ui_redacted_text },
+        .Ready { agent_text, ui_redacted_text } => {
+            if pending_images.is_empty() && scan_image_mentions(agent_text).is_empty() {
+                return .Ready { blocks, agent_text, ui_redacted_text, images: Vec.new<harness.provider.ImageBlock>() }
+            }
+            let prepared_opt = prepare_prompt_images(config, workspace, agent_text.clone(), pending_images.view_of())
+            let .Some(prepared) = prepared_opt else { return .ImageFailed }
+            let redacted = harness.session.redact_text(prepared.text.clone(), secrets)
+            .Ready { blocks, agent_text: prepared.text, ui_redacted_text: redacted, images: prepared.blocks }
+        },
         .ContentFailed => .ContentFailed,
         .ExpansionFailed => .ExpansionFailed,
     }
@@ -2269,19 +2701,15 @@ priv fn prepare_prompt_turn(workspace: str, raw_text: str, secrets: [str], comma
 /// refresh; the next user-turn preparation re-resolves. Returns false when
 /// the worker must terminate (Quit or a closed channel).
 priv fn handle_content_list(workspace: str, secrets: [str], commands: std.sync.Channel<Command>, events: std.sync.Channel<UiEvent>, waker: terminal.Waker, request_id: u64) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, terminal.TermWakeSys, std.os.Libc } {
-    match poll_prep(commands, events, waker, request_id) {
-        .Quit => return false,
-        .Cancelled => return emit(events, waker, .Content { request_id, outcome: .Error { message: CANCELLED_MESSAGE.clone() } }),
-        .None => (),
-    }
+    let poll = poll_prep(commands, events, waker, request_id)
+    if poll is .Quit { return false }
+    if poll is .Cancelled { return emit(events, waker, .Content { request_id, outcome: .Error { message: CANCELLED_MESSAGE.clone() } }) }
     let rows = harness.app.list_content_rows_timeout(workspace, harness.app.CONTENT_INTERACTIVE_TIMEOUT_NS)
     // The list is read-only, so a racing cancellation still produces
     // correlated cancellation rather than a stale rows outcome.
-    match poll_prep(commands, events, waker, request_id) {
-        .Quit => return false,
-        .Cancelled => return emit(events, waker, .Content { request_id, outcome: .Error { message: CANCELLED_MESSAGE.clone() } }),
-        .None => (),
-    }
+    let poll = poll_prep(commands, events, waker, request_id)
+    if poll is .Quit { return false }
+    if poll is .Cancelled { return emit(events, waker, .Content { request_id, outcome: .Error { message: CANCELLED_MESSAGE.clone() } }) }
     match move rows {
         .Some(list) => emit(events, waker, .Content { request_id, outcome: .Rows { text: harness.session.redact_text(list.text.clone(), secrets) } }),
         .None => emit(events, waker, .Content { request_id, outcome: .Error { message: CONTENT_UNAVAILABLE_MESSAGE.clone() } }),
@@ -2292,11 +2720,9 @@ priv fn handle_content_list(workspace: str, secrets: [str], commands: std.sync.C
 /// must terminate.
 priv fn handle_content_mutation(workspace: str, content_id: str, select: bool, secrets: [str], commands: std.sync.Channel<Command>, events: std.sync.Channel<UiEvent>, waker: terminal.Waker, request_id: u64) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, terminal.TermWakeSys, std.os.Libc } {
     // Cancellation before the mutation spawn produces correlated cancellation.
-    match poll_prep(commands, events, waker, request_id) {
-        .Quit => return false,
-        .Cancelled => return emit(events, waker, .Content { request_id, outcome: .Error { message: CANCELLED_MESSAGE.clone() } }),
-        .None => (),
-    }
+    let poll = poll_prep(commands, events, waker, request_id)
+    if poll is .Quit { return false }
+    if poll is .Cancelled { return emit(events, waker, .Content { request_id, outcome: .Error { message: CANCELLED_MESSAGE.clone() } }) }
     // Once a mutation spawn is attempted, its outcome is actual success or
     // mutation-uncertain even if cancellation raced; never generic
     // cancellation, rollback, automatic retry, or relist.
@@ -2307,7 +2733,8 @@ priv fn handle_content_mutation(workspace: str, content_id: str, select: bool, s
     }
 }
 
-priv fn worker_turns(move agent: harness.agent.Agent, move store: harness.app.SessionStore, commands: std.sync.Channel<Command>, events: std.sync.Channel<UiEvent>, waker: terminal.Waker, workspace: str) -> () needs { std.sys.Env, std.sys.Process, std.sys.Fs, terminal.TermWakeSys, std.os.Libc } {
+priv fn worker_turns(move agent: harness.agent.Agent, move store: harness.app.SessionStore, commands: std.sync.Channel<Command>, events: std.sync.Channel<UiEvent>, waker: terminal.Waker, workspace: str, config: harness.provider.ProviderConfig, include_context_files: bool) -> () needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, terminal.TermWakeSys, std.os.Libc } {
+    let active_config = config.clone()
     loop {
         let command = try {
             commands.recv()?
@@ -2318,8 +2745,14 @@ priv fn worker_turns(move agent: harness.agent.Agent, move store: harness.app.Se
             },
         }
         match move command {
-            .Prompt { request_id, raw_text } => {
-                match prepare_prompt_turn(workspace, raw_text, store.secrets(), commands, events, waker, request_id) {
+            .Prompt { request_id, raw_text, images } => {
+                let (routed_config, routed_store, route_ok) = route_virtual_turn(active_config.clone(), workspace.clone(), store.clone())
+                if !route_ok {
+                    let _ = emit(events, waker, .Prompt { request_id, outcome: .Error { message: "virtual router resolution failed" } })
+                    continue
+                }
+                store = routed_store
+                match prepare_prompt_turn(routed_config.clone(), workspace, raw_text, images, store.secrets(), commands, events, waker, request_id, include_context_files) {
                     .Quit => {
                         harness.agent.Agent.close(move agent)
                         return
@@ -2353,7 +2786,13 @@ priv fn worker_turns(move agent: harness.agent.Agent, move store: harness.app.Se
                             return
                         }
                     },
-                    .Ready { blocks, agent_text, ui_redacted_text } => {
+                    .ImageFailed => {
+                        if !emit(events, waker, .Prompt { request_id, outcome: .Error { message: IMAGE_ATTACHMENT_FAILED_MESSAGE.clone() } }) {
+                            harness.agent.Agent.close(move agent)
+                            return
+                        }
+                    },
+                    .Ready { blocks, agent_text, ui_redacted_text, images } => {
                         // Emit the correlated redacted User before
                         // Agent.follow_up so the UI projection and the
                         // provider-bound text come from one preparation.
@@ -2361,8 +2800,16 @@ priv fn worker_turns(move agent: harness.agent.Agent, move store: harness.app.Se
                             harness.agent.Agent.close(move agent)
                             return
                         }
+                        let routed_turn_config = routed_config.clone()
                         agent = harness.agent.Agent.with_instructions(move agent, blocks)
-                        let (next_agent, session) = harness.agent.Agent.follow_up(move agent, move agent_text, harness.provider.ProviderSession.inactive())
+                        let fresh_blocks = agent.config.instructions.clone()
+                        agent.config = routed_turn_config
+                        agent.config.instructions = fresh_blocks
+                        let (next_agent, session) = if images.is_empty() {
+                            harness.agent.Agent.follow_up(move agent, move agent_text, harness.provider.ProviderSession.inactive())
+                        } else {
+                            harness.agent.Agent.follow_up_with_images(move agent, move agent_text, images, harness.provider.ProviderSession.inactive())
+                        }
                         agent = next_agent
                         let recorded = store.record(agent)
                         let (next_store, started) = recorded.flush(agent, false)
@@ -2396,7 +2843,13 @@ priv fn worker_turns(move agent: harness.agent.Agent, move store: harness.app.Se
                 }
             },
             .Shell { request_id, raw, include_context } => {
-                if !handle_shell(request_id, raw, include_context, workspace, store.secrets(), commands, events, waker) {
+                let shell_payload = std.json.encode(harness.extension.HookUserShell { command: raw.clone(), cwd: workspace.clone() })
+                let shell_hook = harness.app.run_extension_hooks("user_shell", shell_payload, false)
+                if shell_hook.decision == "deny" {
+                    if !emit(events, waker, .Prompt { request_id, outcome: .User { text: harness.session.redact_text("!${raw}", store.secrets()) } }) { harness.agent.Agent.close(move agent); return }
+                    if !emit(events, waker, .Agent(.ToolResult { name: "bash", content: harness.session.redact_text("ERROR extension hook denied: ${shell_hook.message}", store.secrets()) })) { harness.agent.Agent.close(move agent); return }
+                    let _ = emit(events, waker, .Agent(.Done { text: "" }))
+                } else if !handle_shell(request_id, raw, include_context, workspace, store.secrets(), commands, events, waker) {
                     harness.agent.Agent.close(move agent)
                     return
                 }
@@ -2411,16 +2864,27 @@ priv fn worker_turns(move agent: harness.agent.Agent, move store: harness.app.Se
                     let _ = emit(events, waker, .Agent(.Error { message: "invalid model name" }))
                     continue
                 }
+                active_config = harness.provider.ProviderConfig.with_model(active_config, name.clone())
                 agent = harness.agent.Agent.with_model(move agent, move name)
             },
-            .Compact => {
+            .Thinking { level } => {
+                if harness.provider.ProviderConfig.valid_thinking(level) {
+                    active_config = harness.provider.ProviderConfig.with_thinking(active_config, level.clone())
+                    agent = harness.agent.Agent.with_thinking(move agent, move level)
+                }
+            },
+            .Compact { instructions } => {
+                let (next_agent, summarized) = harness.agent.Agent.compact_now(move agent, instructions)
+                agent = next_agent
                 let recorded = store.record(agent)
                 let (next_store, ok) = recorded.flush(agent, true)
                 store = next_store
-                let text = if ok {
-                    "session compacted: snapshot written; full history retained and provider context auto-compacts"
-                } else {
+                let text = if !ok {
                     "session compaction failed"
+                } else if summarized {
+                    "session compacted: provider summary written; full history retained"
+                } else {
+                    "session compacted: snapshot written; full history retained and provider context auto-compacts"
                 }
                 if !emit(events, waker, .Notice { text, error: !ok }) {
                     harness.agent.Agent.close(move agent)
@@ -2435,10 +2899,11 @@ priv fn worker_turns(move agent: harness.agent.Agent, move store: harness.app.Se
     }
 }
 
-priv fn compact_resumed_state(resume_state: Option<harness.session.AgentState>, config: harness.provider.ProviderConfig, workspace: str, move store: harness.app.SessionStore) -> (harness.app.SessionStore, bool, bool) needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
+priv fn compact_resumed_state(resume_state: Option<harness.session.AgentState>, config: harness.provider.ProviderConfig, workspace: str, instructions: str, move store: harness.app.SessionStore) -> (harness.app.SessionStore, bool, bool) needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
     match resume_state.clone() {
         .Some(snapshot) => {
             let restored = harness.agent.Agent.resume(config.clone(), workspace.clone(), snapshot)
+            let (restored, _) = harness.agent.Agent.compact_now(move restored, instructions)
             let recorded = store.record(restored)
             let (next_store, ok) = recorded.flush(restored, true)
             harness.agent.Agent.close(move restored)
@@ -2448,8 +2913,9 @@ priv fn compact_resumed_state(resume_state: Option<harness.session.AgentState>, 
     }
 }
 
-priv fn worker(commands: std.sync.Channel<Command>, events: std.sync.Channel<UiEvent>, waker: terminal.Waker, config: harness.provider.ProviderConfig, workspace: str, store: harness.app.SessionStore, resume_state: Option<harness.session.AgentState>) -> () needs { std.sys.Env, std.sys.Process, std.sys.Fs, terminal.TermWakeSys, std.os.Libc } {
+priv fn worker(commands: std.sync.Channel<Command>, events: std.sync.Channel<UiEvent>, waker: terminal.Waker, config: harness.provider.ProviderConfig, workspace: str, store: harness.app.SessionStore, resume_state: Option<harness.session.AgentState>) -> () needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, terminal.TermWakeSys, std.os.Libc } {
     let working_store = store.clone()
+    let include_context_files = !config.no_context_files
     // Process-local instruction snapshot for initial-turn preparation. The
     // tui_main startup resolution stays, and the first submitted turn
     // intentionally refreshes again because startup may have been idle for an
@@ -2462,8 +2928,15 @@ priv fn worker(commands: std.sync.Channel<Command>, events: std.sync.Channel<UiE
             std.sync.ChannelClosed {} => return,
         }
         match move command {
-            .Prompt { request_id, raw_text } => {
-                match prepare_prompt_turn(workspace, raw_text, working_store.secrets(), commands, events, waker, request_id) {
+            .Prompt { request_id, raw_text, images } => {
+                let (routed_config, routed_store, route_ok) = route_virtual_turn(current_config.clone(), workspace.clone(), working_store.clone())
+                if !route_ok {
+                    let _ = emit(events, waker, .Prompt { request_id, outcome: .Error { message: "virtual router resolution failed" } })
+                    continue
+                }
+                current_config = routed_config
+                working_store = routed_store
+                match prepare_prompt_turn(current_config.clone(), workspace, raw_text, images, working_store.secrets(), commands, events, waker, request_id, include_context_files) {
                     .Quit => return,
                     .Cancelled => {
                         if !emit(events, waker, .Prompt { request_id, outcome: .Error { message: CANCELLED_MESSAGE.clone() } }) { return }
@@ -2483,15 +2956,18 @@ priv fn worker(commands: std.sync.Channel<Command>, events: std.sync.Channel<UiE
                     .ExpansionFailed => {
                         if !emit(events, waker, .Prompt { request_id, outcome: .Error { message: PROMPT_EXPANSION_FAILED_MESSAGE.clone() } }) { return }
                     },
-                    .Ready { blocks, agent_text, ui_redacted_text } => {
+                    .ImageFailed => {
+                        if !emit(events, waker, .Prompt { request_id, outcome: .Error { message: IMAGE_ATTACHMENT_FAILED_MESSAGE.clone() } }) { return }
+                    },
+                    .Ready { blocks, agent_text, ui_redacted_text, images } => {
                         if !emit(events, waker, .Prompt { request_id, outcome: .User { text: ui_redacted_text } }) { return }
                         // Initial turns apply fresh blocks to the cloned config
                         // before start_initial.
                         current_config.instructions = blocks
-                        let (agent, session, next_store, started) = start_initial(current_config.clone(), workspace, move agent_text, working_store.clone(), resume_state.clone())
+                        let (agent, session, next_store, started) = start_initial(current_config.clone(), workspace, move agent_text, images, working_store.clone(), resume_state.clone())
                         if !started {
                             let (agent, next_store) = degrade_session(move agent, move session, move next_store, events, waker)
-                            worker_turns(agent, next_store, commands, events, waker, workspace)
+                            worker_turns(agent, next_store, commands, events, waker, workspace, current_config.clone(), include_context_files)
                             return
                         }
                         let (quit, agent, next_store) = run_agent(agent, session, next_store, commands, events, waker, request_id)
@@ -2499,7 +2975,7 @@ priv fn worker(commands: std.sync.Channel<Command>, events: std.sync.Channel<UiE
                             harness.agent.Agent.close(move agent)
                             return
                         }
-                        worker_turns(agent, next_store, commands, events, waker, workspace)
+                        worker_turns(agent, next_store, commands, events, waker, workspace, current_config.clone(), include_context_files)
                         return
                     },
                 }
@@ -2511,7 +2987,13 @@ priv fn worker(commands: std.sync.Channel<Command>, events: std.sync.Channel<UiE
                 if !handle_content_mutation(workspace, content_id, select, working_store.secrets(), commands, events, waker, request_id) { return }
             },
             .Shell { request_id, raw, include_context } => {
-                if !handle_shell(request_id, raw, include_context, workspace, working_store.secrets(), commands, events, waker) { return }
+                let shell_payload = std.json.encode(harness.extension.HookUserShell { command: raw.clone(), cwd: workspace.clone() })
+                let shell_hook = harness.app.run_extension_hooks("user_shell", shell_payload, false)
+                if shell_hook.decision == "deny" {
+                    if !emit(events, waker, .Prompt { request_id, outcome: .User { text: harness.session.redact_text("!${raw}", working_store.secrets()) } }) { return }
+                    if !emit(events, waker, .Agent(.ToolResult { name: "bash", content: harness.session.redact_text("ERROR extension hook denied: ${shell_hook.message}", working_store.secrets()) })) { return }
+                    let _ = emit(events, waker, .Agent(.Done { text: "" }))
+                } else if !handle_shell(request_id, raw, include_context, workspace, working_store.secrets(), commands, events, waker) { return }
             },
             .CancelPending => (), // No in-flight request before the first turn.
             .Model { name } => {
@@ -2519,8 +3001,13 @@ priv fn worker(commands: std.sync.Channel<Command>, events: std.sync.Channel<UiE
                     current_config = harness.provider.ProviderConfig.with_model(current_config, move name)
                 }
             },
-            .Compact => {
-                let (next_store, had_state, ok) = compact_resumed_state(resume_state, current_config, workspace, move working_store)
+            .Thinking { level } => {
+                if harness.provider.ProviderConfig.valid_thinking(level) {
+                    current_config = harness.provider.ProviderConfig.with_thinking(current_config, move level)
+                }
+            },
+            .Compact { instructions } => {
+                let (next_store, had_state, ok) = compact_resumed_state(resume_state, current_config, workspace, instructions, move working_store)
                 working_store = next_store
                 if had_state {
                     let text = if ok {
@@ -2541,14 +3028,32 @@ priv fn worker(commands: std.sync.Channel<Command>, events: std.sync.Channel<UiE
 }
 
 priv fn tui_usage() -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("usage: harness tui [--fake] [--session NAME] [--resume]")
+    std.sys.Stdio.eprintln("usage: harness tui [--fake] [--session NAME] [--resume] [--models PATTERNS] [--system-prompt TEXT] [--append-system-prompt TEXT] [--no-context-files] [--regular|--fullscreen]")
     2u8
 }
 
-pub fn tui_command(args: [str], delegated: bool) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup, std.tasks.Tasks } {
+priv fn tui_path_error(path: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(path)
+    1u8
+}
+
+pub fn tui_run_config(regular_mode: bool) -> tui.RunConfig {
+    if regular_mode {
+        tui.RunConfig { alt_screen: false, inline_rows: 16u16, mouse: false, title: "HarneSSS" }
+    } else {
+        tui.RunConfig { mouse: true, title: "HarneSSS" }
+    }
+}
+
+pub fn tui_command(args: [str], delegated: bool) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Stdio, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup, std.tasks.Tasks } {
     let fake = false
     let resume = false
+    let regular_mode = false
     let session_name: Option<str> = .None
+    let scope_patterns: Option<str> = .None
+    let system_override: Option<str> = .None
+    let append_system: Option<str> = .None
+    let no_context_files = false
     let index = 1u64
     loop {
         if index >= args.len() { break }
@@ -2563,6 +3068,47 @@ pub fn tui_command(args: [str], delegated: bool) -> u8 needs { std.sys.Env, std.
             if index >= args.len() { return tui_usage() }
             session_name = .Some(args[index].clone())
             index += 1u64
+        } else if args[index] == "--models" {
+            index += 1u64
+            if index >= args.len() || scope_patterns.is_some() { return tui_usage() }
+            scope_patterns = .Some(args[index].clone())
+            index += 1u64
+        } else if args[index] == "--system-prompt" || args[index] == "--append-system-prompt" {
+            let flag = args[index].clone()
+            index += 1u64
+            if index >= args.len() { return tui_usage() }
+            let value = args[index].clone()
+            if value.is_empty() || value.len() > 65_536u64 || value.contains("\0") { return tui_usage() }
+            if flag == "--system-prompt" {
+                if system_override.is_some() { return tui_usage() }
+                system_override = .Some(value)
+            } else {
+                if append_system.is_some() { return tui_usage() }
+                append_system = .Some(value)
+            }
+            index += 1u64
+        } else if args[index].starts_with("--system-prompt=") || args[index].starts_with("--append-system-prompt=") {
+            let arg = args[index].clone()
+            let is_system = arg.starts_with("--system-prompt=")
+            let value = if is_system { arg[16..].clone() } else { arg[23..].clone() }
+            if value.is_empty() || value.len() > 65_536u64 || value.contains("\0") { return tui_usage() }
+            if is_system {
+                if system_override.is_some() { return tui_usage() }
+                system_override = .Some(value)
+            } else {
+                if append_system.is_some() { return tui_usage() }
+                append_system = .Some(value)
+            }
+            index += 1u64
+        } else if args[index] == "--no-context-files" {
+            no_context_files = true
+            index += 1u64
+        } else if args[index] == "--regular" || args[index] == "--inline" {
+            regular_mode = true
+            index += 1u64
+        } else if args[index] == "--fullscreen" {
+            regular_mode = false
+            index += 1u64
         } else {
             return tui_usage()
         }
@@ -2571,10 +3117,7 @@ pub fn tui_command(args: [str], delegated: bool) -> u8 needs { std.sys.Env, std.
     let workspace = try {
         std.sys.cwd()?
     } catch {
-        std.sys.IoError { path, .. } => {
-            std.sys.Stdio.eprintln(path)
-            return 1u8
-        }
+        std.sys.IoError { path, .. } => return tui_path_error(path),
     }
     let config = if fake {
         harness.app.with_runtime_capabilities(move harness.app.fake_provider(), workspace)
@@ -2582,19 +3125,22 @@ pub fn tui_command(args: [str], delegated: bool) -> u8 needs { std.sys.Env, std.
         try {
             harness.app.load_provider(workspace)?
         } catch {
-            std.sys.IoError { path, .. } => {
-                std.sys.Stdio.eprintln(path)
-                return 1u8
-            }
+            std.sys.IoError { path, .. } => return tui_path_error(path),
         }
     }
+    match system_override {
+        .Some(text) => config = harness.provider.ProviderConfig.with_system_prompt(config, text),
+        .None => (),
+    }
+    match append_system {
+        .Some(text) => config = harness.provider.ProviderConfig.with_append_system_prompt(config, text),
+        .None => (),
+    }
+    if no_context_files { config = harness.provider.ProviderConfig.with_no_context_files(config, true) }
     let secrets = try {
         harness.provider.ProviderConfig.secrets(config)?
     } catch {
-        std.sys.IoError { path, .. } => {
-            std.sys.Stdio.eprintln(path)
-            return 1u8
-        }
+        std.sys.IoError { path, .. } => return tui_path_error(path),
     }
     let session_label = match session_name {
         .Some(value) => value.clone(),
@@ -2605,7 +3151,7 @@ pub fn tui_command(args: [str], delegated: bool) -> u8 needs { std.sys.Env, std.
         std.sys.Stdio.eprintln("session open failed or session state does not match --resume")
         return 1u8
     }
-    tui_main(move config, move workspace, store, resume_state, delegated, session_label)
+    tui_main_mode(move config, move workspace, store, resume_state, delegated, session_label, scope_patterns, regular_mode)
 }
 
 priv fn provider_label(config: harness.provider.ProviderConfig) -> str {
@@ -2613,6 +3159,8 @@ priv fn provider_label(config: harness.provider.ProviderConfig) -> str {
         .Fake => "fake",
         .OpenAi => "openai",
         .Anthropic => "anthropic",
+        .Google => "google",
+        .Bedrock => "bedrock",
     }
 }
 
@@ -2663,39 +3211,13 @@ priv fn editor_temp_dir() -> str needs { std.sys.Env, std.sys.Fs } {
 }
 
 priv fn clear_editor_temp(path: str) needs { std.sys.Fs } {
-    let _: Option<()> = try {
-        std.sys.Fs.write_atomic(path, std.bytes.of_str(""))?
-        Option.Some(())
-    } catch {
-        std.sys.IoError { .. } => Option.None,
-    }
+    let _ = write_text_atomic(path, "")
 }
 
 priv fn run_external_editor(workspace: str, initial: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
     let dir = editor_temp_dir()
     let path = std.path.join(dir, "edit-${std.perf.now_ns()}.md")
-    let staged_ok: Option<()> = try {
-        let staged = std.sys.AtomicFile.create(path, 384u32)?
-        let failure: Option<std.sys.IoError> = try {
-            staged.write_all(std.bytes.of_str(initial))?
-            harness.tools.fchmod_borrowed(staged.borrow_fd(), 384u32)?
-            .None
-        } catch {
-            std.sys.IoError { kind, path: error_path } => .Some(std.sys.io(kind, error_path)),
-            std.os.Errno { code } => .Some(std.sys.io_of(code, path)),
-        }
-        match move failure {
-            .Some(err) => {
-                std.sys.AtomicFile.abort(move staged)
-                fail err
-            },
-            .None => std.sys.AtomicFile.commit(move staged)?,
-        }
-        .Some(())
-    } catch {
-        std.sys.IoError { .. } => .None,
-    }
-    if staged_ok.is_none() { return .None }
+    if !harness.tools.atomic_private_write_quiet(path, std.bytes.of_str(initial), 384u32, false, false) { return .None }
     let editor = match std.sys.Env.var("VISUAL") {
         .Some(value) if !value.trim().is_empty() => value.clone(),
         _ => match std.sys.Env.var("EDITOR") {
@@ -2761,6 +3283,7 @@ priv struct CycleOutcome {
     pub switch: bool
     pub target: str
     pub target_resume: bool
+    pub target_leaf: str
     pub model: str
     pub theme_name: str
     pub view: UiSettings
@@ -2771,7 +3294,241 @@ priv struct CycleOutcome {
     pub suspend_request: bool
 }
 
-priv fn run_tui_cycle(config: harness.provider.ProviderConfig, workspace: str, cycle_store: harness.app.SessionStore, cycle_resume: Option<harness.session.AgentState>, session_name: str, model: str, theme_name: str, view: UiSettings, thinking: ThinkingLevel, notice: str, seed: Option<Palette>, initial_input: str) -> CycleOutcome needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup, std.tasks.Tasks } {
+priv fn route_virtual_turn(config: harness.provider.ProviderConfig, workspace: str, store: harness.app.SessionStore) -> (harness.provider.ProviderConfig, harness.app.SessionStore, bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
+    if harness.app.provider_kind_label(config.clone()) == "fake" { return (config.clone(), store.clone(), true) }
+    if harness.app.configured_virtual_selection(workspace.clone()) is .None { return (config.clone(), store.clone(), true) }
+    let context = std.sys.Env.var("HARNESS_ROUTER_CONTEXT") ?? ""
+    let branch_state = store.router_state()
+    let loaded: Option<(harness.provider.ProviderConfig, str)> = try {
+        .Some(harness.app.load_provider_for_turn(workspace.clone(), context, branch_state)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(pair) = loaded else { return (config.clone(), store.clone(), false) }
+    let keep_store = store.clone()
+    let (next_store, stored) = store.clone().set_router_state(pair.1)
+    if !stored { return (config.clone(), keep_store, false) }
+    (pair.0, next_store, true)
+}
+
+priv fn image_preview_submission(mut s: ViewState, args_text: str) -> tui.Action needs { std.sys.Env, std.sys.Fs } {
+    let trimmed = args_text.trim()
+    if s.regular_mode && trimmed != "clear" && trimmed != "off" {
+        s.image_emission = .None
+        s.image_generation += 1u64
+        return error_redraw(mut s, "terminal image preview is unavailable in regular inline mode")
+    }
+    if trimmed == "clear" || trimmed == "off" {
+        s.image_emission = .None
+        s.image_generation += 1u64
+        s.notice = "image preview cleared"
+        return tui.Action.Redraw
+    }
+    if trimmed.is_empty() {
+        push_row(mut s, .Status, "usage: /image [--crop] PATH | clear")
+        return tui.Action.Redraw
+    }
+    let fit: ImageFit = if trimmed.starts_with("--crop ") {
+        .Cover
+    } else if trimmed == "--crop" {
+        push_row(mut s, .Status, "usage: /image [--crop] PATH | clear")
+        return tui.Action.Redraw
+    } else {
+        .Contain
+    }
+    let token = if trimmed.starts_with("--crop ") { trimmed[7u64..].trim().clone() } else { trimmed.clone() }
+    let (src_opt, status) = load_source(s.workspace.clone(), token.clone())
+    let .Some(src) = src_opt else {
+        if status is .Rejected {
+            push_row(mut s, .Error, "image rejected: malformed, oversized, or unsupported format")
+        } else {
+            push_row(mut s, .Error, "image not found or not a raster image: ${short_image_label(token.clone())}")
+        }
+        return tui.Action.Redraw
+    }
+    let dims = bimg.dimensions(src.bytes.view_of()) ?? { return error_redraw(mut s, "image dimensions unavailable") }
+    let protocol = detect_image_protocol()
+    if protocol is .None { return error_redraw(mut s, "terminal image protocol unavailable (set HARNESS_IMAGE_PROTOCOL=apc|inline|sixel)") }
+    let term_cols = if s.width > 4u16 { s.width - 4u16 } else { 1u16 }
+    let term_rows = if s.height > 8u16 { s.height - 8u16 } else { 1u16 }
+    let region_cols = std.num.min<u16>(term_cols, 48u16)
+    let region_rows = std.num.min<u16>(term_rows, 12u16)
+    match build_image_emission(protocol, src.bytes.view_of(), dims.0, dims.1, region_cols, region_rows, 10u16, 20u16, fit) {
+        .Some(emission) => {
+            let cols = emission.cols
+            let rows = emission.rows
+            let crop_w = emission.crop_w
+            let crop_h = emission.crop_h
+            let proto_label = if emission.protocol is .ApcGraphics { "apc" } else if emission.protocol is .InlineOsc { "inline" } else { "sixel" }
+            s.image_emission = .Some(emission)
+            s.image_generation += 1u64
+            s.notice = "image preview: ${src.label} ${dims.0}x${dims.1} -> ${cols}x${rows} cells (${crop_w}x${crop_h} crop, ${proto_label})"
+        },
+        .None => {
+            push_row(mut s, .Error, "image preview failed: selected terminal protocol cannot emit this raster")
+        },
+    }
+    tui.Action.Redraw
+}
+
+priv fn dispatch_host_events(mut rt: tui.Runtime<UiEvent>, mut state: ViewState, events: [terminal.Event], now_ns: u64, commands: std.sync.Channel<Command>, waker: terminal.Waker) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, terminal.TermWakeSys, std.os.Libc } {
+    for ev in events {
+        let routed = rt.route_event(ev)
+        let act = match routed {
+            .Some(ix) => match rt.msg_at(ix) {
+                .Some(msg) => on_message_with_queue(mut state, move msg, commands, waker),
+                .None => tui.Action.None,
+            },
+            .None => on_event(mut state, ev, rt.rx.view_of(), commands, waker),
+        }
+        match act {
+            tui.Action.Quit => return true,
+            tui.Action.Redraw => rt.mark_dirty(),
+            tui.Action.None => (),
+        }
+    }
+    false
+}
+
+priv fn poll_elicitation(mut s: ViewState) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if !s.busy || s.elicitation_active || s.permission || s.menu.active { return false }
+    match poll_mcp_elicitation(s.elicitation_last_request.clone()) {
+        .Some(prompt) => {
+            s.elicitation_active = true
+            s.elicitation_request_path = prompt.request_path
+            s.elicitation_reply_path = prompt.reply_path
+            s.elicitation_message = prompt.message
+            s.elicitation_schema = prompt.schema
+            s.elicitation_input = ""
+            s.elicitation_error = ""
+            true
+        },
+        .None => false,
+    }
+}
+
+priv fn run_tui_host(mut rt: tui.Runtime<UiEvent>, mut state: ViewState, run_config: tui.RunConfig, wch: terminal.WakeChannel, events: std.sync.Channel<UiEvent>, commands: std.sync.Channel<Command>, waker: terminal.Waker, regular_mode: bool) -> i32 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup } {
+    let host = tui.open_host(run_config)
+    if !host.is_tty() {
+        let hc = terminal.Host.close(move host)
+        return if hc != 0 { hc } else { 1i32 }
+    }
+    let ws = host.size()
+    if ws.ws_col > 0 && ws.ws_row > 0 {
+        rt.resize(ws.ws_col, ws.ws_row)
+        rt.note_host_size(ws)
+    }
+    let image_output = ImageOutputState.new()
+    let scratch: [u8; 8192] = [0; 8192]
+    let status = 0i32
+    let quit = false
+    while !quit {
+        let dirty_rx = false
+        let drained = 0u64
+        while drained < 64u64 {
+            let got = events.try_recv()
+            match move got {
+                .Ok(msg) => {
+                    match on_message_with_queue(mut state, move msg, commands, waker) {
+                        tui.Action.Quit => { quit = true; break },
+                        tui.Action.Redraw => { dirty_rx = true },
+                        tui.Action.None => (),
+                    }
+                    drained += 1u64
+                },
+                .Err(_) => break,
+            }
+        }
+        if dirty_rx { rt.mark_dirty() }
+        if poll_elicitation(mut state) { rt.mark_dirty() }
+        if quit { break }
+        if rt.modes.want != 0u8 {
+            if !host.apply(mut rt.modes) {
+                status = 1i32
+                break
+            }
+        }
+        if rt.is_dirty() {
+            let now = host.now()
+            let _ = rt.render(now, |mut v| draw_view(mut state, mut v))
+            if state.regular_mode { state.mouse_regions.clear() }
+            if !rt.flush(mut host) {
+                status = 1i32
+                break
+            }
+            let term_cols = if state.width > 0u16 { state.width } else { 80u16 }
+            let term_rows = if state.height > 0u16 { state.height } else { 24u16 }
+            let (cleared, _) = sync_image_output(mut image_output, mut host, state, term_cols, term_rows, state.regular_mode)
+            if cleared {
+                rt.resize(term_cols, term_rows)
+                rt.mark_dirty()
+                continue
+            }
+            if rt.is_dirty() { continue }
+        }
+        let now = host.now()
+        let deadline = rt.keys.wait_deadline(0u64)
+        if state.busy && !state.elicitation_active {
+            let target = now + 50_000_000u64
+            if deadline == 0u64 || deadline > target { deadline = target }
+        }
+        rt.compact_rx()
+        let left: i64 = if deadline == 0u64 {
+            -1i64
+        } else if deadline <= now {
+            0i64
+        } else {
+            let diff = deadline - now
+            if diff > 9223372036854775807u64 { 9223372036854775807i64 } else { diff.to_i64() }
+        }
+        let ready = wch.wait_host(mut host, -1, left)
+        if ready == -std.os.EINTR { continue }
+        if ready < 0 {
+            status = 1i32
+            break
+        }
+        if (ready & (terminal.WAIT_RESIZE | terminal.WAIT_RESUMED)) != 0 {
+            let ws2 = host.size()
+            if ws2.ws_col > 0 && ws2.ws_row > 0 {
+                rt.resize(ws2.ws_col, ws2.ws_row)
+                rt.note_host_size(ws2)
+            }
+            rt.mark_dirty()
+        }
+        let got_input = false
+        if (ready & terminal.WAIT_INPUT) != 0 {
+            let ev_now = host.now()
+            let dl = if ev_now == 0u64 { 1u64 } else { ev_now }
+            let n = host.read(dl, mut scratch)
+            if n < 0i64 {
+                status = 1i32
+                break
+            }
+            if n > 0i64 {
+                got_input = true
+                let is_rep = host.last_read_was_report()
+                let decoded = Vec.new<terminal.Event>()
+                rt.step_host_bytes(scratch[0..n.to_u64()], is_rep, ev_now, mut decoded)
+                if dispatch_host_events(mut rt, mut state, decoded.view_of(), ev_now, commands, waker) {
+                    quit = true
+                }
+            }
+        }
+        if !quit && !got_input && deadline != 0u64 && host.now() >= deadline {
+            let ev_now = host.now()
+            let decoded = Vec.new<terminal.Event>()
+            rt.step_host_bytes([], false, ev_now, mut decoded)
+            if dispatch_host_events(mut rt, mut state, decoded.view_of(), ev_now, commands, waker) {
+                quit = true
+            }
+        }
+    }
+    clear_image_output(mut image_output, mut host)
+    let hc = terminal.Host.close(move host)
+    if hc != 0 { hc } else { status }
+}
+
+priv fn run_tui_cycle(config: harness.provider.ProviderConfig, workspace: str, cycle_store: harness.app.SessionStore, cycle_resume: Option<harness.session.AgentState>, session_name: str, model: str, theme_name: str, view: UiSettings, thinking: ThinkingLevel, notice: str, seed: Option<Palette>, initial_input: str, scope_patterns: Option<str>, regular_mode: bool) -> CycleOutcome needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup, std.tasks.Tasks } {
     let commands = std.sync.Channel.new<Command>(8u64)
     let events = std.sync.Channel.new<UiEvent>(256u64)
     let wch = terminal.WakeChannel.open()
@@ -2785,6 +3542,7 @@ priv fn run_tui_cycle(config: harness.provider.ProviderConfig, workspace: str, c
             switch: false,
             target: "",
             target_resume: false,
+            target_leaf: "",
             model: model.clone(),
             theme_name: theme_name.clone(),
             view,
@@ -2801,44 +3559,73 @@ priv fn run_tui_cycle(config: harness.provider.ProviderConfig, workspace: str, c
         .Some(seed_palette) => seed_palette,
         .None => load_theme(workspace, theme_name) ?? Palette.system(workspace),
     }
-    let rt = tui.Runtime.new<UiEvent>(80u16, 24u16, palette.appearance, caps, tui.RunConfig {})
+    let run_config = tui_run_config(regular_mode)
+    let rt = tui.Runtime.new<UiEvent>(80u16, 24u16, palette.appearance, caps, run_config)
     let state = ViewState.new()
+    state.regular_mode = regular_mode
     state.workspace = workspace.clone()
     state.home = std.sys.Env.var("HOME") ?? ""
     state.session_name = session_name.clone()
-    state.provider = provider_label(config)
+    state.provider = if !config.provider_id.is_empty() { config.provider_id.clone() } else { provider_label(config) }
     state.model = model.clone()
+    state.context_window = config.context_window
+    state.pricing_known = config.pricing_known
+    state.input_price_micros = config.input_price_micros
+    state.output_price_micros = config.output_price_micros
+    state.cache_read_price_micros = config.cache_read_price_micros
+    state.cache_write_price_micros = config.cache_write_price_micros
     state.caps = caps
     state.palette = palette
     state.theme_name = theme_name.clone()
     state.view = view
     state.thinking = thinking
+    let (loaded_bindings, binding_error) = load_keybindings(workspace)
+    state.keybindings = loaded_bindings
     state.scoped_models = load_tui_settings().scoped_models
+    match scope_patterns {
+        .Some(patterns) => apply_model_scope(mut state, patterns),
+        .None => (),
+    }
     if !initial_input.is_empty() { state.input.set_text(initial_input.clone()) }
     state.git_branch = read_git_branch(workspace)
     match cycle_resume.clone() {
         .Some(snapshot) => hydrate_transcript(mut state, snapshot, cycle_store.secrets()),
         .None => (),
     }
+    match binding_error {
+        .Some(message) => if state.notice.is_empty() { state.notice = message.clone() },
+        .None => (),
+    }
     if !notice.is_empty() { state.notice = notice.clone() }
     for block in config.instructions.view_of() {
         if block.kind is .Workspace { state.resources_context.push("AGENTS.md") }
     }
+    refresh_extension_rows(mut state)
+    let (ext_ui_state, ext_ui_error) = refresh_extension_ui(workspace.clone())
+    state.extension_ui = ext_ui_state
+    match ext_ui_error {
+        .Some(message) => if state.notice.is_empty() { state.notice = message.clone() },
+        .None => (),
+    }
     let rc = 1i32
+    let session_thinking = state.thinking
     scope {
         let task = fork {
-            let session_config = harness.provider.ProviderConfig.with_model(config.clone(), model.clone())
+            let session_config = harness.provider.ProviderConfig.with_thinking(
+                harness.provider.ProviderConfig.with_model(config.clone(), model.clone()),
+                session_thinking.label().clone(),
+            )
             worker(commands, events, waker, session_config, workspace, cycle_store, cycle_resume)
         }
-        rc = tui.run(
+        rc = run_tui_host(
             mut rt,
             mut state,
-            tui.RunConfig { mouse: true, title: "HarneSSS" },
+            run_config,
             wch,
             events,
-            |mut s, mut v| draw_view(mut s, mut v),
-            |mut s, move event| on_message_with_queue(mut s, move event, commands, waker),
-            |mut s, ev, rx| on_event(mut s, ev, rx, commands, waker),
+            commands,
+            waker,
+            regular_mode,
         )
         commands.close()
         events.close()
@@ -2852,6 +3639,7 @@ priv fn run_tui_cycle(config: harness.provider.ProviderConfig, workspace: str, c
         switch: state.session_switch,
         target: state.session_target.clone(),
         target_resume: state.session_target_resume,
+        target_leaf: state.session_target_leaf.clone(),
         model: state.model.clone(),
         theme_name: state.theme_name.clone(),
         view: state.view,
@@ -2863,7 +3651,19 @@ priv fn run_tui_cycle(config: harness.provider.ProviderConfig, workspace: str, c
     }
 }
 
-pub fn tui_main(move config: harness.provider.ProviderConfig, move workspace: str, move store: harness.app.SessionStore, move resume_state: Option<harness.session.AgentState>, delegated: bool, move session_label: str) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup, std.tasks.Tasks } {
+pub fn tui_main(move config: harness.provider.ProviderConfig, move workspace: str, move store: harness.app.SessionStore, move resume_state: Option<harness.session.AgentState>, delegated: bool, move session_label: str, move scope_patterns: Option<str>) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup, std.tasks.Tasks } {
+    tui_main_mode(move config, move workspace, move store, move resume_state, delegated, move session_label, move scope_patterns, false)
+}
+
+priv fn reopen_cycle_session(session: str, secrets: Vec<str>) -> (harness.app.SessionStore, Option<harness.session.AgentState>, str) needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let reopened = harness.app.open_session(.Some(session.clone()), true, secrets.clone())
+    match reopened {
+        .Some((next_store, next_resume)) => (next_store, next_resume, session.clone()),
+        .None => (harness.app.SessionStore.disabled_with_secrets(secrets.clone()), .None, ""),
+    }
+}
+
+pub fn tui_main_mode(move config: harness.provider.ProviderConfig, move workspace: str, move store: harness.app.SessionStore, move resume_state: Option<harness.session.AgentState>, delegated: bool, move session_label: str, move scope_patterns: Option<str>, regular_mode: bool) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup, std.tasks.Tasks } {
     let env_theme: Option<str> = .None
     let initial_settings = load_tui_settings()
     let theme_value = std.sys.Env.var_bytes("HARNESS_THEME")
@@ -2883,6 +3683,8 @@ pub fn tui_main(move config: harness.provider.ProviderConfig, move workspace: st
     // aborts startup by itself. Stays after the theme check to preserve its
     // exact error precedence.
     harness.app.apply_manager_capability_state(mut config, workspace)
+    harness.app.attach_runtime_mcp_tools(mut config, workspace)
+    config.capabilities.mcp_elicitation = true
     // Re-resolve process-local content at every startup so a fresh resume
     // always sees current lock/trust state; any failure fails closed. This
     // stays after the theme check to preserve its exact error precedence.
@@ -2928,8 +3730,11 @@ pub fn tui_main(move config: harness.provider.ProviderConfig, move workspace: st
     let cycle_view = initial_settings.view
     let cycle_thinking = initial_settings.thinking
     let cycle_notice = ""
+    let daemon_notice = maybe_start_mcp_daemon(workspace.clone())
+    if daemon_notice is .Some(message) { cycle_notice = message.clone() }
     let cycle_config = config
     let cycle_input = ""
+    let cycle_scope = scope_patterns
     let rc = 1i32
     // The worker preparation and content operations call the fixed-sibling
     // manager client, which reads HOME/XDG through std.sys.Env. The live
@@ -2940,6 +3745,17 @@ pub fn tui_main(move config: harness.provider.ProviderConfig, move workspace: st
     provide { std.sys.Env.Snapshot } {
         scope {
             loop {
+                if !cycle_session.is_empty() {
+                    match harness.app.resolve_session_paths(cycle_session.clone(), .None) {
+                        .Some(paths) => {
+                            let existing = harness.app.read_session_meta(paths)
+                            let cwd = if existing.cwd.is_empty() { workspace.clone() } else { existing.cwd.clone() }
+                            let display = if existing.name.is_empty() { cycle_session.clone() } else { existing.name.clone() }
+                            let _ = harness.app.write_session_meta(paths, harness.app.SessionMeta { cwd, name: display, model: cycle_model.clone(), thinking: cycle_thinking.label().clone() })
+                        },
+                        .None => (),
+                    }
+                }
                 let seed = cycle_seed
                 cycle_seed = .None
                 let given_input = cycle_input.clone()
@@ -2957,6 +3773,8 @@ pub fn tui_main(move config: harness.provider.ProviderConfig, move workspace: st
                     cycle_notice,
                     seed,
                     given_input,
+                    cycle_scope.clone(),
+                    regular_mode,
                 )
                 rc = outcome.rc
                 if rc == 0i32 && (outcome.editor_request || outcome.suspend_request) {
@@ -2965,18 +3783,10 @@ pub fn tui_main(move config: harness.provider.ProviderConfig, move workspace: st
                     } else {
                         if suspend_process() { .Some("") } else { .None }
                     }
-                    let reopened = harness.app.open_session(.Some(cycle_session.clone()), true, secrets.clone())
-                    match reopened {
-                        .Some((next_store, next_resume)) => {
-                            cycle_store = next_store
-                            cycle_resume = next_resume
-                        },
-                        .None => {
-                            cycle_store = harness.app.SessionStore.disabled_with_secrets(secrets.clone())
-                            cycle_resume = .None
-                            cycle_session = ""
-                        },
-                    }
+                    let (next_store, next_resume, next_session) = reopen_cycle_session(cycle_session.clone(), secrets.clone())
+                    cycle_store = next_store
+                    cycle_resume = next_resume
+                    cycle_session = next_session
                     if outcome.editor_request {
                         match edited {
                             .Some(text) => {
@@ -3002,33 +3812,16 @@ pub fn tui_main(move config: harness.provider.ProviderConfig, move workspace: st
                     if reloaded is .Some(next_config) {
                         cycle_config = next_config
                         cycle_model = harness.provider.ProviderConfig.model(cycle_config)
-                        let reopened = harness.app.open_session(.Some(cycle_session.clone()), true, secrets.clone())
-                        match reopened {
-                            .Some((next_store, next_resume)) => {
-                                cycle_store = next_store
-                                cycle_resume = next_resume
-                                cycle_notice = "credentials applied"
-                            },
-                            .None => {
-                                cycle_store = harness.app.SessionStore.disabled_with_secrets(secrets.clone())
-                                cycle_resume = .None
-                                cycle_session = ""
-                                cycle_notice = "credentials saved; session could not be reopened"
-                            },
-                        }
+                        let (next_store, next_resume, next_session) = reopen_cycle_session(cycle_session.clone(), secrets.clone())
+                        cycle_store = next_store
+                        cycle_resume = next_resume
+                        cycle_session = next_session
+                        cycle_notice = if cycle_session.is_empty() { "credentials saved; session could not be reopened" } else { "credentials applied" }
                     } else {
-                        let reopened = harness.app.open_session(.Some(cycle_session.clone()), true, secrets.clone())
-                        match reopened {
-                            .Some((next_store, next_resume)) => {
-                                cycle_store = next_store
-                                cycle_resume = next_resume
-                            },
-                            .None => {
-                                cycle_store = harness.app.SessionStore.disabled_with_secrets(secrets.clone())
-                                cycle_resume = .None
-                                cycle_session = ""
-                            },
-                        }
+                        let (next_store, next_resume, next_session) = reopen_cycle_session(cycle_session.clone(), secrets.clone())
+                        cycle_store = next_store
+                        cycle_resume = next_resume
+                        cycle_session = next_session
                         cycle_notice = "credentials saved; restart to apply"
                     }
                     continue
@@ -3040,13 +3833,44 @@ pub fn tui_main(move config: harness.provider.ProviderConfig, move workspace: st
                 cycle_thinking = outcome.thinking
                 let target = outcome.target.clone()
                 let want_resume = outcome.target_resume
+                let target_leaf = outcome.target_leaf.clone()
                 let opened = harness.app.open_session(.Some(target.clone()), want_resume, secrets.clone())
                 match opened {
                     .Some((next_store, next_resume)) => {
                         cycle_store = next_store
                         cycle_resume = next_resume
                         cycle_session = target.clone()
-                        cycle_notice = ""
+                        let branch_notice = ""
+                        if !target_leaf.is_empty() {
+                            match cycle_resume {
+                                .Some(state) => match harness.session.state_at_leaf(state.clone(), target_leaf.clone()) {
+                                    .Some(branch) => {
+                                        let branch_payload = std.json.encode(harness.extension.HookSwitch { from: state.leaf.clone(), to: target_leaf.clone() })
+                                        let branch_hook = harness.app.run_extension_hooks("branch_switch", branch_payload, false)
+                                        if branch_hook.decision == "deny" {
+                                            cycle_notice = "branch switch denied: ${branch_hook.message}"
+                                            continue
+                                        }
+                                        if state.leaf != target_leaf && !state.messages.is_empty() {
+                                            let result = harness.agent.summarize_branch(cycle_config.clone(), state.messages.view_of(), state.branch_files.view_of(), state.branch_summary.clone())
+                                            branch.branch_summary = result.summary
+                                            branch.branch_files = result.files
+                                        }
+                                        let (selected_store, switched) = cycle_store.select_leaf(target_leaf.clone())
+                                        cycle_store = selected_store
+                                        if switched {
+                                            cycle_resume = .Some(branch)
+                                            branch_notice = "switched to branch ${target_leaf}"
+                                        } else {
+                                            branch_notice = "branch switch failed; kept current session state"
+                                        }
+                                    },
+                                    .None => branch_notice = "unknown session branch leaf",
+                                },
+                                .None => branch_notice = "session has no tree state",
+                            }
+                        }
+                        cycle_notice = branch_notice
                     },
                     .None => {
                         cycle_store = harness.app.SessionStore.disabled_with_secrets(secrets.clone())

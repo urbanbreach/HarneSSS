@@ -13,6 +13,10 @@ pub fn valid_session_name(name: str) -> bool {
 }
 
 priv fn session_store_root() -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var("HARNESS_AGENT_DIR") {
+        .Some(path) if path.starts_with("/") && path.len() > 1u64 => return .Some(std.path.join(path, "sessions")),
+        _ => (),
+    }
     let state = match std.sys.Env.var("XDG_STATE_HOME") {
         .Some(path) if path.starts_with("/") && path.len() > 1u64 => path,
         _ => match std.sys.Env.var("HOME") {
@@ -93,28 +97,7 @@ priv fn write_branch_meta(name: str, parent: str, kind: str) -> bool needs { std
     let dir = session_directory(name) ?? return false
     let path = std.path.join(dir, "branch.json")
     let payload = "{\"version\":1,\"parent\":${std.json.encode<str>(parent)},\"kind\":${std.json.encode<str>(kind)}}\n"
-    let saved: Option<()> = try {
-        let staged = std.sys.AtomicFile.create(path, 384u32)?
-        let failure: Option<std.sys.IoError> = try {
-            staged.write_all(std.bytes.of_str(payload))?
-            harness.tools.fchmod_borrowed(staged.borrow_fd(), 384u32)?
-            .None
-        } catch {
-            std.sys.IoError { kind, path: error_path } => .Some(std.sys.io(kind, error_path)),
-            std.os.Errno { code } => .Some(std.sys.io_of(code, path)),
-        }
-        match move failure {
-            .Some(err) => {
-                std.sys.AtomicFile.abort(move staged)
-                fail err
-            },
-            .None => std.sys.AtomicFile.commit(move staged)?,
-        }
-        .Some(())
-    } catch {
-        std.sys.IoError { .. } => .None,
-    }
-    saved.is_some()
+    harness.tools.atomic_private_write_quiet(path, std.bytes.of_str(payload), 384u32, false, false)
 }
 
 /// Copy a durable session directory into a new branch name. Session format v1
@@ -164,6 +147,31 @@ pub fn copy_session_tree(src_name: str, dst_name: str, kind: str) -> bool needs 
     true
 }
 
+/// Permanently remove an inactive durable session directory after refusing the
+/// current session, symlinks, non-regular contents, and oversized trees.
+pub fn delete_session(name: str, current: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if !valid_session_name(name) || name == current || !session_has_log(name) { return false }
+    let .Some(dir) = session_directory(name) else { return false }
+    let stat = try {
+        std.sys.Fs.lstat(dir)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    if !(stat.kind is std.sys.FileKind.Dir) { return false }
+    let listed: Option<Vec<std.sys.DirEntry>> = try {
+        .Some(std.sys.Fs.list(dir)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(entries) = listed else { return false }
+    if entries.len() > MAX_BRANCH_FILES { return false }
+    for entry in entries.view_of() {
+        if !(entry.kind is std.sys.FileKind.File) { return false }
+    }
+    remove_branch_dir(dir)
+    !session_name_exists(name)
+}
+
 pub fn list_session_names() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
     let out = Vec.new<str>()
     let root = session_store_root() ?? return out
@@ -195,13 +203,23 @@ pub fn menu_rebuild_resume(mut s: ViewState) needs { std.sys.Env, std.sys.Fs } {
             description: "Use /new [NAME] to start a durable session",
         })
     } else {
-        for name in names.view_of() {
+        let total = names.len()
+        for pos in 0..total {
+            let index = if s.menu.return_to_settings { total - 1u64 - pos } else { pos }
+            let name = names[index]
             let current = name == s.session_name
+            let paths_opt = harness.app.resolve_session_paths(name.clone(), .None)
+            let meta = if paths_opt is .Some(paths) { harness.app.read_session_meta(paths) } else { harness.app.SessionMeta { cwd: "", name: "", model: "", thinking: "" } }
+            let detail = if !meta.model.is_empty() && !meta.thinking.is_empty() {
+                " · ${meta.model} · thinking=${meta.thinking}"
+            } else if !meta.model.is_empty() {
+                " · ${meta.model}"
+            } else { "" }
             out.push(MenuItem {
                 id: "session:${name}",
                 label: name.clone(),
                 value: if current { "(current)" } else { "" },
-                description: if current { "Current session" } else { "Resume this session" },
+                description: if current { "Current session${detail}" } else { "Resume this session${detail}" },
             })
         }
     }
@@ -220,8 +238,41 @@ pub fn open_resume_menu(mut s: ViewState) needs { std.sys.Env, std.sys.Fs } {
     }
 }
 
-pub fn menu_rebuild_tree(mut s: ViewState) needs { std.sys.Env, std.sys.Fs } {
+priv fn session_tree_preview(message: harness.provider.Message) -> str {
+    let raw = message.content.trim().clone()
+    let line = raw.split("\n")[0].trim().clone()
+    if line.is_empty() { return "(empty message)" }
+    if line.len() > 48u64 { return line[0..line.floor_char_boundary(48u64)].clone() }
+    line
+}
+
+priv fn append_tree_leaf_items(mut out: Vec<MenuItem>, session_name: str) needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    if session_name.is_empty() { return }
+    let paths_opt = harness.app.resolve_session_paths(session_name, .None)
+    let .Some(paths) = paths_opt else { return }
+    let opened: Option<(harness.app.SessionStore, Option<harness.session.AgentState>)> = try {
+        .Some(harness.app.SessionStore.open(paths.log, paths.snapshot, Vec.new<str>())?)
+    } catch {
+        _ => .None,
+    }
+    let .Some((store, state_opt)) = opened else { return }
+    let .Some(state) = state_opt else { return }
+    let (tree, leaf) = store.tree()
+    for entry in tree.view_of() {
+        let preview = session_tree_preview(entry.message.clone())
+        let current = entry.id == leaf
+        out.push(MenuItem {
+            id: "leaf:${entry.id}",
+            label: "${entry.id} ${preview}",
+            value: if current { "(current)" } else { "" },
+            description: if current { "Current branch leaf" } else { "Switch to this branch; sending a turn creates a new branch" },
+        })
+    }
+}
+
+pub fn menu_rebuild_tree(mut s: ViewState) needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
     let out = Vec.new<MenuItem>()
+    append_tree_leaf_items(mut out, s.session_name.clone())
     let names = list_session_names()
     if names.is_empty() {
         out.push(MenuItem {
@@ -231,7 +282,10 @@ pub fn menu_rebuild_tree(mut s: ViewState) needs { std.sys.Env, std.sys.Fs } {
             description: "Send a turn in a named session to create a durable branch",
         })
     } else {
-        for name in names.view_of() {
+        let total = names.len()
+        for pos in 0..total {
+            let index = if s.menu.return_to_settings { total - 1u64 - pos } else { pos }
+            let name = names[index]
             let current = name == s.session_name
             let parent = read_branch_parent(name)
             let value = if current {
@@ -252,7 +306,7 @@ pub fn menu_rebuild_tree(mut s: ViewState) needs { std.sys.Env, std.sys.Fs } {
     s.menu.items = out
 }
 
-pub fn open_tree_menu(mut s: ViewState) needs { std.sys.Env, std.sys.Fs } {
+pub fn open_tree_menu(mut s: ViewState) needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
     s.menu.close()
     s.menu.active = true
     s.menu.kind = .Tree

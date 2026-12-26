@@ -98,10 +98,22 @@ priv fn text_chunk_update(kind: str, text: str, secrets: [str]) -> str {
     out
 }
 
+priv fn image_chunk_update(kind: str, image: harness.provider.ImageBlock, secrets: [str]) -> str {
+    let out = r#"{"sessionUpdate":"#
+    out.push(std.json.encode<str>(kind))
+    out.push(r#","content":{"type":"image","data":"#)
+    push_redacted(mut out, image.data, secrets)
+    out.push(r#","mimeType":"#)
+    push_redacted(mut out, image.mime_type, secrets)
+    out.push("}}")
+    out
+}
+
 priv fn tool_kind_for(name: str) -> str {
     if name == "read_file" || name == "list_files" { return "read" }
     if name == "write_file" { return "edit" }
     if name == "shell" { return "execute" }
+    let name = harness.tools.legacy_tool_name(name)
     if name == "search" || name == "find" { return "search" }
     "other"
 }
@@ -240,10 +252,16 @@ priv fn acp_field_present(params: std.json.Cursor, key: str) -> Option<bool> {
     .Some(false)
 }
 
-/// Join prompt ContentBlocks with "\n". Text blocks append their text;
-/// resource_link appends a synthetic "[resource: <name> <uri>]" line;
-/// image/audio/resource and unknown blocks are refused, as is empty text.
-priv fn parse_prompt_text(params: std.json.Cursor) -> Option<str> {
+priv struct AcpPromptBlocks {
+    text: str
+    images: Vec<harness.provider.ImageBlock>
+}
+
+/// Join text ContentBlocks with "\n" and collect ImageContent blocks. Text and
+/// resource_link contribute prompt text; image contributes a validated image
+/// block; audio, embedded resource, and unknown blocks are refused. At least
+/// one text or image block is required.
+priv fn parse_prompt_blocks(params: std.json.Cursor) -> Option<AcpPromptBlocks> {
     let prompt_opt: Option<Option<std.json.Cursor>> = try params.opt_field("prompt")
     let .Some(prompt_inner) = prompt_opt else { return .None }
     let .Some(prompt) = prompt_inner else { return .None }
@@ -251,6 +269,7 @@ priv fn parse_prompt_text(params: std.json.Cursor) -> Option<str> {
     let .Some(kind) = kind else { return .None }
     if !(kind is .Array) { return .None }
     let blocks = Vec.new<str>()
+    let images = Vec.new<harness.provider.ImageBlock>()
     let iter = prompt
     loop {
         let next: Option<Option<std.json.Cursor>> = try iter.next_elem()
@@ -266,6 +285,14 @@ priv fn parse_prompt_text(params: std.json.Cursor) -> Option<str> {
             let .Some(text) = text else { return .None }
             if text.is_empty() { return .None }
             blocks.push(text)
+        } else if block_type == "image" {
+            let data = acp_required_str(block, "data")
+            let .Some(data) = data else { return .None }
+            let mime = acp_required_str(block, "mimeType")
+            let .Some(mime) = mime else { return .None }
+            let image = harness.provider.ImageBlock { data: data.clone(), mime_type: mime.clone() }
+            if !harness.provider.ImageBlock.valid(image) || images.len() >= harness.provider.MAX_IMAGES_PER_MESSAGE { return .None }
+            images.push(move image)
         } else if block_type == "resource_link" {
             let name = acp_required_str(block, "name")
             let .Some(name) = name else { return .None }
@@ -276,8 +303,8 @@ priv fn parse_prompt_text(params: std.json.Cursor) -> Option<str> {
             return .None
         }
     }
-    if blocks.is_empty() { return .None }
-    .Some(std.text.join(blocks, "\n"))
+    if blocks.is_empty() && images.is_empty() { return .None }
+    .Some(AcpPromptBlocks { text: std.text.join(blocks, "\n"), images })
 }
 
 // ---------- server state ----------
@@ -301,10 +328,14 @@ priv struct PendingPermission {
 priv struct AcpServer {
     priv sessions: Vec<AcpSession>
     priv initialized: bool
+    priv version: u64 = 1u64
     priv session_counter: u64
     priv server_counter: u64
     priv fake: bool
     priv yes: bool
+    priv system_prompt_override: str = ""
+    priv append_system_prompt: str = ""
+    priv no_context_files: bool = false
 }
 
 priv struct AcpStartup {
@@ -402,13 +433,22 @@ priv fn internal_error(id_raw: str, message: str) -> AcpIdleAction needs { std.s
 
 // ---------- startup chain (mirrors ask_main) ----------
 
-priv fn acp_startup(fake: bool, cwd: str) -> Option<AcpStartup> needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.os.Libc } {
+priv fn acp_startup(fake: bool, cwd: str, system_override: str, append_system: str, no_context_files: bool) -> Option<AcpStartup> needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.os.Libc } {
     let config: harness.provider.ProviderConfig = if fake {
         with_runtime_capabilities(move fake_provider(), cwd)
     } else {
         let loaded: Option<harness.provider.ProviderConfig> = try load_provider(cwd)
         let .Some(loaded) = loaded else { return .None }
         loaded
+    }
+    if !system_override.is_empty() {
+        config = harness.provider.ProviderConfig.with_system_prompt(config, system_override.clone())
+    }
+    if !append_system.is_empty() {
+        config = harness.provider.ProviderConfig.with_append_system_prompt(config, append_system.clone())
+    }
+    if no_context_files {
+        config = harness.provider.ProviderConfig.with_no_context_files(config, true)
     }
     apply_manager_capability_state(mut config, cwd)
     let secrets: Option<Vec<str>> = try harness.provider.ProviderConfig.secrets(config)
@@ -467,19 +507,28 @@ priv fn handle_initialize(mut server: AcpServer, line: [u8], id_raw: str) -> Acp
     if server.initialized {
         return if emit(respond_error(id_raw, -32600i64, "Invalid Request", "")) { .Continue } else { .Exit { code: 1u8 } }
     }
-    // InitializeRequest requires an integer protocolVersion; negotiation itself is
-    // in-band, so the offered value is validated but the answer is always version 1.
+    // InitializeRequest requires an integer protocolVersion; negotiation is
+    // in-band: 2 negotiates v2, any other value answers v1 for compatibility.
     let root = std.json.Cursor.new(line)
     let params_opt: Option<Option<std.json.Cursor>> = try root.opt_field("params")
     let .Some(params_inner) = params_opt else { return invalid_params(id_raw) }
     let .Some(params) = params_inner else { return invalid_params(id_raw) }
     let version_opt: Option<Option<u64>> = try params.opt_u64("protocolVersion")
     let .Some(version_inner) = version_opt else { return invalid_params(id_raw) }
-    let .Some(_) = version_inner else { return invalid_params(id_raw) }
+    let .Some(offered) = version_inner else { return invalid_params(id_raw) }
+    // Version 1 remains the compatibility default (any offer other than 2
+    // negotiates down to 1). Version 2 adds structured session tree/history
+    // requests while keeping all v1 methods and event shapes unchanged.
+    let negotiated = if offered == 2u64 { 2u64 } else { 1u64 }
     server.initialized = true
-    let body = r#"{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":false,"audio":false,"embeddedContext":false},"mcpCapabilities":{"http":false,"sse":false}},"authMethods":[],"agentInfo":{"name":"harness","version":"#
+    server.version = negotiated
+    let body = if negotiated == 2u64 {
+        r#"{"protocolVersion":2,"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true,"audio":false,"embeddedContext":false},"mcpCapabilities":{"http":false,"sse":false},"sessionCapabilities":{"tree":true,"history":true},"permissionSources":["mcp","extension"]},"authMethods":[],"agentInfo":{"name":"harness","version":"#
+    } else {
+        r#"{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true,"audio":false,"embeddedContext":false},"mcpCapabilities":{"http":false,"sse":false}},"authMethods":[],"agentInfo":{"name":"harness","version":"#
+    }
     body.push(std.json.encode<str>(VERSION))
-    body.push("}}")
+    if negotiated == 2u64 { body.push("}}") } else { body.push("}}") }
     if emit(respond_result(id_raw, body)) { .Continue } else { .Exit { code: 1u8 } }
 }
 
@@ -498,7 +547,7 @@ priv fn handle_session_new(mut server: AcpServer, line: [u8], id_raw: str) -> Ac
     for rejected in ["additionalDirectories", "systemPrompt", "configOptions"] {
         if acp_field_present(params, rejected) != .Some(false) { return invalid_params(id_raw) }
     }
-    let startup = acp_startup(server.fake, cwd)
+    let startup = acp_startup(server.fake, cwd, server.system_prompt_override.clone(), server.append_system_prompt.clone(), server.no_context_files)
     let .Some(startup) = startup else { return internal_error(id_raw, "session startup failed") }
     let AcpStartup { config, secrets } = move startup
     let opened = acp_open_fresh(mut server, secrets.view_of())
@@ -539,7 +588,7 @@ priv fn handle_session_load(mut server: AcpServer, line: [u8], id_raw: str) -> A
     let paths: Option<SessionPaths> = try session_paths(session_id)
     let .Some(paths) = paths else { return invalid_params(id_raw) }
     if acp_find_session(server.sessions.view_of(), session_id).is_some() { return invalid_params(id_raw) }
-    let startup = acp_startup(server.fake, cwd)
+    let startup = acp_startup(server.fake, cwd, server.system_prompt_override.clone(), server.append_system_prompt.clone(), server.no_context_files)
     let .Some(startup) = startup else { return internal_error(id_raw, "session startup failed") }
     let AcpStartup { config, secrets } = move startup
     let opened: Option<(SessionStore, Option<harness.session.AgentState>)> = try SessionStore.open(paths.log, paths.snapshot, std.slice.to_vec(secrets.view_of()))
@@ -560,6 +609,12 @@ priv fn handle_session_load(mut server: AcpServer, line: [u8], id_raw: str) -> A
             continue
         }
         if !emit(session_update_frame(session_id, update, secrets.view_of())) { return .Exit { code: 1u8 } }
+        if message.role is .User {
+            for image in message.images.view_of() {
+                let image_update = image_chunk_update("user_message_chunk", image, secrets.view_of())
+                if !emit(session_update_frame(session_id, image_update, secrets.view_of())) { return .Exit { code: 1u8 } }
+            }
+        }
     }
     let agent = harness.agent.Agent.resume(move config, cwd.clone(), state)
     let cursor = harness.agent.Agent.messages(agent).len()
@@ -614,16 +669,68 @@ priv fn handle_session_prompt(mut server: AcpServer, line: [u8], id_raw: str) ->
     let .Some(paths) = paths else { return invalid_params(id_raw) }
     let _ = paths
     if acp_find_session(server.sessions.view_of(), session_id).is_none() { return unknown_session(id_raw, session_id) }
-    let text = parse_prompt_text(params)
-    let .Some(text) = text else { return invalid_params(id_raw) }
+    let parsed_prompt = parse_prompt_blocks(params)
+    let .Some(parsed_prompt) = parsed_prompt else { return invalid_params(id_raw) }
+    let text = parsed_prompt.text.clone()
+    let images = parsed_prompt.images
     let taken = acp_take_session(mut server.sessions, session_id)
     let .Some(session) = taken else { return unknown_session(id_raw, session_id) }
     let AcpSession { id, cwd, config, secrets, store, agent, cursor, allow, deny } = move session
     let store = store
     let cursor = cursor
+    let routed_config: Option<harness.provider.ProviderConfig> = .None
+    if !server.fake && harness.app.configured_virtual_selection(cwd.clone()) is .Some(_) {
+        let context = std.sys.Env.var("HARNESS_ROUTER_CONTEXT") ?? ""
+        let branch_state = store.router_state()
+        let loaded: Option<(harness.provider.ProviderConfig, str)> = try {
+            .Some(load_provider_for_turn(cwd.clone(), context, branch_state)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let .Some(pair) = loaded else {
+            match move agent {
+                .Some(existing) => harness.agent.Agent.close(move existing),
+                .None => (),
+            }
+            return internal_error(id_raw, "virtual router resolution failed")
+        }
+        let (next_store, stored) = store.set_router_state(pair.1)
+        if !stored {
+            match move agent {
+                .Some(existing) => harness.agent.Agent.close(move existing),
+                .None => (),
+            }
+            return internal_error(id_raw, "virtual router state could not be stored")
+        }
+        store = next_store
+        let mut_cfg = pair.0
+        if !server.system_prompt_override.is_empty() {
+            mut_cfg = harness.provider.ProviderConfig.with_system_prompt(mut_cfg, server.system_prompt_override.clone())
+        }
+        if !server.append_system_prompt.is_empty() {
+            mut_cfg = harness.provider.ProviderConfig.with_append_system_prompt(mut_cfg, server.append_system_prompt.clone())
+        }
+        if server.no_context_files {
+            mut_cfg = harness.provider.ProviderConfig.with_no_context_files(mut_cfg, true)
+        }
+        apply_manager_capability_state(mut mut_cfg, cwd.clone())
+        let resolved: Option<()> = resolve_startup_instructions(mut mut_cfg, cwd.clone())
+        if resolved.is_none() {
+            match move agent {
+                .Some(existing) => harness.agent.Agent.close(move existing),
+                .None => (),
+            }
+            return internal_error(id_raw, "virtual router content resolution failed")
+        }
+        routed_config = .Some(mut_cfg)
+    }
     let agent: harness.agent.Agent = match move agent {
         .Some(existing) => {
-            let (next_agent, next_session) = harness.agent.Agent.follow_up(move existing, text.clone(), harness.provider.ProviderSession.inactive())
+            match routed_config {
+                .Some(value) => existing.config = value,
+                .None => (),
+            }
+            let (next_agent, next_session) = harness.agent.Agent.follow_up_with_images(move existing, text.clone(), images.clone(), harness.provider.ProviderSession.inactive())
             next_session.abort()
             let recorded = store.record(next_agent)
             let (next_store, flushed) = recorded.flush(next_agent, false)
@@ -636,9 +743,13 @@ priv fn handle_session_prompt(mut server: AcpServer, line: [u8], id_raw: str) ->
         },
         .None => {
             let taken_config: Option<harness.provider.ProviderConfig> = std.mem.take(mut config)
-            let .Some(cfg) = taken_config else { return internal_error(id_raw, "session config missing") }
+            let .Some(original_cfg) = taken_config else { return internal_error(id_raw, "session config missing") }
+            let cfg = match routed_config {
+                .Some(value) => value,
+                .None => original_cfg,
+            }
             let max_turns = cfg.max_turns
-            let created = harness.agent.Agent.new(move cfg, cwd.clone(), text.clone(), max_turns)
+            let created = harness.agent.Agent.new_with_images(move cfg, cwd.clone(), text.clone(), images.clone(), max_turns)
             let initialized: Option<SessionStore> = try store.initialize(created)
             let .Some(next_store) = initialized else {
                 harness.agent.Agent.close(move created)
@@ -654,13 +765,145 @@ priv fn handle_session_prompt(mut server: AcpServer, line: [u8], id_raw: str) ->
         return .Exit { code: 1u8 }
     }
     cursor = next_cursor
-    let update = text_chunk_update("user_message_chunk", text, secrets.view_of())
-    if !emit(session_update_frame(id, update, secrets.view_of())) {
-        harness.agent.Agent.close(move agent)
-        return .Exit { code: 1u8 }
+    if !text.is_empty() {
+        let update = text_chunk_update("user_message_chunk", text, secrets.view_of())
+        if !emit(session_update_frame(id, update, secrets.view_of())) {
+            harness.agent.Agent.close(move agent)
+            return .Exit { code: 1u8 }
+        }
+    }
+    for image in images.view_of() {
+        let update = image_chunk_update("user_message_chunk", image, secrets.view_of())
+        if !emit(session_update_frame(id, update, secrets.view_of())) {
+            harness.agent.Agent.close(move agent)
+            return .Exit { code: 1u8 }
+        }
     }
     let session = AcpSession { id, cwd, config, secrets, store, agent: .Some(move agent), cursor, allow, deny }
     .StartTurn { session, prompt_id_raw: id_raw.clone() }
+}
+
+priv fn message_role_name(role: harness.provider.MessageRole) -> str {
+    match role {
+        .System => "system",
+        .User => "user",
+        .Assistant => "assistant",
+        .AssistantTool => "assistant_tool",
+        .ToolResult => "tool_result",
+    }
+}
+
+priv fn acp_preview(move text: str, secrets: [str]) -> str {
+    let clean = harness.session.redact_text(move text, secrets)
+    if clean.len() <= 200u64 { return clean }
+    let end = clean.floor_char_boundary(200u64)
+    clean[0..end].clone()
+}
+
+priv fn append_message_history_json(mut out: str, message: harness.provider.Message, secrets: [str]) {
+    out.push("{\"role\":")
+    out.push(std.json.encode<str>(message_role_name(message.role)))
+    out.push(",\"text\":")
+    out.push(std.json.encode<str>(harness.session.redact_text(message.content.clone(), secrets)))
+    out.push(",\"images\":[")
+    for index in 0..message.images.len() {
+        if index > 0u64 { out.push(",") }
+        let image = message.images[index]
+        out.push("{\"type\":\"image\",\"data\":")
+        out.push(std.json.encode<str>(harness.session.redact_text(image.data.clone(), secrets)))
+        out.push(",\"mimeType\":")
+        out.push(std.json.encode<str>(harness.session.redact_text(image.mime_type.clone(), secrets)))
+        out.push("}")
+    }
+    out.push("]")
+    if !message.name.is_empty() {
+        out.push(",\"toolName\":")
+        out.push(std.json.encode<str>(harness.session.redact_text(message.name.clone(), secrets)))
+    }
+    if !message.id.is_empty() {
+        out.push(",\"toolCallId\":")
+        out.push(std.json.encode<str>(harness.session.redact_text(message.id.clone(), secrets)))
+    }
+    if !message.arguments.is_empty() {
+        out.push(",\"arguments\":")
+        out.push(std.json.encode<str>(harness.session.redact_text(message.arguments.clone(), secrets)))
+    }
+    out.push("}")
+}
+
+priv fn handle_session_tree(mut server: AcpServer, line: [u8], id_raw: str) -> AcpIdleAction needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+    if server.version < 2u64 {
+        return if emit(respond_error(id_raw, -32601i64, "Method not found", "")) { .Continue } else { .Exit { code: 1u8 } }
+    }
+    let root = std.json.Cursor.new(line)
+    let params_opt: Option<Option<std.json.Cursor>> = try root.opt_field("params")
+    let .Some(params_inner) = params_opt else { return invalid_params(id_raw) }
+    let .Some(params) = params_inner else { return invalid_params(id_raw) }
+    let session_id = acp_required_str(params, "sessionId")
+    let .Some(session_id) = session_id else { return invalid_params(id_raw) }
+    let taken = acp_take_session(mut server.sessions, session_id)
+    let .Some(session) = taken else { return unknown_session(id_raw, session_id) }
+    let AcpSession { id, cwd, config, secrets, store, agent, cursor, allow, deny } = move session
+    let (entries, leaf) = store.tree()
+    let body = "{\"leaf\":"
+    body.push(std.json.encode<str>(harness.session.redact_text(leaf.clone(), secrets.view_of())))
+    body.push(",\"nodes\":[")
+    for index in 0..entries.len() {
+        if index > 0u64 { body.push(",") }
+        let entry = entries[index]
+        body.push("{\"id\":")
+        body.push(std.json.encode<str>(entry.id.clone()))
+        body.push(",\"parent\":")
+        body.push(std.json.encode<str>(entry.parent.clone()))
+        body.push(",\"role\":")
+        body.push(std.json.encode<str>(message_role_name(entry.message.role)))
+        body.push(",\"preview\":")
+        body.push(std.json.encode<str>(acp_preview(entry.message.content.clone(), secrets.view_of())))
+        body.push(",\"images\":")
+        body.push(std.text.show(entry.message.images.len()))
+        if !entry.message.name.is_empty() {
+            body.push(",\"toolName\":")
+            body.push(std.json.encode<str>(harness.session.redact_text(entry.message.name.clone(), secrets.view_of())))
+        }
+        body.push("}")
+    }
+    body.push("]}")
+    server.sessions.push_linear(AcpSession { id, cwd, config, secrets, store, agent, cursor, allow, deny })
+    if emit(respond_result(id_raw, body)) { .Continue } else { .Exit { code: 1u8 } }
+}
+
+priv fn handle_session_history(mut server: AcpServer, line: [u8], id_raw: str) -> AcpIdleAction needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+    if server.version < 2u64 {
+        return if emit(respond_error(id_raw, -32601i64, "Method not found", "")) { .Continue } else { .Exit { code: 1u8 } }
+    }
+    let root = std.json.Cursor.new(line)
+    let params_opt: Option<Option<std.json.Cursor>> = try root.opt_field("params")
+    let .Some(params_inner) = params_opt else { return invalid_params(id_raw) }
+    let .Some(params) = params_inner else { return invalid_params(id_raw) }
+    let session_id = acp_required_str(params, "sessionId")
+    let .Some(session_id) = session_id else { return invalid_params(id_raw) }
+    let taken = acp_take_session(mut server.sessions, session_id)
+    let .Some(session) = taken else { return unknown_session(id_raw, session_id) }
+    let AcpSession { id, cwd, config, secrets, store, agent, cursor, allow, deny } = move session
+    let body = ""
+    let rebuilt_agent: Option<harness.agent.Agent> = match move agent {
+        .Some(active) => {
+            let state = harness.agent.Agent.snapshot(active)
+            body = "{\"messages\":["
+            for index in 0..state.messages.len() {
+                if index > 0u64 { body.push(",") }
+                append_message_history_json(mut body, state.messages[index], secrets.view_of())
+            }
+            body.push("]}")
+            .Some(active)
+        },
+        .None => {
+            body = "{\"messages\":[]}"
+            .None
+        },
+    }
+    server.sessions.push_linear(AcpSession { id, cwd, config, secrets, store, agent: rebuilt_agent, cursor, allow, deny })
+    if emit(respond_result(id_raw, body)) { .Continue } else { .Exit { code: 1u8 } }
 }
 
 priv fn handle_idle_request(mut server: AcpServer, line: [u8], id_raw: str, method: str) -> AcpIdleAction needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.os.Libc } {
@@ -671,6 +914,8 @@ priv fn handle_idle_request(mut server: AcpServer, line: [u8], id_raw: str, meth
     if method == "session/new" { return handle_session_new(mut server, line, id_raw) }
     if method == "session/load" { return handle_session_load(mut server, line, id_raw) }
     if method == "session/prompt" { return handle_session_prompt(mut server, line, id_raw) }
+    if method == "session/tree" { return handle_session_tree(mut server, line, id_raw) }
+    if method == "session/history" { return handle_session_history(mut server, line, id_raw) }
     if method == "session/cancel" {
         // session/cancel is a notification; the request form is invalid.
         return if emit(respond_error(id_raw, -32600i64, "Invalid Request", "")) { .Continue } else { .Exit { code: 1u8 } }
@@ -798,7 +1043,7 @@ priv fn acp_apply_action(move agent: harness.agent.Agent, move action: AcpTurnLi
 /// Run one prompt turn: drain inbound lines with try_recv until empty, then
 /// poll the agent once, mirroring run_agent/worker_turns in app/ui/run.blood.
 /// The main thread is the sole stdout writer; the turn never blocks on inbound.
-priv fn run_turn(input: std.sync.Channel<AcpInput>, move session: AcpSession, prompt_id_raw: str, yes: bool, mut server_counter: u64) -> AcpTurnOutcome needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+priv fn run_turn(input: std.sync.Channel<AcpInput>, move session: AcpSession, prompt_id_raw: str, yes: bool, mut server_counter: u64) -> AcpTurnOutcome needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
     let AcpSession { id, cwd, config, secrets, store, agent, cursor, allow, deny } = move session
     let .Some(agent) = agent else { return .Exit { code: 1u8 } }
     let store = store
@@ -851,7 +1096,7 @@ priv fn run_turn(input: std.sync.Channel<AcpInput>, move session: AcpSession, pr
             }
         }
         if failed || eof { break }
-        let (next_agent, next_session, event) = harness.agent.Agent.next(move agent, move provider_session)
+        let (next_agent, next_session, event) = harness.agent.Agent.next_with_hooks(move agent, move provider_session, { event, payload => harness.app.extension_hook_decision(event, payload, yes) })
         agent = next_agent
         provider_session = next_session
         store = store.record(agent)
@@ -877,6 +1122,9 @@ priv fn run_turn(input: std.sync.Channel<AcpInput>, move session: AcpSession, pr
                 let update = text_chunk_update("agent_message_chunk", delta, secrets.view_of())
                 if !emit(session_update_frame(id, update, secrets.view_of())) { failed = true; break }
             },
+            .Retry { .. } => (),
+            .Usage { .. } => (),
+            .Compaction { .. } => (),
             .Permission { id: call_id, action } => {
                 if yes {
                     agent = harness.agent.Agent.decide(move agent, true)
@@ -982,14 +1230,18 @@ priv fn reader_loop(input: std.sync.Channel<AcpInput>) -> () needs { std.sys.Std
 
 // ---------- main server loop ----------
 
-priv fn server_loop(input: std.sync.Channel<AcpInput>, fake: bool, yes: bool) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+priv fn server_loop(input: std.sync.Channel<AcpInput>, fake: bool, yes: bool, system_override: str, append_system: str, no_context_files: bool) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
     let server = AcpServer {
         sessions: Vec.new_linear<AcpSession>(),
         initialized: false,
+        version: 1u64,
         session_counter: 0u64,
         server_counter: 0u64,
         fake,
         yes,
+        system_prompt_override: system_override.clone(),
+        append_system_prompt: append_system.clone(),
+        no_context_files,
     }
     let code = 0u8
     loop {
@@ -1024,28 +1276,44 @@ priv fn server_loop(input: std.sync.Channel<AcpInput>, fake: bool, yes: bool) ->
     code
 }
 
-pub fn acp_main(args: [str]) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } {
+priv const ACP_USAGE: str = "usage: harness-acp acp [--fake] [--yes] [--system-prompt TEXT] [--append-system-prompt TEXT] [--no-context-files]"
+
+priv fn acp_usage() -> u8 needs { std.sys.Stdio } {
+    cli_usage(ACP_USAGE)
+}
+
+pub fn acp_main(args: [str]) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } {
     let fake = false
     let yes = false
+    let no_context_files = false
+    let prompts = CliPromptOptions {}
     let index = 1u64
     while index < args.len() {
-        if args[index] == "--fake" {
+        let arg = args[index]
+        if arg == "--fake" {
             fake = true
-        } else if args[index] == "--yes" {
+        } else if arg == "--yes" {
             yes = true
+        } else if is_prompt_option(arg) {
+            let .Some(next_index) = parse_prompt_option(mut prompts, args, index) else { return acp_usage() }
+            index = next_index
+            continue
+        } else if arg == "--no-context-files" {
+            no_context_files = true
         } else {
-            std.sys.Stdio.eprintln("usage: harness-acp acp [--fake] [--yes]")
-            return 2u8
+            return acp_usage()
         }
         index += 1u64
     }
+    let system_text = match prompts.system { .Some(value) => value, .None => "" }
+    let append_text = match prompts.append { .Some(value) => value, .None => "" }
     let input = std.sync.Channel.new<AcpInput>(64u64)
     let code = 0u8
     scope {
         let task = fork {
             reader_loop(input)
         }
-        code = server_loop(input, fake, yes)
+        code = server_loop(input, fake, yes, system_text, append_text, no_context_files)
         input.close()
         std.tasks.Task.join_ok(move task)
     }

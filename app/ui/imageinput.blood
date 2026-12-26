@@ -1,0 +1,515 @@
+namespace harness.app.ui
+
+/// Bounded TUI image entry, prompt preparation, and terminal image protocol
+/// helpers. The UI thread never decodes or reads image files: paste events and
+/// composer mentions are queued as short source tokens and the worker validates,
+/// resizes, and compresses them off the render path through the first-party
+/// image helper.
+pub const MAX_IMAGE_TOKEN_BYTES: u64 = 28_000_000u64
+pub const MAX_IMAGE_PATH_BYTES: u64 = 2048u64
+
+pub struct ImageSource {
+    pub label: str
+    pub bytes: Vec<u8>
+}
+
+pub struct ImageNote {
+    pub label: str,
+    pub mime: str,
+    pub width: u32,
+    pub height: u32,
+    pub bytes: u64,
+}
+
+pub struct PreparedPromptImages {
+    pub text: str,
+    pub blocks: Vec<harness.provider.ImageBlock>,
+    pub notes: Vec<ImageNote>,
+}
+
+pub enum SourceLoad {
+    Image
+    NotImage
+    Rejected
+}
+
+pub struct Mention {
+    pub start: u64
+    pub end: u64
+    pub raw: str
+}
+
+@derive(Eq, Copy)
+pub enum ImageProtocolChoice {
+    None
+    ApcGraphics
+    InlineOsc
+    Sixel
+}
+
+@derive(Eq, Copy)
+pub struct CellBox {
+    pub cols: u16
+    pub rows: u16
+}
+
+@derive(Eq, Copy)
+pub struct CropRect {
+    pub x: u32
+    pub y: u32
+    pub width: u32
+    pub height: u32
+}
+
+@derive(Eq, Copy)
+pub enum ImageFit {
+    Contain
+    Cover
+}
+
+@derive(Eq, Copy)
+pub struct DisplayPlacement {
+    pub cols: u16
+    pub rows: u16
+    pub crop_x: u32
+    pub crop_y: u32
+    pub crop_width: u32
+    pub crop_height: u32
+    pub cropped: bool
+}
+
+priv fn lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn image_ascii_lower(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for byte in std.bytes.of_str(text).view_of() { out.push_byte(lower_byte(byte)) }
+    out.into_str_lossy()
+}
+
+priv fn image_extension(path: str) -> bool {
+    let low = image_ascii_lower(path)
+    low.ends_with(".png") || low.ends_with(".jpg") || low.ends_with(".jpeg")
+        || low.ends_with(".gif") || low.ends_with(".webp")
+}
+
+pub fn strip_token_quotes(raw: str) -> str {
+    let trimmed = raw.trim().clone()
+    if trimmed.len() >= 2u64 {
+        let first = trimmed.byte(0u64)
+        let last = trimmed.byte(trimmed.len() - 1u64)
+        if (first == '"' && last == '"') || (first == '\'' && last == '\'') {
+            return trimmed[1u64..trimmed.len() - 1u64].clone()
+        }
+    }
+    trimmed
+}
+
+/// True when a single trimmed paste token or mention can carry a raster image.
+pub fn looks_like_image_token(raw: str) -> bool {
+    let token = strip_token_quotes(raw)
+    if token.is_empty() || token.len() > MAX_IMAGE_TOKEN_BYTES { return false }
+    if token.contains("\n") || token.contains("\r") || token.contains("\0") { return false }
+    if token.starts_with("data:image/") || token.starts_with("file://") { return true }
+    image_extension(token)
+}
+
+/// If every non-empty pasted line looks like an image source, return the tokens
+/// for deferred worker preparation. Mixed text pastes fall back to the editor.
+pub fn paste_image_tokens(text: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let lines = text.lines()
+    for line in lines.view_of() {
+        let token = strip_token_quotes(line.clone())
+        if token.is_empty() { continue }
+        if !looks_like_image_token(token.clone()) { return Vec.new<str>() }
+        out.push(token)
+        if out.len() > 64u64 { return Vec.new<str>() }
+    }
+    out
+}
+
+priv fn is_space_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 11u8 || b == 12u8
+}
+
+priv fn starts_with_at(text: str, at: u64, prefix: str) -> bool {
+    if at + prefix.len() > text.len() { return false }
+    for offset in 0..prefix.len() {
+        if text.byte(at + offset) != prefix.byte(offset) { return false }
+    }
+    true
+}
+
+/// Locate image-bearing mentions in prompt text without reading any files.
+pub fn scan_image_mentions(text: str) -> Vec<Mention> {
+    let out = Vec.new<Mention>()
+    let len = text.len()
+    let i = 0u64
+    while i < len {
+        let previous_space = i == 0u64 || is_space_byte(text.byte(i - 1u64))
+        let byte = text.byte(i)
+        if previous_space && (byte == '@' || starts_with_at(text, i, "file://") || starts_with_at(text, i, "data:image/")) {
+            let start = i
+            let end = 0u64
+            if byte == '@' && i + 1u64 < len && (text.byte(i + 1u64) == '"' || text.byte(i + 1u64) == '\'') {
+                let quote = text.byte(i + 1u64)
+                let j = i + 2u64
+                while j < len && text.byte(j) != quote { j += 1u64 }
+                end = if j < len { j + 1u64 } else { j }
+            } else {
+                let j = i + 1u64
+                while j < len && !is_space_byte(text.byte(j)) { j += 1u64 }
+                end = j
+            }
+            if end > start {
+                let raw = text[start..end].clone()
+                out.push(Mention { start, end, raw })
+                i = end
+                continue
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn decode_data_uri(raw: str) -> Option<Vec<u8>> {
+    if !raw.starts_with("data:image/") || raw.len() > MAX_IMAGE_TOKEN_BYTES { return .None }
+    let comma_opt: Option<u64> = try raw.find(",")
+    let .Some(comma) = comma_opt else { return .None }
+    let header = raw[0..comma].clone()
+    if !header.ends_with(";base64") { return .None }
+    let payload = raw[comma + 1u64..].clone()
+    if payload.is_empty() { return .None }
+    let max_b64 = ((bimg.MAX_SOURCE_BYTES + 2u64) / 3u64) * 4u64 + 4u64
+    if payload.len() > max_b64 { return .None }
+    let decoded: Option<Vec<u8>> = try std.enc.base64_decode_vec(std.bytes.of_str(payload).view_of(), .Standard)
+    let .Some(bytes) = decoded else { return .None }
+    if bytes.is_empty() || bytes.len() > bimg.MAX_SOURCE_BYTES { return .None }
+    .Some(bytes)
+}
+
+priv fn decode_file_uri(raw: str) -> Option<str> {
+    let rest = raw[8..].clone()
+    let path_part = if rest.starts_with("localhost/") { rest[9u64..].clone() } else { rest.clone() }
+    if path_part.is_empty() || path_part.len() > MAX_IMAGE_PATH_BYTES || path_part.contains("\0") { return .None }
+    let out = ""
+    let decoded: Option<()> = try {
+        std.enc.push_percent_decode_form(mut out, path_part)?
+        .Some(())
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    if decoded.is_none() { return .None }
+    if out.is_empty() || out.contains("\0") || out.len() > MAX_IMAGE_PATH_BYTES { return .None }
+    .Some(out)
+}
+
+priv fn resolve_path(workspace: str, raw_path: str) -> Option<str> {
+    let path = strip_token_quotes(raw_path)
+    if path.is_empty() || path.len() > MAX_IMAGE_PATH_BYTES || path.contains("\0") { return .None }
+    if std.path.is_abs(path.clone()) { return .Some(path) }
+    .Some(std.path.join(workspace, path))
+}
+
+pub fn load_source(workspace: str, raw_token: str) -> (Option<ImageSource>, SourceLoad) needs { std.sys.Fs } {
+    let token = strip_token_quotes(raw_token)
+    if token.starts_with("data:image/") {
+        let bytes_opt = decode_data_uri(token)
+        let .Some(bytes) = bytes_opt else { return (.None, .Rejected) }
+        let mime_opt = bimg.detect_mime(bytes.view_of())
+        if mime_opt is .None { return (.None, .Rejected) }
+        return (.Some(ImageSource { label: "pasted image", bytes }), .Image)
+    }
+    let path_opt: Option<str> = if token.starts_with("file://") {
+        decode_file_uri(token)
+    } else {
+        let trimmed = if token.starts_with("@") { token[1u64..].clone() } else { token.clone() }
+        resolve_path(workspace, trimmed)
+    }
+    let .Some(path) = path_opt else { return (.None, .NotImage) }
+    let bytes_opt: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded_nofollow(path, bimg.MAX_SOURCE_BYTES)
+    let .Some(bytes) = bytes_opt else { return (.None, .NotImage) }
+    let mime_opt = bimg.detect_mime(bytes.view_of())
+    if mime_opt is .None { return (.None, .NotImage) }
+    let raw_bytes = std.slice.to_vec(bytes.view_of())
+    (.Some(ImageSource { label: path, bytes: raw_bytes }), .Image)
+}
+
+priv fn image_note(source: ImageSource, mime: str) -> ImageNote {
+    let dims = bimg.dimensions(source.bytes.view_of())
+    let width = match dims {
+        .Some(pair) => pair.0,
+        .None => 0u32,
+    }
+    let height = match dims {
+        .Some(pair) => pair.1,
+        .None => 0u32,
+    }
+    ImageNote { label: source.label.clone(), mime: mime.clone(), width, height, bytes: source.bytes.len() }
+}
+
+priv fn prepare_blocks(config: harness.provider.ProviderConfig, sources: Vec<ImageSource>) -> Option<(Vec<harness.provider.ImageBlock>, Vec<ImageNote>)> needs { std.sys.Process } {
+    let configured = config.image_max_per_message
+    let max_count = if configured > 0u64 && configured < harness.provider.MAX_IMAGES_PER_MESSAGE { configured } else { harness.provider.MAX_IMAGES_PER_MESSAGE }
+    if sources.len() > max_count { return .None }
+    let limits = harness.provider.ProviderConfig.image_limits(config)
+    let blocks = Vec.new<harness.provider.ImageBlock>()
+    let notes = Vec.new<ImageNote>()
+    let total = 0u64
+    for source in sources.view_of() {
+        let outcome = bimg.prepare(source.bytes.view_of(), limits)
+        let data = ""
+        let mime = ""
+        match outcome {
+            .Unchanged { mime: detected, .. } => {
+                mime = detected
+                data = std.enc.base64_str(source.bytes.view_of(), std.enc.Base64.Standard)
+            },
+            .Content { bytes, mime: detected, .. } => {
+                mime = detected
+                data = std.enc.base64_str(bytes.view_of(), std.enc.Base64.Standard)
+            },
+            .SizeError { .. } | .DecodeError | .Unsupported | .TooLarge => return .None,
+        }
+        let block = harness.provider.ImageBlock { data, mime_type: mime.clone() }
+        if !harness.provider.ImageBlock.valid(block.clone()) { return .None }
+        total += block.data.len()
+        if total > harness.provider.MAX_MESSAGE_IMAGE_BASE64_BYTES || blocks.len() >= max_count { return .None }
+        blocks.push(block)
+        notes.push(image_note(source.clone(), mime))
+    }
+    .Some((blocks, notes))
+}
+
+/// Validate, read, resize/compress, and attach image sources off the render
+/// path. Consumed mentions are replaced with bounded file markers; non-image
+/// mentions stay literal for the normal prompt path.
+pub fn prepare_prompt_images(config: harness.provider.ProviderConfig, workspace: str, text: str, pending: [str]) -> Option<PreparedPromptImages> needs { std.sys.Fs, std.sys.Process } {
+    let mentions = scan_image_mentions(text)
+    let consumed = Vec.new<Mention>()
+    let sources = Vec.new<ImageSource>()
+    if !mentions.is_empty() {
+        for mention in mentions.view_of() {
+            let token = mention.raw.clone()
+            if token.starts_with("data:image/") || token.starts_with("file://") {
+                let (source_opt, status) = load_source(workspace, token)
+                match status {
+                    .Image => {
+                        let .Some(source) = source_opt else { return .None }
+                        sources.push(source)
+                        consumed.push(mention.clone())
+                    },
+                    .NotImage => (),
+                    .Rejected => return .None,
+                }
+            } else {
+                let (source_opt, status) = load_source(workspace, token)
+                match status {
+                    .Image => {
+                        let .Some(source) = source_opt else { return .None }
+                        sources.push(source)
+                        consumed.push(mention.clone())
+                    },
+                    .NotImage => (),
+                    .Rejected => return .None,
+                }
+            }
+        }
+    }
+    for token in pending {
+        let (source_opt, status) = load_source(workspace, token.clone())
+        if !(status is .Image) { return .None }
+        let .Some(source) = source_opt else { return .None }
+        sources.push(source)
+    }
+    if consumed.is_empty() && sources.is_empty() {
+        return .Some(PreparedPromptImages { text: text.clone(), blocks: Vec.new<harness.provider.ImageBlock>(), notes: Vec.new<ImageNote>() })
+    }
+    let clean_builder = ""
+    let cursor = 0u64
+    for mention in consumed.view_of() {
+        if mention.start > cursor { clean_builder.push(text[cursor..mention.start].clone()) }
+        cursor = mention.end
+    }
+    if cursor < text.len() { clean_builder.push(text[cursor..text.len()].clone()) }
+    let cleaned = clean_builder.trim().clone()
+    let (blocks, notes) = prepare_blocks(config, sources)? 
+    let markers = ""
+    for note in notes.view_of() {
+        markers.push("<file path=${std.json.encode<str>(note.label.clone())}>\n")
+        markers.push("[image ${note.mime} attached]\n")
+        markers.push("</file>\n\n")
+    }
+    let combined = if cleaned.is_empty() {
+        markers.trim().clone()
+    } else {
+        "${cleaned}\n\n${markers}"
+    }
+    let combined = if combined.is_empty() { "(image attached)" } else { combined }
+    .Some(PreparedPromptImages { text: combined, blocks, notes })
+}
+
+// ---------- geometry and terminal protocol encoders ----------
+
+priv fn clamp_u64(value: u64, low: u64, high: u64) -> u64 {
+    if value < low { low } else if value > high { high } else { value }
+}
+
+priv fn safe_dim(value: u32) -> u64 {
+    clamp_u64(value.to_u64(), 1u64, 4_000_000u64)
+}
+
+/// Aspect-preserving cell box inside `max_cols` x `max_rows`; never zero when
+/// the region is non-empty.
+pub fn fit_cell_box(img_w: u32, img_h: u32, max_cols: u16, max_rows: u16, cell_px_w: u16, cell_px_h: u16) -> CellBox {
+    if max_cols == 0u16 || max_rows == 0u16 {
+        return CellBox { cols: max_cols, rows: max_rows }
+    }
+    let cw = if cell_px_w == 0u16 { 1u64 } else { cell_px_w.to_u64() }
+    let ch = if cell_px_h == 0u16 { 1u64 } else { cell_px_h.to_u64() }
+    let iw = safe_dim(img_w)
+    let ih = safe_dim(img_h)
+    let max_w_px = max_cols.to_u64() * cw
+    let max_h_px = max_rows.to_u64() * ch
+    let width_limited = iw * max_h_px >= ih * max_w_px
+    if width_limited {
+        let rows0 = (ih * max_w_px + iw * ch - 1u64) / (iw * ch)
+        let rows = clamp_u64(rows0, 1u64, max_rows.to_u64()).to_u16()
+        return CellBox { cols: max_cols, rows }
+    }
+    let cols0 = (iw * max_h_px + ih * cw - 1u64) / (ih * cw)
+    let cols = clamp_u64(cols0, 1u64, max_cols.to_u64()).to_u16()
+    CellBox { cols, rows: max_rows }
+}
+
+/// Center crop rectangle so the source fills the target cell box aspect.
+pub fn crop_rect(img_w: u32, img_h: u32, box: CellBox, cell_px_w: u16, cell_px_h: u16) -> CropRect {
+    let iw = safe_dim(img_w)
+    let ih = safe_dim(img_h)
+    let cw = if cell_px_w == 0u16 { 1u64 } else { cell_px_w.to_u64() }
+    let ch = if cell_px_h == 0u16 { 1u64 } else { cell_px_h.to_u64() }
+    let bw = if box.cols == 0u16 { 1u64 } else { box.cols.to_u64() * cw }
+    let bh = if box.rows == 0u16 { 1u64 } else { box.rows.to_u64() * ch }
+    if iw * bh > ih * bw {
+        let crop_w = clamp_u64((ih * bw) / bh, 1u64, iw)
+        let x = (iw - crop_w) / 2u64
+        return CropRect { x: x.to_u32(), y: 0u32, width: crop_w.to_u32(), height: ih.to_u32() }
+    }
+    let crop_h = clamp_u64((iw * bh) / bw, 1u64, ih)
+    let y = (ih - crop_h) / 2u64
+    CropRect { x: 0u32, y: y.to_u32(), width: iw.to_u32(), height: crop_h.to_u32() }
+}
+
+pub fn display_placement(img_w: u32, img_h: u32, region_w: u16, region_h: u16, cell_px_w: u16, cell_px_h: u16, fit: ImageFit) -> DisplayPlacement {
+    let box = match fit {
+        .Contain => fit_cell_box(img_w, img_h, region_w, region_h, cell_px_w, cell_px_h),
+        .Cover => if region_w > 0u16 && region_h > 0u16 { CellBox { cols: region_w, rows: region_h } } else { fit_cell_box(img_w, img_h, region_w, region_h, cell_px_w, cell_px_h) },
+    }
+    match fit {
+        .Contain => DisplayPlacement { cols: box.cols, rows: box.rows, crop_x: 0u32, crop_y: 0u32, crop_width: img_w, crop_height: img_h, cropped: false },
+        .Cover => {
+            let rect = crop_rect(img_w, img_h, box, cell_px_w, cell_px_h)
+            let cropped = rect.width != img_w || rect.height != img_h
+            DisplayPlacement { cols: box.cols, rows: box.rows, crop_x: rect.x, crop_y: rect.y, crop_width: rect.width, crop_height: rect.height, cropped }
+        },
+    }
+}
+
+pub fn protocol_from_name(name: str) -> ImageProtocolChoice {
+    let low = image_ascii_lower(name)
+    if low.is_empty() || low == "none" { return .None }
+    if low.contains("sixel") { return .Sixel }
+    if low.contains("inline") || low.contains("osc") { return .InlineOsc }
+    if low.contains("apc") || low.contains("graphics") { return .ApcGraphics }
+    .None
+}
+
+pub fn detect_image_protocol() -> ImageProtocolChoice needs { std.sys.Env } {
+    match std.sys.Env.var("HARNESS_IMAGE_PROTOCOL") {
+        .Some(value) => {
+            let low = image_ascii_lower(value)
+            if low == "apc" || low == "inline" || low == "sixel" || low == "none" {
+                return protocol_from_name(low)
+            }
+            return .None
+        },
+        .None => (),
+    }
+    let capability = harness.platform.terminal_image_capability(harness.platform.env_probe())
+    protocol_from_name(harness.platform.image_protocol_name(capability.protocol))
+}
+
+/// APC graphics payload: base64 transfer with cell-size placement (`c`,`r`).
+pub fn apc_graphics_sequence(image_b64: str, pixel_w: u32, pixel_h: u32, cols: u16, rows: u16) -> str {
+    let out = ""
+    out.push("\u{1b}_G")
+    out.push("a=T,f=100,s=${pixel_w},v=${pixel_h},c=${cols},r=${rows};")
+    out.push(image_b64)
+    out.push("\u{1b}\\")
+    out
+}
+
+/// Inline OSC image payload: base64 transfer sized to cells.
+pub fn inline_osc_sequence(image_b64: str, raw_bytes: u64, cols: u16, rows: u16) -> str {
+    let out = ""
+    out.push("\u{1b}]1337;File=inline=1;size=${raw_bytes};width=${cols};height=${rows};preserveAspectRatio=0:")
+    out.push(image_b64)
+    out.push("\u{7}")
+    out
+}
+
+/// Encode an indexed raster as a bounded sixel sequence. `palette_rgb` holds
+/// RGB triples and `indices` holds one palette index per pixel row-major.
+pub fn sixel_encode(width: u16, height: u16, palette_rgb: [u8], indices: [u8]) -> Option<str> {
+    if width == 0u16 || height == 0u16 || width > 1024u16 || height > 1024u16 { return .None }
+    if palette_rgb.len() == 0u64 || palette_rgb.len() % 3u64 != 0u64 { return .None }
+    let colors = palette_rgb.len() / 3u64
+    if colors > 256u64 || indices.len() != width.to_u64() * height.to_u64() { return .None }
+    for index in indices {
+        if index.to_u64() >= colors { return .None }
+    }
+    let out = ""
+    out.push("\u{1b}Pq")
+    out.push("\"1;1;${width};${height}")
+    for color in 0..colors {
+        let base = color * 3u64
+        let r = (palette_rgb[base].to_u64() * 100u64) / 255u64
+        let g = (palette_rgb[base + 1u64].to_u64() * 100u64) / 255u64
+        let b = (palette_rgb[base + 2u64].to_u64() * 100u64) / 255u64
+        out.push("#${color};2;${r};${g};${b}")
+    }
+    let bands = (height.to_u64() + 5u64) / 6u64
+    let w = width.to_u64()
+    let h = height.to_u64()
+    for band in 0..bands {
+        let emitted_color = false
+        for color in 0..colors {
+            let present = false
+            for x in 0..w {
+                for bit in 0..6u64 {
+                    let y = band * 6u64 + bit
+                    if y < h && indices[y * w + x].to_u64() == color { present = true }
+                }
+                if present { break }
+            }
+            if !present { continue }
+            if emitted_color { out.push("$") }
+            emitted_color = true
+            out.push("#${color}")
+            for x in 0..w {
+                let bits = 0u32
+                for bit in 0..6u64 {
+                    let y = band * 6u64 + bit
+                    if y < h && indices[y * w + x].to_u64() == color { bits |= 1u32 << bit.to_u32() }
+                }
+                out.push(std.text.from_scalar(63u32 + bits))
+            }
+        }
+        if band + 1u64 < bands { out.push("-") }
+    }
+    out.push("\u{1b}\\")
+    .Some(out)
+}

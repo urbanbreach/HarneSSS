@@ -5,14 +5,111 @@ namespace harness.app
 // Raw argument text, defaults, expanded text, and secrets never enter manager
 // argv or its scrubbed environment.
 
+priv const MAX_EXPLICIT_PROMPT_BYTES: u64 = 65_536u64
+
+priv fn explicit_prompt_file_text(workspace: str, raw_path: str) -> Option<str> needs { std.sys.Fs } {
+    if raw_path.is_empty() || raw_path.len() > 4096u64 || raw_path.contains("\0") || raw_path.contains("\n") || raw_path.contains("\r") {
+        return .None
+    }
+    let path = if raw_path.starts_with("/") { raw_path.clone() } else { std.path.join(workspace, raw_path) }
+    let before_opt: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(before) = before_opt else { return .None }
+    if !(before.kind is std.sys.FileKind.File) { return .None }
+    let bytes_opt: Option<std.bytes.Bytes> = try {
+        .Some(std.sys.Fs.read_regular_bounded_nofollow(path, MAX_EXPLICIT_PROMPT_BYTES)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(bytes) = bytes_opt else { return .None }
+    let after_opt: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(after) = after_opt else { return .None }
+    if !(after.kind is std.sys.FileKind.File) || std.sys.Stat.file_id(before) != std.sys.Stat.file_id(after) {
+        return .None
+    }
+    let text_opt: Option<str> = try {
+        .Some(std.text.from_utf8_slice(bytes.view_of())?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    let .Some(text) = text_opt else { return .None }
+    if text.contains("\0") { return .None }
+    .Some(text)
+}
+
+priv fn parse_skill_invocation(input: str) -> Option<(str, str)> {
+    if !input.starts_with("/skill:") { return .None }
+    let parsed = parse_command_at(input, 7u64)
+    let .Some((name, args_text)) = parsed else { return .None }
+    if !valid_prompt_id(name.clone()) { return .None }
+    .Some((name, args_text))
+}
+
 /// Shared prompt-fetch/expansion orchestration with an explicit per-manager-
 /// call deadline. Only workspace and content ID enter manager argv. Every
 /// failure is atomic and returns no partial expansion.
-pub fn expand_new_input_timeout(input: str, workspace: str, secrets: [str], timeout_ns: u64) -> NewInput needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
+priv fn command_output_valid(text: str, secrets: [str]) -> bool {
+    if text.is_empty() { return false }
+    let only_space = true
+    for scalar in text.chars() {
+        if !is_prompt_space(scalar) { only_space = false }
+    }
+    if only_space { return false }
+    let redacted = harness.session.redact_text(text.clone(), secrets)
+    redacted.len() <= MAX_PROMPT_OUTPUT_BYTES
+}
+
+pub fn expand_new_input_timeout(input: str, workspace: str, secrets: [str], timeout_ns: u64) -> NewInput needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    if input.starts_with("/skill:") {
+        let parsed = parse_skill_invocation(input.clone())
+        let .Some((name, args_text)) = parsed else { return .Literal }
+        let args_opt = parse_command_args(args_text)
+        let .Some(args) = args_opt else { return .ExpansionFailed }
+        match fetch_skill_timeout(workspace, name, timeout_ns) {
+            .Unknown => return .Literal,
+            .Unavailable => return .ContentFailed,
+            .Available { body } => {
+                let .Some(expanded) = expand_prompt(body, args.view_of(), secrets) else { return .ExpansionFailed }
+                return .Expanded { text: expanded }
+            },
+        }
+    }
     match parse_slash_command(input) {
         .Literal => .Literal,
         .InvalidId => .Literal,
         .Command { id, args_text } => {
+            if id == "prompt" || id == "prompt-file" {
+                let args_opt = parse_command_args(args_text)
+                let .Some(args) = args_opt else { return .ExpansionFailed }
+                if args.is_empty() { return .ExpansionFailed }
+                let template_args = Vec.new<str>()
+                for index in 1u64..args.len() { template_args.push(args[index].clone()) }
+                let body_opt = explicit_prompt_file_text(workspace, args[0].clone())
+                let .Some(body) = body_opt else { return .ContentFailed }
+                let .Some(expanded) = expand_prompt(body, template_args.view_of(), secrets) else { return .ExpansionFailed }
+                return .Expanded { text: expanded }
+            }
+            // Extension commands take precedence over prompt templates.
+            match invoke_extension_command_timeout(workspace, id.clone(), args_text.clone(), timeout_ns) {
+                .Unknown => (),
+                .Prompt { text } => {
+                    if !command_output_valid(text, secrets) { return .ExpansionFailed }
+                    return .Expanded { text }
+                },
+                .Message { text } => {
+                    if !command_output_valid(text, secrets) { return .ExpansionFailed }
+                    return .Message { text }
+                },
+                .Invalid => return .ExpansionFailed,
+                .Unavailable => return .ContentFailed,
+            }
             // Keep the existing headless path through fetch_prompt while
             // interactive callers use their explicit per-call deadline.
             let fetched = if timeout_ns == MANAGER_TIMEOUT_NS {
@@ -34,7 +131,7 @@ pub fn expand_new_input_timeout(input: str, workspace: str, secrets: [str], time
 }
 
 /// Existing headless ask/resume wrapper: one 30-second manager-call deadline.
-pub fn expand_new_input(input: str, workspace: str, secrets: [str]) -> NewInput needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
+pub fn expand_new_input(input: str, workspace: str, secrets: [str]) -> NewInput needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
     expand_new_input_timeout(input, workspace, secrets, MANAGER_TIMEOUT_NS)
 }
 
@@ -59,16 +156,16 @@ pub enum PreparedInput {
 /// IDs or args. Both worker paths share this one implementation; like the A2
 /// expand_new_input wrapper it may inline under thin LTO, so reachability is
 /// covered by the lower-level parse/expand/fetch bodies instead.
-pub fn prepare_new_input_timeout(input: str, workspace: str, secrets: [str], timeout_ns: u64) -> PreparedInput needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
+priv fn prepared_ready(move text: str, secrets: [str]) -> PreparedInput {
+    let ui_redacted = harness.session.redact_text(text.clone(), secrets)
+    .Ready { agent_text: text, ui_redacted_text: ui_redacted }
+}
+
+pub fn prepare_new_input_timeout(input: str, workspace: str, secrets: [str], timeout_ns: u64) -> PreparedInput needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
     match expand_new_input_timeout(input, workspace, secrets, timeout_ns) {
-        .Literal => {
-            let ui_redacted = harness.session.redact_text(input.clone(), secrets)
-            .Ready { agent_text: input.clone(), ui_redacted_text: ui_redacted }
-        },
-        .Expanded { text } => {
-            let ui_redacted = harness.session.redact_text(text.clone(), secrets)
-            .Ready { agent_text: text, ui_redacted_text: ui_redacted }
-        },
+        .Literal => prepared_ready(input.clone(), secrets),
+        .Expanded { text } => prepared_ready(move text, secrets),
+        .Message { text } => prepared_ready(move text, secrets),
         .ContentFailed => .ContentFailed,
         .ExpansionFailed => .ExpansionFailed,
     }

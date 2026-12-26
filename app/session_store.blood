@@ -8,6 +8,9 @@ priv struct SessionDelta {
     status: harness.session.StoredAgentStatus
     pending: Vec<harness.session.Operation>
     uncertain: Vec<harness.session.Operation>
+    nodes: Vec<harness.session.TreeEntry> = []
+    leaf: str = ""
+    message_in_nodes: bool = false
 }
 
 @derive(std.Json)
@@ -20,7 +23,38 @@ pub struct SessionPaths {
     pub snapshot: str
 }
 
-pub fn session_paths(name: str) -> SessionPaths needs { std.sys.Env } fails { std.sys.IoError } {
+@derive(std.Json, Eq)
+pub struct SessionMeta {
+    pub cwd: str = ""
+    pub name: str = ""
+    pub model: str = ""
+    pub thinking: str = ""
+}
+
+pub fn session_meta_path(paths: SessionPaths) -> str {
+    let dir = std.path.parent(paths.log) ?? "."
+    std.path.join(dir, "meta.json")
+}
+
+pub fn read_session_meta(paths: SessionPaths) -> SessionMeta needs { std.sys.Fs } {
+    let empty = SessionMeta { cwd: "", name: "", model: "", thinking: "" }
+    let path = session_meta_path(paths)
+    let bytes: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded_nofollow(path, 4096u64)
+    let .Some(raw) = bytes else { return empty }
+    let decoded: Option<SessionMeta> = try {
+        let source = raw.to_str()?
+        std.json.decode<SessionMeta>(source)?
+    }
+    decoded ?? empty
+}
+
+pub fn write_session_meta(paths: SessionPaths, move meta: SessionMeta) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let path = session_meta_path(paths)
+    let payload = std.json.encode(meta)
+    harness.tools.atomic_private_write_quiet(path, std.bytes.of_str(payload), 384u32, false, true)
+}
+
+pub fn session_paths_in(name: str, root: str) -> SessionPaths fails { std.sys.IoError } {
     if name.is_empty() || name.len() > 64u64 {
         fail std.sys.io(std.sys.IoKind.Invalid, "session name must contain 1..64 characters")
     }
@@ -30,6 +64,15 @@ pub fn session_paths(name: str) -> SessionPaths needs { std.sys.Env } fails { st
             fail std.sys.io(std.sys.IoKind.Invalid, "session name contains an unsupported character")
         }
     }
+    let directory = std.path.join(root, name)
+    SessionPaths { log: std.path.join(directory, "session.log"), snapshot: std.path.join(directory, "snapshot.bin") }
+}
+
+pub fn session_root() -> str needs { std.sys.Env } fails { std.sys.IoError } {
+    match std.sys.Env.var("HARNESS_AGENT_DIR") {
+        .Some(path) if path.starts_with("/") && path.len() > 1u64 => return std.path.join(path, "sessions"),
+        _ => (),
+    }
     let state = match std.sys.Env.var("XDG_STATE_HOME") {
         .Some(path) if path.starts_with("/") => path,
         _ => match std.sys.Env.var("HOME") {
@@ -37,9 +80,63 @@ pub fn session_paths(name: str) -> SessionPaths needs { std.sys.Env } fails { st
             _ => fail std.sys.io(std.sys.IoKind.Denied, "HOME or absolute XDG_STATE_HOME is required"),
         },
     }
-    let root = std.path.join(state, "harness/sessions")
-    let directory = std.path.join(root, name)
-    SessionPaths { log: std.path.join(directory, "session.log"), snapshot: std.path.join(directory, "snapshot.bin") }
+    std.path.join(state, "harness/sessions")
+}
+
+pub fn session_paths(name: str) -> SessionPaths needs { std.sys.Env } fails { std.sys.IoError } {
+    let root = session_root()?
+    session_paths_in(name, root)?
+}
+
+/// Latest session with a readable log under `root` by log modification time,
+/// preferring sessions whose meta.json cwd matches `workspace` (legacy entries
+/// without cwd metadata remain eligible as a compatibility fallback).
+pub fn latest_session_in(root: str, workspace: str) -> Option<str> needs { std.sys.Fs } {
+    let listed: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(root)
+    let .Some(entries) = listed else { return .None }
+    let match_name = ""
+    let match_ns = std.i64.MIN
+    let match_found = false
+    let best_name = ""
+    let best_ns = std.i64.MIN
+    let found = false
+    for entry in entries.view_of() {
+        if !(entry.kind is std.sys.FileKind.Dir) { continue }
+        let valid = harness.app.valid_session_dir_name(entry.name)
+        if !valid { continue }
+        let paths = SessionPaths {
+            log: std.path.join(root, std.path.join(entry.name, "session.log")),
+            snapshot: std.path.join(root, std.path.join(entry.name, "snapshot.bin")),
+        }
+        let stat_opt: Option<std.sys.Stat> = try std.sys.Fs.stat(paths.log)
+        let .Some(stat) = stat_opt else { continue }
+        if !(stat.kind is std.sys.FileKind.File) { continue }
+        let meta = read_session_meta(paths)
+        if meta.cwd == workspace && !workspace.is_empty() {
+            if !match_found || stat.modified.ns > match_ns {
+                match_found = true
+                match_ns = stat.modified.ns
+                match_name = entry.name.clone()
+            }
+        }
+        if meta.cwd.is_empty() {
+            if !found || stat.modified.ns > best_ns {
+                found = true
+                best_ns = stat.modified.ns
+                best_name = entry.name.clone()
+            }
+        }
+    }
+    if match_found { .Some(match_name) } else if found { .Some(best_name) } else { .None }
+}
+
+pub fn valid_session_dir_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 64u64 { return false }
+    for scalar in name.chars() {
+        let valid = (scalar >= 'a' && scalar <= 'z') || (scalar >= 'A' && scalar <= 'Z') || (scalar >= '0' && scalar <= '9') || scalar == '-' || scalar == '_'
+        if !valid { return false }
+    }
+    true
 }
 
 pub struct SessionStore {
@@ -51,6 +148,13 @@ pub struct SessionStore {
     priv deltas: Vec<SessionDelta>
     priv secrets: Vec<str>
     priv enabled: bool
+    priv tree: Vec<harness.session.TreeEntry>
+    priv leaf: str
+    priv router_state: str
+    priv custom_entries: Vec<harness.session.CustomEntry>
+    priv custom_messages: Vec<harness.session.CustomMessage>
+    priv extension_session_name: str
+    priv labels: Vec<harness.session.SessionLabel>
     pub log_bytes_read: u64
     pub log_offset: u64
     pub end_offset: u64
@@ -67,6 +171,13 @@ priv fn session_store(move log: str, move snapshot: str, move secrets: Vec<str>)
         deltas: [],
         secrets,
         enabled: true,
+        tree: [],
+        leaf: "",
+        router_state: "",
+        custom_entries: [],
+        custom_messages: [],
+        extension_session_name: "",
+        labels: [],
         log_bytes_read: 0u64,
         log_offset: 0u64,
         end_offset: 0u64,
@@ -98,6 +209,47 @@ pub fn SessionStore.secrets(store: SessionStore) -> [str] {
     store.secrets.view_of()
 }
 
+/// Select a persisted in-file tree leaf for the next turn. Rejects unknown or
+/// malformed leaves and resets the incremental message cursor to the branch
+/// length so a new user turn creates a sibling branch under the selected node.
+pub fn SessionStore.select_leaf(move store: SessionStore, leaf: str) -> (SessionStore, bool) {
+    let messages_opt = harness.session.branch_messages(store.tree.view_of(), leaf.clone())
+    let .Some(messages) = messages_opt else { return (store, false) }
+    store.leaf = leaf.clone()
+    let router_opt = harness.session.router_state_for_leaf(store.tree.view_of(), leaf.clone())
+    store.router_state = match router_opt {
+        .Some(value) => value,
+        .None => "",
+    }
+    store.message_count = messages.len()
+    store.deltas.clear()
+    (store, true)
+}
+
+pub fn SessionStore.router_state(store: SessionStore) -> str {
+    store.router_state.clone()
+}
+
+/// Seed or replace the active branch router state before the next persisted turn.
+pub fn SessionStore.set_router_state(move store: SessionStore, value: str) -> (SessionStore, bool) {
+    if !value.is_empty() && !harness.session.valid_router_state(value.clone()) { return (store, false) }
+    store.router_state = value.clone()
+    (store, true)
+}
+
+/// Current in-file tree metadata: entries plus the persisted leaf.
+pub fn SessionStore.tree(store: SessionStore) -> (Vec<harness.session.TreeEntry>, str) {
+    (clone_tree(store.tree.view_of()), store.leaf.clone())
+}
+
+priv fn clone_tree(entries: [harness.session.TreeEntry]) -> Vec<harness.session.TreeEntry> {
+    let out = Vec.new<harness.session.TreeEntry>()
+    for entry in entries {
+        out.push(entry.clone())
+    }
+    out
+}
+
 priv fn clone_operations(operations: [harness.session.Operation]) -> Vec<harness.session.Operation> {
     let out = Vec.new<harness.session.Operation>()
     for operation in operations {
@@ -124,19 +276,32 @@ priv fn stored_status(status: harness.agent.AgentStatus) -> harness.session.Stor
     }
 }
 
-priv fn session_delta(agent: harness.agent.Agent, move message: harness.provider.Message) -> SessionDelta {
+priv fn session_delta(agent: harness.agent.Agent, move node: harness.session.TreeEntry, move leaf: str) -> SessionDelta {
+    let placeholder = harness.provider.Message.new(.User, "")
     SessionDelta {
-        message,
+        message: placeholder,
         turn: harness.agent.Agent.turn(agent),
         provider_turn: harness.agent.Agent.provider_turn(agent),
         status: stored_status(harness.agent.Agent.status(agent)),
         pending: clone_operations(harness.agent.Agent.pending(agent)),
         uncertain: clone_operations(harness.agent.Agent.uncertain(agent)),
+        nodes: [node],
+        leaf,
+        message_in_nodes: true,
     }
 }
 
 priv fn redact_delta(move delta: SessionDelta, secrets: [str]) -> SessionDelta {
-    let SessionDelta { message, turn, provider_turn, status, pending, uncertain } = move delta
+    let SessionDelta { message, turn, provider_turn, status, pending, uncertain, nodes, leaf, message_in_nodes } = move delta
+    let redacted_nodes = Vec.new<harness.session.TreeEntry>()
+    for node in move nodes {
+        let harness.session.TreeEntry { id, parent, message: node_message } = move node
+        redacted_nodes.push(harness.session.TreeEntry {
+            id,
+            parent,
+            message: harness.session.redact_message(move node_message, secrets),
+        })
+    }
     SessionDelta {
         message: harness.session.redact_message(move message, secrets),
         turn,
@@ -144,6 +309,9 @@ priv fn redact_delta(move delta: SessionDelta, secrets: [str]) -> SessionDelta {
         status,
         pending: redact_operations(move pending, secrets),
         uncertain: redact_operations(move uncertain, secrets),
+        nodes: redacted_nodes,
+        leaf,
+        message_in_nodes,
     }
 }
 
@@ -174,13 +342,24 @@ priv fn decode_session_batch(bytes: [u8]) -> SessionBatch fails { harness.sessio
 }
 
 priv fn apply_session_delta(move delta: SessionDelta, move state: harness.session.AgentState) -> harness.session.AgentState {
-    state.messages.push(delta.message)
+    if delta.message_in_nodes {
+        if delta.nodes.is_empty() {
+            return state
+        }
+        state.messages.push(delta.nodes[0].message.clone())
+    } else {
+        state.messages.push(delta.message)
+    }
     state.turn = delta.turn
     state.provider_turn = delta.provider_turn
     state.status = delta.status
     state.current = ""
     state.pending = delta.pending
     state.uncertain = delta.uncertain
+    for node in move delta.nodes {
+        state.tree.push(move node)
+    }
+    if !delta.leaf.is_empty() { state.leaf = delta.leaf }
     state
 }
 
@@ -257,8 +436,16 @@ pub fn SessionStore.open_beneath(log_dir: std.os.DirFd, log: str, snapshot: str,
             state = apply_session_payload(move record.payload, move state)?
         }
     }
+    state = harness.session.ensure_agent_tree(move state)?
     let store = session_store(log.clone(), snapshot.clone(), move secrets)
     store.sequence = last_sequence
+    store.tree = clone_tree(state.tree.view_of())
+    store.leaf = state.leaf.clone()
+    store.router_state = state.router_state.clone()
+    store.custom_entries = state.custom_entries.clone()
+    store.custom_messages = state.custom_messages.clone()
+    store.extension_session_name = state.session_name.clone()
+    store.labels = state.labels.clone()
     store.message_count = state.messages.len()
     store.batches_since_snapshot = tail_records
     store.log_bytes_read = log_bytes_read
@@ -266,6 +453,63 @@ pub fn SessionStore.open_beneath(log_dir: std.os.DirFd, log: str, snapshot: str,
     store.end_offset = end_offset
     store.tail_bytes = tail_bytes
     (store, .Some(state))
+}
+
+priv fn extension_state_view(store: SessionStore) -> harness.session.AgentState {
+    harness.session.AgentState {
+        messages: [],
+        turn: 0u64,
+        provider_turn: 0u64,
+        status: harness.session.StoredAgentStatus.Ready,
+        current: "",
+        max_turns: 0u64,
+        pending: [],
+        uncertain: [],
+        tree: store.tree.clone(),
+        leaf: store.leaf.clone(),
+        custom_entries: store.custom_entries.clone(),
+        custom_messages: store.custom_messages.clone(),
+        session_name: store.extension_session_name.clone(),
+        labels: store.labels.clone(),
+    }
+}
+
+pub fn SessionStore.extension_state(store: SessionStore) -> (Vec<harness.session.CustomEntry>, Vec<harness.session.CustomMessage>, str, Vec<harness.session.SessionLabel>) {
+    (store.custom_entries.clone(), store.custom_messages.clone(), store.extension_session_name.clone(), store.labels.clone())
+}
+
+pub fn SessionStore.append_custom_entry(move store: SessionStore, move entry: harness.session.CustomEntry) -> (SessionStore, bool) {
+    let mut_state = extension_state_view(store)
+    if !harness.session.append_custom_entry(mut mut_state, entry) { return (store, false) }
+    store.custom_entries = mut_state.custom_entries
+    store.custom_messages = mut_state.custom_messages
+    store.extension_session_name = mut_state.session_name
+    store.labels = mut_state.labels
+    (store, true)
+}
+
+pub fn SessionStore.append_custom_message(move store: SessionStore, move message: harness.session.CustomMessage) -> (SessionStore, bool) {
+    let mut_state = extension_state_view(store)
+    if !harness.session.append_custom_message(mut mut_state, message) { return (store, false) }
+    store.custom_entries = mut_state.custom_entries
+    store.custom_messages = mut_state.custom_messages
+    store.extension_session_name = mut_state.session_name
+    store.labels = mut_state.labels
+    (store, true)
+}
+
+pub fn SessionStore.set_session_name(move store: SessionStore, name: str) -> (SessionStore, bool) {
+    let mut_state = extension_state_view(store)
+    if !harness.session.set_session_name(mut mut_state, name) { return (store, false) }
+    store.extension_session_name = mut_state.session_name
+    (store, true)
+}
+
+pub fn SessionStore.set_label(move store: SessionStore, target: str, label: str) -> (SessionStore, bool) {
+    let mut_state = extension_state_view(store)
+    if !harness.session.set_session_label(mut mut_state, target, label) { return (store, false) }
+    store.labels = mut_state.labels
+    (store, true)
 }
 
 pub fn SessionStore.initialize(move store: SessionStore, agent: harness.agent.Agent) -> SessionStore needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, harness.frame.Error, harness.session.Error } {
@@ -278,7 +522,21 @@ pub fn SessionStore.initialize(move store: SessionStore, agent: harness.agent.Ag
     let dir_path: str = std.path.parent(store.log_path) ?? "."
     let session_dir: std.os.DirFd = harness.session.ensure_session_dir(dir_path)?
     harness.tools.close_dir(move session_dir)
-    let state = harness.session.redact_agent_state(harness.agent.Agent.snapshot(agent), store.secrets.view_of())
+    let base = harness.agent.Agent.snapshot(agent)
+    base.custom_entries = store.custom_entries.clone()
+    base.custom_messages = store.custom_messages.clone()
+    base.session_name = store.extension_session_name.clone()
+    base.labels = store.labels.clone()
+    let state = harness.session.redact_agent_state(base, store.secrets.view_of())
+    let state = harness.session.ensure_agent_tree(move state)?
+    if !store.router_state.is_empty() {
+        state.router_state = store.router_state.clone()
+        if !harness.session.set_branch_router_state(mut state, state.leaf.clone(), store.router_state.clone()) {
+            fail harness.session.Error.InvalidPayload
+        }
+    }
+    store.tree = clone_tree(state.tree.view_of())
+    store.leaf = state.leaf.clone()
     let encoded = harness.session.encode_agent_state(state)
     let payload = session_envelope(b"A"[0], encoded.view_of())
     harness.session.append_payload(store.log_path, 1u64, payload.view_of())?
@@ -293,7 +551,11 @@ pub fn SessionStore.record(move store: SessionStore, agent: harness.agent.Agent)
     let messages = harness.agent.Agent.messages(agent)
     while store.message_count < messages.len() {
         let message = messages[store.message_count].clone()
-        store.deltas.push(session_delta(agent, move message))
+        let node = harness.session.tree_node_for(store.tree.view_of(), store.leaf.clone(), message.clone())
+        node.router_state = store.router_state.clone()
+        store.leaf = node.id.clone()
+        store.tree.push(harness.session.redact_tree_entry(node.clone(), store.secrets.view_of()))
+        store.deltas.push(session_delta(agent, move node, store.leaf.clone()))
         store.message_count += 1u64
     }
     store
@@ -314,9 +576,38 @@ pub fn SessionStore.flush(move store: SessionStore, agent: harness.agent.Agent, 
             store.batches_since_snapshot += 1u64
         }
         if snapshot_now || store.batches_since_snapshot >= 8u64 {
-            let state = harness.session.redact_agent_state(harness.agent.Agent.snapshot(agent), store.secrets.view_of())
-            let encoded = harness.session.encode_agent_state(state)
-            harness.session.write_snapshot(store.snapshot_path, store.log_path, encoded.view_of())?
+            let base = harness.agent.Agent.snapshot(agent)
+            base.router_state = store.router_state.clone()
+            base.custom_entries = store.custom_entries.clone()
+            base.custom_messages = store.custom_messages.clone()
+            base.session_name = store.extension_session_name.clone()
+            base.labels = store.labels.clone()
+            if store.tree.is_empty() {
+                let normalized = harness.session.ensure_agent_tree(move base)?
+                let state = harness.session.redact_agent_state(move normalized, store.secrets.view_of())
+                if !store.router_state.is_empty() {
+                    state.router_state = store.router_state.clone()
+                    if !harness.session.set_branch_router_state(mut state, state.leaf.clone(), store.router_state.clone()) {
+                        fail harness.session.Error.InvalidPayload
+                    }
+                }
+                store.tree = clone_tree(state.tree.view_of())
+                store.leaf = state.leaf.clone()
+                let encoded = harness.session.encode_agent_state(state)
+                harness.session.write_snapshot(store.snapshot_path, store.log_path, encoded.view_of())?
+            } else {
+                base.tree = clone_tree(store.tree.view_of())
+                base.leaf = store.leaf.clone()
+                let state = harness.session.redact_agent_state_preserving_tree(move base, store.secrets.view_of())
+                if !store.router_state.is_empty() {
+                    state.router_state = store.router_state.clone()
+                    if !harness.session.set_branch_router_state(mut state, state.leaf.clone(), store.router_state.clone()) {
+                        fail harness.session.Error.InvalidPayload
+                    }
+                }
+                let encoded = harness.session.encode_agent_state(state)
+                harness.session.write_snapshot(store.snapshot_path, store.log_path, encoded.view_of())?
+            }
             store.batches_since_snapshot = 0u64
         }
         .Some(true)

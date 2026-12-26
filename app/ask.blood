@@ -18,6 +18,33 @@ pub fn event_json_with_secrets(move event: harness.agent.AgentEvent, secrets: [s
             push_json(mut out, move delta, secrets)
             out.push("}\n")
         }
+        .Retry { attempt, message } => {
+            out.push("{\"event\":\"retry\",\"attempt\":")
+            out.push(std.text.show(attempt))
+            out.push(",\"message\":")
+            push_json(mut out, move message, secrets)
+            out.push("}\n")
+        }
+        .Usage { input, output, cache_read, cache_write } => {
+            out.push("{\"event\":\"usage\",\"input\":")
+            out.push(std.text.show(input))
+            out.push(",\"output\":")
+            out.push(std.text.show(output))
+            out.push(",\"cache_read\":")
+            out.push(std.text.show(cache_read))
+            out.push(",\"cache_write\":")
+            out.push(std.text.show(cache_write))
+            out.push("}\n")
+        }
+        .Compaction { reason, summary_upto, changed } => {
+            out.push("{\"event\":\"compaction\",\"reason\":")
+            push_json(mut out, move reason, secrets)
+            out.push(",\"summary_upto\":")
+            out.push(std.text.show(summary_upto))
+            out.push(",\"changed\":")
+            out.push(if changed { "true" } else { "false" })
+            out.push("}\n")
+        }
         .Permission { id, action } => {
             out.push("{\"event\":\"permission\",\"id\":")
             push_json(mut out, move id, secrets)
@@ -47,11 +74,19 @@ pub fn event_json_with_secrets(move event: harness.agent.AgentEvent, secrets: [s
     out
 }
 
+@derive(Eq, Copy)
+pub enum AskMode {
+    Json
+    Text
+}
+
 pub struct AskOptions {
     pub approve_all: bool
     pub store: SessionStore
     pub resume_state: Option<harness.session.AgentState>
     pub secrets: Vec<str>
+    pub mode: AskMode
+    pub images: Vec<harness.provider.ImageBlock> = []
 }
 
 priv fn ask_fail(move agent: harness.agent.Agent, move session: harness.provider.ProviderSession, message: str) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } {
@@ -61,17 +96,10 @@ priv fn ask_fail(move agent: harness.agent.Agent, move session: harness.provider
     1u8
 }
 
-pub fn ask_json(move config: harness.provider.ProviderConfig, workspace: str, move prompt: str, move options: AskOptions) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError } {
-    let AskOptions { approve_all, store, resume_state, secrets } = move options
+pub fn ask_json(move config: harness.provider.ProviderConfig, workspace: str, move prompt: str, move options: AskOptions) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError } {
+    let AskOptions { approve_all, store, resume_state, secrets, mode, images } = move options
     let resumed = resume_state.is_some()
-    let max_turns = config.max_turns
-    let (agent, session) = match move resume_state {
-        .Some(state) => {
-            let restored = harness.agent.Agent.resume(config.clone(), workspace.clone(), state)
-            harness.agent.Agent.follow_up(move restored, move prompt, harness.provider.ProviderSession.inactive())
-        },
-        .None => (harness.agent.Agent.new(move config, workspace.clone(), move prompt, max_turns), harness.provider.ProviderSession.inactive()),
-    }
+    let (agent, session) = cli_start_agent(config, workspace, prompt, move images, move resume_state)
     let initialized: Option<SessionStore> = if resumed {
         let recorded = store.record(agent)
         let (next, ok) = recorded.flush(agent, false)
@@ -85,7 +113,7 @@ pub fn ask_json(move config: harness.provider.ProviderConfig, workspace: str, mo
     }
     let code: u8 = 0u8
     loop {
-        let (next_agent, next_session, event) = harness.agent.Agent.next(move agent, move session)
+        let (next_agent, next_session, event) = harness.agent.Agent.next_with_hooks(move agent, move session, { event, payload => harness.app.extension_hook_decision(event, payload, approve_all) })
         agent = next_agent
         session = next_session
         store = store.record(agent)
@@ -97,19 +125,29 @@ pub fn ask_json(move config: harness.provider.ProviderConfig, workspace: str, mo
             return ask_fail(move agent, move session, "session persistence failed")
         }
         if event is .Permission {
-            let line = event_json_with_secrets(event.clone(), secrets.view_of())
-            try {
-                std.sys.Stdio.write_out(line)?
-            } catch {
-                err => {
-                    session.abort()
-                    harness.agent.Agent.close(move agent)
-                    fail err
+            if mode is .Json {
+                let line = event_json_with_secrets(event.clone(), secrets.view_of())
+                try {
+                    std.sys.Stdio.write_out(line)?
+                } catch {
+                    err => {
+                        session.abort()
+                        harness.agent.Agent.close(move agent)
+                        fail err
+                    }
+                }
+            } else {
+                match event {
+                    .Permission { action, .. } => {
+                        let message = "permission required: ${harness.session.redact_text(move action, secrets.view_of())}"
+                        std.sys.Stdio.eprintln(message)
+                    },
+                    _ => (),
                 }
             }
             if !approve_all {
                 agent = harness.agent.Agent.decide(move agent, false)
-                let (next_agent, next_session, _) = harness.agent.Agent.next(move agent, move session)
+                let (next_agent, next_session, _) = harness.agent.Agent.next_with_hooks(move agent, move session, { event, payload => harness.app.extension_hook_decision(event, payload, approve_all) })
                 agent = next_agent
                 session = next_session
                 store = store.record(agent)
@@ -133,14 +171,39 @@ pub fn ask_json(move config: harness.provider.ProviderConfig, workspace: str, mo
         } else if event is .Cancelled {
             code = 130u8
         }
-        let line = event_json_with_secrets(move event, secrets.view_of())
-        try {
-            std.sys.Stdio.write_out(line)?
-        } catch {
-            err => {
-                session.abort()
-                harness.agent.Agent.close(move agent)
-                fail err
+        if mode is .Json {
+            let line = event_json_with_secrets(move event, secrets.view_of())
+            try {
+                std.sys.Stdio.write_out(line)?
+            } catch {
+                err => {
+                    session.abort()
+                    harness.agent.Agent.close(move agent)
+                    fail err
+                }
+            }
+        } else {
+            match move event {
+                .Done { text } => {
+                    let output = harness.session.redact_text(move text, secrets.view_of())
+                    try {
+                        std.sys.Stdio.write_out(output)?
+                        if !output.ends_with("\n") {
+                            std.sys.Stdio.write_out("\n")?
+                        }
+                    } catch {
+                        err => {
+                            session.abort()
+                            harness.agent.Agent.close(move agent)
+                            fail err
+                        }
+                    }
+                },
+                .Error { message } => {
+                    std.sys.Stdio.eprintln(harness.session.redact_text(move message, secrets.view_of()))
+                },
+                .Cancelled => (),
+                _ => (),
             }
         }
         if terminal {
@@ -152,15 +215,39 @@ pub fn ask_json(move config: harness.provider.ProviderConfig, workspace: str, mo
     code
 }
 
-pub fn open_session(move requested_name: Option<str>, resume: bool, move secrets: Vec<str>) -> Option<(SessionStore, Option<harness.session.AgentState>)> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+priv fn session_path_input(name: str) -> bool {
+    name.contains("/") || name.starts_with(".") || name.ends_with(".log")
+}
+
+priv fn session_paths_from_path(path: str) -> SessionPaths {
+    let log = if path.ends_with(".log") { path.clone() } else { std.path.join(path, "session.log") }
+    let directory = std.path.parent(log) ?? "."
+    SessionPaths { log, snapshot: std.path.join(directory, "snapshot.bin") }
+}
+
+pub fn resolve_session_paths(name: str, session_dir: Option<str>) -> Option<SessionPaths> needs { std.sys.Env } {
+    if session_path_input(name) {
+        let candidate = match session_dir {
+            .Some(root) => if std.path.is_abs(name) { name.clone() } else { std.path.join(root, name) },
+            .None => name.clone(),
+        }
+        return .Some(session_paths_from_path(candidate))
+    }
+    match session_dir {
+        .Some(root) => try session_paths_in(name, root),
+        .None => try session_paths(name),
+    }
+}
+
+pub fn open_session_at(move requested_name: Option<str>, resume: bool, session_dir: Option<str>, move secrets: Vec<str>) -> Option<(SessionStore, Option<harness.session.AgentState>)> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
     match move requested_name {
         .None => {
             if resume { return .None }
             .Some((SessionStore.disabled_with_secrets(move secrets), .None))
         },
         .Some(name) => {
-            let paths: Option<SessionPaths> = try session_paths(name)
-            let .Some(paths) = paths else { return .None }
+            let paths_opt = resolve_session_paths(name, session_dir)
+            let .Some(paths) = paths_opt else { return .None }
             let opened: Option<(SessionStore, Option<harness.session.AgentState>)> = try SessionStore.open(paths.log, paths.snapshot, move secrets)
             let .Some((store, state)) = opened else { return .None }
             if resume && state.is_none() { return .None }
@@ -170,47 +257,435 @@ pub fn open_session(move requested_name: Option<str>, resume: bool, move secrets
     }
 }
 
-priv fn ask_usage() -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("usage: harness ask --json [--fake] [--yes] [--session NAME] [--resume] PROMPT...")
-    2u8
+pub fn open_session(move requested_name: Option<str>, resume: bool, move secrets: Vec<str>) -> Option<(SessionStore, Option<harness.session.AgentState>)> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    open_session_at(move requested_name, resume, .None, move secrets)
 }
 
-pub fn ask_main(args: [str]) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.os.Libc } {
-    if args.len() < 3u64 || args[1] != "--json" {
+priv const MAX_FORK_FILES: u64 = 256u64
+priv const MAX_FORK_BYTES: u64 = 256u64 * 1024u64 * 1024u64
+
+priv fn write_fork_branch_meta(dst_dir: str, parent: str) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let path = std.path.join(dst_dir, "branch.json")
+    let payload = "{\"version\":1,\"parent\":${std.json.encode<str>(parent)},\"kind\":\"fork\"}\n"
+    harness.tools.atomic_private_write_quiet(path, std.bytes.of_str(payload), 384u32, false, false)
+}
+
+priv fn fork_session_copy(src_name: str, dst_name: str, session_dir: Option<str>) -> bool needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    if !valid_session_dir_name(src_name) || !valid_session_dir_name(dst_name) || src_name == dst_name { return false }
+    let src_paths_opt = resolve_session_paths(src_name, session_dir)
+    let dst_paths_opt = resolve_session_paths(dst_name, session_dir)
+    let .Some(src_paths) = src_paths_opt else { return false }
+    let .Some(dst_paths) = dst_paths_opt else { return false }
+    if !(std.sys.Fs.exists(src_paths.log) ?? false) || (std.sys.Fs.exists(dst_paths.log) ?? false) { return false }
+    let src_dir = std.path.parent(src_paths.log) ?? "."
+    let dst_dir = std.path.parent(dst_paths.log) ?? "."
+    let entries_opt: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(src_dir)
+    let .Some(entries) = entries_opt else { return false }
+    let copied: Option<()> = try {
+        std.sys.Fs.make_dir_all(dst_dir)?
+        let files = 0u64
+        let bytes = 0u64
+        for entry in entries.view_of() {
+            if files >= MAX_FORK_FILES { fail std.sys.io(std.sys.IoKind.Invalid, "fork copy exceeds file limit") }
+            if !(entry.kind is std.sys.FileKind.File) || entry.name == "branch.json" { continue }
+            let from = std.path.join(src_dir, entry.name)
+            let stat = std.sys.Fs.lstat(from)?
+            if stat.len > MAX_FORK_BYTES || bytes + stat.len > MAX_FORK_BYTES {
+                fail std.sys.io(std.sys.IoKind.Invalid, "fork copy exceeds byte limit")
+            }
+            let to = std.path.join(dst_dir, entry.name)
+            let _ = std.sys.Fs.copy_file(from, to)?
+            let fd = std.sys.Fs.open(to, std.sys.OpenHow.Read)?
+            defer harness.tools.close_fd_safe(move fd)
+            std.sys.set_file_mode(fd, 384u32)?
+            files += 1u64
+            bytes += stat.len
+        }
+        .Some(())
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if copied.is_none() {
+        let _: Option<()> = try {
+            std.sys.Fs.remove_tree(dst_dir)?
+            .Some(())
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        return false
+    }
+    if !write_fork_branch_meta(dst_dir, src_name) {
+        let _: Option<()> = try {
+            std.sys.Fs.remove_tree(dst_dir)?
+            .Some(())
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        return false
+    }
+    true
+}
+
+priv fn ask_usage() -> u8 needs { std.sys.Stdio } {
+    cli_usage("usage: harness ask --json [FLAGS] PROMPT...")
+}
+
+pub const ASK_HELP: str = """
+usage: harness ask [FLAGS] [--] PROMPT...
+
+Modes:
+  --json | --mode json      Legacy NDJSON v1 event stream
+  --print | --mode text     Final redacted assistant text only
+  --mode json-v2            Versioned JSONL v2 event stream
+  --mode rpc                Long-lived RPC JSONL server
+  --export FILE             Export a session (alias for harness export)
+
+Options:
+  --fake | --yes            Scripted local provider / approve tool actions
+  --provider NAME           Effective provider (or HARNESS_PROVIDER)
+  --model NAME              Effective model (or provider-specific env)
+  --thinking LEVEL          off|minimal|low|medium|high|xhigh|max
+  --models PATTERNS         Comma-separated scoped model patterns
+  --session NAME            Session name or id
+  --resume | --continue     Resume the named or latest session
+  --session-id ID | --fork SOURCE | --session-dir DIR | --no-session | --name NAME
+  --tools LIST              Tool include list (aliases accepted)
+  --exclude-tools LIST      Tool exclude list; deny wins
+  --no-tools                Disable every tool
+  --no-skills | --no-prompts | --no-extensions | --no-themes | --no-resources
+                            Drop instruction resources (--no-resources includes context files)
+  --no-context-files | --system-prompt TEXT | --append-system-prompt TEXT
+  --offline                 Refuse non-local providers
+  --verbose                 Redacted startup diagnostics on stderr
+  --list-models [SEARCH] [--provider NAME] [--json]
+  --                        End option parsing; remaining words are prompt text
+  @path                     Include a bounded UTF-8 or image file
+"""
+
+priv const MAX_ATTACHMENT_BYTES: u64 = 1024u64 * 1024u64
+priv const MAX_STDIN_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+pub const MAX_TOOL_FILTER_ENTRIES: u64 = 64u64
+
+/// Parse a comma-separated tool include/exclude list. Every entry is validated
+/// against the shared canonical tool registry; unknown entries fail closed.
+priv fn append_tool_filter_entry(mut target: Vec<str>, raw: str) -> bool {
+    let entry = if raw == "all" { "*" } else { raw.clone() }
+    if !harness.tools.tool_filter_entry_valid(entry.clone()) { return false }
+    if !target.contains(entry.clone()) {
+        if target.len() >= MAX_TOOL_FILTER_ENTRIES { return false }
+        target.push(entry)
+    }
+    true
+}
+
+pub fn parse_tool_filter_list(raw: str) -> Option<Vec<str>> {
+    if raw.trim().is_empty() || raw.len() > 4096u64 { return .None }
+    let out = Vec.new<str>()
+    for part in raw.split(",") {
+        let token = part.trim()
+        if token.is_empty() || token.len() > 128u64 { return .None }
+        if !append_tool_filter_entry(mut out, token.clone()) { return .None }
+    }
+    if out.len() > 1u64 && out.contains("none") { return .None }
+    .Some(out)
+}
+
+pub fn append_tool_filter_entries(mut target: Vec<str>, raw: str) -> bool {
+    let parsed = parse_tool_filter_list(raw)
+    let .Some(entries) = parsed else { return false }
+    for entry in entries.view_of() {
+        if !target.contains(entry.clone()) {
+            if target.len() >= MAX_TOOL_FILTER_ENTRIES { return false }
+            target.push(entry.clone())
+        }
+    }
+    true
+}
+
+/// Validate and copy CLI/RPC include/exclude lists into ProviderConfig
+/// capabilities. Include entries constrain the exposed set; deny entries win.
+pub fn apply_tool_filters(mut config: harness.provider.ProviderConfig, include: [str], exclude: [str], no_tools: bool) -> bool {
+    if no_tools && !include.is_empty() { return false }
+    let include_out = Vec.new<str>()
+    for raw in include {
+        if !append_tool_filter_entry(mut include_out, raw.clone()) { return false }
+    }
+    let exclude_out = Vec.new<str>()
+    for raw in exclude {
+        if !append_tool_filter_entry(mut exclude_out, raw.clone()) { return false }
+    }
+    if (include_out.len() > 1u64 && include_out.contains("none")) || (exclude_out.len() > 1u64 && exclude_out.contains("none")) {
+        return false
+    }
+    if no_tools {
+        if !exclude_out.contains("*") { exclude_out.push("*") }
+    }
+    config.capabilities.tools_include = include_out
+    config.capabilities.tools_exclude = exclude_out
+    true
+}
+
+pub fn copy_tool_filter(mut config: harness.provider.ProviderConfig, source: harness.provider.ProviderConfig) {
+    config.capabilities.tools_include = source.capabilities.tools_include.clone()
+    config.capabilities.tools_exclude = source.capabilities.tools_exclude.clone()
+}
+
+/// Drop resource instruction blocks disabled by CLI flags. Prompt expansion is
+/// gated separately at the call site because it happens before provider run.
+pub fn filter_instruction_resources(mut config: harness.provider.ProviderConfig, no_skills: bool, no_prompts: bool, no_extensions: bool, no_themes: bool) {
+    let out = Vec.new<harness.provider.InstructionBlock>()
+    for block in config.instructions.view_of() {
+        let keep = match block.kind {
+            .Skill => !no_skills && !no_extensions,
+            .SkillIndex => !no_skills && !no_extensions,
+            .Prompt => !no_prompts,
+            .Mcp => !no_extensions,
+            .Theme => !no_themes,
+            _ => true,
+        }
+        if keep { out.push(block.clone()) }
+    }
+    config.instructions = out
+}
+
+pub fn provider_config_is_local(config: harness.provider.ProviderConfig) -> bool {
+    if harness.provider.ProviderConfig.kind(config.clone()) is .Fake { return true }
+    let url = harness.provider.ProviderConfig.base_url(config)
+    url.starts_with("http://127.0.0.1") || url.starts_with("http://localhost") || url.starts_with("http://[::1]") || url.starts_with("https://127.0.0.1") || url.starts_with("https://localhost") || url.starts_with("https://[::1]")
+}
+
+pub fn provider_kind_label(config: harness.provider.ProviderConfig) -> str {
+    match harness.provider.ProviderConfig.kind(config) {
+        .Fake => "fake",
+        .OpenAi => "openai",
+        .Anthropic => "anthropic",
+        .Google => "google",
+        .Bedrock => "bedrock",
+    }
+}
+
+pub fn verbose_startup_line(config: harness.provider.ProviderConfig, session: str, mode: str) -> str {
+    let label = if session.is_empty() { "none" } else { session.clone() }
+    "harness: provider=${provider_kind_label(config.clone())} model=${harness.provider.ProviderConfig.model(config.clone())} thinking=${config.thinking} session=${label} mode=${mode}"
+}
+
+pub struct PromptImageSource {
+    pub path: str
+    pub bytes: Vec<u8>
+}
+
+pub struct AssembledPrompt {
+    pub text: str
+    pub images: Vec<PromptImageSource>
+}
+
+priv fn read_attachment(workspace: str, raw_path: str) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
+    let path = if std.path.is_abs(raw_path) { raw_path.clone() } else { std.path.join(workspace, raw_path) }
+    let bytes_opt: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded_nofollow(path, bimg.MAX_SOURCE_BYTES)
+    let .Some(bytes) = bytes_opt else { return .None }
+    .Some(bytes)
+}
+
+priv fn prepare_prompt_images(config: harness.provider.ProviderConfig, move images: Vec<PromptImageSource>) -> Option<Vec<harness.provider.ImageBlock>> needs { std.sys.Process } {
+    let configured = config.image_max_per_message
+    let max_count = if configured > 0u64 && configured < harness.provider.MAX_IMAGES_PER_MESSAGE { configured } else { harness.provider.MAX_IMAGES_PER_MESSAGE }
+    if images.len() > max_count { return .None }
+    let limits = harness.provider.ProviderConfig.image_limits(config)
+    let total = 0u64
+    let out = Vec.new<harness.provider.ImageBlock>()
+    for source in move images {
+        let outcome = bimg.prepare(source.bytes.view_of(), limits)
+        let data = ""
+        let mime = ""
+        match outcome {
+            .Unchanged { mime: detected, .. } => {
+                mime = detected
+                data = std.enc.base64_str(source.bytes.view_of(), std.enc.Base64.Standard)
+            },
+            .Content { bytes, mime: detected, .. } => {
+                mime = detected
+                data = std.enc.base64_str(bytes.view_of(), std.enc.Base64.Standard)
+            },
+            .SizeError { .. } | .DecodeError | .Unsupported | .TooLarge => return .None,
+        }
+        let block = harness.provider.ImageBlock { data, mime_type: mime }
+        if !harness.provider.ImageBlock.valid(block.clone()) { return .None }
+        total += block.data.len()
+        if total > harness.provider.MAX_MESSAGE_IMAGE_BASE64_BYTES || out.len() >= harness.provider.MAX_IMAGES_PER_MESSAGE { return .None }
+        out.push(block)
+    }
+    .Some(out)
+}
+
+priv fn read_stdin_prelude() -> Option<str> needs { std.sys.Stdio } {
+    if std.sys.Stdio.is_tty(0i32) { return .None }
+    let bytes = std.bytes.Bytes.new()
+    loop {
+        let count: Option<u64> = try {
+            .Some(std.sys.Stdio.read_in(mut bytes)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let .Some(read) = count else { return .None }
+        if read == 0u64 { break }
+        if bytes.len() > MAX_STDIN_BYTES { return .None }
+    }
+    if bytes.is_empty() { return .None }
+    let decoded: Option<str> = try std.text.from_utf8_slice(bytes.view_of())
+    decoded
+}
+
+priv fn assemble_prompt(args: [str], start: u64, workspace: str) -> Option<AssembledPrompt> needs { std.sys.Fs, std.sys.Stdio } {
+    let parts = Vec.new<str>()
+    let attachments = ""
+    let images = Vec.new<PromptImageSource>()
+    for part in args[start..] {
+        if part.len() > 1u64 && part.starts_with("@") {
+            let raw = part[1..].clone()
+            let bytes_opt = read_attachment(workspace, raw)
+            let .Some(bytes) = bytes_opt else { return .None }
+            let mime_opt = bimg.detect_mime(bytes.view_of())
+            if mime_opt is .Some(mime) {
+                if images.len() >= harness.provider.MAX_IMAGES_PER_MESSAGE { return .None }
+                images.push(PromptImageSource { path: raw.clone(), bytes: std.slice.to_vec(bytes.view_of()) })
+                attachments.push("<file path=${std.json.encode<str>(raw)}>\n")
+                attachments.push("[image ${mime} attached]\n")
+                attachments.push("</file>\n\n")
+            } else {
+                if bytes.len() > MAX_ATTACHMENT_BYTES { return .None }
+                let content_opt: Option<str> = try std.text.from_utf8_slice(bytes.view_of())
+                let .Some(content) = content_opt else { return .None }
+                attachments.push("<file path=${std.json.encode<str>(raw)}>\n")
+                attachments.push(content)
+                if !content.ends_with("\n") { attachments.push("\n") }
+                attachments.push("</file>\n\n")
+            }
+        } else {
+            parts.push(part.clone())
+        }
+    }
+    let prompt = std.text.join(parts, " ")
+    let stdin_opt = read_stdin_prelude()
+    let combined = ""
+    match stdin_opt {
+        .Some(stdin_text) => {
+            combined.push(stdin_text)
+            if !stdin_text.ends_with("\n") { combined.push("\n") }
+            combined.push("\n")
+        },
+        .None => (),
+    }
+    combined.push(attachments)
+    combined.push(prompt)
+    if combined.trim().is_empty() && images.is_empty() { return .None }
+    .Some(AssembledPrompt { text: combined, images })
+}
+
+pub fn ask_main(args: [str]) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    if args.len() < 2u64 {
         return ask_usage()
     }
-    let fake = false
-    let approve_all = false
-    let resume = false
-    let session_name: Option<str> = .None
-    let start = 2u64
+    let run_flags = CliRunFlags {}
+    let mode = AskMode.Text
+    let session_opts = CliSessionOptions {}
+    let fork_source: Option<str> = .None
+    let scope_patterns: Option<str> = .None
+    let resources = CliResourceOptions {}
+    let tool_filters = CliToolFilterOptions {}
+    let prompts = CliPromptOptions {}
+    let start = 1u64
     loop {
         if start >= args.len() { break }
-        if args[start] == "--fake" {
-            fake = true
+        if args[start] == "--help" || args[start] == "-h" {
+            return cli_help(ASK_HELP)
+        }
+        if args[start] == "--json" {
+            mode = AskMode.Json
             start += 1u64
-        } else if args[start] == "--yes" {
-            approve_all = true
+        } else if args[start] == "--print" {
+            mode = AskMode.Text
             start += 1u64
-        } else if args[start] == "--resume" {
-            resume = true
+        } else if args[start] == "--mode" {
+            start += 1u64
+            if start >= args.len() { return ask_usage() }
+            if args[start] == "json" {
+                mode = AskMode.Json
+            } else if args[start] == "text" {
+                mode = AskMode.Text
+            } else {
+                return ask_usage()
+            }
+            start += 1u64
+        } else if args[start].starts_with("--mode=") {
+            let value = args[start][7..].clone()
+            if value == "json" {
+                mode = AskMode.Json
+            } else if value == "text" {
+                mode = AskMode.Text
+            } else {
+                return ask_usage()
+            }
+            start += 1u64
+        } else if is_tool_filter_option(args[start]) {
+            let .Some(next_index) = parse_tool_filter_option(mut tool_filters, args, start) else { return ask_usage() }
+            start = next_index
+        } else if parse_resource_option(mut resources, args[start]) {
+            start += 1u64
+        } else if parse_run_flag(mut run_flags, args[start]) {
             start += 1u64
         } else if args[start] == "--" {
             start += 1u64
             break
-        } else if args[start] == "--session" {
+        } else if is_session_option(args[start]) {
+            let .Some(next_index) = parse_session_option(mut session_opts, args, start, false, true, true, run_flags.continue_latest || run_flags.resume) else { return ask_usage() }
+            start = next_index
+        } else if args[start] == "--fork" {
             start += 1u64
-            if start >= args.len() { return ask_usage() }
-            session_name = .Some(args[start].clone())
+            if start >= args.len() || fork_source.is_some() { return ask_usage() }
+            fork_source = .Some(args[start].clone())
             start += 1u64
+        } else if args[start] == "--models" {
+            start += 1u64
+            if start >= args.len() || scope_patterns.is_some() { return ask_usage() }
+            scope_patterns = .Some(args[start].clone())
+            start += 1u64
+        } else if is_prompt_option(args[start]) {
+            let .Some(next_index) = parse_prompt_option(mut prompts, args, start) else { return ask_usage() }
+            start = next_index
+        } else if args[start].starts_with("-") && args[start] != "-" {
+            return ask_usage()
         } else {
             break
         }
     }
-    if start >= args.len() || (resume && session_name.is_none()) {
+    let CliRunFlags { fake, approve_all, resume, continue_latest, no_session } = run_flags
+    let CliSessionOptions { name: session_name, dir: session_dir, display_name: session_display_name, thinking: thinking_override, explicit_session } = session_opts
+    if scope_patterns is .Some(patterns) {
+        let scoped = harness.app.resolve_scoped_models(patterns, "")
+        if scoped.models.is_empty() { return ask_usage() }
+    }
+    if resources.no_tools && !tool_filters.include.is_empty() {
         return ask_usage()
     }
-    let prompt = std.text.join(std.slice.to_vec(args[start..]), " ")
+    if continue_latest && session_name.is_some() { return ask_usage() }
+    if no_session && (resume || continue_latest || session_name.is_some() || fork_source.is_some()) { return ask_usage() }
+    if fork_source is .Some(source) {
+        if explicit_session || resume || continue_latest { return ask_usage() }
+        let dest = match session_name {
+            .Some(value) => value.clone(),
+            .None => {
+                let generated = "fork-"
+                std.text.push_u64(mut generated, std.perf.now_ns())
+                generated
+            },
+        }
+        if !fork_session_copy(source, dest, session_dir) {
+            std.sys.Stdio.eprintln("session fork failed")
+            return 1u8
+        }
+        session_name = .Some(dest)
+        resume = true
+    }
     let workspace = try {
         std.sys.cwd()?
     } catch {
@@ -219,57 +694,42 @@ pub fn ask_main(args: [str]) -> u8 needs { std.sys.Env, std.sys.Process, std.sys
             return 1u8
         }
     }
-    let config = if fake {
-        with_runtime_capabilities(move fake_provider(), workspace)
-    } else {
-        try {
-            load_provider(workspace)?
-        } catch {
-            std.sys.IoError { path, .. } => {
-                std.sys.Stdio.eprintln(path)
-                return 1u8
-            }
-        }
+    if session_display_name is .Some(_) && session_name is .None && !no_session && !resume && !continue_latest {
+        let generated = "session-"
+        std.text.push_u64(mut generated, std.perf.now_ns())
+        session_name = .Some(generated)
     }
-    // Manager-validated web-search lock state; degrades fail-closed and never
-    // aborts startup by itself.
-    apply_manager_capability_state(mut config, workspace)
-    let secrets = try {
-        harness.provider.ProviderConfig.secrets(config)?
-    } catch {
-        std.sys.IoError { path, .. } => {
-            std.sys.Stdio.eprintln(path)
-            return 1u8
-        }
-    }
-    let opened = open_session(session_name, resume, secrets.clone())
-    let .Some((store, resume_state)) = opened else {
-        std.sys.Stdio.eprintln("session open failed or session state does not match --resume")
+    let selection = CliSessionSelection { name: session_name, resume }
+    if !cli_select_session(mut selection, continue_latest, no_session, workspace.clone(), session_dir.clone()) {
         return 1u8
     }
-    // Re-resolve process-local content at every startup so a fresh resume
-    // always sees current lock/trust state; any failure fails closed.
-    let resolved: Option<()> = resolve_startup_instructions(mut config, workspace)
-    if resolved.is_none() {
-        std.sys.Stdio.eprintln("harness: content resolution failed; run harness doctor")
-        return 1u8
+    let CliSessionSelection { name: session_name, resume } = selection
+    if resume && session_name.is_none() && !continue_latest {
+        return ask_usage()
     }
-    // Expand only the NEW input through the shared 30-second wrapper; history
-    // is never re-expanded and Literal reuses the original prompt byte-for-byte.
-    // Failures exit before ask_json, so no provider request or session write.
-    let prompt = match expand_new_input(prompt, workspace, secrets.view_of()) {
-        .Literal => prompt,
-        .Expanded { text } => text,
-        .ContentFailed => {
-            std.sys.Stdio.eprintln("harness: content resolution failed; run harness doctor")
-            return 1u8
-        },
-        .ExpansionFailed => {
-            std.sys.Stdio.eprintln("harness: prompt expansion failed")
-            return 1u8
-        },
+    let prompt_opt = assemble_prompt(args, start, workspace)
+    let .Some(assembled) = prompt_opt else {
+        return ask_usage()
     }
-    let options = AskOptions { approve_all, store, resume_state, secrets: secrets.clone() }
+    let prompt = assembled.text
+    let prompt_sources = assembled.images
+    let virtual_mode = harness.app.configured_virtual_selection(workspace.clone()) is .Some(_)
+    let startup = cli_load_provider_config(fake, workspace.clone(), virtual_mode, no_session, session_name.clone(), resume, session_dir.clone())
+    let .Some(start) = startup else { return 1u8 }
+    let routed_state = start.routed_state
+    let config = start.config
+    if cli_finish_provider_config(mut config, thinking_override, prompts, resources, tool_filters, workspace.clone(), session_name.clone(), if mode is .Json { "json" } else { "text" }) is .Some(code) {
+        return code
+    }
+    let completed = cli_complete_startup_session(mut config, workspace.clone(), session_name.clone(), resume, session_dir.clone(), session_display_name.clone(), no_session, virtual_mode, routed_state, resources, move prompt)
+    let .Some(startup_session) = completed else { return 1u8 }
+    let CliStartupSession { secrets, store, resume_state, prompt } = move startup_session
+    let prompt_images_opt = prepare_prompt_images(config.clone(), move prompt_sources)
+    let .Some(prompt_images) = prompt_images_opt else {
+        std.sys.Stdio.eprintln("harness: invalid or oversized image attachment")
+        return 2u8
+    }
+    let options = AskOptions { approve_all, store, resume_state, secrets: secrets.clone(), mode, images: prompt_images }
     try {
         ask_json(move config, workspace, move prompt, move options)?
     } catch {
@@ -281,7 +741,7 @@ pub fn ask_main(args: [str]) -> u8 needs { std.sys.Env, std.sys.Process, std.sys
 }
 
 priv fn resume_usage() -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("usage: harness resume [--fake] [--yes] --session NAME PROMPT...")
+    std.sys.Stdio.eprintln("usage: harness resume --session NAME [FLAGS] PROMPT...")
     2u8
 }
 
@@ -306,13 +766,16 @@ priv fn normalize_resume_args(args: [str]) -> Option<Vec<str>> {
             }
             return .Some(normalized)
         }
-        if arg == "--session" {
+        if arg == "--session" || arg == "--thinking" || arg == "--session-dir" || arg == "--name" || arg == "--models" || arg == "--system-prompt" || arg == "--append-system-prompt" || arg == "--tools" || arg == "--include-tools" || arg == "--exclude-tools" || arg == "--deny-tools" {
             if index >= args.len() { return .None }
             normalized.push(args[index].clone())
             index += 1u64
             continue
         }
-        if arg != "--fake" && arg != "--yes" {
+        if arg != "--fake" && arg != "--yes" && arg != "--no-context-files" && arg != "--no-skills" && arg != "--no-prompts" && arg != "--no-prompt-templates" && arg != "--no-extensions" && arg != "--no-themes" && arg != "--no-resources" && arg != "--no-tools" && arg != "--offline" && arg != "--verbose" {
+            if arg.starts_with("--system-prompt=") || arg.starts_with("--append-system-prompt=") || arg.starts_with("--tools=") || arg.starts_with("--include-tools=") || arg.starts_with("--exclude-tools=") || arg.starts_with("--deny-tools=") || arg.starts_with("--thinking=") {
+                continue
+            }
             while index < args.len() {
                 normalized.push(args[index].clone())
                 index += 1u64
@@ -325,7 +788,7 @@ priv fn normalize_resume_args(args: [str]) -> Option<Vec<str>> {
 
 /// Standalone headless resume is an alias over the one ask implementation. JSON and resume
 /// mode are implicit and must not be supplied twice in the option prefix.
-pub fn resume_main(args: [str]) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.os.Libc } {
+pub fn resume_main(args: [str]) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
     let .Some(normalized) = normalize_resume_args(args) else { return resume_usage() }
     ask_main(normalized.view_of())
 }
@@ -337,4 +800,7 @@ test "resume normalization distinguishes values, prompts, and duplicate options"
     assert normalize_resume_args(["resume", "--json", "--session", "args", "follow"]).is_none()
     assert normalize_resume_args(["resume", "--resume", "--session", "args", "follow"]).is_none()
     assert normalize_resume_args(["resume", "--session"]).is_none()
+    assert normalize_resume_args(["resume", "--session", "args", "--system-prompt", "X", "--no-context-files", "follow"]) == .Some(["ask", "--json", "--resume", "--session", "args", "--system-prompt", "X", "--no-context-files", "follow"])
+    assert normalize_resume_args(["resume", "--session", "args", "--append-system-prompt=Y", "follow"]) == .Some(["ask", "--json", "--resume", "--session", "args", "--append-system-prompt=Y", "follow"])
+    assert normalize_resume_args(["resume", "--session", "args", "--system-prompt"]).is_none()
 }

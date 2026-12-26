@@ -4,6 +4,138 @@ priv fn bool_label(value: bool) -> str {
     if value { "true" } else { "false" }
 }
 
+priv fn push_menu_item(mut out: Vec<MenuItem>, move id: str, move label: str, move value: str, move description: str) {
+    out.push(MenuItem { id, label, value, description })
+}
+
+priv const PLUGIN_CONFIG_ROWS_MAX_BYTES: u64 = 65_536u64
+priv const PLUGIN_CONFIG_TIMEOUT_NS: u64 = 2_000_000_000u64
+priv const PLUGIN_CONFIG_MAX_ROWS: u64 = 128u64
+
+/// Validate bounded manager rows: UTF-8, no NUL/CR, and newline-terminated
+/// unless empty.
+pub fn manager_rows_text(move stdout: Vec<u8>) -> Option<str> {
+    let text: Option<str> = try std.text.from_utf8(stdout)
+    let .Some(text) = text else { return .None }
+    if text.contains("\0") || text.contains("\r") { return .None }
+    if !text.is_empty() && !text.ends_with("\n") { return .None }
+    .Some(text)
+}
+
+priv struct PluginConfigRow {
+    plugin_id: str
+    key: str
+    field_type: str
+    value: str
+    configured: bool
+    required: bool
+    constraints: str
+    description: str
+}
+
+priv fn plugin_config_token_valid(text: str) -> bool {
+    if text.is_empty() || text.len() > 64u64 { return false }
+    for scalar in text.chars() {
+        let ok = (scalar >= 'a' && scalar <= 'z') || (scalar >= 'A' && scalar <= 'Z')
+            || (scalar >= '0' && scalar <= '9') || scalar == '_' || scalar == '-' || scalar == '.'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn plugin_config_rows_decode(text: str) -> Option<(Vec<PluginConfigRow>, bool)> {
+    if text.len() > PLUGIN_CONFIG_ROWS_MAX_BYTES || text.contains("\0") || text.contains("\r") { return .None }
+    if !text.is_empty() && !text.ends_with("\n") { return .None }
+    let out = Vec.new<PluginConfigRow>()
+    let truncated = false
+    for line in text.lines() {
+        if line.is_empty() { continue }
+        if line == "truncated" {
+            truncated = true
+            continue
+        }
+        if out.len() >= PLUGIN_CONFIG_MAX_ROWS { return .None }
+        let parts = line.split("\t")
+        if parts.len() != 8u64 { return .None }
+        let plugin = parts[0].clone()
+        let key = parts[1].clone()
+        let field_type = parts[2].clone()
+        let value = parts[3].clone()
+        let configured_flag = parts[4].clone()
+        let required_flag = parts[5].clone()
+        let constraints = parts[6].clone()
+        let description = parts[7].clone()
+        if !plugin_config_token_valid(plugin.clone()) || !plugin_config_token_valid(key.clone()) { return .None }
+        let type_ok = field_type == "string" || field_type == "integer" || field_type == "boolean" || field_type == "invalid"
+        if !type_ok { return .None }
+        if configured_flag != "1" && configured_flag != "0" { return .None }
+        if required_flag != "1" && required_flag != "0" { return .None }
+        if value.len() > 4096u64 || constraints.len() > 4096u64 || description.len() > 256u64 { return .None }
+        for existing in out.view_of() {
+            if existing.plugin_id == plugin && existing.key == key { return .None }
+        }
+        out.push(PluginConfigRow {
+            plugin_id: plugin,
+            key,
+            field_type,
+            value,
+            configured: configured_flag == "1",
+            required: required_flag == "1",
+            constraints,
+            description,
+        })
+    }
+    .Some((out, truncated))
+}
+
+pub fn settings_plugin_items(move rows: Option<str>) -> Vec<MenuItem> {
+    let out = Vec.new<MenuItem>()
+    match move rows {
+        .Some(text) => {
+            let decoded = plugin_config_rows_decode(text)
+            match decoded {
+                .Some((parsed, truncated)) => {
+                    for row in parsed.view_of() {
+                        if row.field_type == "invalid" {
+                            let label = "${row.plugin_id}: config"
+                            push_menu_item(mut out, "plugin-config:${row.plugin_id}:invalid", move label, row.value.clone(), row.constraints.clone())
+                        } else {
+                            let label = "${row.plugin_id}: ${row.key}"
+                            let value = if row.configured { row.value.clone() } else { "(unset)" }
+                            let required = if row.required { " · required" } else { "" }
+                            let extra = if row.description.is_empty() { "" } else { " · ${row.description}" }
+                            let desc = "${row.constraints}${required}${extra}"
+                            push_menu_item(mut out, "plugin-config:${row.plugin_id}:${row.key}", move label, move value, move desc)
+                        }
+                    }
+                    if truncated {
+                        push_menu_item(mut out, "plugin-config-more", "Plugin configs", "truncated", "Use the CLI for remaining plugin config fields")
+                    }
+                },
+                .None => push_menu_item(mut out, "plugin-config-invalid", "Plugin configs", "invalid output", "Manager returned malformed plugin config rows"),
+            }
+        },
+        .None => push_menu_item(mut out, "plugin-config-unavailable", "Plugin configs", "unavailable", "Manager unavailable; run harness doctor"),
+    }
+    push_menu_item(mut out, "plugin-config-reload", "Plugin configs", "reload", "Reload installed plugin schemas and mode-0600 config files")
+    out
+}
+
+priv fn plugin_config_rows_text(workspace: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
+    let .Some(stdout) = harness.app.run_manager_timeout(["extension", "config-rows"], PLUGIN_CONFIG_ROWS_MAX_BYTES, PLUGIN_CONFIG_TIMEOUT_NS, workspace) else { return .None }
+    manager_rows_text(move stdout)
+}
+
+priv fn plugin_config_cycle(workspace: str, plugin: str, key: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
+    let .Some(stdout) = harness.app.run_manager_timeout(["extension", "config-cycle", plugin.clone(), key.clone()], 4096u64, PLUGIN_CONFIG_TIMEOUT_NS, workspace.clone()) else { return .None }
+    let text: Option<str> = try std.text.from_utf8(stdout)
+    let .Some(text) = text else { return .None }
+    if text.len() < 2u64 || !text.ends_with("\n") || text.contains("\0") || text.contains("\r") { return .None }
+    let value = text[0..text.len() - 1u64].clone()
+    if value.is_empty() || value.len() > 4096u64 || value.contains("\n") { return .None }
+    .Some(value)
+}
+
 pub fn apply_theme_name(mut s: ViewState, name: str) -> bool needs { std.sys.Env, std.sys.Fs } {
     if !harness.app.valid_theme_name(name) { return false }
     let palette = load_theme(s.workspace, name) ?? return false
@@ -29,56 +161,21 @@ pub fn menu_select_id(mut s: ViewState, id: str) {
     }
 }
 
-pub fn menu_rebuild_settings(mut s: ViewState) -> () {
+pub fn menu_rebuild_settings(mut s: ViewState) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
     let out = Vec.new<MenuItem>()
-    out.push(MenuItem {
-        id: "theme",
-        label: "Theme",
-        value: s.theme_name.clone(),
-        description: "Color theme for the interface",
-    })
-    out.push(MenuItem {
-        id: "thinking",
-        label: "Thinking level",
-        value: s.thinking.label(),
-        description: "Reasoning level shown in the editor border and footer",
-    })
-    out.push(MenuItem {
-        id: "hide-thinking",
-        label: "Hide thinking",
-        value: bool_label(s.view.hide_thinking),
-        description: "Hide thinking blocks in assistant responses",
-    })
-    out.push(MenuItem {
-        id: "output-padding",
-        label: "Output padding",
-        value: "${s.view.output_pad}",
-        description: "Horizontal padding for messages and tool output (0-2)",
-    })
-    out.push(MenuItem {
-        id: "editor-padding",
-        label: "Editor padding",
-        value: "${s.view.editor_pad}",
-        description: "Horizontal padding for the input editor (0-3)",
-    })
-    out.push(MenuItem {
-        id: "autocomplete-max-visible",
-        label: "Autocomplete max items",
-        value: "${s.view.autocomplete_max}",
-        description: "Max visible items in the completion menu (3-20)",
-    })
-    out.push(MenuItem {
-        id: "scrollbar",
-        label: "Fullscreen scrollbar",
-        value: if s.view.scrollbar { "auto" } else { "hidden" },
-        description: "Show the transcript scrollbar when content overflows",
-    })
-    out.push(MenuItem {
-        id: "quiet-startup",
-        label: "Quiet startup",
-        value: bool_label(s.view.quiet_startup),
-        description: "Hide the startup header and loaded resources",
-    })
+    push_menu_item(mut out, "theme", "Theme", s.theme_name.clone(), "Color theme for the interface")
+    push_menu_item(mut out, "thinking", "Thinking level", s.thinking.label(), "Reasoning level shown in the editor border and footer")
+    push_menu_item(mut out, "hide-thinking", "Hide thinking", bool_label(s.view.hide_thinking), "Hide thinking blocks in assistant responses")
+    push_menu_item(mut out, "output-padding", "Output padding", "${s.view.output_pad}", "Horizontal padding for messages and tool output (0-2)")
+    push_menu_item(mut out, "editor-padding", "Editor padding", "${s.view.editor_pad}", "Horizontal padding for the input editor (0-3)")
+    push_menu_item(mut out, "autocomplete-max-visible", "Autocomplete max items", "${s.view.autocomplete_max}", "Max visible items in the completion menu (3-20)")
+    push_menu_item(mut out, "scrollbar", "Fullscreen scrollbar", if s.view.scrollbar { "auto" } else { "hidden" }, "Show the transcript scrollbar when content overflows")
+    push_menu_item(mut out, "quiet-startup", "Quiet startup", bool_label(s.view.quiet_startup), "Hide the startup header and loaded resources")
+    push_menu_item(mut out, "steering-queue", "Steering queue", if s.view.steering_all { "all" } else { "one-at-a-time" }, "Deliver all queued steering messages together or one at a time")
+    push_menu_item(mut out, "follow-up-queue", "Follow-up queue", if s.view.follow_up_all { "all" } else { "one-at-a-time" }, "Deliver all queued follow-ups together or one at a time")
+    let plugin_rows = plugin_config_rows_text(s.workspace.clone())
+    let plugin_items = settings_plugin_items(plugin_rows)
+    for item in plugin_items.view_of() { out.push(item.clone()) }
     s.menu.items = out
 }
 
@@ -104,69 +201,71 @@ pub fn menu_rebuild_thinking(mut s: ViewState) -> () {
     let levels: [ThinkingLevel; 7] = [.Off, .Minimal, .Low, .Medium, .High, .Xhigh, .Max]
     for level in levels {
         let current = level == s.thinking
-        out.push(MenuItem {
-            id: level.label(),
-            label: level.label(),
-            value: if current { "(current)" } else { "" },
-            description: level.description(),
-        })
+        push_menu_item(mut out, level.label(), level.label(), if current { "(current)" } else { "" }, level.description())
     }
     s.menu.items = out
 }
 
-pub fn menu_rebuild_models(mut s: ViewState) -> () {
+priv fn model_menu_description(provider: str, name: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let auth = harness.app.provider_auth_hint(provider)
+    match harness.app.model_lookup(provider, name) {
+        .Some(entry) => {
+            let flags = "${if entry.reasoning { " reasoning" } else { "" }}${if entry.image_input { " image" } else { "" }}"
+            let pricing = if entry.input_micros > 0u64 || entry.output_micros > 0u64 {
+                " · price=${std.text.show(entry.input_micros)}/${std.text.show(entry.output_micros)}uUSD/M"
+            } else { "" }
+            let cache = if entry.prompt_cache_short > 0u64 || entry.prompt_cache_long > 0u64 {
+                " · cache=${entry.prompt_cache_short}/${entry.prompt_cache_long}s"
+            } else { "" }
+            let compat = if entry.compat.is_empty() { "" } else { " · compat" }
+            let limits = if entry.max_request_bytes > 0u64 { " · req≤${entry.max_request_bytes}B" } else { "" }
+            "${entry.name} · ctx=${entry.context_window} out=${entry.max_tokens}${flags}${pricing}${cache}${compat}${limits} · auth=${auth}"
+        },
+        .None => "auth=${auth}",
+    }
+}
+
+pub fn menu_rebuild_models(mut s: ViewState) -> () needs { std.sys.Env, std.sys.Fs } {
     let out = Vec.new<MenuItem>()
+    let listed = Vec.new<str>()
+    if !s.model.is_empty() { listed.push(s.model.clone()) }
     if s.model.is_empty() {
-        out.push(MenuItem { id: "model", label: "(no model)", value: "", description: "Type a model id and press enter to switch" })
+        out.push(MenuItem { id: "model", label: "(no model)", value: "", description: "Type a model id and press enter to switch · auth=${harness.app.provider_auth_hint(s.provider)}" })
     } else {
-        out.push(MenuItem { id: "model:${s.model}", label: s.model.clone(), value: "(current)", description: "Type a model id and press enter to switch" })
+        out.push(MenuItem { id: "model:${s.model}", label: s.model.clone(), value: "(current)", description: model_menu_description(s.provider, s.model) })
     }
     for name in scoped_candidates(s).view_of() {
         if name == s.model { continue }
         let scoped = s.scoped_models.contains(name.clone())
-        out.push(MenuItem {
-            id: "model:${name}",
-            label: name.clone(),
-            value: if scoped { "(scoped)" } else { "" },
-            description: "Select this model",
-        })
+        if !listed.contains(name.clone()) { listed.push(name.clone()) }
+        push_menu_item(mut out, "model:${name}", name.clone(), if scoped { "(scoped)" } else { "" }, model_menu_description(s.provider, name))
+    }
+    let catalog: Vec<harness.app.ModelEntry> = try {
+        harness.app.all_models()?
+    } catch {
+        std.sys.IoError { .. } => Vec.new<harness.app.ModelEntry>(),
+    }
+    for entry in catalog.view_of() {
+        if entry.provider != s.provider || entry.model_type != "chat" { continue }
+        if listed.contains(entry.id.clone()) { continue }
+        listed.push(entry.id.clone())
+        push_menu_item(mut out, "model:${entry.id}", entry.id.clone(), "", model_menu_description(s.provider, entry.id))
     }
     s.menu.items = out
 }
 
 pub fn menu_rebuild_hotkeys(mut s: ViewState) -> () {
     let out = Vec.new<MenuItem>()
-    let rows: [str; 44] = [
-        "enter", "send message",
-        "shift+enter", "insert newline",
-        "alt+enter", "queue follow-up message",
-        "alt+up", "edit queued messages",
-        "escape", "interrupt the active turn",
-        "ctrl+c", "clear the editor, then exit",
-        "ctrl+d", "exit when the editor is empty",
-        "up/down", "browse input history",
-        "tab", "complete commands and files",
-        "ctrl+o", "expand tools and startup resources",
-        "ctrl+t", "show or hide thinking blocks",
-        "ctrl+k", "delete to end of line",
-        "ctrl+v", "paste internal clipboard",
-        "ctrl+p", "cycle scoped or previous model",
-        "ctrl+g", "open external editor for the prompt",
-        "ctrl+z", "suspend to shell (durable sessions)",
-        "ctrl+l", "select model",
-        "shift+tab", "cycle thinking level",
-        "ctrl+shift+f", "search the transcript",
-        "ctrl+x", "copy the last assistant message",
-        "pageup/pagedown", "scroll the transcript",
-        "mouse wheel", "scroll the transcript",
-    ]
-    let i = 0u64
-    while i + 1u64 < rows.len() {
-        let label = rows[i].clone()
-        let value = rows[i + 1u64].clone()
-        out.push(MenuItem { id: "hotkey-${i}", label, value, description: "" })
-        i += 2u64
+    out.push(MenuItem { id: "hotkey-enter", label: "enter", value: "send message", description: "Submit the composer" })
+    out.push(MenuItem { id: "hotkey-shift-enter", label: "shift+enter", value: "insert newline", description: "Multiline composer newline" })
+    out.push(MenuItem { id: "hotkey-escape", label: "escape", value: "interrupt the active turn", description: "Cancel the active turn or overlay" })
+    for action in key_actions().view_of() {
+        let id = KeyAction.id(action)
+        let chord = s.keybindings.chord_for(action)
+        out.push(MenuItem { id: "hotkey-${id}", label: chord, value: KeyAction.description(action), description: "keybindings.json action: ${id}" })
     }
+    out.push(MenuItem { id: "hotkey-mouse-wheel", label: "mouse wheel", value: "scroll menus, pickers, and the transcript", description: "Wheel events" })
+    out.push(MenuItem { id: "hotkey-mouse-click", label: "mouse click", value: "select rows; permission buttons; scrollbar jump", description: "Press events" })
     s.menu.items = out
 }
 
@@ -179,26 +278,25 @@ pub fn menu_rebuild_session(mut s: ViewState) -> () {
     out.push(MenuItem { id: "model", label: "Model", value: s.model.clone(), description: "Active model id" })
     out.push(MenuItem { id: "thinking", label: "Thinking", value: s.thinking.label(), description: "Displayed reasoning level" })
     out.push(MenuItem { id: "messages", label: "Messages", value: "${s.session_messages}", description: "Session messages in this conversation" })
-    out.push(MenuItem { id: "tokens", label: "Tokens", value: "${s.tokens_in}/${s.tokens_out}", description: "Approximate input and output tokens" })
+    let token_in = if s.actual_tokens_in > 0u64 { s.actual_tokens_in } else { s.tokens_in }
+    let token_out = if s.actual_tokens_out > 0u64 { s.actual_tokens_out } else { s.tokens_out }
+    let token_desc = if s.actual_tokens_in > 0u64 || s.actual_tokens_out > 0u64 { "Provider-reported input and output tokens" } else { "Approximate input and output tokens" }
+    out.push(MenuItem { id: "tokens", label: "Tokens", value: "${token_in}/${token_out}", description: token_desc })
     out.push(MenuItem { id: "persistence", label: "Persistence", value: if s.persistence_disabled { "disabled" } else { "enabled" }, description: "Whether turns are written to the session store" })
+    out.push(MenuItem { id: "mode", label: "Mode", value: if s.regular_mode { "regular" } else { "fullscreen" }, description: "Alternate-screen fullscreen or regular inline terminal rendering" })
+    out.push(MenuItem { id: "keybindings", label: "Keybindings", value: "${s.keybindings.entries.len()} bindings", description: "Active keybindings.json matrix; /reload reloads files" })
     s.menu.items = out
 }
 
-pub fn open_settings_menu(mut s: ViewState) {
-    s.menu.close()
-    s.menu.active = true
-    s.menu.kind = .Settings
-    s.menu.search = true
+pub fn open_settings_menu(mut s: ViewState) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
+    s.menu.open(.Settings, true)
     menu_rebuild_settings(mut s)
     s.menu.recompute()
     menu_select_id(mut s, "theme")
 }
 
 pub fn open_theme_menu(mut s: ViewState) needs { std.sys.Env, std.sys.Fs } {
-    s.menu.close()
-    s.menu.active = true
-    s.menu.kind = .Themes
-    s.menu.search = true
+    s.menu.open(.Themes, true)
     s.menu.original_theme = s.theme_name.clone()
     menu_rebuild_themes(mut s)
     s.menu.recompute()
@@ -206,50 +304,62 @@ pub fn open_theme_menu(mut s: ViewState) needs { std.sys.Env, std.sys.Fs } {
 }
 
 pub fn open_thinking_menu(mut s: ViewState) {
-    s.menu.close()
-    s.menu.active = true
-    s.menu.kind = .Thinking
-    s.menu.search = true
+    s.menu.open(.Thinking, true)
     menu_rebuild_thinking(mut s)
     s.menu.recompute()
     menu_select_id(mut s, s.thinking.label())
 }
 
-pub fn open_model_menu(mut s: ViewState) {
-    s.menu.close()
-    s.menu.active = true
-    s.menu.kind = .Models
-    s.menu.search = true
+pub fn open_model_menu(mut s: ViewState) needs { std.sys.Env, std.sys.Fs } {
+    s.menu.open(.Models, true)
     menu_rebuild_models(mut s)
     s.menu.recompute()
 }
 
 pub fn open_hotkeys_menu(mut s: ViewState) {
-    s.menu.close()
-    s.menu.active = true
-    s.menu.kind = .Hotkeys
-    s.menu.search = true
+    s.menu.open(.Hotkeys, true)
     menu_rebuild_hotkeys(mut s)
     s.menu.recompute()
 }
 
 pub fn open_session_menu(mut s: ViewState) {
-    s.menu.close()
-    s.menu.active = true
-    s.menu.kind = .Session
-    s.menu.search = true
+    s.menu.open(.Session, true)
     menu_rebuild_session(mut s)
     s.menu.recompute()
 }
 
+priv fn parse_plugin_config_id(id: str) -> Option<(str, str)> {
+    if !id.starts_with("plugin-config:") { return .None }
+    let rest = id[14u64..].clone()
+    let colon_opt: Option<u64> = try rest.find(":")
+    let .Some(colon) = colon_opt else { return .None }
+    let plugin = rest[0..colon].clone()
+    let key = rest[colon + 1u64..].clone()
+    .Some((plugin, key))
+}
+
 /// Cycle the setting identified by id and update the settings panel in place.
-pub fn cycle_setting(mut s: ViewState, id: str) -> bool {
+pub fn cycle_setting(mut s: ViewState, id: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
     if id == "hide-thinking" { s.view.hide_thinking = !s.view.hide_thinking }
     else if id == "output-padding" { s.view.output_pad = UiSettings.cycle_output_pad(s.view.output_pad) }
     else if id == "editor-padding" { s.view.editor_pad = UiSettings.cycle_editor_pad(s.view.editor_pad) }
     else if id == "autocomplete-max-visible" { s.view.autocomplete_max = UiSettings.cycle_autocomplete(s.view.autocomplete_max) }
     else if id == "scrollbar" { s.view.scrollbar = !s.view.scrollbar }
     else if id == "quiet-startup" { s.view.quiet_startup = !s.view.quiet_startup }
+    else if id == "steering-queue" { s.view.steering_all = !s.view.steering_all }
+    else if id == "follow-up-queue" { s.view.follow_up_all = !s.view.follow_up_all }
+    else if id.starts_with("plugin-config:") {
+        let parsed = parse_plugin_config_id(id.clone())
+        let .Some((plugin, key)) = parsed else { return false }
+        let result = plugin_config_cycle(s.workspace.clone(), plugin.clone(), key.clone())
+        match result {
+            .Some(new_value) => { s.notice = "${plugin}.${key}=${new_value}" },
+            .None => {
+                s.notice = "edit with: harness extension config ${plugin} ${key}=VALUE"
+                return false
+            },
+        }
+    }
     else { return false }
     invalidate_render(mut s)
     menu_rebuild_settings(mut s)
@@ -288,22 +398,14 @@ pub fn menu_rebuild_scoped(mut s: ViewState) -> () {
     } else {
         for name in candidates.view_of() {
             let checked = s.scoped_models.contains(name.clone())
-            out.push(MenuItem {
-                id: "scoped:${name}",
-                label: if checked { "[x] ${name}" } else { "[ ] ${name}" },
-                value: if checked { "scoped" } else { "unscoped" },
-                description: "Toggle in Ctrl+P cycle scope (persisted)",
-            })
+            push_menu_item(mut out, "scoped:${name}", if checked { "[x] ${name}" } else { "[ ] ${name}" }, if checked { "scoped" } else { "unscoped" }, "Toggle in Ctrl+P cycle scope (persisted)")
         }
     }
     s.menu.items = out
 }
 
 pub fn open_scoped_menu(mut s: ViewState) {
-    s.menu.close()
-    s.menu.active = true
-    s.menu.kind = .Scoped
-    s.menu.search = true
+    s.menu.open(.Scoped, true)
     menu_rebuild_scoped(mut s)
     s.menu.recompute()
 }
@@ -314,18 +416,8 @@ pub fn menu_rebuild_trust(mut s: ViewState) {
     if s.trust_action == 1u8 || s.trust_action == 2u8 {
         let add = s.trust_action == 1u8
         let verb = if add { "grant" } else { "revoke" }
-        out.push(MenuItem {
-            id: "trust:confirm",
-            label: "Confirm ${verb} trust",
-            value: workspace.clone(),
-            description: if add { "Project content from this workspace may then be selected and injected" } else { "Project content from this workspace becomes untrusted" },
-        })
-        out.push(MenuItem {
-            id: "trust:cancel",
-            label: "Cancel",
-            value: "",
-            description: "Return without changing trust",
-        })
+        push_menu_item(mut out, "trust:confirm", "Confirm ${verb} trust", workspace.clone(), if add { "Project content from this workspace may then be selected and injected" } else { "Project content from this workspace becomes untrusted" })
+        push_menu_item(mut out, "trust:cancel", "Cancel", "", "Return without changing trust")
     } else {
         out.push(MenuItem { id: "trust:add", label: "Grant workspace trust", value: workspace.clone(), description: "Allow project content from this workspace (asks to confirm)" })
         out.push(MenuItem { id: "trust:remove", label: "Revoke workspace trust", value: workspace.clone(), description: "Remove this workspace from trusted roots (asks to confirm)" })
@@ -335,37 +427,182 @@ pub fn menu_rebuild_trust(mut s: ViewState) {
 }
 
 pub fn open_trust_menu(mut s: ViewState, preset: u8) {
-    s.menu.close()
-    s.menu.active = true
-    s.menu.kind = .Trust
-    s.menu.search = false
+    s.menu.open(.Trust, false)
     s.trust_action = preset
     menu_rebuild_trust(mut s)
     s.menu.recompute()
 }
 
-pub fn open_mcp_menu(mut s: ViewState) {
-    s.menu.close()
-    s.menu.active = true
-    s.menu.kind = .Mcp
-    s.menu.search = false
+priv const MCP_ROWS_MAX_BYTES: u64 = 65_536u64
+priv const MCP_MENU_TIMEOUT_NS: u64 = 2_000_000_000u64
+
+priv fn mcp_rows_text(workspace: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
+    let .Some(stdout) = harness.app.run_manager_timeout(["mcp", "rows"], MCP_ROWS_MAX_BYTES, MCP_MENU_TIMEOUT_NS, workspace) else { return .None }
+    manager_rows_text(move stdout)
+}
+
+pub fn mcp_menu_items(move rows: Option<str>) -> Vec<MenuItem> {
     let out = Vec.new<MenuItem>()
-    out.push(MenuItem { id: "mcp:disabled", label: "MCP client unavailable", value: "not supported", description: "HarneSSS v1 uses its native tool protocol; no MCP servers are configured." })
-    out.push(MenuItem { id: "mcp:acp", label: "ACP mcpServers", value: "refused", description: "The ACP initialize capability declares mcpCapabilities false." })
-    s.menu.items = out
+    let count = 0u64
+    match move rows {
+        .Some(text) => {
+            if text.len() <= MCP_ROWS_MAX_BYTES {
+                for line in text.lines() {
+                    if line.is_empty() { continue }
+                    let parts = line.split("\t")
+                    if parts.len() != 6u64 && parts.len() != 7u64 { continue }
+                    let name = parts[0].clone()
+                    let transport = parts[1].clone()
+                    let enabled_flag = parts[2].clone()
+                    let exposure = parts[3].clone()
+                    let timeout_ms = parts[4].clone()
+                    let protocol = parts[5].clone()
+                    let source = if parts.len() == 7u64 { parts[6].clone() } else { "" }
+                    if name.is_empty() || name.len() > 128u64 || transport.is_empty() || transport.len() > 16u64 { continue }
+                    if enabled_flag != "1" && enabled_flag != "0" { continue }
+                    if exposure != "direct" && exposure != "deferred" && exposure != "codemode" && exposure != "hidden" { continue }
+                    if source.len() > 64u64 { continue }
+                    let source_ok = for byte in std.bytes.of_str(source.clone()).view_of() {
+                        if byte < 32u8 || byte == 127u8 { break false }
+                    } else {
+                        true
+                    }
+                    if !source_ok { continue }
+                    let enabled = enabled_flag == "1"
+                    let label = if enabled { "MCP ${name}" } else { "MCP ${name} (disabled)" }
+                    let proto = if protocol == "default" { "" } else { " protocol=${protocol}" }
+                    let source_note = if source.is_empty() { "" } else { " · source=${sanitize_rendered_text(source)}" }
+                    let desc = "${transport} · exposure=${exposure} · timeout=${timeout_ms}ms${proto}${source_note} · manage with harness mcp"
+                    out.push(MenuItem { id: "mcp:server:${name}", label, value: exposure, description: desc })
+                    count += 1u64
+                    if count >= 64u64 { break }
+                }
+            }
+        },
+        .None => push_menu_item(mut out, "mcp:unavailable", "MCP configuration", "unavailable", "Manager unavailable; run harness doctor"),
+    }
+    if count == 0u64 && !(out.len() > 0u64 && out[0].id == "mcp:unavailable") {
+        push_menu_item(mut out, "mcp:none", "MCP servers", "none", "No MCP servers configured; use harness mcp add NAME ...")
+    }
+    out.push(MenuItem { id: "mcp:acp", label: "ACP mcpServers", value: "refused", description: "ACP initialize advertises no MCP servers." })
+    out
+}
+
+pub fn open_mcp_menu(mut s: ViewState) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
+    s.menu.open(.Mcp, false)
+    let rows = mcp_rows_text(s.workspace.clone())
+    s.menu.items = mcp_menu_items(rows)
+    s.menu.recompute()
+}
+
+pub fn mcp_exposure_menu_items(name: str, current: str) -> Vec<MenuItem> {
+    let out = Vec.new<MenuItem>()
+    let modes: [(str, str); 4] = [
+        ("direct", "Expose server tools directly under normalized mcp__ names"),
+        ("deferred", "Discover tools through tool_search before calling"),
+        ("codemode", "Expose through Code Mode namespaces"),
+        ("hidden", "Hide tools from the model while keeping management available"),
+    ]
+    for entry in modes {
+        let mode = entry.0.clone()
+        let active = mode == current
+        let desc = if active { "Current normalized tool exposure" } else { entry.1.clone() }
+        push_menu_item(mut out, "mcp:action:set-exposure:${mode}:${name}", if active { "[x] ${mode}" } else { "[ ] ${mode}" }, if active { "(current)" } else { mode }, move desc)
+    }
+    out.push(MenuItem { id: "mcp:action:server:${name}", label: "Back", value: "back", description: "Return to server actions" })
+    out
+}
+
+pub fn mcp_server_menu_items(name: str) -> Vec<MenuItem> {
+    mcp_server_menu_items_for(name, .None)
+}
+
+pub fn mcp_server_menu_items_for(name: str, exposure_opt: Option<McpExposureInfo>) -> Vec<MenuItem> {
+    let out = Vec.new<MenuItem>()
+    let current = "unknown"
+    let override_note = ""
+    match exposure_opt {
+        .Some(info) => {
+            current = info.exposure.clone()
+            if !info.override_keys.is_empty() { override_note = " · ${info.override_keys.len()} tool overrides" }
+        },
+        .None => (),
+    }
+    out.push(MenuItem { id: "mcp:action:tools:${name}", label: "Show tools and exposure", value: "tools", description: "Fetch normalized mcp__<server>__<tool> names and effective exposure" })
+    out.push(MenuItem { id: "mcp:action:logs:${name}", label: "Show stderr/log tail", value: "logs", description: "Bounded redacted server log tail" })
+    out.push(MenuItem { id: "mcp:action:exposure-menu:${name}", label: "Change exposure", value: current.clone(), description: "Current exposure=${current}${override_note} · direct, deferred, codemode, or hidden" })
+    out.push(MenuItem { id: "mcp:action:reconnect:${name}", label: "Reconnect", value: "reconnect", description: "Reconnect and refresh the server tool catalog" })
+    out.push(MenuItem { id: "mcp:action:enable:${name}", label: "Enable server", value: "enable", description: "Enable this MCP server in the user configuration" })
+    out.push(MenuItem { id: "mcp:action:disable:${name}", label: "Disable server", value: "disable", description: "Disable this MCP server in the user configuration" })
+    out.push(MenuItem { id: "mcp:action:oauth-status:${name}", label: "OAuth status", value: "status", description: "Show stored OAuth credential status without revealing tokens" })
+    out.push(MenuItem { id: "mcp:action:logout:${name}", label: "Sign out (OAuth)", value: "logout", description: "Clear stored OAuth credentials for this server" })
+    out.push(MenuItem { id: "mcp:action:login:${name}", label: "Sign in (OAuth)", value: "login", description: "Begin OAuth sign-in; open the URL, then paste the redirect URL or code" })
+    out.push(MenuItem { id: "mcp:action:back:${name}", label: "Back", value: "back", description: "Return to the MCP server list" })
+    out
+}
+
+pub fn open_mcp_server_menu(mut s: ViewState, name: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
+    let info = mcp_get_exposure(s.workspace.clone(), name.clone())
+    s.menu.items = mcp_server_menu_items_for(name, info)
     s.menu.recompute()
 }
 
 pub fn open_login_prompt(mut s: ViewState, provider: str, model: str) {
-    s.menu.close()
-    s.menu.active = true
-    s.menu.kind = .Login
-    s.menu.search = true
-    s.menu.query = ""
+    s.menu.open(.Login, true)
     s.login_provider = provider.clone()
     s.login_model = model.clone()
+    s.menu.items = [MenuItem { id: "login", label: "API key", value: "${provider} / ${model}", description: "Input is masked and is never added to prompt history" }]
+    s.menu.recompute()
+}
+
+pub fn export_dialog_items(s: ViewState) -> Vec<MenuItem> {
     let out = Vec.new<MenuItem>()
-    out.push(MenuItem { id: "login", label: "API key", value: "${provider} / ${model}", description: "Input is masked and is never added to prompt history" })
-    s.menu.items = out
+    let session_label = if s.session_name.is_empty() { "(transient)" } else { s.session_name }
+    let meta = "session=${session_label} · messages=${s.session_messages} · model=${s.model} · format=redacted"
+    out.push(MenuItem { id: "export:md", label: "Markdown transcript", value: "harness-transcript.md", description: "Write ${s.workspace}/harness-transcript.md · ${meta}" })
+    out.push(MenuItem { id: "export:jsonl", label: "JSONL transcript", value: "harness-transcript.jsonl", description: "Write ${s.workspace}/harness-transcript.jsonl · ${meta}" })
+    out.push(MenuItem { id: "export:html", label: "HTML transcript", value: "harness-transcript.html", description: "Write ${s.workspace}/harness-transcript.html · ${meta} · theme palette" })
+    out.push(MenuItem { id: "export:hint", label: "Custom destination", value: "/export FILE", description: "Type to search formats; run /export RELATIVE-FILE for a custom name · ${meta}" })
+    out
+}
+
+pub fn share_dialog_items(s: ViewState) -> Vec<MenuItem> {
+    let out = Vec.new<MenuItem>()
+    let session_label = if s.session_name.is_empty() { "(transient)" } else { s.session_name }
+    let meta = "session=${session_label} · messages=${s.session_messages} · model=${s.model} · secrets redacted"
+    out.push(MenuItem { id: "share:md", label: "Share bundle (Markdown)", value: "harness-share.md", description: "Write ${s.workspace}/harness-share.md · ${meta}" })
+    out.push(MenuItem { id: "share:jsonl", label: "Share bundle (JSONL)", value: "harness-share.jsonl", description: "Write ${s.workspace}/harness-share.jsonl · ${meta}" })
+    out.push(MenuItem { id: "share:html", label: "Share bundle (HTML)", value: "harness-share.html", description: "Write ${s.workspace}/harness-share.html · ${meta} · theme palette" })
+    out.push(MenuItem { id: "share:hint", label: "Network upload", value: "harness share --destination URL --yes", description: "Network sharing requires explicit CLI approval; the dialog writes local bundles only" })
+    out
+}
+
+pub fn open_export_menu(mut s: ViewState) {
+    s.menu.open(.Export, true)
+    s.menu.items = export_dialog_items(s)
+    s.menu.recompute()
+}
+
+pub fn open_share_menu(mut s: ViewState) {
+    s.menu.open(.Share, true)
+    s.menu.items = share_dialog_items(s)
+    s.menu.recompute()
+}
+
+pub fn changelog_dialog_items() -> Vec<MenuItem> {
+    let out = Vec.new<MenuItem>()
+    out.push(MenuItem { id: "changelog:0.1.0", label: "0.1.0", value: "current", description: "HarneSSS native coding harness release notes" })
+    out.push(MenuItem { id: "changelog:added-surfaces", label: "Version and changelog surfaces", value: "added", description: "harness version [--json], -v, and harness changelog [--json]" })
+    out.push(MenuItem { id: "changelog:added-isolation", label: "Isolated agent directory", value: "added", description: "--agent-dir DIR and HARNESS_AGENT_DIR isolate config, extensions, packages, content, MCP state, and sessions" })
+    out.push(MenuItem { id: "changelog:added-install", label: "Package-source separation", value: "added", description: "Top-level install SOURCE and package-aware remove/uninstall/list --packages/config --inspect" })
+    out.push(MenuItem { id: "changelog:added-update", label: "Self-check and updates", value: "added", description: "harness update --self --check --force, package updates, and --all" })
+    out.push(MenuItem { id: "changelog:added-doctor", label: "Doctor package payloads", value: "added", description: "harness doctor --json reports package payload and config health" })
+    out.push(MenuItem { id: "changelog:ui", label: "Terminal UI parity", value: "phase15", description: "Complete surfaces, pickers, keybindings, image input, extension UI, and performance evidence" })
+    out
+}
+
+pub fn open_changelog_menu(mut s: ViewState) {
+    s.menu.open(.Changelog, true)
+    s.menu.items = changelog_dialog_items()
     s.menu.recompute()
 }

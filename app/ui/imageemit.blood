@@ -1,0 +1,373 @@
+namespace harness.app.ui
+
+/// Host-mediated terminal image emission: builds protocol payloads (kitty APC
+/// graphics, iTerm2 inline OSC, or sixel through a bounded PNG decode + raster
+/// crop/resize) off the render path and writes them after the differential
+/// frame flush, saving/restoring the cursor and clearing placement cells on
+/// removal or mode changes.
+pub const MAX_EMISSION_PAYLOAD_BYTES: u64 = 8u64 * 1024u64 * 1024u64
+pub const MAX_SIXEL_PIXELS: u64 = 1024u64 * 1024u64
+pub const MAX_SIXEL_SIDE: u16 = 512u16
+
+pub struct ImageOutputState {
+    pub active: bool
+    pub generation: u64
+    pub protocol: ImageProtocolChoice
+    pub origin_col: u16
+    pub origin_row: u16
+    pub cols: u16
+    pub rows: u16
+}
+
+pub fn ImageOutputState.new() -> ImageOutputState {
+    ImageOutputState {
+        active: false,
+        generation: 0u64,
+        protocol: .None,
+        origin_col: 0u16,
+        origin_row: 0u16,
+        cols: 0u16,
+        rows: 0u16,
+    }
+}
+
+fn be32(bytes: [u8], at: u64) -> u32 {
+    (bytes[at].to_u32() << 24) | (bytes[at + 1u64].to_u32() << 16) | (bytes[at + 2u64].to_u32() << 8) | bytes[at + 3u64].to_u32()
+}
+
+fn u16_le(bytes: [u8], at: u64) -> u16 {
+    (bytes[at].to_u16()) | (bytes[at + 1u64].to_u16() << 8)
+}
+
+fn paeth(a: i64, b: i64, c: i64) -> i64 {
+    let p = a + b - c
+    let pa = if p >= a { p - a } else { a - p }
+    let pb = if p >= b { p - b } else { b - p }
+    let pc = if p >= c { p - c } else { c - p }
+    if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
+}
+
+pub struct DecodedRaster {
+    pub width: u32
+    pub height: u32
+    pub rgba: Vec<u8>
+}
+
+/// Bounded first-party PNG decoder for sixel emission: 8-bit gray/RGB/RGBA
+/// (and gray+alpha), non-interlaced, standard filters. Rejects other PNG
+/// variants so malformed or unsupported inputs fail closed.
+pub fn decode_png_rgba(bytes: [u8]) -> Option<DecodedRaster> {
+    if bytes.len() < 33u64 { return .None }
+    if bytes[0] != 0x89u8 || bytes[1] != 0x50u8 || bytes[2] != 0x4eu8 || bytes[3] != 0x47u8 { return .None }
+    if bytes[4] != 0x0du8 || bytes[5] != 0x0au8 || bytes[6] != 0x1au8 || bytes[7] != 0x0au8 { return .None }
+    let width = be32(bytes, 16u64)
+    let height = be32(bytes, 20u64)
+    if width == 0u32 || height == 0u32 || width > 4096u32 || height > 4096u32 { return .None }
+    let pixels = width.to_u64() * height.to_u64()
+    if pixels == 0u64 || pixels > MAX_SIXEL_PIXELS { return .None }
+    let bit_depth = bytes[24u64]
+    let color_type = bytes[25u64]
+    let compression = bytes[26u64]
+    let filter = bytes[27u64]
+    let interlace = bytes[28u64]
+    if bit_depth != 8u8 || compression != 0u8 || filter != 0u8 || interlace != 0u8 { return .None }
+    let channels: u64 = match color_type {
+        0u8 => 1u64,
+        2u8 => 3u64,
+        4u8 => 2u64,
+        6u8 => 4u64,
+        _ => return .None,
+    }
+    let idat = std.bytes.Bytes.with_capacity(bytes.len())
+    let at = 8u64
+    let pos = at
+    let seen_ihdr = false
+    let idat_bytes: u64 = 1u64
+    idat_bytes = 0u64
+    while pos + 12u64 <= bytes.len() {
+        let len = be32(bytes, pos).to_u64()
+        if len > bytes.len() - pos - 12u64 { return .None }
+        let kind0 = bytes[pos + 4u64]
+        let kind1 = bytes[pos + 5u64]
+        let kind2 = bytes[pos + 6u64]
+        let kind3 = bytes[pos + 7u64]
+        if kind0 == 0x49u8 && kind1 == 0x48u8 && kind2 == 0x44u8 && kind3 == 0x52u8 { seen_ihdr = true }
+        if kind0 == 0x49u8 && kind1 == 0x44u8 && kind2 == 0x41u8 && kind3 == 0x54u8 {
+            let start = pos + 8u64
+            idat.push_bytes(bytes[start..start + len])
+            idat_bytes += len
+            if idat_bytes > 16u64 * 1024u64 * 1024u64 { return .None }
+        }
+        if kind0 == 0x49u8 && kind1 == 0x45u8 && kind2 == 0x4eu8 && kind3 == 0x44u8 { break }
+        pos += len + 12u64
+    }
+    if !seen_ihdr || idat_bytes == 0u64 { return .None }
+    let row_bytes = width.to_u64() * channels
+    let expected = (row_bytes + 1u64) * height.to_u64()
+    if expected > 64u64 * 1024u64 * 1024u64 { return .None }
+    let opts = std.compress.deflate.Options {}
+    opts.max_out = expected + 64u64
+    opts.size_hint = expected
+    let raw_opt: Option<Vec<u8>> = try { .Some(std.compress.deflate.inflate_zlib(idat.view_of(), opts)?) } catch { _ => .None }
+    let .Some(raw) = raw_opt else { return .None }
+    if raw.len() != expected { return .None }
+    let out = Vec.with_capacity<u8>(pixels * 4u64)
+    let prev = Vec.with_capacity<u8>(row_bytes)
+    let cur = Vec.with_capacity<u8>(row_bytes)
+    for i in 0..row_bytes { prev.push(0u8) }
+    for y in 0..height.to_u64() {
+        let base = y * (row_bytes + 1u64)
+        let ftype = raw[base]
+        cur.clear()
+        for x in 0..row_bytes {
+            let rawb = raw[base + 1u64 + x].to_i64()
+            let a: i64 = if x >= channels { cur[x - channels].to_i64() } else { 0i64 }
+            let b: i64 = prev[x].to_i64()
+            let c: i64 = if x >= channels { prev[x - channels].to_i64() } else { 0i64 }
+            let recon: i64 = match ftype {
+                0u8 => rawb,
+                1u8 => (rawb + a) & 255i64,
+                2u8 => (rawb + b) & 255i64,
+                3u8 => (rawb + ((a + b) / 2i64)) & 255i64,
+                4u8 => (rawb + paeth(a, b, c)) & 255i64,
+                _ => return .None,
+            }
+            cur.push((recon & 255i64).to_u8())
+        }
+        for x in 0..width.to_u64() {
+            let idx = x * channels
+            let r: u8 = if channels == 1u64 || channels == 2u64 { cur[idx] } else { cur[idx] }
+            let g: u8 = if channels == 1u64 { cur[idx] } else if channels == 2u64 { cur[idx] } else { cur[idx + 1u64] }
+            let b: u8 = if channels == 1u64 { cur[idx] } else if channels == 2u64 { cur[idx] } else { cur[idx + 2u64] }
+            let alpha: u8 = if channels == 4u64 { cur[idx + 3u64] } else if channels == 2u64 { cur[idx + 1u64] } else { 255u8 }
+            out.push(r)
+            out.push(g)
+            out.push(b)
+            out.push(alpha)
+        }
+        prev.clear()
+        for x in 0..row_bytes { prev.push(cur[x]) }
+    }
+    .Some(DecodedRaster { width, height, rgba: out })
+}
+
+fn resize_nearest(src: [u8], sw: u64, sh: u64, dw: u64, dh: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(dw * dh * 4u64)
+    for y in 0..dh {
+        let sy = if dh <= 1u64 { 0u64 } else { (y * sh) / dh }
+        for x in 0..dw {
+            let sx = if dw <= 1u64 { 0u64 } else { (x * sw) / dw }
+            let si = (sy * sw + sx) * 4u64
+            out.push(src[si])
+            out.push(src[si + 1u64])
+            out.push(src[si + 2u64])
+            out.push(src[si + 3u64])
+        }
+    }
+    out
+}
+
+fn quantize_rgb332(rgba: [u8], pixels: u64) -> (Vec<u8>, Vec<u8>) {
+    let used = Vec.with_capacity<u8>(256u64)
+    let remap = Vec.with_capacity<u8>(256u64)
+    for i in 0..256u64 { remap.push(255u8) }
+    let indices = Vec.with_capacity<u8>(pixels)
+    for i in 0..pixels {
+        let r = rgba[i * 4u64] >> 5u8
+        let g = rgba[i * 4u64 + 1u64] >> 5u8
+        let b = rgba[i * 4u64 + 2u64] >> 6u8
+        let key = (r.to_u64() << 5u64) | (g.to_u64() << 2u64) | b.to_u64()
+        if remap[key] == 255u8 {
+            let id = used.len().to_u8()
+            remap[key] = id
+            used.push(id)
+        }
+        indices.push(remap[key])
+    }
+    let palette = Vec.with_capacity(used.len() * 3u64)
+    for i in 0..256u64 {
+        let id = remap[i]
+        if id == 255u8 { continue }
+        let key = i
+        let r = (key >> 5u64) & 7u64
+        let g = (key >> 2u64) & 7u64
+        let b = key & 3u64
+        palette.push((r * 255u64 / 7u64).to_u8())
+        palette.push((g * 255u64 / 7u64).to_u8())
+        palette.push((b * 255u64 / 3u64).to_u8())
+    }
+    (palette, indices)
+}
+
+/// Builds an APC sequence with correct chunk continuation markers and source
+/// crop keys. Kept separate from the test-only compact helper in imageinput.
+fn apc_crop_sequence_correct(image_b64: str, src_w: u32, src_h: u32, cols: u16, rows: u16, crop: CropRect) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(image_b64.len() + 160u64)
+    let keys = "a=T,f=100,s=${src_w},v=${src_h},c=${cols},r=${rows},x=${crop.x},y=${crop.y},w=${crop.width},h=${crop.height}"
+    let total = image_b64.len()
+    let at = 0u64
+    let first = true
+    while at < total {
+        let end = if at + 4096u64 < total { at + 4096u64 } else { total }
+        let more = end < total
+        out.push_bytes(std.bytes.of_str("\u{1b}_G"))
+        if first {
+            out.push_bytes(std.bytes.of_str(keys))
+            if more { out.push_bytes(std.bytes.of_str(",m=1")) }
+            out.push_byte(0x3bu8)
+            first = false
+        } else {
+            out.push_bytes(std.bytes.of_str(if more { "m=1;" } else { "m=0;" }))
+        }
+        out.push_bytes(std.bytes.of_str(image_b64[at..end]))
+        out.push_bytes(std.bytes.of_str("\u{1b}\\"))
+        at = end
+    }
+    out
+}
+
+/// Builds a host emission payload off the render path from bounded source
+/// bytes and placement geometry. Returns None when the protocol cannot honor
+/// the image format (for example sixel for non-PNG input).
+pub fn build_image_emission(protocol: ImageProtocolChoice, raw: [u8], img_w: u32, img_h: u32, region_cols: u16, region_rows: u16, cell_px_w: u16, cell_px_h: u16, fit: ImageFit) -> Option<ImageEmission> {
+    if raw.len() == 0u64 || raw.len() > bimg.MAX_SOURCE_BYTES || img_w == 0u32 || img_h == 0u32 { return .None }
+    if region_cols == 0u16 || region_rows == 0u16 { return .None }
+    match protocol {
+        .None => .None,
+        .ApcGraphics => {
+            let placement = display_placement(img_w, img_h, region_cols, region_rows, cell_px_w, cell_px_h, fit)
+            let box = CellBox { cols: placement.cols, rows: placement.rows }
+            let crop = CropRect { x: placement.crop_x, y: placement.crop_y, width: placement.crop_width, height: placement.crop_height }
+            let b64 = std.enc.base64_str(raw, .Standard)
+            let payload = apc_crop_sequence_correct(b64, img_w, img_h, box.cols, box.rows, crop)
+            if payload.len() > MAX_EMISSION_PAYLOAD_BYTES { return .None }
+            .Some(ImageEmission { protocol: .ApcGraphics, cols: box.cols, rows: box.rows, crop_x: crop.x, crop_y: crop.y, crop_w: crop.width, crop_h: crop.height, payload })
+        },
+        .InlineOsc => {
+            // Inline OSC has no source crop; Cover requests fall back to contain.
+            let box = fit_cell_box(img_w, img_h, region_cols, region_rows, cell_px_w, cell_px_h)
+            let b64 = std.enc.base64_str(raw, .Standard)
+            let seq = "width=${box.cols};height=${box.rows};preserveAspectRatio=0;size=${raw.len()}:${b64}"
+            let out = Vec.with_capacity<u8>(seq.len() + 32u64)
+            out.push_bytes(std.bytes.of_str("\u{1b}]1337;File=inline=1;"))
+            out.push_bytes(std.bytes.of_str(seq))
+            out.push_byte(0x07u8)
+            if out.len() > MAX_EMISSION_PAYLOAD_BYTES { return .None }
+            .Some(ImageEmission { protocol: .InlineOsc, cols: box.cols, rows: box.rows, crop_x: 0u32, crop_y: 0u32, crop_w: img_w, crop_h: img_h, payload: out })
+        },
+        .Sixel => {
+            let raster = decode_png_rgba(raw) ?? return .None
+            let placement = display_placement(img_w, img_h, region_cols, region_rows, cell_px_w, cell_px_h, fit)
+            let box = CellBox { cols: placement.cols, rows: placement.rows }
+            let crop = CropRect { x: placement.crop_x, y: placement.crop_y, width: placement.crop_width, height: placement.crop_height }
+            if crop.width == 0u32 || crop.height == 0u32 || crop.x + crop.width > raster.width || crop.y + crop.height > raster.height { return .None }
+            let dw = box.cols.to_u64() * cell_px_w.to_u64()
+            let dh = box.rows.to_u64() * cell_px_h.to_u64()
+            if dw > MAX_SIXEL_SIDE.to_u64() { dw = MAX_SIXEL_SIDE.to_u64() }
+            if dh > MAX_SIXEL_SIDE.to_u64() { dh = MAX_SIXEL_SIDE.to_u64() }
+            if dw == 0u64 { dw = 1u64 }
+            if dh == 0u64 { dh = 1u64 }
+            let cropped = Vec.with_capacity<u8>(crop.width.to_u64() * crop.height.to_u64() * 4u64)
+            for yy in 0..crop.height.to_u64() {
+                let row_start = ((crop.y.to_u64() + yy) * raster.width.to_u64() + crop.x.to_u64()) * 4u64
+                let row_len = crop.width.to_u64() * 4u64
+                cropped.push_bytes(raster.rgba[row_start..row_start + row_len])
+            }
+            let resized = resize_nearest(cropped.view_of(), crop.width.to_u64(), crop.height.to_u64(), dw, dh)
+            let (palette, indices) = quantize_rgb332(resized.view_of(), dw * dh)
+            let sixel = match sixel_encode(dw.to_u16(), dh.to_u16(), palette.view_of(), indices.view_of()) {
+                .Some(text) => text,
+                .None => return .None,
+            }
+            let payload = std.bytes.of_str(sixel)
+            if payload.len() > MAX_EMISSION_PAYLOAD_BYTES { return .None }
+            .Some(ImageEmission { protocol: .Sixel, cols: box.cols, rows: box.rows, crop_x: crop.x, crop_y: crop.y, crop_w: crop.width, crop_h: crop.height, payload })
+        },
+    }
+}
+
+fn protocol_clear_bytes(protocol: ImageProtocolChoice, cols: u16, rows: u16, origin_col: u16, origin_row: u16) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(if protocol is .ApcGraphics { 16u64 } else { rows.to_u64() * 24u64 + 16u64 })
+    match protocol {
+        .ApcGraphics => {
+            out.push_bytes(std.bytes.of_str("\u{1b}_Ga=d,d=A\u{1b}\\"))
+        },
+        .InlineOsc | .Sixel => {
+            out.push_bytes(std.bytes.of_str("\u{1b}7"))
+            for r in 0..rows.to_u64() {
+                out.push_bytes(std.bytes.of_str("\u{1b}[${origin_row.to_u64() + r + 1u64};${origin_col.to_u64() + 1u64}H"))
+                out.push_bytes(std.bytes.of_str("\u{1b}[2K"))
+            }
+            out.push_bytes(std.bytes.of_str("\u{1b}8"))
+        },
+        .None => (),
+    }
+    out
+}
+
+fn emission_move_bytes(origin_col: u16, origin_row: u16) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(24u64)
+    out.push_bytes(std.bytes.of_str("\u{1b}7\u{1b}["))
+    out.push_bytes(std.bytes.of_str("${origin_row.to_u64() + 1u64};${origin_col.to_u64() + 1u64}H"))
+    out
+}
+
+/// Synchronizes the terminal image layer with ViewState after a frame flush.
+/// Returns `(cleared, active)`: `cleared` means old image cells were removed
+/// with line erases, so the caller must force a full grid repaint before the
+/// next frame reaches the terminal.
+pub fn sync_image_output(mut out: ImageOutputState, mut host: terminal.Host, s: ViewState, term_cols: u16, term_rows: u16, regular_mode: bool) -> (bool, bool) needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    let has_want = !regular_mode && s.image_generation != 0u64 && match s.image_emission {
+        .Some(em) => em.payload.len() > 0u64 && em.cols > 0u16 && em.rows > 0u16,
+        .None => false,
+    }
+    if !has_want {
+        if out.active {
+            let clear = protocol_clear_bytes(out.protocol, out.cols, out.rows, out.origin_col, out.origin_row)
+            let _ = host.write(clear.view_of())
+            out.active = false
+            out.generation = 0u64
+            return (true, false)
+        }
+        return (false, false)
+    }
+    let em = match s.image_emission {
+        .Some(entry) => entry,
+        .None => return (false, out.active),
+    }
+    let box_cols = std.num.min<u16>(em.cols, if term_cols > 2u16 { term_cols - 2u16 } else { 1u16 })
+    let box_rows = std.num.min<u16>(em.rows, if term_rows > 2u16 { term_rows - 2u16 } else { 1u16 })
+    if box_cols == 0u16 || box_rows == 0u16 { return (false, out.active) }
+    let origin_col = (term_cols - box_cols) / 2u16
+    let origin_row = (term_rows - box_rows) / 2u16
+    let unchanged = out.active && out.generation == s.image_generation && out.protocol == em.protocol && out.cols == box_cols && out.rows == box_rows && out.origin_col == origin_col && out.origin_row == origin_row
+    if unchanged { return (false, true) }
+    if out.active {
+        let clear = protocol_clear_bytes(out.protocol, out.cols, out.rows, out.origin_col, out.origin_row)
+        let _ = host.write(clear.view_of())
+        out.active = false
+        out.generation = 0u64
+        // Emit the replacement only after the caller repaints the restored grid.
+        return (true, false)
+    }
+    let frame = emission_move_bytes(origin_col, origin_row)
+    frame.push_bytes(em.payload.view_of())
+    frame.push_bytes(std.bytes.of_str("\u{1b}8"))
+    let _ = host.write(frame.view_of())
+    out.active = true
+    out.generation = s.image_generation
+    out.protocol = em.protocol
+    out.origin_col = origin_col
+    out.origin_row = origin_row
+    out.cols = box_cols
+    out.rows = box_rows
+    (false, true)
+}
+
+pub fn clear_image_output(mut out: ImageOutputState, mut host: terminal.Host) needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    if out.active {
+        let clear = protocol_clear_bytes(out.protocol, out.cols, out.rows, out.origin_col, out.origin_row)
+        let _ = host.write(clear.view_of())
+        out.active = false
+    }
+}
