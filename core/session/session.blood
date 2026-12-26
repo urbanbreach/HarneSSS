@@ -1,6 +1,9 @@
 namespace harness.session
 
-pub const FORMAT_VERSION: u8 = 1u8
+pub const FORMAT_VERSION: u8 = 2u8
+pub const LEGACY_FORMAT_VERSION: u8 = 1u8
+pub const MAX_TREE_ENTRIES: u64 = 65_536u64
+pub const MAX_ROUTER_STATE_BYTES: u64 = 16_384u64
 pub const MAX_TAIL_BYTES: u64 = 4u64 * 1024u64 * 1024u64
 pub const SIDE_FILE_THRESHOLD: u64 = 64u64 * 1024u64
 pub const MAX_SIDE_BYTES: u64 = harness.frame.MAX_PAYLOAD
@@ -9,6 +12,11 @@ pub const SNAPSHOT_HEADER_LEN: u64 = 32u64
 pub const SIDE_HEADER_LEN: u64 = 20u64
 pub const REFERENCE_HEADER_LEN: u64 = 28u64
 pub const RECORD_HEADER_LEN: u64 = 9u64
+pub const MAX_CUSTOM_ENTRIES: u64 = 256u64
+pub const MAX_CUSTOM_MESSAGES: u64 = 256u64
+pub const MAX_SESSION_LABELS: u64 = 256u64
+pub const MAX_CUSTOM_PAYLOAD_BYTES: u64 = 16_384u64
+pub const MAX_SESSION_NAME_BYTES: u64 = 64u64
 
 @derive(Eq, Copy)
 pub enum Issue {
@@ -61,6 +69,43 @@ pub struct Operation {
 }
 
 @derive(std.Json, Eq)
+pub struct TreeEntry {
+    pub id: str
+    pub parent: str
+    pub message: harness.provider.Message
+    pub router_state: str = ""
+}
+
+/// Branch-scoped extension state persisted with the session branch. `branch`
+/// names the tree node at which the entry was appended; an empty branch is
+/// session-root scoped.
+@derive(std.Json, Eq)
+pub struct CustomEntry {
+    pub id: str
+    pub branch: str = ""
+    pub kind: str
+    pub data: str
+}
+
+/// Branch-scoped extension message. Custom messages live alongside the model
+/// transcript and are reconstructed for the active branch only.
+@derive(std.Json, Eq)
+pub struct CustomMessage {
+    pub id: str
+    pub branch: str = ""
+    pub name: str
+    pub content: str
+}
+
+/// Label attached to the session (`target == ""`), a tree node, or a custom
+/// entry/message id.
+@derive(std.Json, Eq)
+pub struct SessionLabel {
+    pub target: str
+    pub label: str
+}
+
+@derive(std.Json, Eq)
 pub struct AgentState {
     pub messages: Vec<harness.provider.Message>
     pub turn: u64
@@ -70,6 +115,26 @@ pub struct AgentState {
     pub max_turns: u64
     pub pending: Vec<Operation>
     pub uncertain: Vec<Operation>
+    pub context_summary: str = ""
+    pub summary_upto: u64 = 0u64
+    pub branch_summary: str = ""
+    pub branch_files: Vec<str> = []
+    pub model: str = ""
+    pub thinking: str = ""
+    pub cwd: str = ""
+    pub usage_input: u64 = 0u64
+    pub usage_output: u64 = 0u64
+    pub usage_cache_read: u64 = 0u64
+    pub usage_cache_write: u64 = 0u64
+    pub usage_reasoning: u64 = 0u64
+    pub cost_micros: u64 = 0u64
+    pub tree: Vec<TreeEntry> = []
+    pub leaf: str = ""
+    pub router_state: str = ""
+    pub custom_entries: Vec<CustomEntry> = []
+    pub custom_messages: Vec<CustomMessage> = []
+    pub session_name: str = ""
+    pub labels: Vec<SessionLabel> = []
 }
 
 @derive(Eq)
@@ -133,6 +198,10 @@ priv fn invalid_payload() -> Error {
     Error.InvalidPayload
 }
 
+priv fn supported_version(version: u8) -> bool {
+    version == FORMAT_VERSION || version == LEGACY_FORMAT_VERSION
+}
+
 priv fn text(bytes: [u8]) -> str fails { Error } {
     let value = std.text.from_utf8_slice(bytes) ?? ""
     if value.is_empty() && !bytes.is_empty() {
@@ -152,19 +221,23 @@ pub fn encode_operation(operation: Operation) -> Vec<u8> {
     out.into_vec()
 }
 
-pub fn decode_operation(bytes: [u8]) -> Operation fails { Error } {
+priv fn decode_json_payload<T: std.Json>(bytes: [u8]) -> T fails { Error } {
     if bytes.len() < 1u64 {
         fail Error.InvalidPayload
     }
-    if bytes[0] != FORMAT_VERSION {
+    if !supported_version(bytes[0]) {
         fail Error.UnsupportedVersion
     }
     let source = text(bytes[1u64..])?
     try {
-        std.json.decode<Operation>(source)?
+        std.json.decode<T>(source)?
     } catch {
         std.json.Bad { .. } => fail Error.InvalidPayload,
     }
+}
+
+pub fn decode_operation(bytes: [u8]) -> Operation fails { Error } {
+    decode_json_payload<Operation>(bytes)?
 }
 
 pub fn encode_message(message: harness.provider.Message) -> Vec<u8> {
@@ -174,24 +247,475 @@ pub fn encode_message(message: harness.provider.Message) -> Vec<u8> {
 }
 
 pub fn decode_message(bytes: [u8]) -> harness.provider.Message fails { Error } {
-    if bytes.len() < 1u64 {
-        fail Error.InvalidPayload
-    }
-    if bytes[0] != FORMAT_VERSION {
-        fail Error.UnsupportedVersion
-    }
-    let source = text(bytes[1u64..])?
-    try {
-        std.json.decode<harness.provider.Message>(source)?
-    } catch {
-        std.json.Bad { .. } => fail Error.InvalidPayload,
-    }
+    decode_json_payload<harness.provider.Message>(bytes)?
 }
 
 pub fn encode_agent_state(state: AgentState) -> Vec<u8> {
+    let encoded_state = state.clone()
+    if !encoded_state.tree.is_empty() {
+        let branch = branch_messages(encoded_state.tree.view_of(), encoded_state.leaf.clone())
+        if branch is .Some(messages) && messages == encoded_state.messages {
+            encoded_state.messages = []
+        }
+        sync_active_router_state(mut encoded_state)
+    }
     let out = std.bytes.Bytes.new()
-    put_json(mut out, std.json.encode(state))
+    put_json(mut out, std.json.encode(encoded_state))
     out.into_vec()
+}
+
+/// Router state is a JSON object stored per session branch. Empty means no
+/// state has been recorded for that branch yet.
+pub fn valid_router_state(text: str) -> bool {
+    if text.is_empty() { return true }
+    if text.len() > MAX_ROUTER_STATE_BYTES { return false }
+    let bytes = std.bytes.of_str(text)
+    let cursor = std.json.Cursor.new(bytes.view_of())
+    let kind_opt: Option<std.json.Kind> = try {
+        .Some(cursor.kind()?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    if kind_opt != .Some(.Object) { return false }
+    let raw_opt: Option<u64> = try {
+        .Some(cursor.raw()?.len())
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    raw_opt == .Some(text.len())
+}
+
+priv fn sync_active_router_state(mut state: AgentState) -> () {
+    if state.leaf.is_empty() { return }
+    for index in 0..state.tree.len() {
+        if state.tree[index].id != state.leaf { continue }
+        if state.router_state.is_empty() {
+            state.router_state = state.tree[index].router_state.clone()
+        } else {
+            state.tree[index].router_state = state.router_state.clone()
+        }
+        return
+    }
+}
+
+/// Router state recorded for a specific persisted branch leaf.
+pub fn router_state_for_leaf(entries: [TreeEntry], leaf: str) -> Option<str> {
+    if leaf.is_empty() {
+        if entries.is_empty() { return .Some("") }
+        return .None
+    }
+    for entry in entries {
+        if entry.id == leaf { return .Some(entry.router_state.clone()) }
+    }
+    .None
+}
+
+/// Active branch router state, falling back to the top-level field for
+/// legacy states without a tree.
+pub fn active_router_state(state: AgentState) -> Option<str> {
+    if state.leaf.is_empty() {
+        if !state.tree.is_empty() { return .None }
+        return .Some(state.router_state.clone())
+    }
+    let from_tree = router_state_for_leaf(state.tree.view_of(), state.leaf.clone())?
+    if from_tree.is_empty() && !state.router_state.is_empty() { return .Some(state.router_state.clone()) }
+    .Some(from_tree)
+}
+
+/// Persist JSON router state for a branch leaf. The active leaf also mirrors
+/// the state into the top-level field; other leaves stay isolated.
+pub fn set_branch_router_state(mut state: AgentState, leaf: str, value: str) -> bool {
+    if !valid_router_state(value.clone()) { return false }
+    if leaf.is_empty() || state.tree.is_empty() { return false }
+    let updated = for index in 0..state.tree.len() {
+        if state.tree[index].id == leaf {
+            state.tree[index].router_state = value.clone()
+            if state.leaf == leaf {
+                state.router_state = value.clone()
+            }
+            break true
+        }
+    } else {
+        false
+    }
+    updated
+}
+
+priv fn valid_tree_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 128u64 { return false }
+    for scalar in id.chars() {
+        if scalar < 0x20u32 || scalar == 0x7fu32 { return false }
+    }
+    true
+}
+
+pub fn valid_session_name(name: str) -> bool {
+    if name.is_empty() { return true }
+    if name.len() > MAX_SESSION_NAME_BYTES { return false }
+    for scalar in name.chars() {
+        let valid = (scalar >= 'a' && scalar <= 'z') || (scalar >= 'A' && scalar <= 'Z') || (scalar >= '0' && scalar <= '9') || scalar == '-' || scalar == '_'
+        if !valid { return false }
+    }
+    true
+}
+
+priv fn valid_custom_kind(kind: str) -> bool {
+    if kind.is_empty() || kind.len() > 64u64 { return false }
+    for scalar in kind.chars() {
+        let valid = (scalar >= 'a' && scalar <= 'z') || (scalar >= '0' && scalar <= '9') || scalar == '.' || scalar == '_' || scalar == '-'
+        if !valid { return false }
+    }
+    true
+}
+
+priv fn valid_label_value(label: str) -> bool {
+    if label.is_empty() || label.len() > 64u64 { return false }
+    for scalar in label.chars() {
+        let valid = (scalar >= 'a' && scalar <= 'z') || (scalar >= 'A' && scalar <= 'Z') || (scalar >= '0' && scalar <= '9') || scalar == '.' || scalar == '_' || scalar == '-' || scalar == ':' || scalar == '/'
+        if !valid { return false }
+    }
+    true
+}
+
+priv fn valid_custom_identity(id: str) -> bool {
+    if !valid_tree_id(id) { return false }
+    for scalar in id.chars() {
+        if scalar == ' ' || scalar == '\t' || scalar == '\n' || scalar == '\r' { return false }
+    }
+    true
+}
+
+priv fn tree_contains_node(entries: [TreeEntry], id: str) -> bool {
+    for entry in entries {
+        if entry.id == id { return true }
+    }
+    false
+}
+
+priv fn custom_id_exists(tree: [TreeEntry], entries: [CustomEntry], messages: [CustomMessage], id: str) -> bool {
+    if tree_contains_node(tree, id.clone()) { return true }
+    for entry in entries {
+        if entry.id == id { return true }
+    }
+    for message in messages {
+        if message.id == id { return true }
+    }
+    false
+}
+
+priv fn validate_custom_fields(tree: [TreeEntry], entries: [CustomEntry], messages: [CustomMessage], session_name: str, labels: [SessionLabel]) fails { Error } {
+    if entries.len() > MAX_CUSTOM_ENTRIES || messages.len() > MAX_CUSTOM_MESSAGES || labels.len() > MAX_SESSION_LABELS {
+        fail Error.InvalidPayload
+    }
+    if !valid_session_name(session_name) { fail Error.InvalidPayload }
+    let seen = Map.new<str, u64>()
+    for node in tree {
+        seen.insert(node.id.clone(), 1u64)
+    }
+    for entry in entries {
+        if !valid_custom_identity(entry.id) || seen.contains(entry.id.clone()) { fail Error.InvalidPayload }
+        if !valid_custom_kind(entry.kind) || entry.data.len() > MAX_CUSTOM_PAYLOAD_BYTES { fail Error.InvalidPayload }
+        if !entry.branch.is_empty() {
+            if !valid_custom_identity(entry.branch) || !tree_contains_node(tree, entry.branch.clone()) { fail Error.InvalidPayload }
+        }
+        seen.insert(entry.id.clone(), 1u64)
+    }
+    for message in messages {
+        if !valid_custom_identity(message.id) || seen.contains(message.id.clone()) { fail Error.InvalidPayload }
+        if message.name.is_empty() || message.name.len() > 128u64 || message.content.len() > MAX_CUSTOM_PAYLOAD_BYTES { fail Error.InvalidPayload }
+        for scalar in message.name.chars() {
+            if scalar < 0x20u32 || scalar == 0x7fu32 { fail Error.InvalidPayload }
+        }
+        if !message.branch.is_empty() {
+            if !valid_custom_identity(message.branch) || !tree_contains_node(tree, message.branch.clone()) { fail Error.InvalidPayload }
+        }
+        seen.insert(message.id.clone(), 1u64)
+    }
+    for index in 0..labels.len() {
+        let label = labels[index]
+        if (!label.target.is_empty() && !valid_custom_identity(label.target)) || !valid_label_value(label.label) {
+            fail Error.InvalidPayload
+        }
+        if !label.target.is_empty() && !seen.contains(label.target.clone()) {
+            fail Error.InvalidPayload
+        }
+        for previous in 0..index {
+            if labels[previous].target == label.target && labels[previous].label == label.label {
+                fail Error.InvalidPayload
+            }
+        }
+    }
+}
+
+pub fn branch_contains_node(entries: [TreeEntry], leaf: str, node_id: str) -> bool {
+    if node_id.is_empty() { return true }
+    if leaf.is_empty() { return false }
+    let current = leaf.clone()
+    let steps = 0u64
+    while !current.is_empty() && steps <= entries.len() {
+        if current == node_id { return true }
+        let parent = ""
+        for entry in entries {
+            if entry.id == current {
+                parent = entry.parent.clone()
+                break
+            }
+        }
+        current = parent
+        steps += 1u64
+    }
+    false
+}
+
+pub fn append_custom_entry(mut state: AgentState, entry: CustomEntry) -> bool {
+    if state.custom_entries.len() >= MAX_CUSTOM_ENTRIES { return false }
+    if !valid_custom_identity(entry.id.clone()) || custom_id_exists(state.tree.view_of(), state.custom_entries.view_of(), state.custom_messages.view_of(), entry.id.clone()) { return false }
+    if !valid_custom_kind(entry.kind.clone()) || entry.data.len() > MAX_CUSTOM_PAYLOAD_BYTES { return false }
+    if !entry.branch.is_empty() && !tree_contains_node(state.tree.view_of(), entry.branch.clone()) { return false }
+    state.custom_entries.push(entry.clone())
+    true
+}
+
+pub fn append_custom_entry_at_leaf(mut state: AgentState, id: str, kind: str, data: str) -> bool {
+    let branch = state.leaf.clone()
+    append_custom_entry(mut state, CustomEntry { id: id.clone(), branch, kind: kind.clone(), data: data.clone() })
+}
+
+pub fn append_custom_message(mut state: AgentState, message: CustomMessage) -> bool {
+    if state.custom_messages.len() >= MAX_CUSTOM_MESSAGES { return false }
+    if !valid_custom_identity(message.id.clone()) || custom_id_exists(state.tree.view_of(), state.custom_entries.view_of(), state.custom_messages.view_of(), message.id.clone()) { return false }
+    if message.name.is_empty() || message.name.len() > 128u64 || message.content.len() > MAX_CUSTOM_PAYLOAD_BYTES { return false }
+    for scalar in message.name.chars() {
+        if scalar < 0x20u32 || scalar == 0x7fu32 { return false }
+    }
+    if !message.branch.is_empty() && !tree_contains_node(state.tree.view_of(), message.branch.clone()) { return false }
+    state.custom_messages.push(message.clone())
+    true
+}
+
+pub fn append_custom_message_at_leaf(mut state: AgentState, id: str, name: str, content: str) -> bool {
+    let branch = state.leaf.clone()
+    append_custom_message(mut state, CustomMessage { id: id.clone(), branch, name: name.clone(), content: content.clone() })
+}
+
+pub fn set_session_name(mut state: AgentState, name: str) -> bool {
+    if !valid_session_name(name.clone()) { return false }
+    state.session_name = name.clone()
+    true
+}
+
+pub fn set_session_label(mut state: AgentState, target: str, label: str) -> bool {
+    if !valid_label_value(label.clone()) || state.labels.len() >= MAX_SESSION_LABELS { return false }
+    if !target.is_empty() && !custom_id_exists(state.tree.view_of(), state.custom_entries.view_of(), state.custom_messages.view_of(), target.clone()) { return false }
+    for existing in state.labels.view_of() {
+        if existing.target == target && existing.label == label { return true }
+    }
+    state.labels.push(SessionLabel { target: target.clone(), label: label.clone() })
+    true
+}
+
+pub fn remove_session_label(mut state: AgentState, target: str, label: str) -> bool {
+    let kept = Vec.new<SessionLabel>()
+    let removed = false
+    let items = std.mem.take(mut state.labels)
+    for item in move items {
+        if item.target == target && item.label == label {
+            removed = true
+        } else {
+            kept.push(move item)
+        }
+    }
+    state.labels = kept
+    removed
+}
+
+pub fn labels_for_target(state: AgentState, target: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    for item in state.labels.view_of() {
+        if item.target == target { out.push(item.label.clone()) }
+    }
+    out
+}
+
+pub fn branch_custom_entries(state: AgentState, leaf: str) -> Vec<CustomEntry> {
+    let out = Vec.new<CustomEntry>()
+    for entry in state.custom_entries.view_of() {
+        if branch_contains_node(state.tree.view_of(), leaf.clone(), entry.branch.clone()) {
+            out.push(entry.clone())
+        }
+    }
+    out
+}
+
+pub fn branch_custom_messages(state: AgentState, leaf: str) -> Vec<CustomMessage> {
+    let out = Vec.new<CustomMessage>()
+    for message in state.custom_messages.view_of() {
+        if branch_contains_node(state.tree.view_of(), leaf.clone(), message.branch.clone()) {
+            out.push(message.clone())
+        }
+    }
+    out
+}
+
+pub fn encode_extension_state_payload(state: AgentState) -> Vec<u8> {
+    let encoded = encode_agent_state(state)
+    let out = std.bytes.Bytes.with_capacity(encoded.len() + 2u64)
+    out.push_byte(FORMAT_VERSION)
+    out.push_byte(65u8)
+    out.push_bytes(encoded.view_of())
+    out.into_vec()
+}
+
+pub fn apply_extension_state_payload(move state: AgentState, payload: [u8]) -> AgentState fails { Error } {
+    if payload.len() < 2u64 || payload[0] != FORMAT_VERSION || payload[1] != 65u8 {
+        fail Error.InvalidPayload
+    }
+    decode_agent_state(payload[2..])?
+}
+
+pub fn append_extension_state(log_path: str, sequence: u64, state: AgentState) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, harness.frame.Error, Error } {
+    let payload = encode_extension_state_payload(state)
+    append_payload(log_path, sequence, payload.view_of())?
+}
+
+priv fn validate_tree(entries: [TreeEntry], leaf: str) fails { Error } {
+    if entries.len() > MAX_TREE_ENTRIES { fail Error.InvalidPayload }
+    let index_by_id = Map.new<str, u64>()
+    for index in 0..entries.len() {
+        let entry = entries[index]
+        if !valid_tree_id(entry.id) || index_by_id.contains(entry.id.clone()) {
+            fail Error.InvalidPayload
+        }
+        if !valid_router_state(entry.router_state) { fail Error.InvalidPayload }
+        index_by_id.insert(entry.id.clone(), index)
+    }
+    if !leaf.is_empty() && !index_by_id.contains(leaf.clone()) {
+        fail Error.InvalidPayload
+    }
+    let states = Vec.new<u8>()
+    for _ in 0..entries.len() { states.push(0u8) }
+    for start in 0..entries.len() {
+        if states[start] == 2u8 { continue }
+        let path = Vec.new<u64>()
+        let current = start
+        loop {
+            if states[current] == 2u8 { break }
+            if states[current] == 1u8 { fail Error.InvalidPayload }
+            states[current] = 1u8
+            path.push(current)
+            let parent = entries[current].parent.clone()
+            if parent.is_empty() { break }
+            let parent_opt = index_by_id.lookup(parent)
+            let .Some(parent_index) = parent_opt else { fail Error.InvalidPayload }
+            if parent_index == current { fail Error.InvalidPayload }
+            current = parent_index
+        }
+        for index in path.view_of() { states[index] = 2u8 }
+    }
+}
+
+pub fn tree_path(entries: [TreeEntry], leaf: str) -> Option<Vec<TreeEntry>> {
+    if leaf.is_empty() { return .Some([]) }
+    let reversed = Vec.new<TreeEntry>()
+    let current = leaf.clone()
+    let steps = 0u64
+    while !current.is_empty() {
+        if steps > entries.len() { return .None }
+        let found: Option<u64> = .None
+        for index in 0..entries.len() {
+            if entries[index].id == current {
+                found = .Some(index)
+                break
+            }
+        }
+        let .Some(index) = found else { return .None }
+        reversed.push(entries[index].clone())
+        current = entries[index].parent.clone()
+        steps += 1u64
+    }
+    let out = Vec.new<TreeEntry>()
+    let cursor = reversed.len()
+    while cursor > 0u64 {
+        cursor -= 1u64
+        out.push(reversed[cursor].clone())
+    }
+    .Some(out)
+}
+
+/// Reconstructed messages for a leaf branch. Empty leaf returns the initial
+/// empty message list; malformed cycles/missing parents return .None.
+pub fn branch_messages(entries: [TreeEntry], leaf: str) -> Option<Vec<harness.provider.Message>> {
+    let path = tree_path(entries, leaf)?
+    let out = Vec.new<harness.provider.Message>()
+    for entry in path.view_of() {
+        out.push(entry.message.clone())
+    }
+    .Some(out)
+}
+
+/// Switch an existing state to another persisted leaf, rebuilding the active
+/// messages from the tree while preserving usage, metadata, and the full tree.
+pub fn state_at_leaf(state: AgentState, leaf: str) -> Option<AgentState> {
+    let messages = branch_messages(state.tree.view_of(), leaf.clone())?
+    let branch_router_state = router_state_for_leaf(state.tree.view_of(), leaf.clone())?
+    let next = state.clone()
+    next.messages = messages
+    next.leaf = leaf.clone()
+    next.current = ""
+    next.status = .Ready
+    next.router_state = branch_router_state
+    .Some(next)
+}
+
+pub fn tree_node_for(entries: [TreeEntry], parent: str, move message: harness.provider.Message) -> TreeEntry {
+    let sequence = entries.len() + 1u64
+    let id = "n${sequence}"
+    while true {
+        let collision = false
+        for entry in entries {
+            if entry.id == id { collision = true }
+        }
+        if !collision { break }
+        sequence += 1u64
+        id = "n${sequence}"
+    }
+    TreeEntry { id, parent: parent.clone(), message }
+}
+
+/// Build a deterministic parent chain from `messages` for legacy snapshots, or
+/// validate an existing persisted tree.
+priv fn reconcile_leaf_router_state(mut state: AgentState) fails { Error } {
+    if state.leaf.is_empty() { return }
+    for index in 0..state.tree.len() {
+        if state.tree[index].id != state.leaf { continue }
+        if state.tree[index].router_state.is_empty() {
+            state.tree[index].router_state = state.router_state.clone()
+        } else if state.router_state.is_empty() {
+            state.router_state = state.tree[index].router_state.clone()
+        } else if state.tree[index].router_state != state.router_state {
+            fail Error.InvalidPayload
+        }
+        return
+    }
+}
+
+pub fn ensure_agent_tree(move state: AgentState) -> AgentState fails { Error } {
+    if !valid_router_state(state.router_state) { fail Error.InvalidPayload }
+    if state.tree.is_empty() {
+        let tree = Vec.new<TreeEntry>()
+        let leaf = ""
+        for message in state.messages.view_of() {
+            let node = tree_node_for(tree.view_of(), leaf.clone(), message.clone())
+            leaf = node.id.clone()
+            tree.push(move node)
+        }
+        state.tree = tree
+        state.leaf = leaf
+    } else {
+        validate_tree(state.tree.view_of(), state.leaf)?
+    }
+    reconcile_leaf_router_state(mut state)?
+    state
 }
 
 priv fn legacy_provider_turn(state: AgentState) -> u64 {
@@ -212,7 +736,7 @@ pub fn decode_agent_state(bytes: [u8]) -> AgentState fails { Error } {
     if bytes.len() < 1u64 {
         fail Error.InvalidPayload
     }
-    if bytes[0] != FORMAT_VERSION {
+    if !supported_version(bytes[0]) {
         fail Error.UnsupportedVersion
     }
     let source = text(bytes[1u64..])?
@@ -224,9 +748,31 @@ pub fn decode_agent_state(bytes: [u8]) -> AgentState fails { Error } {
         if !present {
             decoded.provider_turn = legacy_provider_turn(decoded)
         }
+        if decoded.tree.len() > MAX_TREE_ENTRIES {
+            fail Error.InvalidPayload
+        }
+        if decoded.branch_summary.len() > 32_768u64 || decoded.branch_files.len() > 4096u64 {
+            fail Error.InvalidPayload
+        }
+        for file in decoded.branch_files.view_of() {
+            if file.is_empty() || file.len() > 4096u64 || file.contains("\0") || file.contains("\n") || file.contains("\r") {
+                fail Error.InvalidPayload
+            }
+        }
+        if !valid_router_state(decoded.router_state) { fail Error.InvalidPayload }
+        validate_tree(decoded.tree.view_of(), decoded.leaf)?
+        validate_custom_fields(decoded.tree.view_of(), decoded.custom_entries.view_of(), decoded.custom_messages.view_of(), decoded.session_name.clone(), decoded.labels.view_of())?
+        reconcile_leaf_router_state(mut decoded)?
+        if !decoded.tree.is_empty() && decoded.messages.is_empty() {
+            let .Some(messages) = branch_messages(decoded.tree.view_of(), decoded.leaf.clone()) else {
+                fail Error.InvalidPayload
+            }
+            decoded.messages = messages
+        }
         decoded
     } catch {
         std.json.Bad { .. } => fail Error.InvalidPayload,
+        _ => ?,
     }
 }
 
@@ -252,21 +798,23 @@ priv fn encode_reference(reference: SideReference) -> std.bytes.Bytes fails { Er
     out
 }
 
+priv fn check_side_header(bytes: [u8], last: u8, error: Error) fails { Error } {
+    if bytes[0] != 72u8 || bytes[1] != 78u8 || bytes[2] != 83u8 || bytes[3] != last {
+        fail error
+    }
+    if !supported_version(bytes[4]) {
+        fail Error.UnsupportedVersion
+    }
+    if bytes[5] != 0u8 || bytes[6] != 0u8 || bytes[7] != 0u8 {
+        fail error
+    }
+}
+
 priv fn decode_reference(bytes: [u8]) -> SideReference fails { Error } {
     if bytes.len() < REFERENCE_HEADER_LEN {
         fail Error.InvalidSideReference
     }
-    for i in 0..4u64 {
-        if bytes[i] != b"HNSR"[i] {
-            fail Error.InvalidSideReference
-        }
-    }
-    if bytes[4] != FORMAT_VERSION {
-        fail Error.UnsupportedVersion
-    }
-    if bytes[5] != 0u8 || bytes[6] != 0u8 || bytes[7] != 0u8 {
-        fail Error.InvalidSideReference
-    }
+    check_side_header(bytes, 82u8, Error.InvalidSideReference)?
     let path_len = std.bytes.load_u64_le(bytes, 8u64)
     let len = std.bytes.load_u64_le(bytes, 16u64)
     if path_len == 0u64 || path_len > MAX_SIDE_PATH || len > MAX_SIDE_BYTES || path_len != bytes.len() - REFERENCE_HEADER_LEN {
@@ -358,31 +906,26 @@ priv fn valid_after(data: [u8], start: u64) -> bool {
     false
 }
 
-priv fn stopped(data: [u8], offset: u64, last_sequence: u64, last_frame_len: u64, crc: u32, issue: Issue) -> Inspection {
-    let later = valid_after(data, offset + 1u64)
+priv fn inspection_at(data: [u8], offset: u64, valid_after: bool, last_sequence: u64, last_frame_len: u64, crc: u32, issue: Issue) -> Inspection {
     Inspection {
         valid_bytes: offset,
         total_bytes: data.len(),
-        valid_after_error: later,
+        valid_after_error: valid_after,
         last_sequence,
         last_frame_len,
         prefix_crc32c: crc,
-        issue: if later { Issue.AmbiguousCorruption } else { issue },
+        issue,
         error_offset: offset,
     }
 }
 
+priv fn stopped(data: [u8], offset: u64, last_sequence: u64, last_frame_len: u64, crc: u32, issue: Issue) -> Inspection {
+    let later = valid_after(data, offset + 1u64)
+    inspection_at(data, offset, later, last_sequence, last_frame_len, crc, if later { Issue.AmbiguousCorruption } else { issue })
+}
+
 priv fn sequence_stopped(data: [u8], offset: u64, last_sequence: u64, last_frame_len: u64, crc: u32) -> Inspection {
-    Inspection {
-        valid_bytes: offset,
-        total_bytes: data.len(),
-        valid_after_error: false,
-        last_sequence,
-        last_frame_len,
-        prefix_crc32c: crc,
-        issue: .SequenceMismatch,
-        error_offset: offset,
-    }
+    inspection_at(data, offset, false, last_sequence, last_frame_len, crc, .SequenceMismatch)
 }
 
 priv fn scan(data: [u8], initial_sequence: u64, initial_frame_len: u64) -> Inspection {
@@ -416,16 +959,7 @@ priv fn scan(data: [u8], initial_sequence: u64, initial_frame_len: u64) -> Inspe
         last_sequence = record.sequence
         last_frame_len = consumed
     }
-    Inspection {
-        valid_bytes: offset,
-        total_bytes: data.len(),
-        valid_after_error: false,
-        last_sequence,
-        last_frame_len,
-        prefix_crc32c: crc,
-        issue: .Clean,
-        error_offset: offset,
-    }
+    inspection_at(data, offset, false, last_sequence, last_frame_len, crc, .Clean)
 }
 
 pub fn inspect_bytes(data: [u8]) -> Inspection {
@@ -503,13 +1037,12 @@ pub fn ensure_session_dir(path: str) -> std.os.DirFd needs { std.os.Libc } fails
         let dir: std.os.DirFd = harness.tools.open_root_nofollow(".", path)?
         return dir
     }
-    if std.path.is_abs(path) {
-        let root: std.os.DirFd = harness.tools.open_root_nofollow("/", path)?
-        harness.tools.ensure_dir_at(move root, path, path)?
+    let root: std.os.DirFd = if std.path.is_abs(path) {
+        harness.tools.open_root_nofollow("/", path)?
     } else {
-        let root: std.os.DirFd = harness.tools.open_root_nofollow(".", path)?
-        harness.tools.ensure_dir_at(move root, path, path)?
+        harness.tools.open_root_nofollow(".", path)?
     }
+    harness.tools.ensure_dir_at(move root, path, path)?
 }
 
 /// Descriptor-relative `inspect`: the leaf is opened no-follow beneath `dir`,
@@ -520,13 +1053,25 @@ pub fn ensure_session_dir(path: str) -> std.os.DirFd needs { std.os.Libc } fails
 /// no-follow, so this aligns inspect with the lock protocol), and a fifo log
 /// fails `Invalid` here where the old path-based `Fs.read` would have blocked
 /// on the open.
-pub fn inspect_at(dir: std.os.DirFd, leaf: str, display: str) -> Inspection needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
-    let leaf_bytes: Vec<u8> = std.bytes.of_str(leaf)
-    let fd: std.os.Fd = try {
-        harness.tools.open_at_raw(dir, leaf_bytes.view_of(), std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow(), 0u32)?
+priv fn open_leaf_at(dir: std.os.DirFd, leaf: [u8], flags: i32, mode: u32, display: str) -> std.os.Fd needs { std.os.Libc } fails { std.sys.IoError } {
+    try {
+        harness.tools.open_at_raw(dir, leaf, flags, mode)?
     } catch {
         std.os.Errno { code } => fail std.sys.io_of(code, display),
     }
+}
+
+priv fn unlink_leaf_at(dir: std.os.DirFd, leaf: [u8], display: str) needs { std.os.Libc } fails { std.sys.IoError } {
+    try {
+        harness.tools.unlink_at_raw(dir, leaf, 0)?
+    } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, display),
+    }
+}
+
+pub fn inspect_at(dir: std.os.DirFd, leaf: str, display: str) -> Inspection needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let leaf_bytes: Vec<u8> = std.bytes.of_str(leaf)
+    let fd = open_leaf_at(dir, leaf_bytes.view_of(), std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow(), 0u32, display)?
     defer harness.tools.close_fd_raw(move fd)
     let st: std.sys.CStat = try {
         harness.tools.fstat_fd(fd)?
@@ -591,11 +1136,7 @@ priv fn lock_file_at(dir: std.os.DirFd, leaf: str, mode: std.os.FlockMode, displ
     let leaf_bytes: Vec<u8> = std.bytes.of_str(leaf)
     let first_flags: i32 = if mode is std.os.FlockMode.Shared { std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow() } else { std.os.O_RDWR | std.os.O_CREAT | std.os.o_nofollow() }
     let second_flags: i32 = if mode is std.os.FlockMode.Shared { std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow() } else { std.os.O_WRONLY | std.os.O_CREAT | std.os.O_APPEND }
-    let first: std.os.Fd = try {
-        harness.tools.open_at_raw(dir, leaf_bytes.view_of(), first_flags, 420u32)?
-    } catch {
-        std.os.Errno { code } => fail std.sys.io_of(code, display),
-    }
+    let first = open_leaf_at(dir, leaf_bytes.view_of(), first_flags, 420u32, display)?
     let second: std.os.Fd = try {
         harness.tools.open_at_raw(dir, leaf_bytes.view_of(), second_flags, 420u32)?
     } catch {
@@ -739,17 +1280,7 @@ priv fn side_decode(bytes: [u8]) -> Vec<u8> fails { Error } {
     if bytes.len() < SIDE_HEADER_LEN {
         fail Error.SideFileCorrupt
     }
-    for i in 0..4u64 {
-        if bytes[i] != b"HNSB"[i] {
-            fail Error.SideFileCorrupt
-        }
-    }
-    if bytes[4] != FORMAT_VERSION {
-        fail Error.UnsupportedVersion
-    }
-    if bytes[5] != 0u8 || bytes[6] != 0u8 || bytes[7] != 0u8 {
-        fail Error.SideFileCorrupt
-    }
+    check_side_header(bytes, 66u8, Error.SideFileCorrupt)?
     let len = std.bytes.load_u64_le(bytes, 8u64)
     if len > MAX_SIDE_BYTES || len != bytes.len() - SIDE_HEADER_LEN {
         fail Error.SideFileCorrupt
@@ -808,18 +1339,8 @@ pub fn write_side_file_at(dir: std.os.DirFd, name: str, payload: [u8], display: 
             if code == std.os.ENOENT { .None } else { fail std.sys.io_of(code, temp_display) }
         },
     }
-    if temp_st.is_some() {
-        try {
-            harness.tools.unlink_at_raw(dir, temp_bytes.view_of(), 0)?
-        } catch {
-            std.os.Errno { code } => fail std.sys.io_of(code, temp_display),
-        }
-    }
-    let fd: std.os.Fd = try {
-        harness.tools.open_at_raw(dir, temp_bytes.view_of(), std.os.O_RDWR | std.os.O_CREAT | std.os.O_EXCL, 420u32)?
-    } catch {
-        std.os.Errno { code } => fail std.sys.io_of(code, temp_display),
-    }
+    if temp_st.is_some() { unlink_leaf_at(dir, temp_bytes.view_of(), temp_display)? }
+    let fd = open_leaf_at(dir, temp_bytes.view_of(), std.os.O_RDWR | std.os.O_CREAT | std.os.O_EXCL, 420u32, temp_display)?
     defer harness.tools.close_fd_safe(move fd)
     std.sys.Fs.write_all(fd, encoded.view_of())?
     harness.tools.sync_fd_safe(fd, std.os.SyncMode.Stable)?
@@ -835,11 +1356,7 @@ pub fn write_side_file_at(dir: std.os.DirFd, name: str, payload: [u8], display: 
             if code == std.os.EEXIST { false } else { fail std.sys.io_of(code, display) }
         },
     }
-    try {
-        harness.tools.unlink_at_raw(dir, temp_bytes.view_of(), 0)?
-    } catch {
-        std.os.Errno { code } => fail std.sys.io_of(code, temp_display),
-    }
+    unlink_leaf_at(dir, temp_bytes.view_of(), temp_display)?
     if !published {
         let existing = read_side_file_at(dir, name, reference, display)?
         if existing != payload {
@@ -931,9 +1448,7 @@ pub fn append_message_at(dir: std.os.DirFd, log_leaf: str, log_display: str, seq
 
 /// Path form of [[append_message_at]]: opens the session directory per call.
 pub fn append_message(log_path: str, sequence: u64, message: harness.provider.Message) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, harness.frame.Error, Error } {
-    let dir: std.os.DirFd = open_session_dir(log_path)?
-    defer harness.tools.close_dir(move dir)
-    append_message_at(dir, session_leaf(log_path)?, log_path, sequence, message)?
+    append_payload(log_path, sequence, encode_message(message))?
 }
 
 pub fn append_agent_state_at(dir: std.os.DirFd, log_leaf: str, log_display: str, sequence: u64, state: AgentState) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, harness.frame.Error, Error } {
@@ -942,9 +1457,7 @@ pub fn append_agent_state_at(dir: std.os.DirFd, log_leaf: str, log_display: str,
 
 /// Path form of [[append_agent_state_at]]: opens the session directory per call.
 pub fn append_agent_state(log_path: str, sequence: u64, state: AgentState) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, harness.frame.Error, Error } {
-    let dir: std.os.DirFd = open_session_dir(log_path)?
-    defer harness.tools.close_dir(move dir)
-    append_agent_state_at(dir, session_leaf(log_path)?, log_path, sequence, state)?
+    append_payload(log_path, sequence, encode_agent_state(state))?
 }
 
 priv fn snapshot_payload(inspection: Inspection, snapshot: [u8]) -> std.bytes.Bytes {
@@ -990,19 +1503,24 @@ pub fn write_snapshot_at(dir: std.os.DirFd, snap_leaf: str, log_leaf: str, snaps
 
 /// Path form of [[write_snapshot_core]]: opens the session directory (both, when a
 /// caller splits log and snapshot across directories) per call.
+priv fn open_session_pair(first_path: str, second_path: str) -> (std.os.DirFd, std.os.DirFd) needs { std.os.Libc } fails { std.sys.IoError } {
+    let first: std.os.DirFd = open_session_dir(first_path)?
+    let second: std.os.DirFd = try {
+        open_session_dir(second_path)?
+    } catch {
+        err => {
+            harness.tools.close_dir(move first)
+            fail err
+        },
+    }
+    (first, second)
+}
+
 pub fn write_snapshot(snapshot_path: str, log_path: str, snapshot: [u8]) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, harness.frame.Error, Error } {
     if snapshot_path == log_path {
         fail Error.InvalidSnapshot
     }
-    let log_dir: std.os.DirFd = open_session_dir(log_path)?
-    let snap_dir: std.os.DirFd = try {
-        open_session_dir(snapshot_path)?
-    } catch {
-        err => {
-            harness.tools.close_dir(move log_dir)
-            fail err
-        },
-    }
+    let (log_dir, snap_dir) = open_session_pair(log_path, snapshot_path)?
     defer harness.tools.close_dir(move snap_dir)
     defer harness.tools.close_dir(move log_dir)
     write_snapshot_core(log_dir, session_leaf(log_path)?, log_path, snap_dir, session_leaf(snapshot_path)?, snapshot_path, snapshot)?
@@ -1015,7 +1533,7 @@ priv fn read_snapshot_at(dir: std.os.DirFd, leaf: str, display: str) -> (Vec<u8>
     if payload.len() < SNAPSHOT_HEADER_LEN {
         fail Error.InvalidSnapshot
     }
-    if payload[0] != FORMAT_VERSION {
+    if !supported_version(payload[0]) {
         fail Error.UnsupportedVersion
     }
     if payload[1] != 0u8 || payload[2] != 0u8 || payload[3] != 0u8 {
@@ -1150,15 +1668,7 @@ pub fn resume_with_options_at(dir: std.os.DirFd, snap_leaf: str, log_leaf: str, 
 /// Path form of [[resume_core]]: opens the session directory (both, when a caller
 /// splits log and snapshot across directories) per call.
 pub fn resume_with_options(snapshot_path: str, log_path: str, options: ResumeOptions) -> Resume needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, harness.frame.Error, Error } {
-    let log_dir: std.os.DirFd = open_session_dir(log_path)?
-    let snap_dir: std.os.DirFd = try {
-        open_session_dir(snapshot_path)?
-    } catch {
-        err => {
-            harness.tools.close_dir(move log_dir)
-            fail err
-        },
-    }
+    let (log_dir, snap_dir) = open_session_pair(log_path, snapshot_path)?
     defer harness.tools.close_dir(move snap_dir)
     defer harness.tools.close_dir(move log_dir)
     resume_core(log_dir, session_leaf(log_path)?, log_path, snap_dir, session_leaf(snapshot_path)?, snapshot_path, options)?

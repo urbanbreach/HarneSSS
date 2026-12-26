@@ -9,12 +9,25 @@ pub enum ProviderKind {
     Fake
     OpenAi
     Anthropic
+    Google
+    Bedrock
 }
 
 @derive(Eq, Copy)
 pub enum WireKind {
     OpenAi
     Anthropic
+    Responses
+    Google
+    Vertex
+    Bedrock
+}
+
+@derive(Eq, Copy)
+pub enum CloudStreamMode {
+    Undecided
+    Sse
+    EventStream
 }
 
 @derive(std.Json, Eq, Copy)
@@ -27,9 +40,129 @@ pub enum MessageRole {
 }
 
 @derive(std.Json, Eq)
+pub struct ImageBlock {
+    @std.Json(rename: "type") pub kind: str = "image"
+    pub data: str
+    @std.Json(rename: "mimeType") pub mime_type: str
+}
+
+pub const MAX_IMAGES_PER_MESSAGE: u64 = 16u64
+pub const MAX_IMAGE_BASE64_BYTES: u64 = 6_000_000u64
+pub const MAX_MESSAGE_IMAGE_BASE64_BYTES: u64 = 12_000_000u64
+
+pub fn ImageBlock.valid(image: ImageBlock) -> bool {
+    if image.kind != "image" || image.mime_type.is_empty() || image.mime_type.len() > 64u64 { return false }
+    if image.mime_type != "image/png" && image.mime_type != "image/jpeg" && image.mime_type != "image/gif" && image.mime_type != "image/webp" { return false }
+    let data = image.data
+    if data.is_empty() || data.len() > MAX_IMAGE_BASE64_BYTES || data.len() % 4u64 != 0u64 { return false }
+    let padding = if data.ends_with("==") { 2u64 } else if data.ends_with("=") { 1u64 } else { 0u64 }
+    let limit = data.len() - padding
+    let i = 0u64
+    while i < data.len() {
+        let b = data.byte(i)
+        let alphabet = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '+' || b == '/'
+        if i >= limit {
+            if b != '=' { return false }
+        } else if !alphabet {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+pub fn validate_images(images: [ImageBlock]) -> bool {
+    if images.len() > MAX_IMAGES_PER_MESSAGE { return false }
+    let total = 0u64
+    for image in images {
+        if !ImageBlock.valid(image) { return false }
+        total += image.data.len()
+        if total > MAX_MESSAGE_IMAGE_BASE64_BYTES { return false }
+    }
+    true
+}
+
+pub fn messages_have_images(messages: [Message]) -> bool {
+    for message in messages {
+        if !message.images.is_empty() { return true }
+    }
+    false
+}
+
+/// Effective image preparation limits: model `inputLimits.images.resize`
+/// overrides when set, bounded by the 6 MB per-image global transport cap.
+pub fn ProviderConfig.image_limits(config: ProviderConfig) -> bimg.Limits {
+    let defaults = bimg.Limits.default()
+    let max_width = if config.image_max_width == 0u32 { defaults.max_width } else { config.image_max_width }
+    let max_height = if config.image_max_height == 0u32 { defaults.max_height } else { config.image_max_height }
+    let max_bytes = if config.image_max_bytes == 0u64 || config.image_max_bytes > bimg.DEFAULT_MAX_BYTES { bimg.DEFAULT_MAX_BYTES } else { config.image_max_bytes }
+    let jpeg_quality = if config.image_jpeg_quality == 0u32 || config.image_jpeg_quality > 100u32 { defaults.jpeg_quality } else { config.image_jpeg_quality }
+    bimg.Limits {
+        max_width,
+        max_height,
+        max_bytes,
+        jpeg_quality,
+        max_pixels: defaults.max_pixels,
+        max_chunks: defaults.max_chunks,
+    }
+}
+
+priv fn scaled_image_limits(base: bimg.Limits, attempt: u64) -> bimg.Limits {
+    let out = base
+    let steps = attempt
+    while steps > 0u64 {
+        out.max_width = if out.max_width <= 1u32 { 1u32 } else { (out.max_width.to_u64() * 3u64 / 4u64).to_u32() }
+        out.max_height = if out.max_height <= 1u32 { 1u32 } else { (out.max_height.to_u64() * 3u64 / 4u64).to_u32() }
+        out.max_bytes = if out.max_bytes <= 1024u64 { out.max_bytes } else { out.max_bytes * 3u64 / 4u64 }
+        if out.jpeg_quality > 35u32 { out.jpeg_quality = out.jpeg_quality * 4u32 / 5u32 }
+        steps -= 1u64
+    }
+    out
+}
+
+priv fn prepared_image_block(image: ImageBlock, limits: bimg.Limits) -> ImageBlock needs { std.sys.Process } {
+    let raw_opt: Option<Vec<u8>> = try {
+        .Some(std.enc.base64_decode_vec(std.bytes.of_str(image.data).view_of(), std.enc.Base64.Standard)?)
+    } catch {
+        _ => .None,
+    }
+    let .Some(raw) = raw_opt else { return image.clone() }
+    let outcome = bimg.prepare(raw.view_of(), limits)
+    match outcome {
+        .Unchanged { .. } => image.clone(),
+        .Content { bytes, mime, .. } => {
+            let data = std.enc.base64_str(bytes.view_of(), std.enc.Base64.Standard)
+            let block = ImageBlock { data, mime_type: mime }
+            if ImageBlock.valid(block.clone()) { block } else { image.clone() }
+        },
+        .SizeError { .. } | .DecodeError | .Unsupported | .TooLarge => image.clone(),
+    }
+}
+
+priv fn prepare_request_messages(messages: [Message], limits: bimg.Limits) -> Vec<Message> needs { std.sys.Process } {
+    let out = Vec.new<Message>()
+    for message in messages {
+        let copy = message.clone()
+        if !copy.images.is_empty() {
+            let prepared = Vec.new<ImageBlock>()
+            for image in copy.images.view_of() {
+                prepared.push(prepared_image_block(image.clone(), limits))
+            }
+            copy.images = prepared
+        }
+        out.push(move copy)
+    }
+    out
+}
+
+@derive(std.Json, Eq)
 pub struct Message {
     pub role: MessageRole
     pub content: str
+    @std.Json(omit_empty) pub images: Vec<ImageBlock> = []
+    @std.Json(omit_empty) pub thinking: str = ""
+    @std.Json(omit_empty, rename: "thinkingSignature") pub thinking_signature: str = ""
+    @std.Json(omit_empty, rename: "redactedThinking") pub redacted_thinking: str = ""
     pub id: str
     pub name: str
     pub arguments: str
@@ -37,6 +170,10 @@ pub struct Message {
 
 pub fn Message.new(role: MessageRole, move content: str) -> Message {
     Message { role, content, id: "", name: "", arguments: "" }
+}
+
+pub fn Message.new_with_images(role: MessageRole, move content: str, move images: Vec<ImageBlock>) -> Message {
+    Message { role, content, images, id: "", name: "", arguments: "" }
 }
 
 pub fn Message.from_tool(move content: str, move call: ToolCall) -> Message {
@@ -48,7 +185,23 @@ pub struct ToolCall {
     pub id: str
     pub name: str
     pub arguments: str
+    pub tool_namespace: str = ""
 }
+
+@derive(std.Json, Eq, Copy)
+pub struct Usage {
+    pub input: u64
+    pub output: u64
+    pub cache_read: u64
+    pub cache_write: u64
+    pub reasoning: u64
+}
+
+pub fn Usage.zero() -> Usage {
+    Usage { input: 0u64, output: 0u64, cache_read: 0u64, cache_write: 0u64, reasoning: 0u64 }
+}
+
+pub const MAX_TOOL_CALLS_PER_TURN: u64 = 64u64
 
 @derive(Eq)
 pub enum ModelEvent {
@@ -60,17 +213,24 @@ pub enum ModelEvent {
 
 /// Process-local instruction block kinds resolved from the manager content
 /// store at ask/TUI startup. Kind bytes match the manager frame format:
-/// 1 skill, 2 prompt (reserved for a later expanded durable/redacted User
+/// 1 skill body, 2 prompt (reserved for a later expanded durable/redacted User
 /// message; never injected as a System instruction), 3 workspace AGENTS.md
-/// (untrusted), 4 theme (never injected). Only kinds 1 and 3 become System
-/// messages. Blocks live only in ProviderConfig and the provider-bound
-/// copy; they never enter Agent.messages or durable state.
+/// (untrusted), 4 theme (never injected), 5 SYSTEM.md base-prompt replacement,
+/// 6 APPEND_SYSTEM.md base-prompt append, 7 lazily loaded Agent Skills
+/// metadata index (name/description/path only), 8 MCP server instructions. Kinds 1, 3, and 7 become
+/// appended System messages; kinds 5 and 6 shape the single base system
+/// message. Blocks live only in ProviderConfig and the provider-bound copy;
+/// they never enter Agent.messages or durable state.
 @derive(Eq, Copy)
 pub enum InstructionKind {
     Skill
     Prompt
     Workspace
     Theme
+    System
+    AppendSystem
+    SkillIndex
+    Mcp
 }
 
 @derive(Eq)
@@ -96,14 +256,96 @@ pub struct ProviderConfig {
     pub capabilities: harness.tools.Capabilities
     pub capability_spawn: harness.tools.CapabilitySpawn
     pub instructions: Vec<InstructionBlock>
+    pub fake_retry_failures: u64
+    pub fake_http_failures: u64
+    pub pricing_known: bool
+    pub input_price_micros: u64
+    pub output_price_micros: u64
+    pub cache_read_price_micros: u64
+    pub cache_write_price_micros: u64
+    pub thinking: str
+    pub provider_id: str = ""
+    pub thinking_effort: str = ""
+    pub sampling_params: str = ""
+    pub system_prompt_override: str = ""
+    pub append_system_prompt: str = ""
+    pub no_context_files: bool = false
+    pub fake_compaction_chunks: Vec<std.bytes.Bytes>
+    pub context_window: u64
+    pub compaction_reserve_tokens: u64
+    pub compaction_keep_tokens: u64
+    pub api_version: str = ""
+    pub max_request_bytes: u64 = 0u64
+    pub image_input: bool = false
+    pub image_max_width: u32 = 0u32
+    pub image_max_height: u32 = 0u32
+    pub image_max_bytes: u64 = 0u64
+    pub image_jpeg_quality: u32 = 0u32
+    pub image_max_per_message: u64 = 0u64
+    pub image_max_per_request: u64 = 0u64
+    pub compat_supports_finish_reason: bool = true
+    pub compat_supports_developer_role: bool = false
+    pub compat_supports_strict_mode: bool = false
+    pub compat_supports_reasoning_effort: bool = true
+    pub compat_supports_usage_streaming: bool = true
+    pub compat_max_tokens_field: str = ""
+    pub compat_thinking_format: str = ""
+    pub compat_chat_template_kwargs: str = ""
+    pub compat_chat_template_args: str = ""
+    pub compat_requires_tool_result_name: bool = false
+    pub compat_requires_assistant_after_tool_result: bool = false
+    pub prompt_cache_short: u64 = 0u64
+    pub prompt_cache_long: u64 = 0u64
+    pub deferred: bool = false
+    pub deferred_window: str = ""
+    pub previous_response_id: str = ""
+    pub branch_summary_skip: bool = false
+    pub branch_summary_reserve_tokens: u64 = 2048u64
+    pub signing_file: str = ""
+    pub cloud_region: str = ""
+    pub vertex_project: str = ""
+    pub vertex_location: str = ""
+    pub cloud_source: str = ""
+    pub extension_stream_extension: str = ""
+    pub extension_stream_provider: str = ""
+    pub extension_stream_manager: str = ""
+}
+
+priv fn provider_config_base(kind: ProviderKind, wire_kind: WireKind, move base_url: str, move auth_file: str, move model: str, move fake_turns: Vec<FakeTurn>, max_tokens: u64) -> ProviderConfig {
+    ProviderConfig { kind, wire_kind, base_url, auth_file, model, fake_turns, max_tokens, max_turns: 4u64, timeout_ns: 30_000_000_000u64, capabilities: harness.tools.Capabilities.disabled(), capability_spawn: harness.tools.CapabilitySpawn.disabled(), instructions: [], fake_retry_failures: 0u64, fake_http_failures: 0u64, pricing_known: false, input_price_micros: 0u64, output_price_micros: 0u64, cache_read_price_micros: 0u64, cache_write_price_micros: 0u64, thinking: "off", fake_compaction_chunks: [], context_window: 128_000u64, compaction_reserve_tokens: 16_384u64, compaction_keep_tokens: 20_000u64, api_version: "", max_request_bytes: 0u64, image_input: false, branch_summary_skip: false, branch_summary_reserve_tokens: 2048u64 }
 }
 
 pub fn ProviderConfig.openai(move base_url: str, move auth_file: str, move model: str) -> ProviderConfig {
-    ProviderConfig { kind: .OpenAi, wire_kind: .OpenAi, base_url, auth_file, model, fake_turns: [], max_tokens: 0u64, max_turns: 4u64, timeout_ns: 30_000_000_000u64, capabilities: harness.tools.Capabilities.disabled(), capability_spawn: harness.tools.CapabilitySpawn.disabled(), instructions: [] }
+    provider_config_base(.OpenAi, .OpenAi, move base_url, move auth_file, move model, [], 0u64)
+}
+
+pub fn ProviderConfig.openai_responses(move base_url: str, move auth_file: str, move model: str) -> ProviderConfig {
+    let config = ProviderConfig.openai(move base_url, move auth_file, move model)
+    config.wire_kind = .Responses
+    config
 }
 
 pub fn ProviderConfig.anthropic(move base_url: str, move auth_file: str, move model: str) -> ProviderConfig {
-    ProviderConfig { kind: .Anthropic, wire_kind: .Anthropic, base_url, auth_file, model, fake_turns: [], max_tokens: 4096u64, max_turns: 4u64, timeout_ns: 30_000_000_000u64, capabilities: harness.tools.Capabilities.disabled(), capability_spawn: harness.tools.CapabilitySpawn.disabled(), instructions: [] }
+    provider_config_base(.Anthropic, .Anthropic, move base_url, move auth_file, move model, [], 4096u64)
+}
+
+pub fn ProviderConfig.google(move base_url: str, move auth_file: str, move model: str) -> ProviderConfig {
+    provider_config_base(.Google, .Google, move base_url, move auth_file, move model, [], 4096u64)
+}
+
+pub fn ProviderConfig.vertex(move base_url: str, move auth_file: str, move model: str) -> ProviderConfig {
+    let config = ProviderConfig.google(move base_url, move auth_file, move model)
+    config.wire_kind = .Vertex
+    config.vertex_location = "us-central1"
+    config
+}
+
+pub fn ProviderConfig.bedrock(move base_url: str, move auth_file: str, move model: str) -> ProviderConfig {
+    let config = ProviderConfig.google(move base_url, move auth_file, move model)
+    config.kind = .Bedrock
+    config.wire_kind = .Bedrock
+    config.cloud_region = "us-east-1"
+    config
 }
 
 pub fn ProviderConfig.fake(move turns: Vec<FakeTurn>) -> ProviderConfig {
@@ -111,7 +353,7 @@ pub fn ProviderConfig.fake(move turns: Vec<FakeTurn>) -> ProviderConfig {
 }
 
 pub fn ProviderConfig.fake_with_kind(move turns: Vec<FakeTurn>, wire_kind: WireKind) -> ProviderConfig {
-    ProviderConfig { kind: .Fake, wire_kind, base_url: "", auth_file: "", model: "fake", fake_turns: turns, max_tokens: 4096u64, max_turns: 4u64, timeout_ns: 30_000_000_000u64, capabilities: harness.tools.Capabilities.disabled(), capability_spawn: harness.tools.CapabilitySpawn.disabled(), instructions: [] }
+    provider_config_base(.Fake, wire_kind, "", "", "fake", move turns, 4096u64)
 }
 
 pub fn ProviderConfig.kind(config: ProviderConfig) -> ProviderKind {
@@ -120,6 +362,50 @@ pub fn ProviderConfig.kind(config: ProviderConfig) -> ProviderKind {
 
 pub fn ProviderConfig.model(config: ProviderConfig) -> str {
     config.model.clone()
+}
+
+pub fn ProviderConfig.wire_kind(config: ProviderConfig) -> WireKind {
+    config.wire_kind
+}
+
+pub fn ProviderConfig.base_url(config: ProviderConfig) -> str {
+    config.base_url.clone()
+}
+
+pub fn ProviderConfig.signing_file(config: ProviderConfig) -> str {
+    config.signing_file.clone()
+}
+
+pub fn ProviderConfig.cloud_region(config: ProviderConfig) -> str {
+    config.cloud_region.clone()
+}
+
+pub fn ProviderConfig.vertex_project(config: ProviderConfig) -> str {
+    config.vertex_project.clone()
+}
+
+pub fn ProviderConfig.vertex_location(config: ProviderConfig) -> str {
+    config.vertex_location.clone()
+}
+
+pub fn ProviderConfig.cloud_source(config: ProviderConfig) -> str {
+    config.cloud_source.clone()
+}
+
+pub fn ProviderConfig.api_name(config: ProviderConfig) -> str {
+    if config.wire_kind is .Anthropic { return "anthropic-messages" }
+    if config.wire_kind is .Responses { return "openai-responses" }
+    if config.wire_kind is .Google { return "google-generative-ai" }
+    if config.wire_kind is .Vertex { return "google-vertex" }
+    if config.wire_kind is .Bedrock { return "bedrock-converse-stream" }
+    "openai-completions"
+}
+
+pub fn ProviderConfig.with_deferred(config: ProviderConfig, window: str) -> ProviderConfig {
+    let next = config.clone()
+    next.deferred = true
+    next.deferred_window = window.clone()
+    next
 }
 
 /// Printable ASCII only: provider model IDs stay single-line and unambiguous in the TUI.
@@ -139,30 +425,155 @@ pub fn ProviderConfig.with_model(config: ProviderConfig, move model: str) -> Pro
     next
 }
 
-/// Read the protected header only for redaction. The key never enters argv or session metadata.
-pub fn ProviderConfig.secrets(config: ProviderConfig) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
-    let out = Vec.new<str>()
-    if config.auth_file.is_empty() { return out }
-    let bytes = std.sys.Fs.read_regular_bounded_nofollow(config.auth_file, 8192u64)?
+pub fn ProviderConfig.valid_thinking(level: str) -> bool {
+    for candidate in ["off", "minimal", "low", "medium", "high", "xhigh", "max"] {
+        if candidate == level { return true }
+    }
+    false
+}
+
+pub fn ProviderConfig.with_thinking(config: ProviderConfig, move level: str) -> ProviderConfig {
+    let next = config.clone()
+    if ProviderConfig.valid_thinking(level) {
+        next.thinking = level
+    }
+    next
+}
+
+/// Process-local system prompt replacement/append (CLI flags; never persisted).
+pub fn ProviderConfig.with_system_prompt(config: ProviderConfig, move text: str) -> ProviderConfig {
+    let next = config.clone()
+    next.system_prompt_override = text
+    next
+}
+
+pub fn ProviderConfig.with_append_system_prompt(config: ProviderConfig, move text: str) -> ProviderConfig {
+    let next = config.clone()
+    next.append_system_prompt = text
+    next
+}
+
+pub fn ProviderConfig.with_no_context_files(config: ProviderConfig, no_context_files: bool) -> ProviderConfig {
+    let next = config.clone()
+    next.no_context_files = no_context_files
+    next
+}
+
+priv fn pricing_term(tokens: u64, rate_micros: u64) -> u64 {
+    if tokens == 0u64 || rate_micros == 0u64 { return 0u64 }
+    (tokens / 1_000_000u64) * rate_micros + ((tokens % 1_000_000u64) * rate_micros) / 1_000_000u64
+}
+
+pub fn ProviderConfig.usage_cost_micros(config: ProviderConfig, input: u64, output: u64, cache_read: u64, cache_write: u64) -> Option<u64> {
+    if !config.pricing_known { return .None }
+    .Some(pricing_term(input, config.input_price_micros)
+        + pricing_term(output, config.output_price_micros)
+        + pricing_term(cache_read, config.cache_read_price_micros)
+        + pricing_term(cache_write, config.cache_write_price_micros))
+}
+
+pub fn ProviderConfig.with_context_window(config: ProviderConfig, window: u64) -> ProviderConfig {
+    let next = config.clone()
+    if window >= 1024u64 && window <= 10_000_000u64 {
+        next.context_window = window
+    }
+    next
+}
+
+priv fn read_config_text(path: str, utf8_message: str, invalid_message: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 8192u64)?
     let source = try {
         std.text.from_utf8_slice(bytes.view_of())?
     } catch {
-        std.Malformed { .. } => fail std.sys.io(std.sys.IoKind.Invalid, "credential header is not UTF-8"),
+        std.Malformed { .. } => fail std.sys.io(std.sys.IoKind.Invalid, utf8_message),
     }
-    if source.len() < 3u64 || !source.ends_with("\n") || source.contains("\r") || source[0..source.len() - 1u64].contains("\n") {
-        fail std.sys.io(std.sys.IoKind.Denied, "credential header must be one nonempty line")
+    if source.len() < 3u64 || source.len() > 32_768u64 || !source.ends_with("\n") || source.contains("\r") {
+        fail std.sys.io(std.sys.IoKind.Denied, invalid_message)
     }
-    let line = source[0..source.len() - 1u64]
-    let colon: Option<u64> = try line.find(":")
-    let .Some(colon) = colon else {
-        fail std.sys.io(std.sys.IoKind.Invalid, "credential header is missing a colon")
+    source
+}
+
+/// Read the protected header and signing config only for redaction. Secrets
+/// never enter argv or session metadata.
+pub fn ProviderConfig.secrets(config: ProviderConfig) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = Vec.new<str>()
+    let strip_bearer = config.kind is .OpenAi || config.kind is .Google || config.kind is .Bedrock
+    if !config.auth_file.is_empty() {
+        let source = read_config_text(config.auth_file, "credential header is not UTF-8", "credential headers are invalid")?
+        let body_end = source.len() - 1u64
+        let line_start = 0u64
+        let line_count = 0u64
+        while line_start <= body_end {
+            let line_end = line_start
+            while line_end < body_end && source.byte(line_end) != 10u8 { line_end += 1u64 }
+            let line = source[line_start..line_end]
+            if line.is_empty() { fail std.sys.io(std.sys.IoKind.Denied, "credential header line is empty") }
+            let colon: Option<u64> = try line.find(":")
+            let .Some(colon) = colon else {
+                fail std.sys.io(std.sys.IoKind.Invalid, "credential header is missing a colon")
+            }
+            let value = line[colon + 1u64..].trim()
+            let value = if strip_bearer && value.starts_with("Bearer ") { value[7..].clone() } else { value.clone() }
+            if value.is_empty() {
+                fail std.sys.io(std.sys.IoKind.Denied, "credential header value is empty")
+            }
+            out.push(value)
+            line_count += 1u64
+            if line_count > 16u64 { fail std.sys.io(std.sys.IoKind.Denied, "credential header count is invalid") }
+            if line_end >= body_end { break }
+            line_start = line_end + 1u64
+        }
     }
-    let value = line[colon + 1u64..].trim()
-    let value = if config.kind is .OpenAi && value.starts_with("Bearer ") { value[7..].clone() } else { value }
-    if value.is_empty() {
-        fail std.sys.io(std.sys.IoKind.Denied, "credential header value is empty")
+    if !config.signing_file.is_empty() {
+        let source = read_config_text(config.signing_file, "signing config is not UTF-8", "signing config is invalid")?
+        let body_end = source.len() - 1u64
+        let line_start = 0u64
+        let line_count = 0u64
+        while line_start <= body_end {
+            let line_end = line_start
+            while line_end < body_end && source.byte(line_end) != 10u8 { line_end += 1u64 }
+            let line = source[line_start..line_end].trim()
+            if line.is_empty() { fail std.sys.io(std.sys.IoKind.Denied, "signing config line is empty") }
+            let eq_opt: Option<u64> = try line.find("=")
+            let .Some(eq) = eq_opt else {
+                fail std.sys.io(std.sys.IoKind.Invalid, "signing config is missing a value")
+            }
+            let key = line[0..eq].trim()
+            let rhs = line[eq + 1u64..].trim()
+            if rhs.len() < 2u64 || !rhs.starts_with("\"") || !rhs.ends_with("\"") {
+                fail std.sys.io(std.sys.IoKind.Invalid, "signing config value is invalid")
+            }
+            let inner = rhs[1u64..rhs.len() - 1u64]
+            if key == "user" {
+                let colon_opt: Option<u64> = try inner.find(":")
+                let .Some(split) = colon_opt else {
+                    fail std.sys.io(std.sys.IoKind.Invalid, "signing credential is missing a separator")
+                }
+                let access = inner[0..split]
+                let secret = inner[split + 1u64..]
+                if access.is_empty() || secret.is_empty() {
+                    fail std.sys.io(std.sys.IoKind.Denied, "signing credential is empty")
+                }
+                out.push(access.clone())
+                out.push(secret.clone())
+            } else if key == "header" {
+                let colon_opt: Option<u64> = try inner.find(":")
+                let .Some(colon) = colon_opt else {
+                    fail std.sys.io(std.sys.IoKind.Invalid, "signing header is missing a colon")
+                }
+                let raw = inner[colon + 1u64..].trim()
+                let value = if strip_bearer && raw.starts_with("Bearer ") { raw[7..].clone() } else { raw.clone() }
+                if value.is_empty() { fail std.sys.io(std.sys.IoKind.Denied, "signing header value is empty") }
+                out.push(value)
+            } else if key != "aws-sigv4" {
+                fail std.sys.io(std.sys.IoKind.Invalid, "signing config option is unsupported")
+            }
+            line_count += 1u64
+            if line_count > 16u64 { fail std.sys.io(std.sys.IoKind.Denied, "signing config count is invalid") }
+            if line_end >= body_end { break }
+            line_start = line_end + 1u64
+        }
     }
-    out.push(value)
     out
 }
 
@@ -223,10 +634,11 @@ pub struct ToolCallAccum {
     pub id: std.bytes.Bytes
     pub name: std.bytes.Bytes
     pub arguments: std.bytes.Bytes
+    pub tool_namespace: std.bytes.Bytes
 }
 
 pub fn ToolCallAccum.new() -> ToolCallAccum {
-    ToolCallAccum { id: std.bytes.Bytes.new(), name: std.bytes.Bytes.new(), arguments: std.bytes.Bytes.new() }
+    ToolCallAccum { id: std.bytes.Bytes.new(), name: std.bytes.Bytes.new(), arguments: std.bytes.Bytes.new(), tool_namespace: std.bytes.Bytes.new() }
 }
 
 pub fn ToolCallAccum.push(mut t: ToolCallAccum, id: str, name: str, arguments: str) {
@@ -236,16 +648,96 @@ pub fn ToolCallAccum.push(mut t: ToolCallAccum, id: str, name: str, arguments: s
 }
 
 pub fn ToolCallAccum.finish(move t: ToolCallAccum) -> ToolCall fails { std.Malformed } {
-    ToolCall { id: t.id.into_str()?, name: t.name.into_str()?, arguments: t.arguments.into_str()? }
+    ToolCall { id: t.id.into_str()?, name: t.name.into_str()?, arguments: t.arguments.into_str()?, tool_namespace: t.tool_namespace.into_str()? }
+}
+
+@derive(std.Json, Eq)
+pub struct DeferredHandle {
+    pub provider: str
+    pub model_id: str
+    pub api: str
+    pub id: str
+    pub expires_at: u64 = 0u64
+    pub poll_after_ms: u64 = 0u64
+    pub data: str = ""
+}
+
+pub const MAX_DEFERRED_ID_BYTES: u64 = 256u64
+pub const MAX_DEFERRED_DATA_BYTES: u64 = 262_144u64
+
+pub fn DeferredHandle.valid(handle: DeferredHandle) -> bool {
+    if handle.provider.is_empty() || handle.provider.len() > 128u64 { return false }
+    if handle.model_id.is_empty() || !ProviderConfig.valid_model(handle.model_id.clone()) { return false }
+    if handle.api.is_empty() || handle.api.len() > 64u64 { return false }
+    if handle.id.is_empty() || handle.id.len() > MAX_DEFERRED_ID_BYTES { return false }
+    if handle.data.len() > MAX_DEFERRED_DATA_BYTES { return false }
+    for scalar in handle.id.chars() {
+        if scalar < '!' || scalar > '~' { return false }
+    }
+    for scalar in handle.api.chars() {
+        if scalar < '!' || scalar > '~' { return false }
+    }
+    true
+}
+
+pub fn encode_deferred_handle(handle: DeferredHandle) -> str fails { std.sys.IoError, std.json.Bad } {
+    if !DeferredHandle.valid(handle.clone()) {
+        fail std.sys.io(std.sys.IoKind.Invalid, "deferred response handle is invalid")
+    }
+    std.json.encode(handle)
+}
+
+pub fn decode_deferred_handle(text: str) -> DeferredHandle fails { std.sys.IoError, std.json.Bad } {
+    if text.len() > MAX_DEFERRED_DATA_BYTES + 4096u64 {
+        fail std.sys.io(std.sys.IoKind.Invalid, "deferred response handle is oversized")
+    }
+    let bytes = std.bytes.of_str(text.trim())
+    let root = std.json.Cursor.new(bytes)
+    if root.kind()? != .Object || root.raw()?.len() != bytes.len() {
+        fail std.sys.io(std.sys.IoKind.Invalid, "deferred response handle must be one JSON object")
+    }
+    let decoded: Option<DeferredHandle> = try {
+        .Some(std.json.decode<DeferredHandle>(text)?)
+    } catch {
+        std.json.Bad { .. } => fail std.sys.io(std.sys.IoKind.Invalid, "deferred response handle is not valid JSON"),
+    }
+    let .Some(handle) = decoded else {
+        fail std.sys.io(std.sys.IoKind.Invalid, "deferred response handle is not valid JSON")
+    }
+    if !DeferredHandle.valid(handle.clone()) {
+        fail std.sys.io(std.sys.IoKind.Invalid, "deferred response handle is invalid")
+    }
+    handle
+}
+
+pub struct DeferredPoll {
+    pub handle: DeferredHandle
+    pub status: str
+    pub terminal: bool
+    pub events: Vec<ModelEvent>
+    pub tools: Vec<ToolCall>
+    pub reason: str
+    pub usage: Usage
+    pub thinking: str
+    pub thinking_signature: str
+    pub redacted_thinking: str
 }
 
 pub struct ClosedSession {
     pub status: std.sys.Exit
     pub stderr: str
     pub timed_out: bool
-    pub tool: Option<ToolCall>
+    pub tools: Vec<ToolCall>
     pub completed: bool
     pub reason: str
+    pub usage: Usage
+    pub thinking: str
+    pub thinking_signature: str
+    pub redacted_thinking: str
+}
+
+priv fn closed_session(move status: std.sys.Exit, move stderr: str, timed_out: bool, completed: bool, move finished: StreamFinish) -> ClosedSession {
+    ClosedSession { status, stderr, timed_out, tools: finished.tools, completed, reason: finished.reason, usage: finished.usage, thinking: finished.thinking, thinking_signature: finished.thinking_signature, redacted_thinking: finished.redacted_thinking }
 }
 
 @derive(Copy)
@@ -261,7 +753,7 @@ pub struct StreamState {
     pub input: std.bytes.Bytes
     pub pending: Vec<ModelEvent>
     pub pending_index: u64
-    pub accum: ToolCallAccum
+    pub accums: Vec<ToolCallAccum>
     pub kind: WireKind
     pub active: ActiveBlock
     pub active_index: u64
@@ -269,11 +761,26 @@ pub struct StreamState {
     pub input_delta: bool
     pub total_read: u64
     pub have_tool: bool
-    pub tool_index: u64
     pub stop: bool
     pub message_stopped: bool
     pub completed: bool
     pub reason: str
+    pub usage: Usage
+    pub http_status: u64
+    pub supports_finish_reason: bool
+    pub thinking: str
+    pub thinking_signature: str
+    pub redacted_thinking: str
+    pub raw: std.bytes.Bytes
+    pub cloud_mode: CloudStreamMode
+    pub response_id: str
+    pub response_status: str
+    pub response_provider: str
+    pub response_model: str
+    pub response_api: str
+    pub saw_text_delta: bool
+    pub saw_thinking_delta: bool
+    pub saw_tool_event: bool
 }
 
 pub fn StreamState.new() -> StreamState {
@@ -286,7 +793,7 @@ pub fn StreamState.with_kind(kind: WireKind) -> StreamState {
         input: std.bytes.Bytes.new(),
         pending: [],
         pending_index: 0u64,
-        accum: ToolCallAccum.new(),
+        accums: [],
         kind,
         active: .None,
         active_index: 0u64,
@@ -294,12 +801,207 @@ pub fn StreamState.with_kind(kind: WireKind) -> StreamState {
         input_delta: false,
         total_read: 0u64,
         have_tool: false,
-        tool_index: 0u64,
         stop: false,
         message_stopped: false,
         completed: false,
         reason: "",
+        usage: Usage.zero(),
+        http_status: 0u64,
+        supports_finish_reason: true,
+        thinking: "",
+        thinking_signature: "",
+        redacted_thinking: "",
+        raw: std.bytes.Bytes.new(),
+        cloud_mode: .Undecided,
+        response_id: "",
+        response_status: "",
+        response_provider: "",
+        response_model: "",
+        response_api: "",
+        saw_text_delta: false,
+        saw_thinking_delta: false,
+        saw_tool_event: false,
     }
+} 
+
+pub fn StreamState.with_kind_compat(kind: WireKind, supports_finish_reason: bool) -> StreamState {
+    let state = StreamState.with_kind(kind)
+    state.supports_finish_reason = supports_finish_reason
+    state
+}
+
+priv fn stream_state_for(config: ProviderConfig) -> StreamState {
+    let state = StreamState.with_kind_compat(config.wire_kind, config.compat_supports_finish_reason)
+    state.response_provider = if !config.provider_id.is_empty() { config.provider_id.clone() } else { config.api_name() }
+    state.response_model = config.model.clone()
+    state.response_api = config.api_name()
+    state
+}
+
+pub fn ProviderSession.deferred_handle(move session: ProviderSession) -> (ProviderSession, Option<DeferredHandle>) {
+    match move session {
+        .Live { child, state } => {
+            let handle = make_deferred_handle(state)
+            (.Live { child, state }, handle)
+        },
+        .Fake { chunks, index, state } => {
+            let handle = make_deferred_handle(state)
+            (.Fake { chunks, index, state }, handle)
+        },
+    }
+}
+
+priv fn make_deferred_handle(state: StreamState) -> Option<DeferredHandle> {
+    if state.response_id.is_empty() { return .None }
+    let handle = DeferredHandle {
+        provider: if state.response_provider.is_empty() { "provider" } else { state.response_provider.clone() },
+        model_id: state.response_model.clone(),
+        api: if state.response_api.is_empty() { "openai-responses" } else { state.response_api.clone() },
+        id: state.response_id.clone(),
+        expires_at: 0u64,
+        poll_after_ms: 0u64,
+        data: "",
+    }
+    if !DeferredHandle.valid(handle.clone()) { return .None }
+    .Some(handle)
+}
+
+priv fn StreamState.ensure_accum(mut state: StreamState, index: u64) -> () fails { std.sys.IoError } {
+    if index >= MAX_TOOL_CALLS_PER_TURN {
+        fail std.sys.io(std.sys.IoKind.Invalid, "provider response has too many tool calls")
+    }
+    while state.accums.len() <= index {
+        state.accums.push(ToolCallAccum.new())
+    }
+}
+
+priv fn StreamState.append_tool(mut state: StreamState, index: u64, id: str, name: str, arguments: str) fails { std.sys.IoError } {
+    state.ensure_accum(index)?
+    state.accums[index].push(id, name, arguments)
+    state.have_tool = true
+}
+
+priv fn StreamState.start_block(mut state: StreamState, active: ActiveBlock, index: u64) {
+    state.active = active
+    state.active_index = index
+    state.next_index = index + 1u64
+}
+
+priv fn json_u64(cursor: std.json.Cursor, key: str) -> u64 fails { std.json.Bad } {
+    (cursor.opt_u64(key)?) ?? 0u64
+}
+
+priv fn json_str(cursor: std.json.Cursor, key: str) -> str fails { std.json.Bad } {
+    (cursor.opt_str(key)?) ?? ""
+}
+
+priv fn json_text_or_refusal(cursor: std.json.Cursor) -> str fails { std.json.Bad } {
+    (cursor.opt_str("text")?) ?? ((cursor.opt_str("refusal")?) ?? "")
+}
+
+priv fn nested_json_u64(cursor: std.json.Cursor, field: str, key: str) -> u64 fails { std.json.Bad } {
+    let nested_opt = cursor.opt_field(field)?
+    let .Some(nested) = nested_opt else { return 0u64 }
+    json_u64(nested, key)?
+}
+
+priv fn parse_u64_option(text: str) -> Option<u64> {
+    let parsed: Option<u64> = try {
+        .Some(std.num.parse_u64(text)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    parsed
+}
+
+priv fn require_single_json(root: std.json.Cursor, bytes: [u8], message: str) -> () fails { std.json.Bad, std.sys.IoError } {
+    if root.raw()?.len() != bytes.len() {
+        fail std.sys.io(std.sys.IoKind.Invalid, message)
+    }
+}
+
+priv fn StreamState.merge_usage(mut state: StreamState, input: u64, output: u64, cache_read: u64, cache_write: u64, reasoning: u64) {
+    if input > 0u64 { state.usage.input = input }
+    if output > 0u64 { state.usage.output = output }
+    if cache_read > 0u64 { state.usage.cache_read = cache_read }
+    if cache_write > 0u64 { state.usage.cache_write = cache_write }
+    if reasoning > 0u64 { state.usage.reasoning = reasoning }
+}
+
+priv fn StreamState.push_text_delta(mut state: StreamState, move delta: str) {
+    if delta.is_empty() { return }
+    state.pending.push(.Text { delta })
+}
+
+priv fn StreamState.push_thinking_delta(mut state: StreamState, move delta: str) {
+    if delta.is_empty() { return }
+    state.thinking.push(delta.clone())
+    state.pending.push(.Thinking { delta })
+}
+
+priv fn StreamState.complete_done(mut state: StreamState) {
+    state.completed = true
+    state.stop = true
+    state.reason = if state.have_tool { "tool_calls" } else { "stop" }
+}
+
+priv fn StreamState.read_reasoning_usage(mut state: StreamState, usage: std.json.Cursor) -> () fails { std.json.Bad } {
+    let found = json_u64(usage, "reasoning_tokens")?
+    if found > 0u64 { state.usage.reasoning = found }
+    let completion = nested_json_u64(usage, "completion_tokens_details", "reasoning_tokens")?
+    if completion > 0u64 { state.usage.reasoning = completion }
+    let output = nested_json_u64(usage, "output_tokens_details", "reasoning_tokens")?
+    if output > 0u64 { state.usage.reasoning = output }
+    let thinking = json_u64(usage, "thinking_tokens")?
+    if thinking > 0u64 { state.usage.reasoning = thinking }
+}
+
+priv fn StreamState.read_openai_usage(mut state: StreamState, root: std.json.Cursor) -> () fails { std.json.Bad } {
+    let usage_opt = root.opt_field("usage")?
+    let .Some(usage) = usage_opt else { return }
+    let input = json_u64(usage, "prompt_tokens")?
+    let output = json_u64(usage, "completion_tokens")?
+    let cache_read = (usage.opt_u64("cache_read_input_tokens")?) ?? ((usage.opt_u64("prompt_cache_hit_tokens")?) ?? 0u64)
+    let cache_write = json_u64(usage, "cache_creation_input_tokens")?
+    let detailed_cache = cache_read
+    let details = nested_json_u64(usage, "prompt_tokens_details", "cached_tokens")?
+    if details > 0u64 { detailed_cache = details }
+    state.merge_usage(input, output, detailed_cache, cache_write, 0u64)
+    state.read_reasoning_usage(usage)?
+}
+
+priv fn StreamState.read_responses_usage(mut state: StreamState, root: std.json.Cursor) -> () fails { std.json.Bad } {
+    let usage_opt = root.opt_field("usage")?
+    let .Some(usage) = usage_opt else { return }
+    let input = json_u64(usage, "input_tokens")?
+    let output = json_u64(usage, "output_tokens")?
+    let cache_read = nested_json_u64(usage, "input_tokens_details", "cached_tokens")?
+    state.merge_usage(input, output, cache_read, 0u64, 0u64)
+    state.read_reasoning_usage(usage)?
+}
+
+priv fn StreamState.read_anthropic_usage(mut state: StreamState, usage: std.json.Cursor) -> () fails { std.json.Bad } {
+    let input = json_u64(usage, "input_tokens")?
+    let output = json_u64(usage, "output_tokens")?
+    let cache_read = json_u64(usage, "cache_read_input_tokens")?
+    let cache_write = json_u64(usage, "cache_creation_input_tokens")?
+    state.merge_usage(input, output, cache_read, cache_write, 0u64)
+    state.read_reasoning_usage(usage)?
+}
+
+priv fn StreamState.read_anthropic_usage_start(mut state: StreamState, root: std.json.Cursor) -> () fails { std.json.Bad } {
+    let message_opt = root.opt_field("message")?
+    let .Some(message) = message_opt else { return }
+    let usage_opt = message.opt_field("usage")?
+    let .Some(usage) = usage_opt else { return }
+    state.read_anthropic_usage(usage)?
+}
+
+priv fn StreamState.read_anthropic_usage_delta(mut state: StreamState, root: std.json.Cursor) -> () fails { std.json.Bad } {
+    let usage_opt = root.opt_field("usage")?
+    let .Some(usage) = usage_opt else { return }
+    state.read_anthropic_usage(usage)?
 }
 
 priv fn StreamState.take_pending(mut state: StreamState) -> ModelEvent {
@@ -312,7 +1014,7 @@ priv fn StreamState.take_pending(mut state: StreamState) -> ModelEvent {
     event
 }
 
-priv fn object_text(text: str) -> str fails { std.Malformed, std.json.Bad, std.sys.IoError } {
+pub fn object_text(text: str) -> str fails { std.Malformed, std.json.Bad, std.sys.IoError } {
     let clean = text.trim()
     let bytes = std.bytes.of_str(clean)
     let cursor = std.json.Cursor.new(bytes)
@@ -343,11 +1045,13 @@ priv fn StreamState.push_anthropic(mut state: StreamState, payload: str) fails {
     let clean = payload.trim()
     let bytes = std.bytes.of_str(clean)
     let root = std.json.Cursor.new(bytes)
-    if root.raw()?.len() != bytes.len() {
-        fail std.sys.io(std.sys.IoKind.Invalid, "SSE payload must contain one JSON value")
-    }
+    require_single_json(root, bytes, "SSE payload must contain one JSON value")?
     let kind = root.field("type")?.as_str()?
-    if kind == "message_start" || kind == "ping" {
+    if kind == "message_start" {
+        state.read_anthropic_usage_start(root)?
+        return
+    }
+    if kind == "ping" {
         return
     }
     if kind == "error" {
@@ -364,41 +1068,36 @@ priv fn StreamState.push_anthropic(mut state: StreamState, payload: str) fails {
         let block = root.field("content_block")?
         let block_type = block.field("type")?.as_str()?
         if block_type == "text" {
-            state.active = .Text
-            state.active_index = index
-            state.next_index = index + 1u64
-            let text = (block.opt_str("text")?) ?? ""
-            if !text.is_empty() {
-                state.pending.push(.Text { delta: text })
-            }
+            state.start_block(.Text, index)
+            state.push_text_delta(json_str(block, "text")?)
             return
         }
         if block_type == "thinking" {
-            state.active = .Thinking
-            state.active_index = index
-            state.next_index = index + 1u64
-            let text = (block.opt_str("thinking")?) ?? ""
-            if !text.is_empty() {
-                state.pending.push(.Thinking { delta: text })
+            state.start_block(.Thinking, index)
+            state.push_thinking_delta(json_str(block, "thinking")?)
+            return
+        }
+        if block_type == "redacted_thinking" {
+            state.start_block(.Thinking, index)
+            let data = json_str(block, "data")?
+            if data.is_empty() {
+                fail std.sys.io(std.sys.IoKind.Invalid, "Anthropic redacted_thinking block is empty")
             }
+            state.redacted_thinking = data
             return
         }
         if block_type != "tool_use" {
             fail std.sys.io(std.sys.IoKind.Invalid, "unsupported Anthropic content block")
         }
-        if state.have_tool {
-            fail std.sys.io(std.sys.IoKind.Invalid, "multiple tool calls in one turn are unsupported")
-        }
+        let accum_index = state.accums.len()
+        state.ensure_accum(accum_index)?
         let id = block.field("id")?.as_str()?
         let name = block.field("name")?.as_str()?
         let raw = std.text.from_utf8_slice(block.field("input")?.raw()?)?
         let initial = object_text(raw)?
-        state.accum.push(id, name, initial)
-        state.have_tool = true
+        state.append_tool(accum_index, id, name, initial)?
         state.input_delta = false
-        state.active = .Tool
-        state.active_index = index
-        state.next_index = index + 1u64
+        state.start_block(.Tool, index)
         return
     }
     if kind == "content_block_delta" {
@@ -413,9 +1112,7 @@ priv fn StreamState.push_anthropic(mut state: StreamState, payload: str) fails {
                 fail std.sys.io(std.sys.IoKind.Invalid, "Anthropic text delta has no active text block")
             }
             let text = delta.field("text")?.as_str()?
-            if !text.is_empty() {
-                state.pending.push(.Text { delta: text })
-            }
+            state.push_text_delta(text)
             return
         }
         if delta_type == "thinking_delta" {
@@ -423,27 +1120,28 @@ priv fn StreamState.push_anthropic(mut state: StreamState, payload: str) fails {
                 fail std.sys.io(std.sys.IoKind.Invalid, "Anthropic thinking delta has no active thinking block")
             }
             let text = delta.field("thinking")?.as_str()?
-            if !text.is_empty() {
-                state.pending.push(.Thinking { delta: text })
-            }
+            state.push_thinking_delta(text)
             return
         }
         if delta_type == "signature_delta" {
             if !(state.active is .Thinking) {
                 fail std.sys.io(std.sys.IoKind.Invalid, "Anthropic signature delta has no active thinking block")
             }
+            let signature = delta.field("signature")?.as_str()?
+            state.thinking_signature.push(signature)
             return
         }
         if delta_type == "input_json_delta" {
-            if !(state.active is .Tool) {
+            if !(state.active is .Tool) || state.accums.is_empty() {
                 fail std.sys.io(std.sys.IoKind.Invalid, "Anthropic input delta has no active tool block")
             }
+            let accum_index = state.accums.len() - 1u64
             if !state.input_delta {
-                let initial = std.text.from_utf8_slice(state.accum.arguments.view_of())?
-                if empty_object(initial) { state.accum.arguments.clear() }
+                let initial = std.text.from_utf8_slice(state.accums[accum_index].arguments.view_of())?
+                if empty_object(initial) { state.accums[accum_index].arguments.clear() }
                 state.input_delta = true
             }
-            state.accum.push("", "", delta.field("partial_json")?.as_str()?)
+            state.accums[accum_index].push("", "", delta.field("partial_json")?.as_str()?)
             return
         }
         fail std.sys.io(std.sys.IoKind.Invalid, "unsupported Anthropic content delta")
@@ -459,20 +1157,13 @@ priv fn StreamState.push_anthropic(mut state: StreamState, payload: str) fails {
         return
     }
     if kind == "message_delta" {
+        state.read_anthropic_usage_delta(root)?
         let optional_reason = root.field("delta")?.opt_str("stop_reason")?
         if optional_reason is .None {
             return
         }
         let reason = optional_reason.unwrap_or("")
-        if reason == "end_turn" || reason == "stop_sequence" {
-            state.reason = "stop"
-        } else if reason == "tool_use" {
-            state.reason = "tool_calls"
-        } else if reason == "max_tokens" {
-            state.reason = "length"
-        } else {
-            fail std.sys.io(std.sys.IoKind.Invalid, "unsupported Anthropic stop reason")
-        }
+        state.reason = anthropic_stop_reason(reason)?
         state.completed = true
         return
     }
@@ -484,31 +1175,636 @@ priv fn StreamState.push_anthropic(mut state: StreamState, payload: str) fails {
     fail std.sys.io(std.sys.IoKind.Invalid, "unsupported Anthropic stream event")
 }
 
+priv fn error_detail_text(code: str, message: str) -> str {
+    let out = ""
+    if !code.is_empty() { out.push(code) }
+    if !message.is_empty() {
+        if !out.is_empty() { out.push(": ") }
+        out.push(message)
+    }
+    out
+}
+
+priv fn responses_error_text(cursor: std.json.Cursor) -> str fails { std.json.Bad } {
+    let code = ""
+    let message = ""
+    let error_opt = cursor.opt_field("error")?
+    match error_opt {
+        .Some(error) => {
+            code = (error.opt_str("code")?) ?? ((error.opt_str("type")?) ?? "")
+            message = (error.opt_str("message")?) ?? ""
+        },
+        .None => {
+            code = (cursor.opt_str("code")?) ?? ((cursor.opt_str("type")?) ?? "")
+            message = (cursor.opt_str("message")?) ?? ""
+        },
+    }
+    let out = error_detail_text(code, message)
+    if out.len() > 512u64 {
+        return out[0..out.floor_char_boundary(512u64)].clone()
+    }
+    out
+}
+
+priv fn responses_capture_response(mut state: StreamState, cursor: std.json.Cursor) -> () fails { std.json.Bad } {
+    let id = json_str(cursor, "id")?
+    if !id.is_empty() { state.response_id = id.clone() }
+    let status = json_str(cursor, "status")?
+    if !status.is_empty() { state.response_status = status.clone() }
+}
+
+priv fn responses_join_parts(cursor: std.json.Cursor, key: str) -> str fails { std.json.Bad } {
+    let out = ""
+    let parts_opt = cursor.opt_field(key)?
+    match parts_opt {
+        .None => return out,
+        .Some(parts) => {
+            if parts.kind()? != .Array { return out }
+            let iter = parts
+            loop {
+                let next = iter.next_elem()?
+                let .Some(elem) = next else { break }
+                if elem.kind()? != .Object { continue }
+                let text = json_text_or_refusal(elem)?
+                if !text.is_empty() {
+                    if !out.is_empty() { out.push("\n") }
+                    out.push(text)
+                }
+            }
+        },
+    }
+    out
+}
+
+priv fn StreamState.capture_responses_reasoning(mut state: StreamState, item: std.json.Cursor, allow_text: bool) -> () fails { std.json.Bad } {
+    let id = json_str(item, "id")?
+    if !id.is_empty() { state.thinking_signature = id.clone() }
+    let encrypted = json_str(item, "encrypted_content")?
+    if !encrypted.is_empty() { state.redacted_thinking = encrypted.clone() }
+    if !allow_text || state.saw_thinking_delta { return }
+    let summary = responses_join_parts(item, "summary")?
+    let content = responses_join_parts(item, "content")?
+    let text = if summary.is_empty() {
+        content
+    } else if content.is_empty() {
+        summary
+    } else {
+        let merged = summary.clone()
+        merged.push("\n")
+        merged.push(content)
+        merged
+    }
+    if !text.is_empty() {
+        state.push_thinking_delta(text)
+        state.saw_thinking_delta = true
+    }
+}
+
+priv fn StreamState.capture_responses_message(mut state: StreamState, item: std.json.Cursor) -> () fails { std.json.Bad } {
+    if state.saw_text_delta { return }
+    let content_opt = item.opt_field("content")?
+    let .Some(content) = content_opt else { return }
+    if content.kind()? != .Array { return }
+    let text = ""
+    let iter = content
+    loop {
+        let next = iter.next_elem()?
+        let .Some(part) = next else { break }
+        if part.kind()? != .Object { continue }
+        let part_type = json_str(part, "type")?
+        if part_type != "output_text" && part_type != "text" && part_type != "refusal" { continue }
+        let value = json_text_or_refusal(part)?
+        if !value.is_empty() { text.push(value) }
+    }
+    if !text.is_empty() {
+        state.push_text_delta(text)
+        state.saw_text_delta = true
+    }
+}
+
+priv fn StreamState.apply_responses_call(mut state: StreamState, output_index: u64, item: std.json.Cursor, merge_existing: bool) fails { std.sys.IoError, std.json.Bad } {
+    let call_id = (item.opt_str("call_id")?) ?? ((item.opt_str("id")?) ?? "")
+    let name = json_str(item, "name")?
+    let arguments = json_str(item, "arguments")?
+    let tool_ns = json_str(item, "namespace")?
+    state.ensure_accum(output_index)?
+    if !tool_ns.is_empty() && state.accums[output_index].tool_namespace.len() == 0u64 {
+        state.accums[output_index].tool_namespace.push_str(tool_ns)
+    }
+    if call_id.is_empty() && name.is_empty() && arguments.is_empty() { return }
+    let existing = state.accums[output_index]
+    let missing_identity = existing.id.len() == 0u64 && existing.name.len() == 0u64
+    let missing_arguments = existing.arguments.len() == 0u64 && !arguments.is_empty()
+    if !merge_existing || missing_identity || missing_arguments {
+        state.append_tool(output_index, call_id, name, arguments)?
+    }
+    state.have_tool = true
+    state.saw_tool_event = true
+}
+
+priv fn StreamState.capture_responses_output(mut state: StreamState, response: std.json.Cursor) fails { std.sys.IoError, std.json.Bad } {
+    let output_opt = response.opt_field("output")?
+    let .Some(output) = output_opt else { return }
+    if output.kind()? != .Array { return }
+    let iter = output
+    let index = 0u64
+    loop {
+        let next = iter.next_elem()?
+        let .Some(item) = next else { break }
+        if item.kind()? == .Object {
+            let item_type = json_str(item, "type")?
+            if item_type == "reasoning" {
+                state.capture_responses_reasoning(item, true)?
+            } else if item_type == "message" {
+                state.capture_responses_message(item)?
+            } else if item_type == "function_call" && !state.saw_tool_event {
+                state.apply_responses_call(index, item, true)?
+            }
+        }
+        index += 1u64
+    }
+}
+
+priv fn StreamState.push_responses(mut state: StreamState, payload: str) fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let clean = payload.trim()
+    if clean == "[DONE]" {
+        state.complete_done()
+        return
+    }
+    let bytes = std.bytes.of_str(clean)
+    let root = std.json.Cursor.new(bytes)
+    require_single_json(root, bytes, "SSE payload must contain one JSON value")?
+    let kind_opt = root.opt_str("type")?
+    let .Some(kind) = kind_opt else { return }
+    if kind == "response.output_text.delta" || kind == "response.refusal.delta" {
+        let delta = json_str(root, "delta")?
+        if !delta.is_empty() {
+            state.push_text_delta(delta)
+            state.saw_text_delta = true
+        }
+        return
+    }
+    if kind == "response.reasoning_summary_text.delta" || kind == "response.reasoning_text.delta" || kind == "response.reasoning.delta" {
+        let delta = json_str(root, "delta")?
+        if !delta.is_empty() {
+            state.push_thinking_delta(delta)
+            state.saw_thinking_delta = true
+        }
+        return
+    }
+    if kind == "response.created" || kind == "response.in_progress" || kind == "response.queued" {
+        let response_opt = root.opt_field("response")?
+        match response_opt {
+            .Some(response) => responses_capture_response(mut state, response)?,
+            .None => responses_capture_response(mut state, root)?,
+        }
+        return
+    }
+    if kind == "response.output_item.added" || kind == "response.output_item.done" {
+        let output_index = json_u64(root, "output_index")?
+        let item_opt = root.opt_field("item")?
+        let .Some(item) = item_opt else { return }
+        let item_type = json_str(item, "type")?
+        if item_type == "reasoning" {
+            state.capture_responses_reasoning(item, kind == "response.output_item.done")?
+            return
+        }
+        if item_type == "message" {
+            if kind == "response.output_item.done" { state.capture_responses_message(item)? }
+            return
+        }
+        if item_type != "function_call" { return }
+        if kind == "response.output_item.added" {
+            state.apply_responses_call(output_index, item, false)?
+            return
+        }
+        state.apply_responses_call(output_index, item, true)?
+        state.have_tool = true
+        state.saw_tool_event = true
+        return
+    }
+    if kind == "response.function_call_arguments.delta" {
+        let output_index = json_u64(root, "output_index")?
+        let delta = json_str(root, "delta")?
+        if !delta.is_empty() {
+            state.append_tool(output_index, "", "", delta)?
+            state.saw_tool_event = true
+        }
+        return
+    }
+    if kind == "response.function_call_arguments.done" {
+        let output_index = json_u64(root, "output_index")?
+        let arguments = json_str(root, "arguments")?
+        state.ensure_accum(output_index)?
+        if state.accums[output_index].arguments.len() == 0u64 && !arguments.is_empty() {
+            state.append_tool(output_index, "", "", arguments)?
+            state.saw_tool_event = true
+        }
+        return
+    }
+    if kind == "response.completed" || kind == "response.incomplete" || kind == "response.failed" {
+        if kind == "response.failed" {
+            let detail = ""
+            let failed_response_opt = root.opt_field("response")?
+            match failed_response_opt {
+                .Some(failed_response) => {
+                    responses_capture_response(mut state, failed_response)?
+                    detail = responses_error_text(failed_response)?
+                },
+                .None => detail = responses_error_text(root)?,
+            }
+            if detail.is_empty() {
+                fail std.sys.io(std.sys.IoKind.Invalid, "Responses stream returned a failed response")
+            }
+            fail std.sys.io(std.sys.IoKind.Invalid, "Responses stream error: ${detail}")
+        }
+        let response_opt = root.opt_field("response")?
+        let .Some(response) = response_opt else {
+            responses_capture_response(mut state, root)?
+            state.complete_done()
+            return
+        }
+        state.read_responses_usage(response)?
+        responses_capture_response(mut state, response)?
+        state.capture_responses_output(response)?
+        let status = json_str(response, "status")?
+        if kind == "response.incomplete" || status == "incomplete" {
+            let details_opt = response.opt_field("incomplete_details")?
+            let reason = match details_opt {
+                .Some(details) => json_str(details, "reason")?,
+                .None => "",
+            }
+            if reason == "max_output_tokens" {
+                state.reason = "length"
+            } else if reason == "content_filter" {
+                state.reason = "content_filter"
+            } else {
+                state.reason = "stop"
+            }
+        } else {
+            state.reason = if state.have_tool { "tool_calls" } else { "stop" }
+        }
+        state.completed = true
+        state.stop = true
+        return
+    }
+    if kind == "error" || kind == "response.error" {
+        let detail = responses_error_text(root)?
+        if detail.is_empty() {
+            fail std.sys.io(std.sys.IoKind.Invalid, "Responses stream returned an error event")
+        }
+        fail std.sys.io(std.sys.IoKind.Invalid, "Responses stream error: ${detail}")
+    }
+}
+
+priv fn provider_error_clip(text: str) -> str {
+    let clean = text.trim().clone()
+    if clean.len() <= 512u64 { return clean }
+    clean[0..clean.floor_char_boundary(512u64)].clone()
+}
+
+priv fn google_error_detail(error: std.json.Cursor) -> str fails { std.json.Bad } {
+    let status = (error.opt_str("status")?) ?? ""
+    let message = (error.opt_str("message")?) ?? ""
+    let code = (error.opt_u64("code")?) ?? 0u64
+    let label = if !status.is_empty() {
+        status
+    } else if code > 0u64 {
+        std.text.show(code)
+    } else {
+        ""
+    }
+    provider_error_clip(error_detail_text(label, message))
+}
+
+priv fn google_finish_reason(reason: str) -> str fails { std.sys.IoError } {
+    if reason == "STOP" { return "stop" }
+    if reason == "MAX_TOKENS" { return "length" }
+    if reason == "SAFETY" || reason == "RECITATION" || reason == "BLOCKLIST" || reason == "PROHIBITED_CONTENT" || reason == "SPII" || reason == "IMAGE_SAFETY" || reason == "IMAGE_PROHIBITED_CONTENT" || reason == "IMAGE_RECITATION" {
+        return "content_filter"
+    }
+    fail std.sys.io(std.sys.IoKind.Invalid, "unsupported Google finish reason")
+}
+
+priv fn StreamState.push_google(mut state: StreamState, payload: str) fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let clean = payload.trim()
+    if clean == "[DONE]" {
+        state.complete_done()
+        return
+    }
+    let bytes = std.bytes.of_str(clean)
+    let root = std.json.Cursor.new(bytes)
+    require_single_json(root, bytes, "SSE payload must contain one JSON value")?
+    let error_opt = root.opt_field("error")?
+    if error_opt is .Some(error) {
+        fail std.sys.io(std.sys.IoKind.Invalid, "Google stream error: ${google_error_detail(error)?}")
+    }
+    let feedback_opt = root.opt_field("promptFeedback")?
+    if feedback_opt is .Some(feedback) {
+        let blocked = json_str(feedback, "blockReason")?
+        if !blocked.is_empty() {
+            state.reason = "content_filter"
+            state.completed = true
+            return
+        }
+    }
+    let usage_opt = root.opt_field("usageMetadata")?
+    if usage_opt is .Some(usage) {
+        let input = json_u64(usage, "promptTokenCount")?
+        let output = json_u64(usage, "candidatesTokenCount")?
+        let cached = json_u64(usage, "cachedContentTokenCount")?
+        let thoughts = json_u64(usage, "thoughtsTokenCount")?
+        state.merge_usage(input, output, cached, 0u64, thoughts)
+    }
+    let candidates_opt = root.opt_field("candidates")?
+    let .Some(candidates) = candidates_opt else { return }
+    let first_candidate = candidates.next_elem()?
+    let .Some(candidate) = first_candidate else { return }
+    let content_opt = candidate.opt_field("content")?
+    if content_opt is .Some(content) {
+        let parts_opt = content.opt_field("parts")?
+        if parts_opt is .Some(parts) {
+            let part_iter = parts
+            loop {
+                let next_part = part_iter.next_elem()?
+                let .Some(part) = next_part else { break }
+                let thought_opt = part.get_field("thought")?
+                let thought = match thought_opt {
+                    .Some(flag) => flag.as_bool()?,
+                    .None => false,
+                }
+                let signature = json_str(part, "thoughtSignature")?
+                if !signature.is_empty() { state.thinking_signature.push(signature) }
+                let text = json_str(part, "text")?
+                if thought {
+                    state.push_thinking_delta(text)
+                } else {
+                    state.push_text_delta(text)
+                }
+                let call_opt = part.opt_field("functionCall")?
+                if call_opt is .Some(call) {
+                    let name = json_str(call, "name")?
+                    if name.is_empty() {
+                        fail std.sys.io(std.sys.IoKind.Invalid, "Google function call is missing a name")
+                    }
+                    let args_cursor_opt = call.opt_field("args")?
+                    let args_raw = if args_cursor_opt is .Some(args_cursor) {
+                        std.text.from_utf8_slice(args_cursor.raw()?)?
+                    } else {
+                        "{}"
+                    }
+                    let args = object_text(args_raw)?
+                    let index = state.accums.len()
+                    state.ensure_accum(index)?
+                    let id = json_str(call, "id")?
+                    let id = if id.is_empty() { "call_${index + 1u64}" } else { id }
+                    state.append_tool(index, id, name, args)?
+                }
+            }
+        }
+    }
+    let reason = json_str(candidate, "finishReason")?
+    if !reason.is_empty() {
+        state.reason = google_finish_reason(reason)?
+        if state.reason == "stop" && state.have_tool {
+            state.reason = "tool_calls"
+        }
+        state.completed = true
+    }
+}
+
+priv fn bedrock_error_payload(payload: str) -> str {
+    let .Some(root) = wire_parse_json_object(payload) else { return provider_error_clip(payload) }
+    let message = ""
+    for key in ["message", "Message", "errorMessage", "error"] {
+        let found = wire_json_string_field(root, key.clone()) ?? ""
+        if !found.is_empty() {
+            message = found
+            break
+        }
+    }
+    if message.is_empty() { return provider_error_clip(payload) }
+    provider_error_clip(message)
+}
+
+priv fn StreamState.push_bedrock_payload(mut state: StreamState, event_type: str, payload: str) fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let clean = payload.trim()
+    let bytes = std.bytes.of_str(clean)
+    let root = std.json.Cursor.new(bytes)
+    require_single_json(root, bytes, "Bedrock event payload must contain one JSON value")?
+    if event_type.ends_with("Exception") || event_type == "error" || event_type == "exception" {
+        fail std.sys.io(std.sys.IoKind.Invalid, "Bedrock stream error: ${bedrock_error_payload(clean)}")
+    }
+    if event_type == "messageStart" {
+        return
+    }
+    if event_type == "contentBlockStart" {
+        let index = json_u64(root, "contentBlockIndex")?
+        let start_opt = root.opt_field("start")?
+        if start_opt is .Some(start) {
+            let tool_opt = start.opt_field("toolUse")?
+            if tool_opt is .Some(tool) {
+                let id = json_str(tool, "toolUseId")?
+                let name = json_str(tool, "name")?
+                if id.is_empty() || name.is_empty() {
+                    fail std.sys.io(std.sys.IoKind.Invalid, "Bedrock tool use is missing an id or name")
+                }
+                let accum_index = state.accums.len()
+                state.ensure_accum(accum_index)?
+                state.append_tool(accum_index, id, name, "")?
+                state.active = .Tool
+                state.active_index = index
+                state.next_index = accum_index
+                state.input_delta = false
+            }
+        }
+        return
+    }
+    if event_type == "contentBlockDelta" {
+        let index = json_u64(root, "contentBlockIndex")?
+        let delta_opt = root.opt_field("delta")?
+        let .Some(delta) = delta_opt else { return }
+        state.push_text_delta(json_str(delta, "text")?)
+        let reasoning_opt = delta.opt_field("reasoningContent")?
+        if reasoning_opt is .Some(reasoning) {
+            state.push_thinking_delta(json_str(reasoning, "text")?)
+            let signature = json_str(reasoning, "signature")?
+            if !signature.is_empty() { state.thinking_signature.push(signature) }
+            let redacted = json_str(reasoning, "redactedContent")?
+            if !redacted.is_empty() { state.redacted_thinking = redacted.clone() }
+        }
+        let tool_opt = delta.opt_field("toolUse")?
+        if tool_opt is .Some(tool) {
+            if !(state.active is .Tool) {
+                fail std.sys.io(std.sys.IoKind.Invalid, "Bedrock tool delta has no active tool block")
+            }
+            if index != state.active_index {
+                fail std.sys.io(std.sys.IoKind.Invalid, "Bedrock tool delta index does not match the active block")
+            }
+            let accum_index = state.next_index
+            if accum_index >= state.accums.len() {
+                fail std.sys.io(std.sys.IoKind.Invalid, "Bedrock tool delta has no active tool call")
+            }
+            let input = json_str(tool, "input")?
+            state.accums[accum_index].push("", "", input)
+            state.input_delta = true
+        }
+        return
+    }
+    if event_type == "contentBlockStop" {
+        state.active = .None
+        return
+    }
+    if event_type == "messageStop" {
+        let reason = json_str(root, "stopReason")?
+        state.reason = bedrock_stop_reason(reason)?
+        state.completed = true
+        return
+    }
+    if event_type == "metadata" {
+        let usage_opt = root.opt_field("usage")?
+        if usage_opt is .Some(usage) {
+            let input = json_u64(usage, "inputTokens")?
+            let output = json_u64(usage, "outputTokens")?
+            let cache_read = json_u64(usage, "cacheReadInputTokens")?
+            let cache_write = json_u64(usage, "cacheWriteInputTokens")?
+            let reasoning = json_u64(usage, "reasoningTokens")?
+            state.merge_usage(input, output, cache_read, cache_write, reasoning)
+        }
+        return
+    }
+    if event_type.is_empty() {
+        return
+    }
+    fail std.sys.io(std.sys.IoKind.Invalid, "unsupported Bedrock stream event")
+}
+
+priv fn StreamState.push_bedrock_sse(mut state: StreamState, payload: str) fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let clean = payload.trim()
+    if clean == "[DONE]" {
+        state.complete_done()
+        return
+    }
+    let bytes = std.bytes.of_str(clean)
+    let root = std.json.Cursor.new(bytes)
+    require_single_json(root, bytes, "Bedrock SSE payload must contain one JSON value")?
+    let error_opt = root.opt_field("error")?
+    if error_opt is .Some(error) {
+        fail std.sys.io(std.sys.IoKind.Invalid, "Bedrock stream error: ${google_error_detail(error)?}")
+    }
+    let type_opt = root.opt_str("type")?
+    let event_type = match type_opt {
+        .Some(value) => value,
+        .None => match root.opt_str("event")? {
+            .Some(value) => value,
+            .None => "",
+        },
+    }
+    state.push_bedrock_payload(event_type, clean)?
+}
+
+priv fn StreamState.push_bedrock_event(mut state: StreamState, move msg: EventStreamMessage) fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let payload = wire_utf8_bytes(msg.payload) ?? ""
+    if msg.message_type == "exception" || msg.message_type == "error" || msg.event_type.ends_with("Exception") {
+        let detail = if !msg.error_message.is_empty() {
+            msg.error_message.clone()
+        } else if !msg.error_code.is_empty() {
+            msg.error_code.clone()
+        } else {
+            bedrock_error_payload(payload.clone())
+        }
+        fail std.sys.io(std.sys.IoKind.Invalid, "Bedrock stream error: ${provider_error_clip(detail)}")
+    }
+    state.push_bedrock_payload(msg.event_type.clone(), payload)?
+}
+
+priv fn StreamState.feed_bytes(mut state: StreamState, chunk: [u8]) -> () fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    if !(state.kind is .Bedrock) {
+        let payloads = state.decoder.feed(chunk)?
+        for payload in payloads { state.push_payload(payload)? }
+        return
+    }
+    if state.cloud_mode is .Undecided {
+        if chunk.len() == 0u64 { return }
+        let first = chunk[0]
+        let looks_sse = first == 100u8 || first == 101u8 || first == 58u8 || first == 123u8 || first == 32u8 || first == 9u8 || first == 10u8 || first == 13u8
+        state.cloud_mode = if looks_sse { .Sse } else { .EventStream }
+    }
+    if state.cloud_mode is .Sse {
+        let payloads = state.decoder.feed(chunk)?
+        for payload in payloads { state.push_bedrock_sse(payload)? }
+        return
+    }
+    state.raw.push_bytes(chunk)
+    loop {
+        let msg_opt = eventstream_consume(mut state.raw)?
+        let .Some(msg) = msg_opt else { break }
+        state.push_bedrock_event(msg)?
+    }
+}
+
+priv fn anthropic_stop_reason(reason: str) -> str fails { std.sys.IoError } {
+    if reason == "end_turn" || reason == "stop_sequence" || reason == "sensitive" { return "stop" }
+    if reason == "tool_use" { return "tool_calls" }
+    if reason == "max_tokens" { return "length" }
+    fail std.sys.io(std.sys.IoKind.Invalid, "unsupported Anthropic stop reason")
+}
+
+priv fn bedrock_stop_reason(reason: str) -> str fails { std.sys.IoError } {
+    if reason == "end_turn" || reason == "stop_sequence" { return "stop" }
+    if reason == "tool_use" { return "tool_calls" }
+    if reason == "max_tokens" || reason == "model_context_window_exceeded" { return "length" }
+    if reason == "guardrail_intervened" || reason == "content_filtered" { return "content_filter" }
+    fail std.sys.io(std.sys.IoKind.Invalid, "unsupported Bedrock stop reason")
+}
+
+priv fn normalize_finish_reason(reason: str) -> str {
+    if reason == "stop" || reason == "end_turn" || reason == "stop_sequence" || reason == "sensitive" { return "stop" }
+    if reason == "length" || reason == "max_tokens" || reason == "max_output_tokens" { return "length" }
+    if reason == "tool_calls" || reason == "function_call" || reason == "tool_use" { return "tool_calls" }
+    if reason == "content_filter" || reason == "refusal" { return "content_filter" }
+    if reason == "error" || reason == "canceled" || reason == "cancelled" { return "error" }
+    "error"
+}
+
 priv fn StreamState.push_payload(mut state: StreamState, payload: str) fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    if state.kind is .Google || state.kind is .Vertex {
+        state.push_google(payload)?
+        return
+    }
+    if state.kind is .Bedrock {
+        state.push_bedrock_sse(payload)?
+        return
+    }
     if state.kind is .Anthropic {
         state.push_anthropic(payload)?
         return
     }
+    if state.kind is .Responses {
+        state.push_responses(payload)?
+        return
+    }
     if payload == "[DONE]" {
         state.stop = true
-        state.completed = true
+        if state.reason != "error" {
+            state.completed = true
+            if state.reason.is_empty() {
+                state.reason = if state.have_tool { "tool_calls" } else { "stop" }
+            }
+        }
         return
     }
     let clean = payload.trim()
     let bytes = std.bytes.of_str(clean)
     let root = std.json.Cursor.new(bytes)
-    if root.raw()?.len() != bytes.len() {
-        fail std.sys.io(std.sys.IoKind.Invalid, "SSE payload must contain one JSON value")
-    }
+    require_single_json(root, bytes, "SSE payload must contain one JSON value")?
+    state.read_openai_usage(root)?
     let choices = root.field("choices")?
     let next_choice = choices.next_elem()?
     let .Some(choice) = next_choice else { return }
     let delta = choice.field("delta")?
     if delta.opt_field("content")? is .Some(content) {
-        let text = content.as_str()?
-        if !text.is_empty() {
-            state.pending.push(.Text { delta: text })
-        }
+        state.push_text_delta(content.as_str()?)
     }
     if delta.opt_field("reasoning_content")? is .Some(reasoning) {
         let text = reasoning.as_str()?
@@ -524,58 +1820,59 @@ priv fn StreamState.push_payload(mut state: StreamState, payload: str) fails { s
     }
     if delta.opt_field("tool_calls")? is .Some(calls) {
         let iter = calls
-        let index: u64 = 0u64
         loop {
             let next = iter.next_elem()?
             let .Some(call) = next else { break }
-            if index > 0u64 {
-                fail std.sys.io(std.sys.IoKind.Invalid, "multiple tool calls in one turn are unsupported")
-            }
             let function = call.field("function")?
-            let id = (call.opt_str("id")?) ?? ""
-            let name = (function.opt_str("name")?) ?? ""
-            let arguments = (function.opt_str("arguments")?) ?? ""
-            let call_index = call.opt_u64("index")?
+            let id = json_str(call, "id")?
+            let name = json_str(function, "name")?
+            let arguments = json_str(function, "arguments")?
+            let call_index = json_u64(call, "index")?
             if !id.is_empty() || !name.is_empty() || !arguments.is_empty() {
-                if state.have_tool {
-                    if call_index is .Some(index) && index != state.tool_index {
-                        fail std.sys.io(std.sys.IoKind.Invalid, "multiple tool calls in one turn are unsupported")
-                    }
-                } else {
-                    state.tool_index = call_index.unwrap_or(0u64)
-                }
-                state.have_tool = true
-                state.accum.push(id, name, arguments)
+                state.append_tool(call_index, id, name, arguments)?
             }
-            index += 1u64
         }
     }
-    if choice.opt_str("finish_reason")? is .Some(reason) {
-        if !reason.is_empty() {
-            state.reason = reason
-            state.completed = true
-            state.stop = true
-        }
+    let reason = json_str(choice, "finish_reason")?
+    if !reason.is_empty() {
+        state.reason = normalize_finish_reason(reason)
+        state.completed = state.reason != "error"
     }
 }
 
 pub struct StreamFinish {
-    pub tool: Option<ToolCall>
+    pub tools: Vec<ToolCall>
     pub completed: bool
     pub reason: str
+    pub usage: Usage
+    pub thinking: str
+    pub thinking_signature: str
+    pub redacted_thinking: str
 }
 
 priv fn StreamState.finish(move state: StreamState) -> StreamFinish fails { std.Malformed, std.json.Bad, std.sys.IoError } {
     let kind = state.kind
-    let complete = state.completed && (kind is .OpenAi || (state.message_stopped && state.active is .None))
-    let tool: Option<ToolCall> = if state.have_tool {
-        let call = state.accum.finish()?
-        if kind is .Anthropic {
+    if kind is .OpenAi && !state.completed && state.reason.is_empty() && !state.supports_finish_reason {
+        state.complete_done()
+    }
+    let complete = if kind is .Google || kind is .Vertex || kind is .Bedrock {
+        state.completed
+    } else {
+        state.completed && (kind is .OpenAi || kind is .Responses || (kind is .Anthropic && state.message_stopped && state.active is .None))
+    }
+    let tools = Vec.new<ToolCall>()
+    for index in 0..state.accums.len() {
+        let accum = std.mem.replace(mut state.accums[index], ToolCallAccum.new())
+        if accum.id.len() == 0u64 && accum.name.len() == 0u64 && accum.arguments.len() == 0u64 {
+            continue
+        }
+        let call = accum.finish()?
+        if kind is .Anthropic || kind is .Responses || kind is .Google || kind is .Vertex || kind is .Bedrock {
             let _ = object_text(call.arguments)?
         }
-        .Some(call)
-    } else { .None }
-    StreamFinish { tool, completed: complete, reason: state.reason }
+        tools.push(call)
+    }
+    StreamFinish { tools, completed: complete, reason: state.reason, usage: state.usage, thinking: state.thinking.clone(), thinking_signature: state.thinking_signature.clone(), redacted_thinking: state.redacted_thinking.clone() }
 }
 
 pub enum ProviderSession {
@@ -583,25 +1880,121 @@ pub enum ProviderSession {
     Fake { chunks: Vec<std.bytes.Bytes>, index: u64, state: StreamState }
 }
 
+priv enum SessionText {
+    Complete { session: ProviderSession, text: str }
+    Overflow
+    StreamFailed
+    Malformed
+}
+
+priv fn collect_session_text(move session: ProviderSession, max_bytes: u64) -> SessionText needs { std.sys.Process } {
+    let current = session
+    let text = ""
+    loop {
+        try {
+            let (returned, event) = current.next()?
+            current = returned
+            match move event {
+                .Text { delta } => {
+                    if text.len() + delta.len() > max_bytes {
+                        current.abort()
+                        return .Overflow
+                    }
+                    text.push(delta)
+                },
+                .Eof => return .Complete { session: current, text },
+                _ => (),
+            }
+        } catch {
+            std.sys.IoError { .. } => return .StreamFailed,
+            std.Malformed { .. } => return .Malformed,
+            std.json.Bad { .. } => return .Malformed,
+        }
+    }
+}
+
 pub fn ProviderSession.inactive() -> ProviderSession {
     .Fake { chunks: [], index: 0u64, state: StreamState.new() }
 }
 
+priv fn encode_provider_body(config: ProviderConfig, messages: [Message]) -> str fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    if config.wire_kind is .Anthropic {
+        return encode_anthropic_request_for_config(config.clone(), messages)?
+    }
+    if config.wire_kind is .Responses {
+        return encode_responses_request_for_config(config.clone(), messages)?
+    }
+    if config.wire_kind is .Google || config.wire_kind is .Vertex {
+        return encode_google_request_for_thinking(config.model, config.max_tokens, messages, config.capabilities.clone(), config.thinking.clone(), config.thinking_effort.clone())?
+    }
+    if config.wire_kind is .Bedrock {
+        return encode_bedrock_request_for_thinking(config.model, config.max_tokens, messages, config.capabilities.clone(), config.thinking.clone(), config.thinking_effort.clone())?
+    }
+    encode_openai_request_for_config(config, messages)?
+}
+
 pub fn ProviderSession.start(mut config: ProviderConfig, turn: u64, messages: [Message]) -> ProviderSession needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    for message in messages {
+        if !validate_images(message.images) {
+            fail std.sys.io(std.sys.IoKind.Invalid, "invalid image content block")
+        }
+    }
+    let per_message = if config.image_max_per_message > 0u64 && config.image_max_per_message < MAX_IMAGES_PER_MESSAGE { config.image_max_per_message } else { MAX_IMAGES_PER_MESSAGE }
+    let total_images = 0u64
+    for message in messages {
+        if message.images.len() > per_message {
+            fail std.sys.io(std.sys.IoKind.Denied, "request exceeds model inputLimits.images.maxPerMessage")
+        }
+        total_images += message.images.len()
+    }
+    if config.image_max_per_request > 0u64 && total_images > config.image_max_per_request {
+        fail std.sys.io(std.sys.IoKind.Denied, "request exceeds model inputLimits.images.maxPerRequest")
+    }
+    if !(config.kind is .Fake) && messages_have_images(messages) && !config.image_input {
+        fail std.sys.io(std.sys.IoKind.Denied, "model does not support image input")
+    }
     if config.kind is .Fake {
+        if config.fake_http_failures > 0u64 {
+            config.fake_http_failures -= 1u64
+            let state = stream_state_for(config)
+            state.http_status = 400u64
+            return .Fake { chunks: [], index: 0u64, state }
+        }
+        if config.fake_retry_failures > 0u64 {
+            config.fake_retry_failures -= 1u64
+            return .Fake { chunks: [], index: 0u64, state: stream_state_for(config) }
+        }
         if turn >= config.fake_turns.len() {
             fail std.sys.io(std.sys.IoKind.Invalid, "fake provider turn is not scripted")
         }
         let chunks = std.mem.take(mut config.fake_turns[turn].chunks)
-        return .Fake { chunks, index: 0u64, state: StreamState.with_kind(config.wire_kind) }
+        return .Fake { chunks, index: 0u64, state: stream_state_for(config) }
     }
-    let body = if config.kind is .Anthropic {
-        encode_anthropic_request_for(config.model, config.max_tokens, messages, config.capabilities.clone())?
+    let base_limits = config.image_limits()
+    let prepared = if messages_have_images(messages) {
+        prepare_request_messages(messages, base_limits)
     } else {
-        encode_request_for(config.model, messages, config.capabilities.clone())?
+        let unchanged = Vec.new<Message>()
+        for message in messages { unchanged.push(message.clone()) }
+        unchanged
+    }
+    let body = encode_provider_body(config, prepared.view_of())?
+    if config.max_request_bytes > 0u64 && body.len() > config.max_request_bytes && messages_have_images(messages) {
+        let attempt = 0u64
+        while attempt < 4u64 {
+            attempt += 1u64
+            let tighter = scaled_image_limits(base_limits, attempt)
+            let retry_messages = prepare_request_messages(messages, tighter)
+            let retry_body = encode_provider_body(config, retry_messages.view_of())?
+            body = retry_body
+            if body.len() <= config.max_request_bytes { break }
+        }
+    }
+    if config.max_request_bytes > 0u64 && body.len() > config.max_request_bytes {
+        fail std.sys.io(std.sys.IoKind.Denied, "request exceeds model inputLimits.maxRequestBytes")
     }
     let wire_kind = config.wire_kind
-    let cmd = curl_command(config)
+    let cmd = curl_command(config)?
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
     try {
         child.write_all(body)?
@@ -612,7 +2005,7 @@ pub fn ProviderSession.start(mut config: ProviderConfig, turn: u64, messages: [M
             fail err
         }
     }
-    .Live { child, state: StreamState.with_kind(wire_kind) }
+    .Live { child, state: stream_state_for(config) }
 }
 
 pub fn ProviderSession.abort(move session: ProviderSession) needs { std.sys.Process } {
@@ -629,47 +2022,47 @@ pub fn ProviderSession.close(move session: ProviderSession) -> ClosedSession nee
             // same per-turn cap; close() would otherwise capture it unbounded.
             let discarded = std.bytes.Bytes.new()
             loop {
-                let timed_out = false
-                let count = try {
-                    child.read_stdout_within(mut discarded, POLL_NS)?
+                let read = try {
+                    read_child_stdout(mut child, mut discarded, POLL_NS)?
                 } catch {
                     err => {
-                        if err.kind is std.sys.IoKind.TimedOut {
-                            timed_out = true
-                            0u64
-                        } else {
-                            child.abort()
-                            fail err
-                        }
+                        child.abort()
+                        fail err
                     }
                 }
-                if timed_out {
-                    let exited = try {
-                        child.try_wait()?
-                    } catch {
-                        err => {
-                            child.abort()
-                            fail err
+                match read {
+                    .Pending => {
+                        let exited = try {
+                            child.try_wait()?
+                        } catch {
+                            err => {
+                                child.abort()
+                                fail err
+                            }
                         }
-                    }
-                    if exited.is_some() { break }
-                    continue
+                        if exited.is_some() { break }
+                        continue
+                    },
+                    .Read { count } => {
+                        if count == 0u64 { break }
+                        state.total_read += count
+                        if state.total_read > MAX_TURN_SSE_BYTES {
+                            child.abort()
+                            fail std.sys.io(std.sys.IoKind.Invalid, "provider response exceeded the per-turn byte bound")
+                        }
+                        discarded.clear()
+                    },
                 }
-                if count == 0u64 { break }
-                state.total_read += count
-                if state.total_read > MAX_TURN_SSE_BYTES {
-                    child.abort()
-                    fail std.sys.io(std.sys.IoKind.Invalid, "provider response exceeded the per-turn byte bound")
-                }
-                discarded.clear()
             }
             let output = child.close()?
             let finished = state.finish()?
-            ClosedSession { status: output.status, stderr: output.stderr, timed_out: output.timed_out, tool: finished.tool, completed: finished.completed, reason: finished.reason }
+            closed_session(output.status, output.stderr, output.timed_out, finished.completed, move finished)
         }
         .Fake { state, .. } => {
+            let http_code = state.http_status
             let finished = state.finish()?
-            ClosedSession { status: std.sys.Exit.Code { code: 0u8 }, stderr: "", timed_out: false, tool: finished.tool, completed: finished.completed, reason: finished.reason }
+            let stderr = if http_code > 0u64 { "${std.text.show(http_code)}\n" } else { "" }
+            closed_session(std.sys.Exit.Code { code: 0u8 }, stderr, false, if http_code > 0u64 { false } else { finished.completed }, move finished)
         }
     }
 }
@@ -678,6 +2071,21 @@ pub fn ProviderSession.close(move session: ProviderSession) -> ClosedSession nee
 priv enum ReadOutcome {
     Read { count: u64 }
     Pending
+}
+
+priv fn read_child_stdout(mut child: std.sys.IoChild, mut out: std.bytes.Bytes, timeout_ns: u64) -> ReadOutcome needs { std.sys.Process } fails { std.sys.IoError } {
+    let outcome: ReadOutcome = try {
+        ReadOutcome.Read { count: child.read_stdout_within(mut out, timeout_ns)? }
+    } catch {
+        err => {
+            if err.kind is std.sys.IoKind.TimedOut {
+                .Pending
+            } else {
+                fail err
+            }
+        }
+    }
+    outcome
 }
 
 priv fn live_next(move child: std.sys.IoChild, move state: StreamState) -> (ProviderSession, ModelEvent) needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
@@ -690,17 +2098,7 @@ priv fn live_next(move child: std.sys.IoChild, move state: StreamState) -> (Prov
             if state.stop {
                 break (ProviderSession.Live { child, state }, .Eof)
             }
-            let read = try {
-                ReadOutcome.Read { count: child.read_stdout_within(mut state.input, POLL_NS)? }
-            } catch {
-                err => {
-                    if err.kind is std.sys.IoKind.TimedOut {
-                        ReadOutcome.Pending
-                    } else {
-                        fail err
-                    }
-                }
-            }
+            let read = read_child_stdout(mut child, mut state.input, POLL_NS)?
             match read {
                 .Pending => break (ProviderSession.Live { child, state }, .Pending),
                 .Read { count } => {
@@ -714,11 +2112,8 @@ priv fn live_next(move child: std.sys.IoChild, move state: StreamState) -> (Prov
                     }
                 }
             }
-            let payloads = state.decoder.feed(state.input.view_of())?
+            state.feed_bytes(state.input.view_of())?
             state.input.clear()
-            for payload in payloads {
-                state.push_payload(payload)?
-            }
             if state.pending_index < state.pending.len() {
                 let event = state.take_pending()
                 break (ProviderSession.Live { child, state }, event)
@@ -748,10 +2143,7 @@ priv fn fake_next(move chunks: Vec<std.bytes.Bytes>, move index: u64, move state
         }
         let chunk = std.mem.replace(mut chunks[index], std.bytes.Bytes.new())
         index += 1u64
-        let payloads = state.decoder.feed(chunk.view_of())?
-        for payload in payloads {
-            state.push_payload(payload)?
-        }
+        state.feed_bytes(chunk.view_of())?
         if state.pending_index < state.pending.len() {
             let event = state.take_pending()
             return (ProviderSession.Fake { chunks, index, state }, event)
@@ -769,47 +2161,469 @@ pub fn ProviderSession.next(move session: ProviderSession) -> (ProviderSession, 
     }
 }
 
-priv fn push_json(mut out: std.bytes.Bytes, value: str) {
-    out.push_str(std.json.encode<str>(value))
+/// Run one bounded non-streaming-looking summarization completion through the
+/// active provider adapter, collecting only text deltas. Fake providers use the
+/// dedicated scripted compaction chunks so normal turn scripts stay intact.
+pub fn summarize_messages(config: ProviderConfig, messages: [Message], instructions: str) -> Option<str> needs { std.sys.Process } {
+    let summary_config = if config.kind is .Fake {
+        if config.fake_compaction_chunks.is_empty() { return .None }
+        let chunks = Vec.new<std.bytes.Bytes>()
+        for chunk in config.fake_compaction_chunks.view_of() {
+            chunks.push(std.bytes.Bytes.from_vec(std.slice.to_vec(chunk.view_of())))
+        }
+        let turns = Vec.new<FakeTurn>()
+        turns.push(FakeTurn { chunks })
+        ProviderConfig.fake_with_kind(move turns, config.wire_kind)
+    } else {
+        config.clone()
+    }
+    let started: Option<ProviderSession> = try ProviderSession.start(mut summary_config, 0u64, messages)
+    let .Some(session) = started else { return .None }
+    let collected = collect_session_text(session, 131_072u64)
+    let .Complete { session: returned, text } = collected else { return .None }
+    let closed_opt: Option<ClosedSession> = try returned.close()
+    let .Some(closed) = closed_opt else { return .None }
+    if !closed.completed || closed.reason == "length" {
+        return .None
+    }
+    match closed.status {
+        std.sys.Exit.Code { code: 0u8 } => (),
+        _ => return .None,
+    }
+    let _ = instructions
+    let summary = text.trim()
+    if summary.is_empty() { .None } else { .Some(summary.clone()) }
+}
+
+priv fn image_data_url(image: ImageBlock) -> str {
+    let url = "data:"
+    url.push(image.mime_type)
+    url.push(";base64,")
+    url.push(image.data)
+    url
+}
+
+priv fn reasoning_effort(thinking: str, effort_override: str) -> str {
+    if !effort_override.is_empty() { return effort_override.clone() }
+    if thinking == "minimal" || thinking == "low" { return "low" }
+    if thinking == "medium" { return "medium" }
+    if thinking == "high" || thinking == "xhigh" || thinking == "max" { return "high" }
+    ""
+}
+
+priv fn joined_system_messages(messages: [Message]) -> str {
+    let out = ""
+    for message in messages {
+        if message.role is .System {
+            if !out.is_empty() { out.push("\n") }
+            out.push(message.content)
+        }
+    }
+    out
+}
+
+priv fn assistant_tool_run(messages: [Message], start: u64) -> (u64, str) {
+    let end = start
+    let joined = ""
+    while end < messages.len() && messages[end].role is .AssistantTool {
+        let call = messages[end]
+        if !call.content.is_empty() {
+            if !joined.is_empty() { joined.push("\n") }
+            joined.push(call.content)
+        }
+        end += 1u64
+    }
+    (end, joined)
+}
+
+priv fn push_sampling_params(mut out: std.bytes.Bytes, sampling_params: str) {
+    if sampling_params.is_empty() { return }
+    let spec = sampling_params.trim()
+    if spec.len() > 2u64 && spec.starts_with("{") && spec.ends_with("}") {
+        let inner = spec[1..spec.len() - 1u64].trim()
+        if !inner.is_empty() {
+            out.push_byte(',')
+            out.push_str(inner)
+        }
+    }
+}
+
+priv fn push_responses_assistant_text(mut out: std.bytes.Bytes, text: str) {
+    out.push_str("{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":")
+    wire_push_json(mut out, text)
+    out.push_str("}]}")
+}
+
+priv fn push_responses_input_parts(mut out: std.bytes.Bytes, message: Message) {
+    out.push_byte('[')
+    let first = true
+    if !message.content.is_empty() {
+        out.push_str("{\"type\":\"input_text\",\"text\":")
+        wire_push_json(mut out, message.content)
+        out.push_byte('}')
+        first = false
+    }
+    for image in message.images.view_of() {
+        first = wire_next_field(mut out, first)
+        push_responses_image_part(mut out, image)
+    }
+    out.push_byte(']')
+}
+
+priv fn push_responses_reasoning_item(mut out: std.bytes.Bytes, message: Message) -> bool {
+    if message.thinking.is_empty() && message.thinking_signature.is_empty() && message.redacted_thinking.is_empty() {
+        return false
+    }
+    out.push_str("{\"type\":\"reasoning\"")
+    if !message.thinking_signature.is_empty() {
+        out.push_str(",\"id\":")
+        wire_push_json(mut out, message.thinking_signature)
+    }
+    if !message.thinking.is_empty() {
+        out.push_str(",\"summary\":[{\"type\":\"summary_text\",\"text\":")
+        wire_push_json(mut out, message.thinking)
+        out.push_str("}]")
+    }
+    if !message.redacted_thinking.is_empty() {
+        out.push_str(",\"encrypted_content\":")
+        wire_push_json(mut out, message.redacted_thinking)
+    }
+    out.push_byte('}')
+    true
+}
+
+priv fn push_tools_compat(mut out: std.bytes.Bytes, caps: harness.tools.Capabilities, strict: bool, responses: bool) {
+    if !strict {
+        if responses {
+            harness.tools.push_responses_tools_for(mut out, caps)
+        } else {
+            harness.tools.push_openai_tools_for(mut out, caps)
+        }
+        return
+    }
+    let current = harness.tools.schemas_for(caps)
+    out.push_byte('[')
+    let first = true
+    for schema in current {
+        first = wire_next_field(mut out, first)
+        let prefix = if responses { "{\"type\":\"function\",\"name\":" } else { "{\"type\":\"function\",\"function\":{\"name\":" }
+        let suffix = if responses { ",\"strict\":true}" } else { ",\"strict\":true}}" }
+        wire_push_tool_schema(mut out, prefix, schema.name, schema.description, ",\"parameters\":", schema.parameters, suffix)
+    }
+    out.push_byte(']')
+}
+
+pub fn encode_responses_request_for_thinking_parts(model: str, max_tokens: u64, messages: [Message], caps: harness.tools.Capabilities, thinking: str, effort_override: str, sampling_params: str) -> str fails { std.Malformed, std.json.Bad, std.sys.IoError } {
+    encode_responses_request_parts(model, max_tokens, messages, caps, thinking, effort_override, sampling_params, true, false, "", false, "")?
+}
+
+pub fn encode_responses_request_for_config(config: ProviderConfig, messages: [Message]) -> str fails { std.Malformed, std.json.Bad, std.sys.IoError } {
+    encode_responses_request_parts(config.model, config.max_tokens, messages, config.capabilities.clone(), config.thinking.clone(), config.thinking_effort.clone(), config.sampling_params.clone(), config.compat_supports_reasoning_effort, config.compat_supports_strict_mode, config.previous_response_id.clone(), config.deferred, config.deferred_window.clone())?
+}
+
+priv fn encode_responses_request_parts(model: str, max_tokens: u64, messages: [Message], caps: harness.tools.Capabilities, thinking: str, effort_override: str, sampling_params: str, supports_reasoning_effort: bool, strict_tools: bool, previous_response_id: str, background: bool, background_window: str) -> str fails { std.Malformed, std.json.Bad, std.sys.IoError } {
+    let instructions = joined_system_messages(messages)
+    let effort = reasoning_effort(thinking, effort_override)
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"model\":")
+    wire_push_json(mut out, model)
+    if !instructions.is_empty() {
+        out.push_str(",\"instructions\":")
+        wire_push_json(mut out, instructions)
+    }
+    if max_tokens > 0u64 {
+        out.push_str(",\"max_output_tokens\":")
+        out.push_u64(max_tokens)
+    }
+    if !effort.is_empty() && supports_reasoning_effort {
+        out.push_str(",\"reasoning\":{\"effort\":")
+        wire_push_json(mut out, effort)
+        out.push_byte('}')
+    }
+    if !previous_response_id.is_empty() {
+        out.push_str(",\"previous_response_id\":")
+        wire_push_json(mut out, previous_response_id)
+    }
+    if background {
+        out.push_str(",\"background\":true")
+        if !background_window.is_empty() {
+            if background_window != "soonest" && background_window != "15m" && background_window != "1h" && background_window != "2h" && background_window != "8h" && background_window != "24h" {
+                fail std.sys.io(std.sys.IoKind.Invalid, "unsupported deferred response completion window")
+            }
+            out.push_str(",\"background_options\":{\"completion_window\":")
+            wire_push_json(mut out, background_window)
+            out.push_byte('}')
+        }
+    }
+    out.push_str(",\"stream\":true,\"input\":[")
+    let first = true
+    let at = 0u64
+    while at < messages.len() {
+        let message = messages[at]
+        if message.role is .System {
+            at += 1u64
+            continue
+        }
+        if message.role is .AssistantTool {
+            let start = at
+            let (next_at, joined) = assistant_tool_run(messages, at)
+            at = next_at
+            if push_responses_reasoning_item(mut out, messages[start]) {
+                first = wire_next_field(mut out, first)
+            }
+            if !joined.is_empty() {
+                first = wire_next_field(mut out, first)
+                push_responses_assistant_text(mut out, joined)
+            }
+            for call_at in start..at {
+                let call = messages[call_at]
+                first = wire_next_field(mut out, first)
+                out.push_str("{\"type\":\"function_call\",\"call_id\":")
+                wire_push_json(mut out, call.id)
+                out.push_str(",\"name\":")
+                wire_push_json(mut out, call.name)
+                out.push_str(",\"arguments\":")
+                wire_push_json(mut out, object_text(call.arguments)?)
+                out.push_byte('}')
+            }
+            continue
+        }
+        if message.role is .Assistant && push_responses_reasoning_item(mut out, message.clone()) {
+            first = wire_next_field(mut out, first)
+        }
+        first = wire_next_field(mut out, first)
+        if message.role is .ToolResult {
+            out.push_str("{\"type\":\"function_call_output\",\"call_id\":")
+            wire_push_json(mut out, message.id)
+            out.push_str(",\"output\":")
+            if message.images.is_empty() {
+                wire_push_json(mut out, message.content)
+            } else {
+                push_responses_input_parts(mut out, message)
+                out.push_byte('}')
+            }
+            out.push_byte('}')
+            at += 1u64
+            continue
+        }
+        if message.role is .User {
+            out.push_str("{\"type\":\"message\",\"role\":\"user\",\"content\":")
+            if message.images.is_empty() {
+                out.push_str("[{\"type\":\"input_text\",\"text\":")
+                wire_push_json(mut out, message.content)
+                out.push_str("}]}")
+            } else {
+                push_responses_input_parts(mut out, message)
+                out.push_byte('}')
+            }
+        } else {
+            push_responses_assistant_text(mut out, message.content)
+        }
+        at += 1u64
+    }
+    out.push_str("],\"tools\":")
+    push_tools_compat(mut out, caps, strict_tools, true)
+    push_sampling_params(mut out, sampling_params)
+    out.push_byte('}')
+    out.into_str()?
+}
+
+pub fn encode_responses_request_for(model: str, max_tokens: u64, messages: [Message], caps: harness.tools.Capabilities) -> str fails { std.Malformed, std.json.Bad, std.sys.IoError } {
+    encode_responses_request_for_thinking_parts(model, max_tokens, messages, caps, "off", "", "")?
+}
+
+pub fn encode_responses_request(model: str, max_tokens: u64, messages: [Message]) -> str fails { std.Malformed, std.json.Bad, std.sys.IoError } {
+    encode_responses_request_for(model, max_tokens, messages, harness.tools.Capabilities.disabled())?
+}
+
+priv fn push_message_content(mut out: std.bytes.Bytes, message: Message, anthropic: bool) {
+    if message.images.is_empty() {
+        wire_push_json(mut out, message.content)
+        return
+    }
+    out.push_byte('[')
+    let first = true
+    if !message.content.is_empty() {
+        first = push_content_text_block(mut out, message.content, first)
+    }
+    for image in message.images.view_of() {
+        first = wire_next_field(mut out, first)
+        if anthropic {
+            push_anthropic_image_block(mut out, image)
+        } else {
+            push_openai_image_url(mut out, image)
+        }
+    }
+    out.push_byte(']')
+}
+
+priv fn push_openai_image_url(mut out: std.bytes.Bytes, image: ImageBlock) {
+    out.push_str("{\"type\":\"image_url\",\"image_url\":{\"url\":")
+    wire_push_json(mut out, image_data_url(image))
+    out.push_str("}}")
+}
+
+priv fn push_anthropic_image_block(mut out: std.bytes.Bytes, image: ImageBlock) {
+    out.push_str("{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":")
+    wire_push_json(mut out, image.mime_type)
+    out.push_str(",\"data\":")
+    wire_push_json(mut out, image.data)
+    out.push_str("}}")
+}
+
+priv fn push_responses_image_part(mut out: std.bytes.Bytes, image: ImageBlock) {
+    out.push_str("{\"type\":\"input_image\",\"image_url\":")
+    wire_push_json(mut out, image_data_url(image))
+    out.push_byte('}')
+}
+
+priv fn flush_openai_tool_media(mut out: std.bytes.Bytes, mut media: std.bytes.Bytes, first: bool) -> bool {
+    if !first { out.push_byte(',') }
+    out.push_str("{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":")
+    wire_push_json(mut out, "Attachments returned by tool call(s):")
+    out.push_bytes(media.view_of())
+    out.push_str("]}")
+    media.clear()
+    false
 }
 
 pub fn encode_request_for(model: str, messages: [Message], caps: harness.tools.Capabilities) -> str fails { std.Malformed } {
+    encode_request_for_thinking(model, messages, caps, "off")?
+}
+
+pub fn encode_request_for_thinking(model: str, messages: [Message], caps: harness.tools.Capabilities, thinking: str) -> str fails { std.Malformed } {
+    encode_request_for_thinking_parts(model, messages, caps, thinking, "", "")?
+}
+
+pub fn encode_request_for_thinking_parts(model: str, messages: [Message], caps: harness.tools.Capabilities, thinking: str, effort_override: str, sampling_params: str) -> str fails { std.Malformed } {
+    encode_openai_request_parts(model, messages, caps, thinking, effort_override, sampling_params, 0u64, "", false, true, false, true, "")?
+}
+
+pub fn encode_openai_request_for_config(config: ProviderConfig, messages: [Message]) -> str fails { std.Malformed } {
+    encode_openai_request_parts(config.model, messages, config.capabilities.clone(), config.thinking.clone(), config.thinking_effort.clone(), config.sampling_params.clone(), config.max_tokens, config.compat_max_tokens_field.clone(), config.compat_supports_developer_role, config.compat_supports_reasoning_effort, config.compat_supports_strict_mode, config.compat_supports_usage_streaming, config.compat_thinking_format.clone())?
+}
+
+priv fn encode_openai_request_parts(model: str, messages: [Message], caps: harness.tools.Capabilities, thinking: str, effort_override: str, sampling_params: str, max_tokens: u64, max_tokens_field: str, supports_developer_role: bool, supports_reasoning_effort: bool, strict_tools: bool, supports_usage_streaming: bool, thinking_format: str) -> str fails { std.Malformed } {
     let out = std.bytes.Bytes.new()
     out.push_str("{\"model\":")
-    push_json(mut out, model)
-    out.push_str(",\"stream\":true,\"messages\":[")
-    let first = true
-    for message in messages {
-        if !first {
-            out.push_byte(',')
+    wire_push_json(mut out, model)
+    out.push_str(",\"stream\":true")
+    if supports_usage_streaming {
+        out.push_str(",\"stream_options\":{\"include_usage\":true}")
+    }
+    if max_tokens > 0u64 {
+        if max_tokens_field == "max_completion_tokens" {
+            out.push_str(",\"max_completion_tokens\":")
+        } else {
+            out.push_str(",\"max_tokens\":")
         }
-        first = false
+        out.push_u64(max_tokens)
+    }
+    let effort = reasoning_effort(thinking, effort_override)
+    let thinking_enabled = thinking != "off" || !effort.is_empty()
+    if !thinking_format.is_empty() {
+        if thinking_format == "qwen" {
+            out.push_str(",\"enable_thinking\":")
+            out.push_str(if thinking_enabled { "true" } else { "false" })
+        } else if thinking_format == "qwen-chat-template" || thinking_format == "chat-template" {
+            out.push_str(",\"chat_template_kwargs\":{\"enable_thinking\":")
+            out.push_str(if thinking_enabled { "true" } else { "false" })
+            if !effort.is_empty() && supports_reasoning_effort {
+                out.push_str(",\"reasoning_effort\":")
+                wire_push_json(mut out, effort)
+            }
+            out.push_byte('}')
+        } else if thinking_format == "deepseek" || thinking_format == "ant-ling" || thinking_format == "zai" {
+            out.push_str(",\"thinking\":{\"type\":\"")
+            out.push_str(if thinking_enabled { "enabled" } else { "disabled" })
+            out.push_str("\"}")
+        } else if thinking_format == "together" {
+            out.push_str(",\"reasoning\":{\"enabled\":")
+            out.push_str(if thinking_enabled { "true" } else { "false" })
+            out.push_byte('}')
+        } else if thinking_format == "openrouter" && !effort.is_empty() && supports_reasoning_effort {
+            out.push_str(",\"reasoning\":{\"effort\":")
+            wire_push_json(mut out, effort)
+            out.push_byte('}')
+        }
+    }
+    if !effort.is_empty() && supports_reasoning_effort && (thinking_format.is_empty() || thinking_format == "openai" || thinking_format == "deepseek" || thinking_format == "ant-ling" || thinking_format == "together") {
+        out.push_str(",\"reasoning_effort\":")
+        wire_push_json(mut out, effort)
+    }
+    out.push_str(",\"messages\":[")
+    let first = true
+    let at = 0u64
+    let tool_media = std.bytes.Bytes.new()
+    let tool_media_count = 0u64
+    while at < messages.len() {
+        let message = messages[at]
+        if message.role is .AssistantTool {
+            if tool_media_count > 0u64 {
+                first = flush_openai_tool_media(mut out, mut tool_media, first)
+                tool_media_count = 0u64
+            }
+            first = wire_next_field(mut out, first)
+            let start = at
+            let (next_at, content) = assistant_tool_run(messages, at)
+            let calls = std.bytes.Bytes.new()
+            let first_call = true
+            for call_at in start..next_at {
+                let call = messages[call_at]
+                first_call = wire_next_field(mut calls, first_call)
+                calls.push_str("{\"id\":")
+                wire_push_json(mut calls, call.id)
+                calls.push_str(",\"type\":\"function\",\"function\":{\"name\":")
+                wire_push_json(mut calls, call.name)
+                calls.push_str(",\"arguments\":")
+                wire_push_json(mut calls, call.arguments)
+                calls.push_str("}}")
+            }
+            at = next_at
+            out.push_str("{\"role\":\"assistant\",\"content\":")
+            wire_push_json(mut out, content)
+            out.push_str(",\"tool_calls\":[")
+            out.push_bytes(calls.view_of())
+            out.push_str("]}")
+            continue
+        }
+        if !(message.role is .ToolResult) && tool_media_count > 0u64 {
+            first = flush_openai_tool_media(mut out, mut tool_media, first)
+            tool_media_count = 0u64
+        }
+        first = wire_next_field(mut out, first)
         out.push_str("{\"role\":\"")
         out.push_str(match message.role {
-            .System => "system",
+            .System => if supports_developer_role { "developer" } else { "system" },
             .User => "user",
             .Assistant => "assistant",
             .AssistantTool => "assistant",
             .ToolResult => "tool",
         })
         out.push_str("\",\"content\":")
-        push_json(mut out, message.content)
-        if message.role is .AssistantTool {
-            out.push_str(",\"tool_calls\":[{\"id\":")
-            push_json(mut out, message.id)
-            out.push_str(",\"type\":\"function\",\"function\":{\"name\":")
-            push_json(mut out, message.name)
-            out.push_str(",\"arguments\":")
-            push_json(mut out, message.arguments)
-            out.push_str("}}]")
-        } else if message.role is .ToolResult {
+        if message.role is .User && !message.images.is_empty() {
+            push_message_content(mut out, message, false)
+        } else {
+            wire_push_json(mut out, message.content)
+        }
+        if message.role is .ToolResult {
             out.push_str(",\"tool_call_id\":")
-            push_json(mut out, message.id)
+            wire_push_json(mut out, message.id)
+            for image in message.images.view_of() {
+                tool_media.push_byte(',')
+                push_openai_image_url(mut tool_media, image.clone())
+                tool_media_count += 1u64
+            }
         }
         out.push_byte('}')
+        at += 1u64
+    }
+    if tool_media_count > 0u64 {
+        first = flush_openai_tool_media(mut out, mut tool_media, first)
     }
     out.push_str("],\"tools\":")
-    harness.tools.push_openai_tools_for(mut out, caps)
+    push_tools_compat(mut out, caps, strict_tools, false)
+    push_sampling_params(mut out, sampling_params)
     out.push_byte('}')
     out.into_str()?
 }
@@ -819,58 +2633,175 @@ pub fn encode_request(model: str, messages: [Message]) -> str fails { std.Malfor
 }
 
 pub fn encode_anthropic_request_for(model: str, max_tokens: u64, messages: [Message], caps: harness.tools.Capabilities) -> str fails { std.Malformed, std.json.Bad, std.sys.IoError } {
+    encode_anthropic_request_for_thinking(model, max_tokens, messages, caps, "off")?
+}
+
+priv fn push_content_text_block(mut out: std.bytes.Bytes, text: str, first: bool) -> bool {
+    if !first { out.push_byte(',') }
+    out.push_str("{\"type\":\"text\",\"text\":")
+    wire_push_json(mut out, text)
+    out.push_byte('}')
+    false
+}
+
+priv fn push_anthropic_thinking_block(mut out: std.bytes.Bytes, message: Message, first: bool) -> bool {
+    if !message.redacted_thinking.is_empty() {
+        if !first { out.push_byte(',') }
+        out.push_str("{\"type\":\"redacted_thinking\",\"data\":")
+        wire_push_json(mut out, message.redacted_thinking)
+        out.push_byte('}')
+        return false
+    }
+    if !message.thinking.is_empty() || !message.thinking_signature.is_empty() {
+        if !first { out.push_byte(',') }
+        out.push_str("{\"type\":\"thinking\",\"thinking\":")
+        wire_push_json(mut out, message.thinking)
+        if !message.thinking_signature.is_empty() {
+            out.push_str(",\"signature\":")
+            wire_push_json(mut out, message.thinking_signature)
+        }
+        out.push_byte('}')
+        return false
+    }
+    first
+}
+
+pub fn encode_anthropic_request_for_thinking(model: str, max_tokens: u64, messages: [Message], caps: harness.tools.Capabilities, thinking: str) -> str fails { std.Malformed, std.json.Bad, std.sys.IoError } {
+    encode_anthropic_request_parts(model, max_tokens, messages, caps, thinking, "", "")?
+}
+
+pub fn encode_anthropic_request_for_config(config: ProviderConfig, messages: [Message]) -> str fails { std.Malformed, std.json.Bad, std.sys.IoError } {
+    let cache_ttl = ""
+    if config.prompt_cache_long > 0u64 {
+        cache_ttl = if config.prompt_cache_long >= 3600u64 { "1h" } else { "5m" }
+    } else if config.prompt_cache_short > 0u64 {
+        cache_ttl = "5m"
+    }
+    encode_anthropic_request_parts(config.model, config.max_tokens, messages, config.capabilities.clone(), config.thinking.clone(), config.sampling_params.clone(), cache_ttl)?
+}
+
+priv fn encode_anthropic_request_parts(model: str, max_tokens: u64, messages: [Message], caps: harness.tools.Capabilities, thinking: str, sampling_params: str, cache_ttl: str) -> str fails { std.Malformed, std.json.Bad, std.sys.IoError } {
+    let budget = wire_thinking_budget(thinking, "", 512u64, 1024u64, 2048u64, 3072u64, 4096u64)
+    let effective_max = if budget > 0u64 && max_tokens <= budget + 512u64 { budget + 1024u64 } else { max_tokens }
     let out = std.bytes.Bytes.new()
     out.push_str("{\"model\":")
-    push_json(mut out, model)
+    wire_push_json(mut out, model)
     out.push_str(",\"max_tokens\":")
-    out.push_u64(max_tokens)
-    out.push_str(",\"system\":")
-    let system = ""
-    for message in messages {
-        if message.role is .System {
-            if !system.is_empty() { system.push("\n") }
-            system.push(message.content)
-        }
+    out.push_u64(effective_max)
+    if budget > 0u64 {
+        out.push_str(",\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":")
+        out.push_u64(budget)
+        out.push_byte('}')
     }
-    push_json(mut out, system)
+    out.push_str(",\"system\":")
+    let system = joined_system_messages(messages)
+    if !cache_ttl.is_empty() && !system.is_empty() {
+        out.push_str("[{\"type\":\"text\",\"text\":")
+        wire_push_json(mut out, system)
+        out.push_str(",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":")
+        wire_push_json(mut out, cache_ttl)
+        out.push_str("}}]")
+    } else {
+        wire_push_json(mut out, system)
+    }
     out.push_str(",\"stream\":true,\"messages\":[")
     let first = true
-    for message in messages {
-        if message.role is .System { continue }
-        if !first {
-            out.push_byte(',')
+    let at = 0u64
+    while at < messages.len() {
+        let message = messages[at]
+        if message.role is .System {
+            at += 1u64
+            continue
         }
-        first = false
+        first = wire_next_field(mut out, first)
         if message.role is .AssistantTool {
+            let start = at
+            let (next_at, joined) = assistant_tool_run(messages, at)
+            at = next_at
             out.push_str("{\"role\":\"assistant\",\"content\":[")
-            if !message.content.is_empty() {
-                out.push_str("{\"type\":\"text\",\"text\":")
-                push_json(mut out, message.content)
-                out.push_str("},")
+            let first_block = push_anthropic_thinking_block(mut out, messages[start], true)
+            if !joined.is_empty() {
+                first_block = push_content_text_block(mut out, joined, first_block)
             }
-            out.push_str("{\"type\":\"tool_use\",\"id\":")
-            push_json(mut out, message.id)
-            out.push_str(",\"name\":")
-            push_json(mut out, message.name)
-            out.push_str(",\"input\":")
-            out.push_str(object_text(message.arguments)?)
-            out.push_str("}]}")
-        } else if message.role is .ToolResult {
-            out.push_str("{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":")
-            push_json(mut out, message.id)
-            out.push_str(",\"content\":")
-            push_json(mut out, message.content)
-            out.push_str("}]}")
-        } else {
-            out.push_str("{\"role\":")
-            push_json(mut out, if message.role is .User { "user" } else { "assistant" })
-            out.push_str(",\"content\":")
-            push_json(mut out, message.content)
-            out.push_byte('}')
+            for call_at in start..at {
+                let call = messages[call_at]
+                first_block = wire_next_field(mut out, first_block)
+                out.push_str("{\"type\":\"tool_use\",\"id\":")
+                wire_push_json(mut out, call.id)
+                out.push_str(",\"name\":")
+                wire_push_json(mut out, call.name)
+                out.push_str(",\"input\":")
+                out.push_str(object_text(call.arguments)?)
+                out.push_str("}")
+            }
+            out.push_str("]}")
+            continue
         }
+        if message.role is .ToolResult {
+            out.push_str("{\"role\":\"user\",\"content\":[")
+            let first_block = true
+            let hoisted = std.bytes.Bytes.new()
+            let hoisted_count = 0u64
+            while at < messages.len() && messages[at].role is .ToolResult {
+                let result = messages[at]
+                first_block = wire_next_field(mut out, first_block)
+                out.push_str("{\"type\":\"tool_result\",\"tool_use_id\":")
+                wire_push_json(mut out, result.id)
+                out.push_str(",\"content\":")
+                let is_error = result.content.starts_with("ERROR")
+                if !is_error && !result.images.is_empty() {
+                    out.push_byte('[')
+                    let first_part = true
+                    if !result.content.is_empty() {
+                        first_part = push_content_text_block(mut out, result.content, first_part)
+                    }
+                    for image in result.images.view_of() {
+                        first_part = wire_next_field(mut out, first_part)
+                        push_anthropic_image_block(mut out, image.clone())
+                    }
+                    out.push_byte(']')
+                } else {
+                    wire_push_json(mut out, result.content)
+                    if is_error {
+                        for image in result.images.view_of() {
+                            hoisted.push_byte(',')
+                            push_anthropic_image_block(mut hoisted, image.clone())
+                            hoisted_count += 1u64
+                        }
+                    }
+                }
+                out.push_byte('}')
+                at += 1u64
+            }
+            if hoisted_count > 0u64 {
+                first_block = wire_next_field(mut out, first_block)
+                out.push_str("{\"type\":\"text\",\"text\":\"Attached image(s) from the tool result(s) above:\"}")
+                out.push_bytes(hoisted.view_of())
+            }
+            out.push_str("]}")
+            continue
+        }
+        out.push_str("{\"role\":")
+        wire_push_json(mut out, if message.role is .User { "user" } else { "assistant" })
+        out.push_str(",\"content\":")
+        if message.role is .User && !message.images.is_empty() {
+            push_message_content(mut out, message, true)
+        } else if message.role is .Assistant && (!message.thinking.is_empty() || !message.thinking_signature.is_empty() || !message.redacted_thinking.is_empty()) {
+            out.push_byte('[')
+            let first_block = push_anthropic_thinking_block(mut out, message, true)
+            if !message.content.is_empty() {
+                let _ = push_content_text_block(mut out, message.content, first_block)
+            }
+            out.push_byte(']')
+        } else {
+            wire_push_json(mut out, message.content)
+        }
+        out.push_byte('}')
+        at += 1u64
     }
     out.push_str("],\"tools\":")
     harness.tools.push_anthropic_tools_for(mut out, caps)
+    push_sampling_params(mut out, sampling_params)
     out.push_byte('}')
     out.into_str()?
 }
@@ -879,9 +2810,98 @@ pub fn encode_anthropic_request(model: str, max_tokens: u64, messages: [Message]
     encode_anthropic_request_for(model, max_tokens, messages, harness.tools.Capabilities.disabled())?
 }
 
-priv fn curl_command(config: ProviderConfig) -> std.sys.Command {
-    let endpoint = if config.kind is .Anthropic { "messages" } else { "chat/completions" }
-    let url = std.path.join(config.base_url, endpoint)
+priv fn provider_trim_slashes(text: str) -> str {
+    let end = text.len()
+    while end > 0u64 && text.byte(end - 1u64) == 47u8 { end -= 1u64 }
+    text[0..end].clone()
+}
+
+priv fn wire_percent_encode(value: str) -> str fails { std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    let hex = "0123456789ABCDEF"
+    for byte in std.bytes.of_str(value) {
+        let unreserved = (byte >= 'A' && byte <= 'Z') || (byte >= 'a' && byte <= 'z') || (byte >= '0' && byte <= '9') || byte == '-' || byte == '_' || byte == '.' || byte == '~'
+        if unreserved {
+            out.push_byte(byte)
+        } else {
+            let hi = (byte >> 4u8).to_u64()
+            let lo = (byte & 15u8).to_u64()
+            out.push_byte(37u8)
+            out.push_str(hex[hi..hi + 1u64].clone())
+            out.push_str(hex[lo..lo + 1u64].clone())
+        }
+    }
+    out.into_str()?
+}
+
+priv fn cloud_request_url(config: ProviderConfig) -> str fails { std.Malformed } {
+    let base = provider_trim_slashes(config.base_url.clone())
+    let model = wire_percent_encode(config.model.clone())?
+    let url = ""
+    if config.wire_kind is .Google {
+        url = "${base}/models/${model}:streamGenerateContent?alt=sse"
+    } else if config.wire_kind is .Vertex {
+        if base.contains("/projects/") || base.contains("/publishers/") {
+            url = "${base}/models/${model}:streamGenerateContent?alt=sse"
+        } else if !config.vertex_project.is_empty() {
+            let project = wire_percent_encode(config.vertex_project.clone())?
+            let location = if config.vertex_location.is_empty() { "us-central1" } else { wire_percent_encode(config.vertex_location.clone())? }
+            url = "${base}/projects/${project}/locations/${location}/publishers/google/models/${model}:streamGenerateContent?alt=sse"
+        } else {
+            url = "${base}/publishers/google/models/${model}:streamGenerateContent?alt=sse"
+        }
+    } else {
+        url = "${base}/model/${model}/converse-stream"
+    }
+    if !config.api_version.is_empty() {
+        if url.contains("?") {
+            url.push("&api-version=")
+        } else {
+            url.push("?api-version=")
+        }
+        url.push(config.api_version.clone())
+    }
+    url
+}
+
+priv fn push_curl_auth_headers(mut args: Vec<str>, config: ProviderConfig) {
+    if config.kind is .Anthropic {
+        args.push("--header")
+        args.push("anthropic-version: 2023-06-01")
+    }
+    if !config.signing_file.is_empty() {
+        args.push("--config")
+        args.push(config.signing_file.clone())
+    }
+    if !config.auth_file.is_empty() {
+        args.push("--header")
+        args.push("@${config.auth_file}")
+    }
+}
+
+priv fn curl_command(config: ProviderConfig) -> std.sys.Command fails { std.sys.IoError, std.Malformed } {
+    if !config.extension_stream_extension.is_empty() {
+        if config.extension_stream_manager.is_empty() { fail std.sys.io(std.sys.IoKind.NotFound, "extension provider manager is unavailable") }
+        let provider_id = if !config.provider_id.is_empty() { config.provider_id.clone() } else { config.extension_stream_provider.clone() }
+        let args = Vec.new<str>()
+        for arg in ["extension", "provider", "stream", config.extension_stream_extension.clone(), provider_id, config.model.clone(), "-", "--yes"] { args.push(arg.clone()) }
+        let cmd = harness.process.command(config.extension_stream_manager.clone(), args.view_of())
+        std.sys.timeout(mut cmd, config.timeout_ns)
+        return cmd
+    }
+    let url = if config.wire_kind is .Google || config.wire_kind is .Vertex || config.wire_kind is .Bedrock {
+        cloud_request_url(config.clone())?
+    } else {
+        let endpoint = if config.wire_kind is .Anthropic {
+            "messages"
+        } else if config.wire_kind is .Responses {
+            "responses"
+        } else {
+            "chat/completions"
+        }
+        let joined_url = std.path.join(config.base_url, endpoint)
+        if !config.api_version.is_empty() { "${joined_url}?api-version=${config.api_version}" } else { joined_url }
+    }
     let args = Vec.new<str>()
     for arg in ["-i", "PATH=/usr/local/bin:/usr/bin:/bin", "HOME=/nonexistent", "LANG=C.UTF-8", "TZ=UTC", "/usr/bin/curl", "--disable"] {
         args.push(arg.clone())
@@ -889,11 +2909,8 @@ priv fn curl_command(config: ProviderConfig) -> std.sys.Command {
     for arg in ["--globoff", "--silent", "--show-error", "--no-buffer", "--noproxy", "127.0.0.1,localhost", "--max-redirs", "0", "--proto", "=https,http", "--request", "POST", "--header", "Content-Type: application/json"] {
         args.push(arg.clone())
     }
-    if config.kind is .Anthropic {
-        args.push("--header")
-        args.push("anthropic-version: 2023-06-01")
-    }
-    for arg in ["--header", "@${config.auth_file}", "--data-binary", "@-", "--write-out", "%{stderr}%{http_code}", url] {
+    push_curl_auth_headers(mut args, config)
+    for arg in ["--data-binary", "@-", "--write-out", "%{stderr}%{http_code}", url] {
         args.push(arg.clone())
     }
     let cmd = harness.process.command("/usr/bin/env", args.view_of())
@@ -901,16 +2918,151 @@ priv fn curl_command(config: ProviderConfig) -> std.sys.Command {
     cmd
 }
 
+@derive(Copy)
+priv enum PipeReadStatus {
+    Complete
+    TimedOut
+    Failed
+}
+
+priv fn read_pipe_bounded(mut child: std.sys.IoChild, mut out: std.bytes.Bytes, timeout_ns: u64, limit: u64) -> PipeReadStatus needs { std.sys.Process } {
+    let deadline = std.perf.now_ns() + timeout_ns
+    loop {
+        let now = std.perf.now_ns()
+        if now >= deadline { return .TimedOut }
+        let remaining = deadline - now
+        let step = if remaining < POLL_NS { remaining } else { POLL_NS }
+        let read = try {
+            read_child_stdout(mut child, mut out, step)?
+        } catch {
+            std.sys.IoError { .. } => return .Failed,
+        }
+        match read {
+            .Pending => continue,
+            .Read { count } => {
+                if count == 0u64 { return .Complete }
+                if out.len() > limit { return .Failed }
+            },
+        }
+    }
+}
+
+pub struct RawHttpResponse {
+    pub status: u64
+    pub body: str
+}
+
+/// Bounded fixed-host JSON transport shared by image generation and deferred
+/// response retrieval. Secrets stay in the configured mode-0600 header file.
+pub fn provider_http_request(config: ProviderConfig, method: str, url: str, body: str, max_bytes: u64) -> RawHttpResponse needs { std.sys.Process } fails { std.sys.IoError } {
+    if !harness.webcontract.valid_url(url.clone(), true) {
+        fail std.sys.io(std.sys.IoKind.Invalid, "provider URL is invalid")
+    }
+    if max_bytes == 0u64 || max_bytes > MAX_IMAGE_TRANSPORT_BYTES {
+        fail std.sys.io(std.sys.IoKind.Invalid, "provider response bound is invalid")
+    }
+    let args = Vec.new<str>()
+    for arg in ["-i", "PATH=/usr/local/bin:/usr/bin:/bin", "HOME=/nonexistent", "LANG=C.UTF-8", "LC_ALL=C.UTF-8", "TZ=UTC", "/usr/bin/curl", "--disable", "--globoff", "--silent", "--show-error", "--no-buffer", "--noproxy", "127.0.0.1,localhost,::1", "--max-redirs", "0", "--proto", "=https,http", "--max-time", "60", "--write-out", "\n%{http_code}", "--request"] {
+        args.push(arg.clone())
+    }
+    args.push(method.clone())
+    if !body.is_empty() {
+        args.push("--header")
+        args.push("Content-Type: application/json")
+    }
+    push_curl_auth_headers(mut args, config)
+    wire_push_body_url(mut args, body, url)
+    let cmd = harness.process.command("/usr/bin/env", args.view_of())
+    std.sys.timeout(mut cmd, config.timeout_ns)
+    let out = match wire_run_piped(move cmd, body, config.timeout_ns, max_bytes + 32u64)? {
+        .Complete { bytes, timed_out, .. } => {
+            if timed_out { fail std.sys.io(std.sys.IoKind.TimedOut, "provider request timed out") }
+            bytes
+        },
+        .WriteFailed => fail std.sys.io(std.sys.IoKind.Invalid, "provider request write failed"),
+        .TimedOut => fail std.sys.io(std.sys.IoKind.Invalid, "provider request timed out"),
+        .ReadFailed => fail std.sys.io(std.sys.IoKind.Invalid, "provider request read failed"),
+    }
+    let .Some(text) = wire_utf8_bytes(out) else {
+        fail std.sys.io(std.sys.IoKind.Invalid, "provider response is not UTF-8")
+    }
+    let (body_text, status) = match wire_parse_curl_response(text) {
+        .Missing => fail std.sys.io(std.sys.IoKind.Invalid, "provider response status is missing"),
+        .Invalid => fail std.sys.io(std.sys.IoKind.Invalid, "provider response status is invalid"),
+        .Parsed { body, status } => (body, status),
+    }
+    if body_text.len() > max_bytes {
+        fail std.sys.io(std.sys.IoKind.Invalid, "provider response exceeded its bound")
+    }
+    RawHttpResponse { status, body: body_text }
+}
+
+pub const MAX_IMAGE_TRANSPORT_BYTES: u64 = 24u64 * 1024u64 * 1024u64
+
+pub fn fetch_deferred_response(config: ProviderConfig, move handle: DeferredHandle) -> DeferredPoll needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    if !DeferredHandle.valid(handle.clone()) {
+        fail std.sys.io(std.sys.IoKind.Invalid, "deferred response handle is invalid")
+    }
+    if config.wire_kind != .Responses {
+        fail std.sys.io(std.sys.IoKind.Invalid, "deferred response handles require the Responses wire")
+    }
+    let id = wire_percent_encode(handle.id.clone())?
+    let base = provider_trim_slashes(config.base_url.clone())
+    let url = "${base}/responses/${id}"
+    let response = provider_http_request(config.clone(), "GET", url, "", MAX_TURN_SSE_BYTES)?
+    if response.status < 200u64 || response.status >= 300u64 {
+        fail std.sys.io(std.sys.IoKind.Invalid, "deferred response poll failed with HTTP ${std.text.show(response.status)}")
+    }
+    let bytes = std.bytes.of_str(response.body.trim())
+    let root = std.json.Cursor.new(bytes)
+    if root.kind()? != .Object {
+        fail std.sys.io(std.sys.IoKind.Invalid, "deferred response body must be a JSON object")
+    }
+    let status = (root.opt_str("status")?) ?? ""
+    if status.is_empty() {
+        fail std.sys.io(std.sys.IoKind.Invalid, "deferred response status is missing")
+    }
+    let state = stream_state_for(config.clone())
+    let events = Vec.new<ModelEvent>()
+    let terminal = status == "completed" || status == "incomplete" || status == "failed" || status == "cancelled"
+    let event_kind = if status == "completed" {
+        "response.completed"
+    } else if status == "incomplete" {
+        "response.incomplete"
+    } else if status == "failed" {
+        "response.failed"
+    } else {
+        "response.in_progress"
+    }
+    let event = std.bytes.Bytes.new()
+    event.push_str("{\"type\":")
+    wire_push_json(mut event, event_kind)
+    event.push_str(",\"response\":")
+    event.push_str(response.body.trim())
+    event.push_byte('}')
+    state.push_payload(event.into_str()?)?
+    for pending_event in state.pending.view_of() {
+        events.push(pending_event.clone())
+    }
+    let finished = state.finish()?
+    DeferredPoll {
+        handle,
+        status,
+        terminal,
+        events,
+        tools: finished.tools,
+        reason: finished.reason,
+        usage: finished.usage,
+        thinking: finished.thinking,
+        thinking_signature: finished.thinking_signature,
+        redacted_thinking: finished.redacted_thinking,
+    }
+}
+
 pub fn http_status(stderr: str) -> Option<u64> {
     let text = stderr.trim()
     if text.len() < 3u64 {
         return .None
     }
-    let digits = text[text.len() - 3u64..]
-    try {
-        .Some(std.num.parse_u64(digits)?)
-    } catch {
-        std.Malformed { .. } => .None,
-        std.Overflow { } => .None
-    }
+    parse_u64_option(text[text.len() - 3u64..])
 }

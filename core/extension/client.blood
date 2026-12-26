@@ -19,6 +19,11 @@ priv enum ClientState {
     Running(Sidecar)
 }
 
+priv struct PendingCall {
+    id: u64
+    deadline_ns: u64
+}
+
 pub struct ExtensionClient {
     priv program: str
     priv args: Vec<str>
@@ -26,6 +31,10 @@ pub struct ExtensionClient {
     priv capabilities: Vec<str>
     priv next_id: u64
     priv failures: u64
+    priv protocol: u64
+    priv pending_requests: Vec<PendingCall>
+    priv inbox: Vec<Response>
+    priv notifications_buf: Vec<Notification>
 }
 
 pub struct CallOutcome {
@@ -34,8 +43,28 @@ pub struct CallOutcome {
     pub error: Option<ClientError>
 }
 
+pub struct StreamOutcome {
+    pub client: ExtensionClient
+    pub payload: str
+    pub chunks: u64
+    pub error: Option<ClientError>
+}
+
+pub const MAX_STREAM_TOTAL_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+
 pub fn ExtensionClient.new(move program: str, move args: Vec<str>) -> ExtensionClient {
-    ExtensionClient { program, args, state: .Stopped, capabilities: [], next_id: 1u64, failures: 0u64 }
+    ExtensionClient {
+        program,
+        args,
+        state: .Stopped,
+        capabilities: [],
+        next_id: 1u64,
+        failures: 0u64,
+        protocol: API_VERSION,
+        pending_requests: [],
+        inbox: [],
+        notifications_buf: [],
+    }
 }
 
 pub fn ExtensionClient.pid(client: ExtensionClient) -> Option<u32> {
@@ -49,16 +78,33 @@ pub fn ExtensionClient.failures(client: ExtensionClient) -> u64 {
     client.failures
 }
 
+pub fn ExtensionClient.protocol(client: ExtensionClient) -> u64 {
+    client.protocol
+}
+
 pub fn ExtensionClient.capabilities(client: ExtensionClient) -> [str] {
     client.capabilities.view_of()
 }
 
-pub fn ExtensionClient.abort(move client: ExtensionClient) needs { std.sys.Process } {
-    let ExtensionClient { state, .. } = move client
+pub fn ExtensionClient.notifications(client: ExtensionClient) -> [Notification] {
+    client.notifications_buf.view_of()
+}
+
+pub fn ExtensionClient.take_notifications(move client: ExtensionClient) -> (ExtensionClient, Vec<Notification>) {
+    let out = std.mem.take(mut client.notifications_buf)
+    (client, out)
+}
+
+priv fn abort_state(move state: ClientState) needs { std.sys.Process } {
     match move state {
         .Stopped => (),
         .Running(sidecar) => sidecar.abort(),
     }
+}
+
+pub fn ExtensionClient.abort(move client: ExtensionClient) needs { std.sys.Process } {
+    let ExtensionClient { state, .. } = move client
+    abort_state(move state)
 }
 
 pub fn ExtensionClient.close(move client: ExtensionClient) -> Option<std.sys.Output> needs { std.sys.Process } fails { std.sys.IoError } {
@@ -75,16 +121,17 @@ priv fn error(kind: ClientErrorKind, message: str) -> ClientError {
 
 priv fn install_state(move client: ExtensionClient, move state: ClientState) -> ExtensionClient needs { std.sys.Process } {
     let previous = std.mem.replace(mut client.state, state)
-    match move previous {
-        .Stopped => (),
-        .Running(sidecar) => sidecar.abort(),
-    }
+    abort_state(move previous)
     client
 }
 
 priv fn start_failed(move client: ExtensionClient, kind: ClientErrorKind, message: str) -> (ExtensionClient, Option<ClientError>) {
     client.failures += 1u64
     (client, .Some(error(kind, message)))
+}
+
+priv fn deny_callback(move request: CallbackRequest) -> CallbackResponse {
+    CallbackResponse { version: PROTOCOL_V2, kind: "callback_response", id: request.id, ok: false, payload: "", error: "host callback is denied" }
 }
 
 priv fn start(move client: ExtensionClient, timeout_ns: u64) -> (ExtensionClient, Option<ClientError>) needs { std.sys.Process, std.sys.Clock } {
@@ -129,6 +176,10 @@ priv fn start(move client: ExtensionClient, timeout_ns: u64) -> (ExtensionClient
         return start_failed(move client, .Protocol, "sidecar capability negotiation failed")
     }
     client.capabilities = capabilities
+    client.protocol = if response.protocol == PROTOCOL_V2 { PROTOCOL_V2 } else { API_VERSION }
+    client.pending_requests = []
+    client.inbox = []
+    client.notifications_buf = []
     client = install_state(move client, .Running(sidecar))
     // A handshake only restarts transport. Consecutive call failures remain visible to the
     // resident's exponential backoff until a complete call succeeds.
@@ -140,13 +191,17 @@ priv fn local_failure(move client: ExtensionClient, message: str) -> CallOutcome
 }
 
 priv fn transport_failure(move client: ExtensionClient, move state: ClientState, kind: ClientErrorKind, message: str) -> CallOutcome needs { std.sys.Process } {
-    match move state {
-        .Stopped => (),
-        .Running(sidecar) => sidecar.abort(),
-    }
+    abort_state(move state)
     client = install_state(move client, .Stopped)
+    client.pending_requests = []
+    client.inbox = []
     client.failures += 1u64
     CallOutcome { client, response: .None, error: .Some(error(kind, message)) }
+}
+
+priv fn abort_failure(move client: ExtensionClient, kind: ClientErrorKind, message: str) -> CallOutcome needs { std.sys.Process } {
+    let state = std.mem.replace(mut client.state, .Stopped)
+    transport_failure(move client, move state, kind, message)
 }
 
 priv fn supports(client: ExtensionClient, capability: str) -> bool {
@@ -156,40 +211,368 @@ priv fn supports(client: ExtensionClient, capability: str) -> bool {
     false
 }
 
-pub fn ExtensionClient.call(move client: ExtensionClient, move capability: str, move operation: str, move payload: str, timeout_ns: u64) -> CallOutcome needs { std.sys.Process, std.sys.Clock } {
-    if timeout_ns == 0u64 { return local_failure(move client, "sidecar timeout must be positive") }
-    if client.state is .Stopped {
-        let (started, failure) = start(move client, timeout_ns)
-        client = started
-        if failure is .Some { return CallOutcome { client, response: .None, error: failure } }
+priv fn pending_index(client: ExtensionClient, id: u64) -> u64 {
+    let index = 0u64
+    while index < client.pending_requests.len() {
+        if client.pending_requests[index].id == id { return index }
+        index += 1u64
     }
-    if !supports(client, capability) { return local_failure(move client, "sidecar capability was not negotiated") }
-    let id = client.next_id
-    client.next_id += 1u64
-    let request = Request { version: API_VERSION, id, capability, operation, payload }
-    let encoded: Option<Vec<u8>> = try encode_request(request)
-    let .Some(encoded) = encoded else { return local_failure(move client, "sidecar request encoding failed") }
+    std.u64.MAX
+}
+
+priv fn pending_deadline(client: ExtensionClient, id: u64) -> u64 {
+    let index = pending_index(client, id)
+    if index == std.u64.MAX { return 0u64 }
+    client.pending_requests[index].deadline_ns
+}
+
+priv fn remove_pending(mut client: ExtensionClient, id: u64) {
+    let kept = Vec.new<PendingCall>()
+    let items = std.mem.take(mut client.pending_requests)
+    for item in move items {
+        if item.id != id { kept.push(move item) }
+    }
+    client.pending_requests = kept
+}
+
+priv fn take_inbox_response(mut client: ExtensionClient, id: u64) -> Option<Response> {
+    let kept = Vec.new<Response>()
+    let found: Option<Response> = .None
+    let items = std.mem.take(mut client.inbox)
+    for item in move items {
+        if item.id == id && found.is_none() {
+            found = .Some(move item)
+        } else {
+            kept.push(move item)
+        }
+    }
+    client.inbox = kept
+    found
+}
+
+priv fn send_raw(move client: ExtensionClient, payload: [u8], timeout_ns: u64) -> (ExtensionClient, Option<ClientError>) needs { std.sys.Process, std.sys.Clock } {
     let state = std.mem.replace(mut client.state, .Stopped)
     let sidecar = match move state {
         .Running(sidecar) => sidecar,
-        .Stopped => return transport_failure(move client, .Stopped, .Protocol, "sidecar state is inconsistent"),
+        .Stopped => return (client, .Some(error(.Protocol, "sidecar state is inconsistent"))),
+    }
+    let sent: Option<()> = try {
+        sidecar.send(payload, timeout_ns)?
+        .Some(())
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            let outcome = transport_failure(move client, .Running(sidecar), if kind is std.sys.IoKind.TimedOut { .Timeout } else { .Transport }, "sidecar send transport failed")
+            return (outcome.client, outcome.error)
+        },
+        harness.frame.Error.Truncated | harness.frame.Error.Trailing | harness.frame.Error.BadMagic | harness.frame.Error.BadHeader | harness.frame.Error.UnsupportedVersion | harness.frame.Error.TooLarge | harness.frame.Error.Checksum => {
+            let outcome = transport_failure(move client, .Running(sidecar), .Protocol, "sidecar send frame failed")
+            return (outcome.client, outcome.error)
+        },
+    }
+    client = install_state(move client, .Running(sidecar))
+    (client, .None)
+}
+
+priv fn receive_wire(move client: ExtensionClient, timeout_ns: u64) -> (ExtensionClient, Option<WireMessage>, Option<ClientError>) needs { std.sys.Process, std.sys.Clock } {
+    let state = std.mem.replace(mut client.state, .Stopped)
+    let sidecar = match move state {
+        .Running(sidecar) => sidecar,
+        .Stopped => return (client, .None, .Some(error(.Protocol, "sidecar state is inconsistent"))),
     }
     let raw = try {
-        sidecar.send(encoded.view_of(), timeout_ns)?
         sidecar.receive_bounded(timeout_ns, MAX_MESSAGE_BYTES + 4096u64)?
     } catch {
         std.sys.IoError { kind, .. } => {
-            return transport_failure(move client, .Running(sidecar), if kind is std.sys.IoKind.TimedOut { .Timeout } else { .Transport }, "sidecar call transport failed")
+            let outcome = transport_failure(move client, .Running(sidecar), if kind is std.sys.IoKind.TimedOut { .Timeout } else { .Transport }, "sidecar receive transport failed")
+            return (outcome.client, .None, outcome.error)
         },
         harness.frame.Error.Truncated | harness.frame.Error.Trailing | harness.frame.Error.BadMagic | harness.frame.Error.BadHeader | harness.frame.Error.UnsupportedVersion | harness.frame.Error.TooLarge | harness.frame.Error.Checksum => {
-            return transport_failure(move client, .Running(sidecar), .Protocol, "sidecar call frame failed")
+            let outcome = transport_failure(move client, .Running(sidecar), .Protocol, "sidecar receive frame failed")
+            return (outcome.client, .None, outcome.error)
         },
     }
-    let decoded: Option<Response> = try decode_response(raw.view_of(), id)
-    let .Some(response) = decoded else {
-        return transport_failure(move client, .Running(sidecar), .Protocol, "sidecar call response failed")
+    let decoded: Option<WireMessage> = try {
+        .Some(decode_wire_message(raw.view_of())?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(message) = decoded else {
+        let outcome = transport_failure(move client, .Running(sidecar), .Protocol, "sidecar message failed")
+        return (outcome.client, .None, outcome.error)
     }
     client = install_state(move client, .Running(sidecar))
-    client.failures = 0u64
-    CallOutcome { client, response: .Some(response), error: .None }
+    (client, .Some(message), .None)
+}
+
+priv fn begin_call_impl(move client: ExtensionClient, move capability: str, move operation: str, move payload: str, timeout_ns: u64, enforce_limits: bool) -> (ExtensionClient, Option<u64>, Option<ClientError>) needs { std.sys.Process, std.sys.Clock } {
+    if timeout_ns == 0u64 { return (client, .None, .Some(error(.Protocol, "sidecar timeout must be positive"))) }
+    if client.state is .Stopped {
+        let (started, failure) = start(move client, timeout_ns)
+        client = started
+        if failure is .Some { return (client, .None, failure) }
+    }
+    if !supports(client, capability) {
+        return (client, .None, .Some(error(.Protocol, "sidecar capability was not negotiated")))
+    }
+    if enforce_limits {
+        if client.protocol == API_VERSION && client.pending_requests.len() > 0u64 {
+            return (client, .None, .Some(error(.Protocol, "protocol v1 supports one in-flight call")))
+        }
+        if client.pending_requests.len() >= 64u64 {
+            return (client, .None, .Some(error(.Protocol, "too many in-flight extension calls")))
+        }
+    }
+    let id = client.next_id
+    client.next_id += 1u64
+    let request = Request { version: client.protocol, id, capability, operation, payload }
+    let encoded: Option<Vec<u8>> = try encode_request(request)
+    let .Some(encoded) = encoded else { return (client, .None, .Some(error(.Protocol, "sidecar request encoding failed"))) }
+    let started_ns = std.perf.now_ns()
+    let (client, send_error) = send_raw(move client, encoded.view_of(), timeout_ns)
+    if send_error is .Some { return (client, .None, send_error) }
+    client.pending_requests.push(PendingCall { id, deadline_ns: started_ns + timeout_ns })
+    (client, .Some(id), .None)
+}
+
+pub fn ExtensionClient.begin_call(move client: ExtensionClient, move capability: str, move operation: str, move payload: str, timeout_ns: u64) -> (ExtensionClient, Option<u64>, Option<ClientError>) needs { std.sys.Process, std.sys.Clock } {
+    begin_call_impl(move client, move capability, move operation, move payload, timeout_ns, true)
+}
+
+pub fn ExtensionClient.respond_callback(move client: ExtensionClient, move answer: CallbackResponse, timeout_ns: u64) -> (ExtensionClient, Option<ClientError>) needs { std.sys.Process, std.sys.Clock } {
+    if timeout_ns == 0u64 { return (client, .Some(error(.Protocol, "sidecar timeout must be positive"))) }
+    let encoded: Option<Vec<u8>> = try encode_callback_response(answer)
+    let .Some(encoded) = encoded else { return (client, .Some(error(.Protocol, "sidecar callback response encoding failed"))) }
+    send_raw(move client, encoded.view_of(), timeout_ns)
+}
+
+priv fn callback_failure(move client: ExtensionClient, move id: u64, message: str) -> CallOutcome {
+    remove_pending(mut client, id)
+    CallOutcome { client, response: .None, error: .Some(error(.Protocol, message)) }
+}
+
+priv fn wait_response_inner(move client: ExtensionClient, move id: u64, move timeout_ns: u64, callback: CallbackRequest -> CallbackResponse) -> CallOutcome needs { std.sys.Process, std.sys.Clock } {
+    if pending_index(client, id) == std.u64.MAX {
+        return local_failure(move client, "extension call is not pending")
+    }
+    let deadline = if timeout_ns == 0u64 { pending_deadline(client, id) } else { std.perf.now_ns() + timeout_ns }
+    let callbacks = 0u64
+    loop {
+        let inbound = take_inbox_response(mut client, id)
+        if inbound is .Some(response) {
+            remove_pending(mut client, id)
+            client.failures = 0u64
+            return CallOutcome { client, response: .Some(response), error: .None }
+        }
+        if client.state is .Stopped {
+            remove_pending(mut client, id)
+            return CallOutcome { client, response: .None, error: .Some(error(.Transport, "extension call lost when sidecar stopped")) }
+        }
+        let now = std.perf.now_ns()
+        if now >= deadline {
+            return abort_failure(move client, .Timeout, "sidecar call deadline exceeded")
+        }
+        let remaining = deadline - now
+        let (next_client, message_opt, err_opt) = receive_wire(move client, remaining)
+        client = next_client
+        if err_opt is .Some { return CallOutcome { client, response: .None, error: err_opt } }
+        let .Some(message) = message_opt else { continue }
+        match move message {
+            .Response(response) => {
+                if response.version != client.protocol { return abort_failure(move client, .Protocol, "sidecar response version does not match") }
+                if response.id == id {
+                    remove_pending(mut client, id)
+                    client.failures = 0u64
+                    return CallOutcome { client, response: .Some(response), error: .None }
+                }
+                if pending_index(client, response.id) != std.u64.MAX {
+                    if client.inbox.len() >= 64u64 { return abort_failure(move client, .Protocol, "sidecar response inbox limit exceeded") }
+                    client.inbox.push(response)
+                    continue
+                }
+                return abort_failure(move client, .Protocol, "sidecar response ID is unexpected")
+            },
+            .Callback(request) => {
+                if callbacks >= MAX_CALLBACKS_PER_CALL { return abort_failure(move client, .Protocol, "sidecar callback limit exceeded") }
+                callbacks += 1u64
+                let expected_id = request.id
+                let answer = callback(request)
+                if answer.id != expected_id { return abort_failure(move client, .Protocol, "sidecar callback response ID does not match") }
+                let encoded: Option<Vec<u8>> = try encode_callback_response(answer)
+                let .Some(encoded) = encoded else { return abort_failure(move client, .Protocol, "sidecar callback response encoding failed") }
+                let now = std.perf.now_ns()
+                if now >= deadline { return abort_failure(move client, .Timeout, "sidecar call deadline exceeded") }
+                let (next_client, send_error) = send_raw(move client, encoded.view_of(), deadline - now)
+                client = next_client
+                if send_error is .Some { return CallOutcome { client, response: .None, error: send_error } }
+            },
+            .Notification(notification) => {
+                if client.notifications_buf.len() < MAX_NOTIFICATIONS { client.notifications_buf.push(notification) }
+            },
+            .Stream(_) => {
+                return abort_failure(move client, .Protocol, "sidecar stream frame during request/response call")
+            },
+            .Request(_) | .Cancel(_) | .CallbackResponse(_) => {
+                return abort_failure(move client, .Protocol, "sidecar sent an unexpected control frame")
+            },
+        }
+    }
+}
+
+pub fn ExtensionClient.wait_response(move client: ExtensionClient, move id: u64, timeout_ns: u64) -> CallOutcome needs { std.sys.Process, std.sys.Clock } {
+    wait_response_inner(move client, move id, timeout_ns, { request => deny_callback(request.clone()) })
+}
+
+pub fn ExtensionClient.wait_response_with_callback(move client: ExtensionClient, move id: u64, timeout_ns: u64, callback: CallbackRequest -> CallbackResponse) -> CallOutcome needs { std.sys.Process, std.sys.Clock } {
+    wait_response_inner(move client, move id, timeout_ns, callback)
+}
+
+pub fn ExtensionClient.call(move client: ExtensionClient, move capability: str, move operation: str, move payload: str, timeout_ns: u64) -> CallOutcome needs { std.sys.Process, std.sys.Clock } {
+    let (client, id_opt, error_opt) = begin_call_impl(move client, move capability, move operation, move payload, timeout_ns, false)
+    let .Some(id) = id_opt else {
+        return CallOutcome { client, response: .None, error: error_opt }
+    }
+    wait_response_inner(move client, id, timeout_ns, { request => deny_callback(request.clone()) })
+}
+
+pub fn ExtensionClient.call_with_callback(move client: ExtensionClient, move capability: str, move operation: str, move payload: str, timeout_ns: u64, callback: CallbackRequest -> CallbackResponse) -> CallOutcome needs { std.sys.Process, std.sys.Clock } {
+    let (client, id_opt, error_opt) = begin_call(move client, move capability, move operation, move payload, timeout_ns)
+    let .Some(id) = id_opt else {
+        return CallOutcome { client, response: .None, error: error_opt }
+    }
+    wait_response_inner(move client, id, timeout_ns, callback)
+}
+
+pub fn ExtensionClient.cancel_call(move client: ExtensionClient, id: u64) -> (ExtensionClient, Option<ClientError>) needs { std.sys.Process, std.sys.Clock } {
+    if client.protocol != PROTOCOL_V2 { return (client, .Some(error(.Protocol, "sidecar protocol v1 does not support cancellation"))) }
+    if pending_index(client, id) == std.u64.MAX { return (client, .Some(error(.Protocol, "extension call is not pending"))) }
+    let encoded: Option<Vec<u8>> = try encode_cancel(Cancel { version: PROTOCOL_V2, kind: "cancel", id })
+    let .Some(encoded) = encoded else { return (client, .Some(error(.Protocol, "sidecar cancel encoding failed"))) }
+    send_raw(move client, encoded.view_of(), 1_000_000_000u64)
+}
+
+priv fn stream_error_outcome(move client: ExtensionClient, kind: ClientErrorKind, message: str) -> StreamOutcome {
+    StreamOutcome { client, payload: "", chunks: 0u64, error: .Some(error(kind, message)) }
+}
+
+priv fn stream_abort_failure(move client: ExtensionClient, move payload: str, chunks: u64, kind: ClientErrorKind, message: str) -> StreamOutcome needs { std.sys.Process } {
+    let outcome = abort_failure(move client, kind, message)
+    StreamOutcome { client: outcome.client, payload, chunks, error: outcome.error }
+}
+
+priv fn stream_inner(move client: ExtensionClient, move id: u64, move timeout_ns: u64, callback: CallbackRequest -> CallbackResponse) -> StreamOutcome needs { std.sys.Process, std.sys.Clock } {
+    if pending_index(client, id) == std.u64.MAX { return stream_error_outcome(move client, .Protocol, "extension stream call is not pending") }
+    let deadline = if timeout_ns == 0u64 { pending_deadline(client, id) } else { std.perf.now_ns() + timeout_ns }
+    let payload = ""
+    let chunks = 0u64
+    let expected_seq = 0u64
+    let callbacks = 0u64
+    loop {
+        if client.state is .Stopped {
+            remove_pending(mut client, id)
+            return StreamOutcome { client, payload, chunks, error: .Some(error(.Transport, "extension stream lost when sidecar stopped")) }
+        }
+        let now = std.perf.now_ns()
+        if now >= deadline {
+            return stream_abort_failure(move client, "", chunks, .Timeout, "sidecar stream deadline exceeded")
+        }
+        let remaining = deadline - now
+        let (next_client, message_opt, err_opt) = receive_wire(move client, remaining)
+        client = next_client
+        if err_opt is .Some { return StreamOutcome { client, payload, chunks, error: err_opt } }
+        let .Some(message) = message_opt else { continue }
+        match move message {
+            .Stream(chunk) => {
+                if chunk.version != PROTOCOL_V2 || chunk.id != id {
+                    return stream_abort_failure(move client, move payload, chunks, .Protocol, "unexpected sidecar stream frame")
+                }
+                if chunk.seq != expected_seq {
+                    return stream_abort_failure(move client, move payload, chunks, .Protocol, "sidecar stream sequence mismatch")
+                }
+                if chunks >= MAX_STREAM_CHUNKS {
+                    return stream_abort_failure(move client, move payload, chunks, .Protocol, "sidecar stream chunk limit exceeded")
+                }
+                if payload.len() + chunk.payload.len() > MAX_STREAM_TOTAL_BYTES {
+                    return stream_abort_failure(move client, move payload, chunks, .Protocol, "sidecar stream payload limit exceeded")
+                }
+                chunks += 1u64
+                expected_seq += 1u64
+                if !chunk.error.is_empty() {
+                    remove_pending(mut client, id)
+                    client.failures = 0u64
+                    return StreamOutcome { client, payload, chunks, error: .Some(error(.Remote, chunk.error.clone())) }
+                }
+                payload.push(chunk.payload)
+                if chunk.final {
+                    remove_pending(mut client, id)
+                    client.failures = 0u64
+                    return StreamOutcome { client, payload, chunks, error: .None }
+                }
+            },
+            .Response(response) => {
+                if response.version != client.protocol {
+                    return stream_abort_failure(move client, move payload, chunks, .Protocol, "sidecar response version does not match")
+                }
+                if response.id == id {
+                    remove_pending(mut client, id)
+                    client.failures = 0u64
+                    if response.ok { return StreamOutcome { client, payload: response.payload.clone(), chunks, error: .None } }
+                    return StreamOutcome { client, payload, chunks, error: .Some(error(.Remote, response.error.clone())) }
+                }
+                if pending_index(client, response.id) != std.u64.MAX {
+                    if client.inbox.len() >= 64u64 {
+                        return stream_abort_failure(move client, move payload, chunks, .Protocol, "sidecar response inbox limit exceeded")
+                    }
+                    client.inbox.push(response)
+                    continue
+                }
+                return stream_abort_failure(move client, move payload, chunks, .Protocol, "sidecar response ID is unexpected")
+            },
+            .Callback(request) => {
+                if callbacks >= MAX_CALLBACKS_PER_CALL {
+                    return stream_abort_failure(move client, move payload, chunks, .Protocol, "sidecar callback limit exceeded")
+                }
+                callbacks += 1u64
+                let expected_id = request.id
+                let answer = callback(request)
+                if answer.id != expected_id {
+                    return stream_abort_failure(move client, move payload, chunks, .Protocol, "sidecar callback response ID does not match")
+                }
+                let encoded: Option<Vec<u8>> = try encode_callback_response(answer)
+                let .Some(encoded) = encoded else {
+                    return stream_abort_failure(move client, move payload, chunks, .Protocol, "sidecar callback response encoding failed")
+                }
+                let now = std.perf.now_ns()
+                if now >= deadline {
+                    return stream_abort_failure(move client, move payload, chunks, .Timeout, "sidecar stream deadline exceeded")
+                }
+                let (next_client, send_error) = send_raw(move client, encoded.view_of(), deadline - now)
+                client = next_client
+                if send_error is .Some { return StreamOutcome { client, payload, chunks, error: send_error } }
+            },
+            .Notification(notification) => {
+                if client.notifications_buf.len() < MAX_NOTIFICATIONS { client.notifications_buf.push(notification) }
+            },
+            .Request(_) | .Cancel(_) | .CallbackResponse(_) => {
+                return stream_abort_failure(move client, move payload, chunks, .Protocol, "sidecar sent an unexpected control frame")
+            },
+        }
+    }
+}
+
+pub fn ExtensionClient.call_stream(move client: ExtensionClient, move capability: str, move operation: str, move payload: str, timeout_ns: u64) -> StreamOutcome needs { std.sys.Process, std.sys.Clock } {
+    let (client, id_opt, error_opt) = begin_call(move client, move capability, move operation, move payload, timeout_ns)
+    let .Some(id) = id_opt else {
+        return StreamOutcome { client, payload: "", chunks: 0u64, error: error_opt }
+    }
+    stream_inner(move client, id, timeout_ns, { request => deny_callback(request.clone()) })
+}
+
+pub fn ExtensionClient.call_stream_with_callback(move client: ExtensionClient, move capability: str, move operation: str, move payload: str, timeout_ns: u64, callback: CallbackRequest -> CallbackResponse) -> StreamOutcome needs { std.sys.Process, std.sys.Clock } {
+    let (client, id_opt, error_opt) = begin_call(move client, move capability, move operation, move payload, timeout_ns)
+    let .Some(id) = id_opt else {
+        return StreamOutcome { client, payload: "", chunks: 0u64, error: error_opt }
+    }
+    stream_inner(move client, id, timeout_ns, callback)
 }

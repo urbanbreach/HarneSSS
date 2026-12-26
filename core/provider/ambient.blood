@@ -1,0 +1,390 @@
+namespace harness.provider
+
+// Ambient cloud credential discovery shared by cloud provider adapters.
+// Resolution is deterministic, bounded, no-follow file reads only, and never
+// logs or serializes secret values.
+
+const AMBIENT_FILE_LIMIT: u64 = 65_536u64
+const AMBIENT_VALUE_LIMIT: u64 = 8_192u64
+
+pub enum BedrockCredential {
+    Bearer { token: str, source: str }
+    Keys { access_key: str, secret_key: str, session_token: str, source: str }
+    WorkloadIdentity { token_file: str, role_arn: str, source: str }
+    Container { endpoint: str, authorization: str, source: str }
+}
+
+pub enum GoogleCredential {
+    ApiKey { key: str, source: str }
+    ServiceAccount { client_email: str, private_key: str, token_uri: str, project_id: str, source: str }
+    AuthorizedUser { client_id: str, client_secret: str, refresh_token: str, token_uri: str, source: str }
+    ExternalAccount { audience: str, subject_token_file: str, token_uri: str, source: str }
+    Metadata { host: str, source: str }
+}
+
+priv fn ambient_single_line(value: str, max_len: u64) -> bool {
+    if value.is_empty() || value.len() > max_len || value.contains("\0") || value.contains("\n") || value.contains("\r") { return false }
+    true
+}
+
+priv fn ambient_read(path: str) -> Option<str> needs { std.sys.Fs } {
+    if path.is_empty() || !path.starts_with("/") { return .None }
+    let bytes = try {
+        std.sys.Fs.read_regular_bounded_nofollow(path, AMBIENT_FILE_LIMIT)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let text: Option<str> = try std.text.from_utf8_slice(bytes.view_of())
+    .Some(text ?? "")
+}
+
+priv fn ambient_home() -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var("HOME") {
+        .Some(home) if home.starts_with("/") => .Some(home),
+        _ => .None,
+    }
+}
+
+fn ambient_ini_value(text: str, section: str, key: str) -> Option<str> {
+    let in_section = section.is_empty()
+    let found = ""
+    let matched = false
+    for raw in text.lines() {
+        let line = raw.trim().clone()
+        if line.is_empty() || line.starts_with("#") || line.starts_with(";") { continue }
+        if line.starts_with("[") {
+            if !line.ends_with("]") { return .None }
+            let name = line[1..line.len() - 1u64].trim().clone()
+            in_section = name == section
+            continue
+        }
+        if !in_section { continue }
+        let eq_opt: Option<u64> = try line.find("=")
+        let .Some(at) = eq_opt else { continue }
+        let candidate = line[0..at].trim().clone()
+        if candidate == key {
+            let value = line[at + 1u64..].trim().clone()
+            if !ambient_single_line(value, AMBIENT_VALUE_LIMIT) { return .None }
+            found = value.clone()
+            matched = true
+            break
+        }
+    }
+    if matched { .Some(found) } else { .None }
+}
+
+priv fn aws_shared_file(env_name: str, fallback: str) -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var(env_name) {
+        .Some(path) if path.starts_with("/") => .Some(path),
+        .Some(_) => .None,
+        .None => match ambient_home() {
+            .Some(home) => .Some(std.path.join(home, fallback)),
+            .None => .None,
+        },
+    }
+}
+
+priv fn aws_profile_section(config_text: str, profile: str) -> str {
+    // Shared config uses [profile NAME] except for [default].
+    if profile == "default" { return "default" }
+    let direct = profile
+    let prefixed = "profile ${profile}"
+    let has_direct = false
+    let has_prefixed = false
+    for raw in config_text.lines() {
+        let line = raw.trim()
+        if line.starts_with("[") && line.ends_with("]") {
+            let name = line[1..line.len() - 1u64].trim()
+            if name == direct { has_direct = true }
+            if name == prefixed { has_prefixed = true }
+        }
+    }
+    if has_prefixed { prefixed.clone() } else if has_direct { direct.clone() } else { prefixed }
+}
+
+pub fn resolve_bedrock_credentials() -> Option<BedrockCredential> needs { std.sys.Env, std.sys.Fs } {
+    // 1. Bedrock API bearer token.
+    match std.sys.Env.var("AWS_BEARER_TOKEN_BEDROCK") {
+        .Some(token) if ambient_single_line(token, AMBIENT_VALUE_LIMIT) => return .Some(.Bearer { token, source: "env:AWS_BEARER_TOKEN_BEDROCK" }),
+        _ => (),
+    }
+    // 2. Web identity / IRSA token file.
+    let web_token = std.sys.Env.var("AWS_WEB_IDENTITY_TOKEN_FILE")
+    let role_arn = std.sys.Env.var("AWS_ROLE_ARN")
+    if web_token is .Some(token_path) && role_arn is .Some(role) {
+        if ambient_single_line(token_path, 4096u64) && token_path.starts_with("/") && ambient_single_line(role, 2048u64) {
+            let session_name_ok = match std.sys.Env.var("AWS_ROLE_SESSION_NAME") {
+                .Some(value) => ambient_single_line(value, 256u64),
+                .None => true,
+            }
+            if session_name_ok {
+                return .Some(.WorkloadIdentity { token_file: token_path.clone(), role_arn: role.clone(), source: "env:web-identity" })
+            }
+        }
+        return .None
+    }
+    // 3. ECS/EKS container credential endpoint.
+    let auth = match std.sys.Env.var("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE") {
+        .Some(path) => {
+            let text = ambient_read(path) ?? return .None
+            text.trim().clone()
+        },
+        .None => std.sys.Env.var("AWS_CONTAINER_AUTHORIZATION_TOKEN") ?? "",
+    }
+    if !auth.is_empty() && !ambient_single_line(auth, AMBIENT_VALUE_LIMIT) { return .None }
+    match std.sys.Env.var("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI") {
+        .Some(relative) => {
+            if !relative.starts_with("/") || !ambient_single_line(relative, 2048u64) { return .None }
+            return .Some(.Container { endpoint: "http://169.254.170.2${relative}", authorization: auth, source: "env:container-relative" })
+        },
+        .None => (),
+    }
+    match std.sys.Env.var("AWS_CONTAINER_CREDENTIALS_FULL_URI") {
+        .Some(uri) => {
+            if !ambient_single_line(uri, 2048u64) || !(uri.starts_with("http://") || uri.starts_with("https://")) { return .None }
+            return .Some(.Container { endpoint: uri, authorization: auth, source: "env:container-full" })
+        },
+        .None => (),
+    }
+    // 4. Standard environment keys (required pair + optional session token).
+    let env_access = std.sys.Env.var("AWS_ACCESS_KEY_ID")
+    let env_secret = std.sys.Env.var("AWS_SECRET_ACCESS_KEY")
+    if env_access is .Some(access) && env_secret is .Some(secret) {
+        let token = std.sys.Env.var("AWS_SESSION_TOKEN") ?? ""
+        if !ambient_single_line(access, AMBIENT_VALUE_LIMIT) || !ambient_single_line(secret, AMBIENT_VALUE_LIMIT) || (!token.is_empty() && !ambient_single_line(token, AMBIENT_VALUE_LIMIT)) {
+            return .None
+        }
+        return .Some(.Keys { access_key: access.clone(), secret_key: secret.clone(), session_token: token, source: "env:aws-keys" })
+    }
+    if env_access is .Some(_) || env_secret is .Some(_) { return .None }
+    // 5. Shared profile files (credentials first, then config for role/profile data).
+    let profile = match std.sys.Env.var("AWS_PROFILE") {
+        .Some(value) => {
+            if !ambient_single_line(value, 128u64) { return .None }
+            value
+        },
+        .None => match std.sys.Env.var("AWS_DEFAULT_PROFILE") {
+            .Some(value) => {
+                if !ambient_single_line(value, 128u64) { return .None }
+                value
+            },
+            .None => "default",
+        },
+    }
+    let creds_path_opt = aws_shared_file("AWS_SHARED_CREDENTIALS_FILE", ".aws/credentials")
+    let .Some(creds_path) = creds_path_opt else { return .None }
+    let creds_text = ambient_read(creds_path)
+    if creds_text is .Some(text) {
+        let access_opt = ambient_ini_value(text, profile.clone(), "aws_access_key_id")
+        let secret_opt = ambient_ini_value(text, profile.clone(), "aws_secret_access_key")
+        if access_opt is .Some(access) && secret_opt is .Some(secret) {
+            let token = ambient_ini_value(text, profile.clone(), "aws_session_token") ?? ""
+            if !ambient_single_line(access, AMBIENT_VALUE_LIMIT) || !ambient_single_line(secret, AMBIENT_VALUE_LIMIT) || (!token.is_empty() && !ambient_single_line(token, AMBIENT_VALUE_LIMIT)) {
+                return .None
+            }
+            return .Some(.Keys { access_key: access.clone(), secret_key: secret.clone(), session_token: token, source: "profile:${profile}" })
+        }
+    }
+    let config_path_opt = aws_shared_file("AWS_CONFIG_FILE", ".aws/config")
+    let .Some(config_path) = config_path_opt else { return .None }
+    let config_text_opt = ambient_read(config_path)
+    if config_text_opt is .Some(config_text) {
+        let section = aws_profile_section(config_text.clone(), profile.clone())
+        let access_opt = ambient_ini_value(config_text.clone(), section.clone(), "aws_access_key_id")
+        let secret_opt = ambient_ini_value(config_text, section, "aws_secret_access_key")
+        if access_opt is .Some(access) && secret_opt is .Some(secret) {
+            let token = std.sys.Env.var("AWS_SESSION_TOKEN") ?? ""
+            if !ambient_single_line(access, AMBIENT_VALUE_LIMIT) || !ambient_single_line(secret, AMBIENT_VALUE_LIMIT) || (!token.is_empty() && !ambient_single_line(token, AMBIENT_VALUE_LIMIT)) {
+                return .None
+            }
+            return .Some(.Keys { access_key: access.clone(), secret_key: secret.clone(), session_token: token, source: "config:${profile}" })
+        }
+    }
+    .None
+}
+
+priv fn metadata_host() -> str needs { std.sys.Env } {
+    let host = match std.sys.Env.var("GCE_METADATA_HOST") {
+        .Some(value) => value,
+        .None => std.sys.Env.var("GCE_METADATA_IP") ?? "metadata.google.internal",
+    }
+    if !ambient_single_line(host, 255u64) { return "metadata.google.internal" }
+    for c in host.chars() {
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '.' || c == '-' || c == ':' || c == '[' || c == ']') {
+            return "metadata.google.internal"
+        }
+    }
+    host
+}
+
+pub fn resolve_google_credentials() -> Option<GoogleCredential> needs { std.sys.Env, std.sys.Fs } {
+    // 1. API key environments.
+    for name in ["GOOGLE_API_KEY", "GEMINI_API_KEY"] {
+        match std.sys.Env.var(name) {
+            .Some(key) if ambient_single_line(key, AMBIENT_VALUE_LIMIT) => return .Some(.ApiKey { key, source: "env:${name}" }),
+            _ => (),
+        }
+    }
+    // 2. Explicit Application Default Credentials file.
+    let explicit = std.sys.Env.var("GOOGLE_APPLICATION_CREDENTIALS") ?? ""
+    if !explicit.is_empty() && !ambient_single_line(explicit, 4096u64) { return .None }
+    let adc_path = if !explicit.is_empty() {
+        explicit
+    } else {
+        match ambient_home() {
+            .Some(home) => std.path.join(home, ".config/gcloud/application_default_credentials.json"),
+            .None => "",
+        }
+    }
+    if !adc_path.is_empty() {
+        let adc_text = ambient_read(adc_path.clone())
+        if adc_text is .Some(text) {
+            let parsed: Option<std.json.Value> = try std.json.Value.parse(text)
+            let .Some(root) = parsed else { return .None }
+            if !root.is_object() { return .None }
+            let kind_opt = root.get_view("type")
+            let .Some(kind_view) = kind_opt else { return .None }
+            let .Some(kind) = kind_view.as_str() else { return .None }
+            let source = if explicit.is_empty() { "gcloud:adc" } else { "env:GOOGLE_APPLICATION_CREDENTIALS" }
+            if kind == "service_account" {
+                let .Some(email_v) = root.get_view("client_email") else { return .None }
+                let .Some(email) = email_v.as_str() else { return .None }
+                let .Some(key_v) = root.get_view("private_key") else { return .None }
+                let .Some(private_key) = key_v.as_str() else { return .None }
+                let token_uri = match root.get_view("token_uri") {
+                    .Some(v) => v.as_str() ?? "https://oauth2.googleapis.com/token",
+                    .None => "https://oauth2.googleapis.com/token",
+                }
+                let project_id = match root.get_view("project_id") {
+                    .Some(v) => v.as_str() ?? "",
+                    .None => "",
+                }
+                if !ambient_single_line(email, 512u64) || !email.contains("@") || private_key.is_empty() || private_key.len() > AMBIENT_VALUE_LIMIT {
+                    return .None
+                }
+                return .Some(.ServiceAccount { client_email: email.clone(), private_key: private_key.clone(), token_uri: token_uri.clone(), project_id: project_id.clone(), source })
+            }
+            if kind == "authorized_user" {
+                let .Some(id_v) = root.get_view("client_id") else { return .None }
+                let .Some(id) = id_v.as_str() else { return .None }
+                let .Some(secret_v) = root.get_view("client_secret") else { return .None }
+                let .Some(secret) = secret_v.as_str() else { return .None }
+                let .Some(refresh_v) = root.get_view("refresh_token") else { return .None }
+                let .Some(refresh) = refresh_v.as_str() else { return .None }
+                let token_uri = match root.get_view("token_uri") {
+                    .Some(v) => v.as_str() ?? "https://oauth2.googleapis.com/token",
+                    .None => "https://oauth2.googleapis.com/token",
+                }
+                if !ambient_single_line(id, AMBIENT_VALUE_LIMIT) || !ambient_single_line(secret, AMBIENT_VALUE_LIMIT) || !ambient_single_line(refresh, AMBIENT_VALUE_LIMIT) {
+                    return .None
+                }
+                return .Some(.AuthorizedUser { client_id: id.clone(), client_secret: secret.clone(), refresh_token: refresh.clone(), token_uri: token_uri.clone(), source })
+            }
+            if kind == "external_account" {
+                let .Some(aud_v) = root.get_view("audience") else { return .None }
+                let .Some(audience) = aud_v.as_str() else { return .None }
+                let .Some(st_v) = root.get_view("subject_token_type") else { return .None }
+                let _ = st_v
+                let token_uri = match root.get_view("token_url") {
+                    .Some(v) => v.as_str() ?? "",
+                    .None => "",
+                }
+                let cred_file = match root.get_view("credential_source") {
+                    .Some(cs) => match cs.get_view("file") {
+                        .Some(f) => f.as_str() ?? "",
+                        .None => "",
+                    },
+                    .None => "",
+                }
+                if !ambient_single_line(audience, AMBIENT_VALUE_LIMIT) || !ambient_single_line(cred_file, 4096u64) || !ambient_single_line(token_uri, 2048u64) {
+                    return .None
+                }
+                return .Some(.ExternalAccount { audience: audience.clone(), subject_token_file: cred_file.clone(), token_uri: token_uri.clone(), source })
+            }
+            return .None
+        }
+    }
+    // 3. GCE metadata server (explicit environment opt-in or standard host default).
+    // Resolve metadata only when ADC is absent, as Google libraries do.
+    if explicit.is_empty() && std.sys.Env.var("GCE_METADATA_HOST").is_none() && std.sys.Env.var("GCE_METADATA_IP").is_none() {
+        return .None
+    }
+    if !explicit.is_empty() { return .None }
+    let host = metadata_host()
+    .Some(.Metadata { host, source: "metadata:gce" })
+}
+
+/// Non-secret source label for diagnostics and UIs.
+pub fn bedrock_source_name(credential: BedrockCredential) -> str {
+    match credential {
+        .Bearer { source, .. } => source.clone(),
+        .Keys { source, .. } => source.clone(),
+        .WorkloadIdentity { source, .. } => source.clone(),
+        .Container { source, .. } => source.clone(),
+    }
+}
+
+pub fn google_source_name(credential: GoogleCredential) -> str {
+    match credential {
+        .ApiKey { source, .. } => source.clone(),
+        .ServiceAccount { source, .. } => source.clone(),
+        .AuthorizedUser { source, .. } => source.clone(),
+        .ExternalAccount { source, .. } => source.clone(),
+        .Metadata { source, .. } => source.clone(),
+    }
+}
+
+priv fn bedrock_region_valid(zone: str) -> bool {
+    if zone.len() < 2u64 || zone.len() > 32u64 { return false }
+    let first = zone.byte(0u64)
+    let last = zone.byte(zone.len() - 1u64)
+    let start_ok = (first >= 'a' && first <= 'z') || (first >= '0' && first <= '9')
+    let end_ok = (last >= 'a' && last <= 'z') || (last >= '0' && last <= '9')
+    if !start_ok || !end_ok { return false }
+    for byte in std.bytes.of_str(zone) {
+        let ok = (byte >= 'a' && byte <= 'z') || (byte >= '0' && byte <= '9') || byte == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Resolve the AWS Bedrock region using standard AWS precedence:
+/// AWS_REGION, AWS_DEFAULT_REGION, the selected shared-config profile region,
+/// then us-east-1. An invalid explicit value fails closed as an empty string.
+pub fn resolve_bedrock_region() -> str needs { std.sys.Env, std.sys.Fs } {
+    for name in ["AWS_REGION", "AWS_DEFAULT_REGION"] {
+        match std.sys.Env.var(name) {
+            .Some(value) => {
+                if bedrock_region_valid(value) { return value }
+                return ""
+            },
+            .None => (),
+        }
+    }
+    let profile = match std.sys.Env.var("AWS_PROFILE") {
+        .Some(value) => {
+            if !ambient_single_line(value, 128u64) { return "" }
+            value
+        },
+        .None => match std.sys.Env.var("AWS_DEFAULT_PROFILE") {
+            .Some(value) => {
+                if !ambient_single_line(value, 128u64) { return "" }
+                value
+            },
+            .None => "default",
+        },
+    }
+    let config_path_opt = aws_shared_file("AWS_CONFIG_FILE", ".aws/config")
+    if config_path_opt is .Some(config_path) {
+        let config_text_opt = ambient_read(config_path)
+        if config_text_opt is .Some(config_text) {
+            let section = aws_profile_section(config_text.clone(), profile.clone())
+            let zone_opt = ambient_ini_value(config_text, section, "region")
+            if zone_opt is .Some(zone) {
+                if bedrock_region_valid(zone) { return zone }
+                return ""
+            }
+        }
+    }
+    "us-east-1"
+}

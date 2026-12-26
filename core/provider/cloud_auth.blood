@@ -1,0 +1,393 @@
+namespace harness.provider
+
+// Cloud provider credential materialization for Google Generative/Vertex and
+// AWS Bedrock. Resolution is bounded, fail-closed, and never exposes secret
+// values in argv or diagnostics.
+
+pub const CLOUD_HTTP_LIMIT: u64 = 262_144u64
+pub const CLOUD_HTTP_TIMEOUT_NS: u64 = 10_000_000_000u64
+const CLOUD_HTTP_POLL_NS: u64 = 50_000_000u64
+const CLOUD_TOKEN_LIMIT: u64 = 16_384u64
+
+pub struct CloudAuthMaterial {
+    pub header: str
+    pub signing_config: str
+    pub zone: str
+    pub project_id: str
+    pub source: str
+}
+
+priv fn cloud_printable(value: str, max_len: u64, min_byte: u8, max_byte: u8, reject_delimiters: bool) -> bool {
+    if value.is_empty() || value.len() > max_len { return false }
+    for byte in std.bytes.of_str(value) {
+        if byte < min_byte || byte > max_byte || (reject_delimiters && (byte == 34u8 || byte == 92u8)) { return false }
+    }
+    true
+}
+
+priv fn cloud_clean_value(value: str, max_len: u64) -> bool {
+    cloud_printable(value, max_len, 0x21u8, 0x7eu8, true)
+}
+
+priv fn cloud_header_value(value: str, max_len: u64) -> bool {
+    cloud_printable(value, max_len, 0x21u8, 0x7eu8, false)
+}
+
+priv fn cloud_header_line(value: str, max_len: u64) -> bool {
+    cloud_printable(value, max_len, 0x20u8, 0x7eu8, false)
+}
+
+pub fn cloud_form_encode(value: str) -> str {
+    let result: Option<str> = try {
+        .Some(wire_percent_encode(value)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    result ?? ""
+}
+
+priv fn cloud_url_valid(url: str) -> bool {
+    if harness.webcontract.valid_url(url, true) { return true }
+    url.starts_with("http://metadata.google.internal/")
+        || url.starts_with("http://169.254.169.254/")
+        || url.starts_with("http://169.254.170.2/")
+}
+
+priv fn cloud_temp_root() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("TMPDIR") {
+        .Some(value) if value.starts_with("/") && !value.contains("\n") && value.len() <= 1024u64 => value,
+        _ => "/tmp",
+    }
+}
+
+priv fn cloud_temp_name(prefix: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let suffix = try {
+        harness.crypto.random_token(8u64)?
+    } catch {
+        std.sys.IoError { .. } => "fallback",
+    }
+    std.path.join(cloud_temp_root(), "${prefix}-${std.perf.now_ns()}-${suffix}.tmp")
+}
+
+priv fn cloud_write_private(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let saved: Option<()> = try {
+        let staged = std.sys.AtomicFile.create(path, 384u32)?
+        let failure: Option<std.sys.IoError> = try {
+            staged.write_all(std.bytes.of_str(text))?
+            .None
+        } catch {
+            std.sys.IoError { kind, path: error_path } => .Some(std.sys.io(kind, error_path)),
+        }
+        match move failure {
+            .Some(err) => {
+                std.sys.AtomicFile.abort(move staged)
+                fail err
+            },
+            .None => std.sys.AtomicFile.commit(move staged)?,
+        }
+        .Some(())
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    saved.is_some()
+}
+
+priv fn cloud_read_single_line(path: str, max_bytes: u64) -> Option<str> needs { std.sys.Fs } {
+    if path.is_empty() || !path.starts_with("/") { return .None }
+    let bytes_opt: Option<std.bytes.Bytes> = try {
+        .Some(std.sys.Fs.read_regular_bounded_nofollow(path, max_bytes)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(bytes) = bytes_opt else { return .None }
+    let .Some(text) = wire_utf8_slice(bytes.view_of()) else { return .None }
+    let clean = text.trim().clone()
+    if !cloud_clean_value(clean, CLOUD_TOKEN_LIMIT) { return .None }
+    .Some(clean)
+}
+
+priv fn cloud_run_piped(move cmd: std.sys.Command, move body: str, timeout_ns: u64, limit: u64) -> Option<std.bytes.Bytes> needs { std.sys.Process } {
+    let outcome: Option<PipedCurlOutcome> = try {
+        .Some(wire_run_piped(move cmd, body, timeout_ns, limit)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(result) = outcome else { return .None }
+    match result {
+        .Complete { bytes, status, timed_out } => {
+            if timed_out { return .None }
+            if !(status is std.sys.Exit.Code { code: 0u8 }) { return .None }
+            .Some(bytes)
+        },
+        _ => .None,
+    }
+}
+
+priv fn cloud_curl(move method: str, move url: str, move content_type: str, move auth_header: str, move body: str) -> Option<str> needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+    if !cloud_url_valid(url) { return .None }
+    let header_path = ""
+    if !auth_header.is_empty() {
+        if !cloud_header_line(auth_header, 8192u64) { return .None }
+        header_path = cloud_temp_name("harness-cloud-hdr")
+        if !cloud_write_private(header_path.clone(), "${auth_header}\n") { return .None }
+    }
+    defer { harness.tools.remove_quiet(header_path.clone()) }
+    let args = Vec.new<str>()
+    for arg in ["-i", "PATH=/usr/local/bin:/usr/bin:/bin", "HOME=/nonexistent", "LANG=C.UTF-8", "LC_ALL=C.UTF-8", "TZ=UTC", "/usr/bin/curl", "--disable", "--globoff", "--silent", "--show-error", "--no-buffer", "--noproxy", "127.0.0.1,localhost,::1", "--max-redirs", "0", "--proto", "=https,http", "--max-time", "10", "--max-filesize", "262144", "--write-out", "\n%{http_code}", "--request"] {
+        args.push(arg.clone())
+    }
+    args.push(method)
+    if !content_type.is_empty() {
+        if !cloud_header_value(content_type, 128u64) { return .None }
+        args.push("--header")
+        args.push("Content-Type: ${content_type}")
+    }
+    if !header_path.is_empty() {
+        args.push("--header")
+        args.push("@${header_path}")
+    }
+    wire_push_body_url(mut args, body, url)
+    let cmd = harness.process.command("/usr/bin/env", args.view_of())
+    std.sys.timeout(mut cmd, CLOUD_HTTP_TIMEOUT_NS)
+    let .Some(out) = cloud_run_piped(move cmd, move body, CLOUD_HTTP_TIMEOUT_NS, CLOUD_HTTP_LIMIT) else { return .None }
+    let .Some(text) = wire_utf8_bytes(out) else { return .None }
+    match wire_parse_curl_response(text) {
+        .Parsed { body, status } => {
+            if status < 200u64 || status >= 300u64 { return .None }
+            .Some(body)
+        },
+        _ => .None,
+    }
+}
+
+priv fn cloud_json_field(body: str, key: str) -> Option<str> {
+    let .Some(root) = wire_parse_json_object(body) else { return .None }
+    wire_json_string_field(root, key)
+}
+
+priv fn cloud_json_token(body: str, key: str) -> Option<str> {
+    let token_opt = cloud_json_field(body, key)
+    let .Some(token) = token_opt else { return .None }
+    if !cloud_header_value(token, CLOUD_TOKEN_LIMIT) { return .None }
+    .Some(token)
+}
+
+priv fn cloud_xml_tag(body: str, tag: str) -> Option<str> {
+    let open = "<${tag}>"
+    let close = "</${tag}>"
+    let start_opt: Option<u64> = try {
+        .Some(body.find(open)?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    let .Some(start) = start_opt else { return .None }
+    let value_start = start + open.len()
+    let end_opt: Option<u64> = try {
+        .Some(body.find_from(close, value_start)?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    let .Some(end) = end_opt else { return .None }
+    let value = body[value_start..end].trim().clone()
+    if !cloud_clean_value(value, CLOUD_TOKEN_LIMIT) { return .None }
+    .Some(value)
+}
+
+pub fn cloud_epoch_seconds() -> Option<u64> needs { std.sys.Process } {
+    let args = Vec.new<str>()
+    for arg in ["-i", "PATH=/usr/bin:/bin", "LANG=C.UTF-8", "LC_ALL=C.UTF-8", "/usr/bin/date", "-u", "+%s"] {
+        args.push(arg.clone())
+    }
+    let cmd = harness.process.command("/usr/bin/env", args.view_of())
+    std.sys.timeout(mut cmd, 2_000_000_000u64)
+    let output_opt: Option<std.sys.BytesOutput> = try std.sys.run_bytes(cmd, 1024u64)
+    let .Some(output) = output_opt else { return .None }
+    if output.truncated || output.timed_out { return .None }
+    if !(output.status is std.sys.Exit.Code { code: 0u8 }) { return .None }
+    let .Some(text) = wire_utf8_slice(output.stdout.view_of()) else { return .None }
+    parse_u64_option(text.trim())
+}
+
+priv fn cloud_rsa_sign(private_key: str, move signing_input: str) -> Option<Vec<u8>> needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+    if private_key.is_empty() || private_key.len() > 16_384u64 { return .None }
+    let key_text = if private_key.ends_with("\n") { private_key.clone() } else { "${private_key}\n" }
+    let key_path = cloud_temp_name("harness-cloud-key")
+    if !cloud_write_private(key_path.clone(), key_text) { return .None }
+    defer { harness.tools.remove_quiet(key_path.clone()) }
+    let args = Vec.new<str>()
+    for arg in ["-i", "PATH=/usr/local/bin:/usr/bin:/bin", "HOME=/nonexistent", "LANG=C.UTF-8", "LC_ALL=C.UTF-8", "/usr/bin/openssl", "dgst", "-sha256", "-sign", key_path.clone()] {
+        args.push(arg.clone())
+    }
+    let cmd = harness.process.command("/usr/bin/env", args.view_of())
+    std.sys.timeout(mut cmd, 8_000_000_000u64)
+    let .Some(out) = cloud_run_piped(move cmd, move signing_input, 8_000_000_000u64, 8_192u64) else { return .None }
+    if out.len() < 128u64 || out.len() > 8_192u64 { return .None }
+    .Some(std.slice.to_vec(out.view_of()))
+}
+
+pub fn google_service_account_token(client_email: str, private_key: str, token_uri: str) -> Option<str> needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+    if !cloud_url_valid(token_uri) { return .None }
+    let .Some(now) = cloud_epoch_seconds() else { return .None }
+    let header64 = harness.crypto.base64url_encode(std.bytes.of_str("{\"alg\":\"RS256\",\"typ\":\"JWT\"}").view_of())
+    let claims = "{\"iss\":${std.json.encode<str>(client_email)},\"scope\":\"https://www.googleapis.com/auth/cloud-platform\",\"aud\":${std.json.encode<str>(token_uri)},\"iat\":${now},\"exp\":${now + 3600u64}}"
+    let claims64 = harness.crypto.base64url_encode(std.bytes.of_str(claims).view_of())
+    let signing_input = "${header64}.${claims64}"
+    let .Some(signature) = cloud_rsa_sign(private_key, signing_input.clone()) else { return .None }
+    let assertion = "${signing_input}.${harness.crypto.base64url_encode(signature.view_of())}"
+    let body = "grant_type=${cloud_form_encode("urn:ietf:params:oauth:grant-type:jwt-bearer")}&assertion=${cloud_form_encode(assertion)}"
+    let .Some(body_response) = cloud_curl("POST", token_uri.clone(), "application/x-www-form-urlencoded", "", body) else { return .None }
+    cloud_json_token(body_response, "access_token")
+}
+
+pub fn google_refresh_access_token(client_id: str, client_secret: str, refresh_token: str, token_uri: str) -> Option<str> needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+    if !cloud_url_valid(token_uri) { return .None }
+    let body = "grant_type=refresh_token&client_id=${cloud_form_encode(client_id)}&client_secret=${cloud_form_encode(client_secret)}&refresh_token=${cloud_form_encode(refresh_token)}"
+    let .Some(body_response) = cloud_curl("POST", token_uri.clone(), "application/x-www-form-urlencoded", "", body) else { return .None }
+    cloud_json_token(body_response, "access_token")
+}
+
+pub fn google_external_account_token(audience: str, subject_token_file: str, token_uri: str) -> Option<str> needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+    if !cloud_url_valid(token_uri) { return .None }
+    let .Some(subject_token) = cloud_read_single_line(subject_token_file, 65_536u64) else { return .None }
+    let body = "grant_type=${cloud_form_encode("urn:ietf:params:oauth:grant-type:token-exchange")}&audience=${cloud_form_encode(audience)}&scope=${cloud_form_encode("https://www.googleapis.com/auth/cloud-platform")}&requested_token_type=${cloud_form_encode("urn:ietf:params:oauth:token-type:access_token")}&subject_token_type=${cloud_form_encode("urn:ietf:params:oauth:token-type:jwt")}&subject_token=${cloud_form_encode(subject_token)}"
+    let .Some(body_response) = cloud_curl("POST", token_uri.clone(), "application/x-www-form-urlencoded", "", body) else { return .None }
+    cloud_json_token(body_response, "access_token")
+}
+
+priv fn cloud_metadata_host_allowed(host: str) -> bool {
+    let lower = std.text.ascii_lower_str(host)
+    lower == "metadata.google.internal"
+        || lower == "169.254.169.254"
+        || lower == "127.0.0.1"
+        || lower == "localhost"
+        || lower == "[::1]"
+        || lower == "::1"
+        || lower.starts_with("127.0.0.1:")
+        || lower.starts_with("localhost:")
+        || lower.starts_with("[::1]:")
+}
+
+pub fn google_metadata_token(host: str) -> Option<str> needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+    if !cloud_metadata_host_allowed(host) { return .None }
+    let url = "http://${host}/computeMetadata/v1/instance/service-accounts/default/token"
+    let .Some(body_response) = cloud_curl("GET", url, "", "Metadata-Flavor: Google", "") else { return .None }
+    cloud_json_token(body_response, "access_token")
+}
+
+pub fn resolve_google_auth(api_key_override: str, direct_token: bool) -> Option<CloudAuthMaterial> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if direct_token && !api_key_override.is_empty() {
+        if !cloud_header_value(api_key_override, CLOUD_TOKEN_LIMIT) { return .None }
+        return .Some(CloudAuthMaterial { header: "Authorization: Bearer ${api_key_override}\n", signing_config: "", zone: "", project_id: "", source: "runtime-token" })
+    }
+    if !api_key_override.is_empty() {
+        if !cloud_header_value(api_key_override, CLOUD_TOKEN_LIMIT) { return .None }
+        return .Some(CloudAuthMaterial { header: "x-goog-api-key: ${api_key_override}\n", signing_config: "", zone: "", project_id: "", source: "config-api-key" })
+    }
+    let .Some(credential) = resolve_google_credentials() else { return .None }
+    let source = google_source_name(credential)
+    match credential {
+        .ApiKey { key, .. } => {
+            if !cloud_header_value(key, CLOUD_TOKEN_LIMIT) { return .None }
+            .Some(CloudAuthMaterial { header: "x-goog-api-key: ${key}\n", signing_config: "", zone: "", project_id: "", source: source.clone() })
+        },
+        .ServiceAccount { client_email, private_key, token_uri, project_id, .. } => {
+            let .Some(token) = google_service_account_token(client_email, private_key, token_uri) else { return .None }
+            .Some(CloudAuthMaterial { header: "Authorization: Bearer ${token}\n", signing_config: "", zone: "", project_id, source })
+        },
+        .AuthorizedUser { client_id, client_secret, refresh_token, token_uri, .. } => {
+            let .Some(token) = google_refresh_access_token(client_id, client_secret, refresh_token, token_uri) else { return .None }
+            .Some(CloudAuthMaterial { header: "Authorization: Bearer ${token}\n", signing_config: "", zone: "", project_id: "", source: source.clone() })
+        },
+        .ExternalAccount { audience, subject_token_file, token_uri, .. } => {
+            let .Some(token) = google_external_account_token(audience, subject_token_file, token_uri) else { return .None }
+            .Some(CloudAuthMaterial { header: "Authorization: Bearer ${token}\n", signing_config: "", zone: "", project_id: "", source: source.clone() })
+        },
+        .Metadata { host, .. } => {
+            let .Some(token) = google_metadata_token(host) else { return .None }
+            .Some(CloudAuthMaterial { header: "Authorization: Bearer ${token}\n", signing_config: "", zone: "", project_id: "", source: source.clone() })
+        },
+    }
+}
+
+priv fn cloud_bedrock_signing(access_key: str, secret_key: str, session_token: str, zone: str, source: str) -> Option<CloudAuthMaterial> {
+    if !cloud_clean_value(access_key, 512u64) || !cloud_clean_value(secret_key, 512u64) { return .None }
+    if !cloud_clean_value(zone, 64u64) { return .None }
+    let header = ""
+    if !session_token.is_empty() {
+        if !cloud_header_value(session_token, CLOUD_TOKEN_LIMIT) { return .None }
+        header = "x-amz-security-token: ${session_token}\n"
+    }
+    let signing_config = "user = \"${access_key}:${secret_key}\"\naws-sigv4 = \"aws:amz:${zone}:bedrock\"\n"
+    .Some(CloudAuthMaterial { header, signing_config, zone: zone.clone(), project_id: "", source: source.clone() })
+}
+
+priv fn cloud_sts_endpoint(zone: str) -> str needs { std.sys.Env } {
+    for name in ["AWS_STS_ENDPOINT", "AWS_ENDPOINT_URL_STS"] {
+        match std.sys.Env.var(name) {
+            .Some(value) if !value.is_empty() => return value,
+            _ => (),
+        }
+    }
+    "https://sts.${zone}.amazonaws.com/"
+}
+
+pub fn bedrock_web_identity_credentials(token_file: str, role_arn: str, zone: str, source: str) -> Option<CloudAuthMaterial> needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+    let .Some(web_token) = cloud_read_single_line(token_file, 65_536u64) else { return .None }
+    let session_name = match std.sys.Env.var("AWS_ROLE_SESSION_NAME") {
+        .Some(value) if cloud_clean_value(value, 256u64) => value,
+        _ => "harness-session",
+    }
+    let endpoint = cloud_sts_endpoint(zone)
+    if !cloud_url_valid(endpoint) { return .None }
+    let body = "Action=AssumeRoleWithWebIdentity&Version=2011-06-15&RoleArn=${cloud_form_encode(role_arn)}&RoleSessionName=${cloud_form_encode(session_name)}&WebIdentityToken=${cloud_form_encode(web_token)}"
+    let .Some(body_response) = cloud_curl("POST", endpoint, "application/x-www-form-urlencoded", "", body) else { return .None }
+    let access_opt = cloud_xml_tag(body_response, "AccessKeyId")
+    let secret_opt = cloud_xml_tag(body_response, "SecretAccessKey")
+    let token_opt = cloud_xml_tag(body_response, "SessionToken")
+    let .Some(access) = access_opt else { return .None }
+    let .Some(secret) = secret_opt else { return .None }
+    let .Some(session) = token_opt else { return .None }
+    cloud_bedrock_signing(access, secret, session, zone, source)
+}
+
+pub fn bedrock_container_credentials(endpoint: str, authorization: str, zone: str, source: str) -> Option<CloudAuthMaterial> needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+    if !cloud_url_valid(endpoint) { return .None }
+    let auth_header = if authorization.is_empty() {
+        ""
+    } else {
+        if !cloud_header_value(authorization, CLOUD_TOKEN_LIMIT) { return .None }
+        "Authorization: ${authorization}"
+    }
+    let .Some(body_response) = cloud_curl("GET", endpoint.clone(), "", auth_header, "") else { return .None }
+    let access_opt = cloud_json_field(body_response, "AccessKeyId")
+    let secret_opt = cloud_json_field(body_response, "SecretAccessKey")
+    let .Some(access) = access_opt else { return .None }
+    let .Some(secret) = secret_opt else { return .None }
+    let session = match cloud_json_field(body_response, "Token") {
+        .Some(value) => value,
+        .None => match cloud_json_field(body_response, "SessionToken") {
+            .Some(value) => value,
+            .None => "",
+        },
+    }
+    cloud_bedrock_signing(access, secret, session, zone, source)
+}
+
+pub fn resolve_bedrock_auth(zone: str, api_key_override: str, direct_token: bool) -> Option<CloudAuthMaterial> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if !cloud_clean_value(zone, 64u64) { return .None }
+    if (direct_token || !api_key_override.is_empty()) && !api_key_override.is_empty() {
+        if !cloud_header_value(api_key_override, CLOUD_TOKEN_LIMIT) { return .None }
+        return .Some(CloudAuthMaterial { header: "Authorization: Bearer ${api_key_override}\n", signing_config: "", zone: zone.clone(), project_id: "", source: "runtime-token" })
+    }
+    let .Some(credential) = resolve_bedrock_credentials() else { return .None }
+    let source = bedrock_source_name(credential)
+    match credential {
+        .Bearer { token, .. } => {
+            if !cloud_header_value(token, CLOUD_TOKEN_LIMIT) { return .None }
+            .Some(CloudAuthMaterial { header: "Authorization: Bearer ${token}\n", signing_config: "", zone: zone.clone(), project_id: "", source: source.clone() })
+        },
+        .Keys { access_key, secret_key, session_token, .. } => cloud_bedrock_signing(access_key, secret_key, session_token, zone, source),
+        .WorkloadIdentity { token_file, role_arn, .. } => bedrock_web_identity_credentials(token_file, role_arn, zone, source),
+        .Container { endpoint, authorization, .. } => bedrock_container_credentials(endpoint, authorization, zone, source),
+    }
+}

@@ -1,0 +1,148 @@
+namespace bllama
+
+priv fn fixture_port(script: str, mode: str) -> (std.sys.IoChild, u64) needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let cmd = std.sys.command("python3")
+    std.sys.arg(mut cmd, script)
+    std.sys.arg(mut cmd, mode)
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    let bytes = std.bytes.Bytes.new()
+    let read_ok = try {
+        let _ = child.read_stdout_within(mut bytes, 2_000_000_000u64)?
+        true
+    } catch {
+        _ => false,
+    }
+    if !read_ok {
+        child.abort()
+        fail std.sys.io(std.sys.IoKind.Invalid, "fixture port missing")
+    }
+    let text_opt: Option<str> = try std.text.from_utf8_slice(bytes.view_of())
+    let .Some(text) = text_opt else {
+        child.abort()
+        fail std.sys.io(std.sys.IoKind.Invalid, "fixture port missing")
+    }
+    let port_opt: Option<u64> = try { .Some(std.num.parse_u64(text.trim())?) } catch { _ => .None }
+    let .Some(port) = port_opt else {
+        child.abort()
+        fail std.sys.io(std.sys.IoKind.Invalid, "fixture port invalid")
+    }
+    (child, port)
+}
+
+priv fn fixture_root() -> str needs { std.sys.Env } {
+    std.sys.Env.var("HARNES_PROJECT_ROOT") ?? "."
+}
+
+priv fn fixture_url(port: u64) -> str {
+    "http://127.0.0.1:${std.text.show(port)}"
+}
+
+test "server URL normalization validates scheme host and version suffix" {
+    assert normalize_server_url("http://127.0.0.1:9931/")? == "http://127.0.0.1:9931"
+    assert normalize_server_url("http://127.0.0.1:9931/v1")? == "http://127.0.0.1:9931"
+    assert normalize_server_url("https://router.example/v1/?x=1#frag")? == "https://router.example"
+    assert inference_url("http://127.0.0.1:9931/v1")? == "http://127.0.0.1:9931/v1"
+    let bad = ["ftp://x", "http://", "http:///v1", "http://x y"]
+    for url in bad {
+        let rejected = try {
+            let _ = normalize_server_url(url.clone())?
+            false
+        } catch {
+            std.sys.IoError { .. } => true,
+        }
+        assert rejected
+    }
+}
+
+test "fixture router lists loads unloads downloads and reads props" {
+    provide { std.sys.Host } {
+        let script = std.path.join(fixture_root(), "evidence/phase9/llama/fixture_server.py")
+        let (child, port) = fixture_port(script, "levels")?
+        defer child.abort()
+        let url = fixture_url(port)
+        let models = list_models(url.clone(), false, "")?
+        assert models.len() == 8u64
+        let qwen = models[0]
+        assert qwen.id == "qwen3-8b" && qwen.status == "loaded" && qwen.input_modalities.len() == 2u64
+        assert context_window_of(qwen.clone()) == 8192u64
+        let gemma = models[2]
+        assert gemma.status == "unloaded" && context_window_of(gemma.clone()) == 16384u64
+        assert context_window_of(models[1].clone()) == 65536u64
+        let entries = classify_models(models.view_of())
+        assert entries[0].kind == "preset" && entries[0].label == "preset" && entries[0].rank == 0u64
+        assert entries[1].kind == "models-dir" && entries[1].label == "models-dir"
+        assert entries[3].kind == "preset-repo" && entries[3].preset == "qwen3-8b" && entries[3].rank == 2u64
+        assert entries[3].label == "gguf cache · same repo as qwen3-8b"
+        assert entries[4].kind == "preset-draft" && entries[4].rank == 3u64
+        assert entries[4].label == "gguf cache · draft for qwen3-8b"
+        assert entries[5].kind == "cache" && entries[5].label == "gguf cache" && entries[5].rank == 1u64
+        assert is_decision_model(values_only(entries, 7)) && !is_chat_model(values_only(entries, 7))
+        let strict = selectable_entries(models.view_of(), false)
+        assert strict.len() == 3u64
+        assert strict[0].model.id == "qwen3-8b" && strict[1].model.id == "llama-3" && strict[2].model.id == "decide"
+        let autoload_props = server_props(url.clone(), "", "")?
+        assert autoload_props.models_autoload
+        let auto = selectable_entries(models.view_of(), true)
+        assert auto.len() == 7u64
+        let thinking = thinking_support(autoload_props.clone())
+        assert thinking.reasoning && thinking.format == "chat-template"
+        assert thinking.supported_levels == ["off", "minimal", "low", "high"]
+        assert thinking.thinking_level_map.contains("\"off\":\"none\"")
+        assert thinking.thinking_level_map.contains("\"medium\":null")
+
+        load_model(url.clone(), "gemma-4", "")?
+        let after_load = list_models(url.clone(), false, "")?
+        assert after_load[2].status == "loaded"
+        unload_model(url.clone(), "gemma-4", "")?
+        let after_unload = list_models(url.clone(), false, "")?
+        assert after_unload[2].status == "unloaded"
+        download_model(url.clone(), "new/model:Q4_K_M", "")?
+        let after_download = list_models(url.clone(), false, "")?
+        assert after_download.len() == 9u64
+        let added = after_download[8]
+        assert added.id == "new/model:Q4_K_M" && added.status == "loaded"
+    }
+}
+
+priv fn values_only(entries: [CatalogEntry], index: u64) -> ModelInfo {
+    entries[index].model.clone()
+}
+
+test "thinking support reads effort levels and enable_thinking templates" {
+    let levels = ServerProps { models_autoload: true, chat_template: "{{ reasoning_effort }}", reasoning_effort_levels: ["low", "high"] }
+    let supported = thinking_support(levels)
+    assert supported.reasoning && supported.format == "chat-template"
+    assert supported.supported_levels == ["off", "low", "high"]
+    assert supported.thinking_level_map.contains("\"low\":\"low\"")
+    assert supported.thinking_level_map.contains("\"high\":\"high\"")
+    assert supported.thinking_level_map.contains("\"minimal\":null")
+    let enable = ServerProps { models_autoload: false, chat_template: "{% if enable_thinking %}x{% endif %}", reasoning_effort_levels: [] }
+    let qwen = thinking_support(enable)
+    assert qwen.reasoning && qwen.format == "qwen-chat-template" && qwen.supported_levels == ["off", "medium"]
+    let plain = ServerProps { models_autoload: false, chat_template: "plain", reasoning_effort_levels: [] }
+    assert !thinking_support(plain).reasoning
+}
+
+test "registry search and details classify quantizations" {
+    provide { std.sys.Host } {
+        let script = std.path.join(fixture_root(), "evidence/phase9/llama/fixture_server.py")
+        let (child, port) = fixture_port(script, "plain")?
+        defer child.abort()
+        let base = fixture_url(port)
+        let rows = search_registry("qwen", base.clone(), "")?
+        assert rows.len() == 2u64 && rows[0].id == "acme/qwen3-8b-GGUF" && rows[0].downloads == 1200u64
+        let details = registry_model_details("acme/qwen3-8b-GGUF", base.clone(), "")?
+        assert details.id == "acme/qwen3-8b-GGUF" && details.gated.is_empty()
+        assert details.quantizations.len() == 2u64
+        assert details.quantizations[0].name == "Q4_K_M" && details.quantizations[0].sized && details.quantizations[0].size == 1200u64
+        assert details.quantizations[1].name == "IQ4_XS" && details.quantizations[1].size == 300u64
+        let missing = try {
+            let _ = registry_model_details("nobody/none", base, "")?
+            false
+        } catch {
+            std.sys.IoError { .. } => true,
+            _ => true,
+        }
+        assert missing
+    }
+}

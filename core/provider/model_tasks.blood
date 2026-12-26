@@ -1,0 +1,798 @@
+namespace harness.provider
+
+// Classifier ("decision") and image model request/response contracts.
+// Validation is strict and bounded: malformed JSON, unknown fields, invalid
+// image blocks, out-of-range probabilities/scores/sizes, and provider failures
+// fail closed with a single actionable detail.
+
+pub const MAX_DECISION_REQUEST_BYTES: u64 = 131_072u64
+pub const MAX_DECISION_STATE_BYTES: u64 = 65_536u64
+pub const MAX_DECISION_PROMPT_BYTES: u64 = 4_096u64
+pub const MAX_DECISION_TEXT_BYTES: u64 = 65_536u64
+pub const MAX_DECISION_CHOICES: u64 = 64u64
+pub const MAX_IMAGE_REQUEST_BYTES: u64 = 131_072u64
+pub const MAX_IMAGE_PROMPT_BYTES: u64 = 32_768u64
+pub const MAX_IMAGE_RESPONSE_BYTES: u64 = 24u64 * 1024u64 * 1024u64
+pub const MAX_IMAGE_BATCH: u64 = 4u64
+pub const MAX_IMAGE_DIMENSION: u64 = 4096u64
+pub const MIN_IMAGE_DIMENSION: u64 = 64u64
+
+@derive(Eq, Show)
+pub struct TaskError {
+    pub detail: str
+}
+
+priv fn task_error(move detail: str) -> TaskError {
+    TaskError { detail }
+}
+
+@derive(std.Json)
+pub struct DecisionQuestion {
+    pub kind: str
+    pub question: str
+    pub state: str
+    pub choices: Vec<str>
+    pub min: f64
+    pub max: f64
+    pub images: Vec<ImageBlock>
+}
+
+@derive(std.Json)
+pub struct ChoiceProbability {
+    pub choice: str
+    pub probability: f64
+}
+
+@derive(std.Json)
+pub struct DecisionResult {
+    pub kind: str
+    pub choice: str
+    pub boolean: bool
+    pub score: f64
+    pub probability: Option<f64>
+    pub probabilities: Vec<ChoiceProbability>
+    pub usage: Usage
+    pub cost_micros: u64
+}
+
+@derive(std.Json)
+pub struct ImageGenerationRequest {
+    pub prompt: str
+    pub size: str
+    pub aspect_ratio: str
+    pub output_format: str
+    pub count: u64
+    pub images: Vec<ImageBlock>
+}
+
+@derive(std.Json)
+pub struct ImageGenerationResult {
+    pub images: Vec<ImageBlock>
+    pub revised_prompt: str
+    pub usage: Usage
+    pub cost_micros: u64
+}
+
+priv fn validate_object_fields(root: std.json.Cursor, allowed: [str], label: str) -> () fails { TaskError, std.json.Bad } {
+    if root.kind()? != .Object { fail task_error("${label} must be an object") }
+    let seen = Vec.new<str>()
+    let iter = root
+    loop {
+        let next = iter.next_field()?
+        let .Some(field) = next else { break }
+        let key = std.json.key_str(field.key_raw)?
+        let known = for candidate in allowed {
+            if candidate == key { break true }
+        } else {
+            false
+        }
+        if !known { fail task_error("${label} has unknown field ${key}") }
+        if seen.contains(key.clone()) { fail task_error("${label} has duplicate field ${key}") }
+        seen.push(key.clone())
+    }
+}
+
+priv fn required_field(root: std.json.Cursor, key: str, label: str) -> std.json.Cursor fails { TaskError, std.json.Bad } {
+    match root.get_field(key)? {
+        .Some(cursor) => cursor,
+        .None => fail task_error("${label} requires ${key}"),
+    }
+}
+
+priv fn optional_field(root: std.json.Cursor, key: str) -> Option<std.json.Cursor> fails { std.json.Bad } {
+    root.get_field(key)?
+}
+
+priv fn require_string(root: std.json.Cursor, key: str, label: str) -> str fails { TaskError, std.json.Bad } {
+    let cursor = required_field(root, key, label)?
+    if cursor.kind()? != .Str { fail task_error("${label}.${key} must be a string") }
+    cursor.as_str()?
+}
+
+priv fn optional_string(root: std.json.Cursor, key: str, label: str) -> Option<str> fails { TaskError, std.json.Bad } {
+    match optional_field(root, key)? {
+        .None => .None,
+        .Some(cursor) => {
+            if cursor.kind()? != .Str { fail task_error("${label}.${key} must be a string") }
+            .Some(cursor.as_str()?)
+        },
+    }
+}
+
+priv fn optional_number(root: std.json.Cursor, key: str, label: str) -> Option<f64> fails { TaskError, std.json.Bad } {
+    match optional_field(root, key)? {
+        .None => .None,
+        .Some(cursor) => {
+            if cursor.kind()? != .Number { fail task_error("${label}.${key} must be a number") }
+            let value = cursor.as_f64()?
+            if !std.f64.is_finite(value) { fail task_error("${label}.${key} must be finite") }
+            .Some(value)
+        },
+    }
+}
+
+priv fn optional_u64(root: std.json.Cursor, key: str, label: str) -> Option<u64> fails { TaskError, std.json.Bad } {
+    match optional_field(root, key)? {
+        .None => .None,
+        .Some(cursor) => {
+            if cursor.kind()? != .Number { fail task_error("${label}.${key} must be an integer") }
+            .Some(cursor.as_u64()?)
+        },
+    }
+}
+
+priv fn parse_image_blocks(cursor: std.json.Cursor, label: str) -> Vec<ImageBlock> fails { TaskError, std.json.Bad } {
+    if cursor.kind()? != .Array { fail task_error("${label} must be an array") }
+    let out = Vec.new<ImageBlock>()
+    let iter = cursor
+    loop {
+        let next = iter.next_elem()?
+        let .Some(item) = next else { break }
+        if out.len() >= MAX_IMAGES_PER_MESSAGE { fail task_error("${label} exceeds the image count limit") }
+        validate_object_fields(item, ["type", "data", "mimeType"], "${label} image")?
+        let kind = require_string(item, "type", "${label} image")?
+        if kind != "image" { fail task_error("${label} image type must be image") }
+        let data = require_string(item, "data", "${label} image")?
+        let mime = require_string(item, "mimeType", "${label} image")?
+        let block = ImageBlock { kind: "image", data, mime_type: mime }
+        if !ImageBlock.valid(block) { fail task_error("${label} contains an invalid image content block") }
+        out.push(block)
+    }
+    if !validate_images(out.view_of()) { fail task_error("${label} exceeds aggregate image limits") }
+    out
+}
+
+/// Parse and validate a classifier request document.
+/// Fields: kind (`choice`|`bool`|`score`), question, required JSON state,
+/// choices (for choice), min/max (for score, default 0..1), optional images.
+pub fn parse_decision_question(text: str) -> DecisionQuestion fails { TaskError } {
+    try {
+        parse_decision_question_inner(text)?
+    } catch {
+        TaskError { detail } => fail TaskError { detail },
+        std.json.Bad { .. } => fail task_error("decision request is not valid JSON"),
+    }
+}
+
+priv fn parse_decision_question_inner(text: str) -> DecisionQuestion fails { TaskError, std.json.Bad } {
+    let bytes = std.bytes.of_str(text)
+    if bytes.len() > MAX_DECISION_REQUEST_BYTES { fail task_error("decision request is oversized") }
+    let root = std.json.Cursor.new(bytes.view_of())
+    validate_object_fields(root, ["kind", "question", "state", "choices", "min", "max", "images"], "decision request")?
+    if root.raw()?.len() != bytes.len() { fail task_error("decision request must be exactly one JSON object") }
+    let kind = require_string(root, "kind", "decision request")?
+    let question = require_string(root, "question", "decision request")?
+    let state_cursor = required_field(root, "state", "decision request")?
+    let state = ""
+    if state_cursor.kind()? is .Str {
+        state = state_cursor.as_str()?
+    } else {
+        let state_raw = std.text.from_utf8_slice(state_cursor.raw()?) ?? ""
+        if state_raw.is_empty() { fail task_error("decision state is not valid JSON") }
+        state = state_raw
+    }
+    let choices = Vec.new<str>()
+    match optional_field(root, "choices")? {
+        .Some(cursor) => {
+            if kind != "choice" { fail task_error("decision choices are only valid for choice questions") }
+            if cursor.kind()? != .Array { fail task_error("decision request.choices must be an array") }
+            let iter = cursor
+            loop {
+                let next = iter.next_elem()?
+                let .Some(item) = next else { break }
+                if item.kind()? != .Str { fail task_error("decision choices must be strings") }
+                let value = item.as_str()?
+                if choices.len() >= MAX_DECISION_CHOICES { fail task_error("decision choices exceed the limit") }
+                choices.push(value)
+            }
+        },
+        .None => (),
+    }
+    let min_opt = optional_number(root, "min", "decision request")?
+    let max_opt = optional_number(root, "max", "decision request")?
+    if kind != "score" && (min_opt.is_some() || max_opt.is_some()) {
+        fail task_error("decision min/max are only valid for score questions")
+    }
+    let images = Vec.new<ImageBlock>()
+    match optional_field(root, "images")? {
+        .Some(cursor) => images = parse_image_blocks(cursor, "decision request.images")?,
+        .None => (),
+    }
+    let parsed = DecisionQuestion {
+        kind,
+        question,
+        state,
+        choices,
+        min: min_opt ?? 0.0,
+        max: max_opt ?? 1.0,
+        images,
+    }
+    validate_decision_question(parsed.clone(), true)?
+    parsed
+}
+
+/// Validate a constructed classifier request. `supports_images` is the
+/// selected model's `imageInput` metadata; image-bearing questions fail closed
+/// when the model cannot accept images.
+pub fn validate_decision_question(question: DecisionQuestion, supports_images: bool) -> () fails { TaskError } {
+    let kind = question.kind.clone()
+    if kind != "choice" && kind != "bool" && kind != "score" {
+        fail task_error("unsupported decision kind; expected choice, bool, or score")
+    }
+    if question.question.trim().is_empty() || question.question.len() > MAX_DECISION_PROMPT_BYTES {
+        fail task_error("decision question is empty or oversized")
+    }
+    for scalar in question.question.chars() {
+        if scalar == 0u32 { fail task_error("decision question contains NUL") }
+    }
+    let state = question.state.trim()
+    if state.is_empty() || state.len() > MAX_DECISION_STATE_BYTES {
+        fail task_error("decision state JSON is required and must fit within the state limit")
+    }
+    let state_bytes = std.bytes.of_str(state)
+    let state_cursor = std.json.Cursor.new(state_bytes.view_of())
+    try {
+        let _ = state_cursor.kind()?
+        let raw_state = state_cursor.raw()?
+        if raw_state.len() != state_bytes.len() {
+            fail task_error("decision state must be exactly one JSON value")
+        }
+    } catch {
+        TaskError { detail } => fail TaskError { detail },
+        std.json.Bad { .. } => fail task_error("decision state is not valid JSON"),
+    }
+    if kind == "choice" {
+        if question.choices.len() < 2u64 || question.choices.len() > MAX_DECISION_CHOICES {
+            fail task_error("choice decisions require 2..64 choices")
+        }
+        for index in 0..question.choices.len() {
+            let choice = question.choices[index]
+            if choice.trim().is_empty() || choice.len() > 128u64 {
+                fail task_error("choice decision contains an empty or oversized choice")
+            }
+            for scalar in choice.chars() {
+                if scalar < 0x20u32 || scalar == 0x7fu32 {
+                    fail task_error("choice decision contains a control character")
+                }
+            }
+            for previous in 0..index {
+                if question.choices[previous] == choice {
+                    fail task_error("choice decision contains a duplicate choice")
+                }
+            }
+        }
+    } else if !question.choices.is_empty() {
+        fail task_error("choices are only valid for choice questions")
+    }
+    if kind == "score" {
+        if !std.f64.is_finite(question.min) || !std.f64.is_finite(question.max) {
+            fail task_error("score bounds must be finite")
+        }
+        if !(question.min < question.max) || !(question.max - question.min <= 1_000_000_000.0) {
+            fail task_error("score bounds must be increasing and bounded")
+        }
+    } else if question.min != 0.0 || question.max != 1.0 {
+        fail task_error("score bounds are only valid for score questions")
+    }
+    if !validate_images(question.images.view_of()) { fail task_error("decision question contains invalid image content blocks") }
+    if !question.images.is_empty() && !supports_images {
+        fail task_error("selected classifier model does not support image input")
+    }
+}
+
+/// Deterministic prompt text used by classifier calls.
+pub fn decision_prompt(question: DecisionQuestion) -> str {
+    let out = "Answer the classification question about the following JSON state.\nQuestion: ${question.question}\nState JSON:\n${question.state.trim()}\n"
+    if question.kind == "choice" {
+        let choice_map = ""
+        for index in 0..question.choices.len() {
+            if index > 0u64 { choice_map.push(",") }
+            choice_map.push(std.json.encode<str>(question.choices[index]))
+            choice_map.push(":0.0")
+        }
+        out.push("Return only a JSON object: {\"choice\":\"<one choice>\",\"probabilities\":{${choice_map}}} where every listed choice has a probability in 0..1 and the probabilities sum to 1.\n")
+    } else if question.kind == "bool" {
+        out.push("Return only a JSON object: {\"value\":true|false,\"probability\":<0..1 optional>}.\n")
+    } else {
+        out.push("Return only a JSON object: {\"score\":<number in ${std.text.show(question.min)}..${std.text.show(question.max)}>,\"probability\":<0..1 optional>}.\n")
+    }
+    out
+}
+
+pub fn parse_decision_answer(question: DecisionQuestion, content: str) -> DecisionResult fails { TaskError } {
+    let trimmed = content.trim()
+    if trimmed.is_empty() || trimmed.len() > MAX_DECISION_TEXT_BYTES {
+        fail task_error("decision answer is empty or oversized")
+    }
+    let bytes = std.bytes.of_str(trimmed)
+    let root = std.json.Cursor.new(bytes.view_of())
+    try {
+        parse_decision_answer_inner(question.clone(), root, bytes.len())?
+    } catch {
+        TaskError { detail } => fail TaskError { detail },
+        std.json.Bad { .. } => fail task_error("decision answer is not valid JSON"),
+    }
+}
+
+priv fn parse_decision_answer_inner(question: DecisionQuestion, root: std.json.Cursor, byte_len: u64) -> DecisionResult fails { TaskError, std.json.Bad } {
+    if root.kind()? != .Object || root.raw()?.len() != byte_len {
+        fail task_error("decision answer must be exactly one JSON object")
+    }
+    let probabilities = Vec.new<ChoiceProbability>()
+    let probability: Option<f64> = .None
+    let choice = ""
+    let boolean = false
+    let score = 0.0
+    if question.kind == "choice" {
+        validate_object_fields(root, ["choice", "probabilities"], "choice answer")?
+        choice = require_string(root, "choice", "choice answer")?
+        let known = question.choices.contains(choice.clone())
+        if !known { fail task_error("choice answer selected an unknown choice") }
+        match optional_field(root, "probabilities")? {
+            .Some(map) => {
+                if map.kind()? != .Object { fail task_error("choice answer probabilities must be an object") }
+                let seen = Vec.new<bool>()
+                for _ in 0..question.choices.len() { seen.push(false) }
+                let map_iter = map
+                loop {
+                    let next = map_iter.next_field()?
+                    let .Some(field) = next else { break }
+                    let name = std.json.key_str(field.key_raw)?
+                    let index_opt: Option<u64> = for index in 0..question.choices.len() {
+                        if question.choices[index] == name { break .Some(index) }
+                    } else {
+                        .None
+                    }
+                    let .Some(index) = index_opt else {
+                        fail task_error("choice answer probabilities contain an unknown choice ${name}")
+                    }
+                    if seen[index] { fail task_error("choice answer probabilities contain a duplicate choice") }
+                    seen[index] = true
+                    if field.value.kind()? != .Number { fail task_error("choice answer probability must be a number") }
+                    let value = field.value.as_f64()?
+                    if !std.f64.is_finite(value) || value < 0.0 || value > 1.0 {
+                        fail task_error("choice answer probability must be in 0..1")
+                    }
+                    probabilities.push(ChoiceProbability { choice: name.clone(), probability: value })
+                }
+                if probabilities.len() != question.choices.len() {
+                    fail task_error("choice answer probabilities must cover every declared choice")
+                }
+                let ordered = Vec.new<ChoiceProbability>()
+                let total = 0.0
+                for index in 0..question.choices.len() {
+                    let wanted = question.choices[index]
+                    let found: Option<ChoiceProbability> = for entry in probabilities.view_of() {
+                        if entry.choice == wanted { break Option.Some(entry.clone()) }
+                    } else {
+                        Option.None
+                    }
+                    let .Some(entry) = found else { fail task_error("choice answer probabilities are incomplete") }
+                    total += entry.probability
+                    ordered.push(entry)
+                }
+                if total < 0.99 || total > 1.01 {
+                    fail task_error("choice answer probabilities must sum to 1")
+                }
+                for entry in ordered.view_of() {
+                    if entry.choice == choice { probability = .Some(entry.probability) }
+                }
+                probabilities = ordered
+            },
+            .None => (),
+        }
+    } else if question.kind == "bool" {
+        validate_object_fields(root, ["value", "probability"], "bool answer")?
+        let value_cursor = required_field(root, "value", "bool answer")?
+        if value_cursor.kind()? != .Bool { fail task_error("bool answer.value must be true or false") }
+        boolean = value_cursor.as_bool()?
+        match optional_number(root, "probability", "bool answer")? {
+            .Some(value) => {
+                if value < 0.0 || value > 1.0 { fail task_error("bool answer probability must be in 0..1") }
+                probability = .Some(value)
+            },
+            .None => (),
+        }
+    } else if question.kind == "score" {
+        validate_object_fields(root, ["score", "probability"], "score answer")?
+        let score_cursor = required_field(root, "score", "score answer")?
+        if score_cursor.kind()? != .Number { fail task_error("score answer.score must be a number") }
+        score = score_cursor.as_f64()?
+        if !std.f64.is_finite(score) || score < question.min || score > question.max {
+            fail task_error("score answer.score is outside the declared range")
+        }
+        match optional_number(root, "probability", "score answer")? {
+            .Some(value) => {
+                if value < 0.0 || value > 1.0 { fail task_error("score answer probability must be in 0..1") }
+                probability = .Some(value)
+            },
+            .None => (),
+        }
+    } else {
+        fail task_error("unsupported decision kind")
+    }
+    DecisionResult { kind: question.kind.clone(), choice, boolean, score, probability, probabilities, usage: Usage.zero(), cost_micros: 0u64 }
+}
+
+/// Run one classifier completion through the active provider adapter and parse
+/// the strict typed answer. Usage and catalog-priced cost are included in the
+/// result; provider/parse failures fail closed as TaskError.
+pub fn run_decision(config: ProviderConfig, question: DecisionQuestion) -> DecisionResult needs { std.sys.Process } fails { TaskError } {
+    validate_decision_question(question.clone(), config.image_input)?
+    let system = "You are a classifier. Answer with only the requested JSON object."
+    let prompt = decision_prompt(question.clone())
+    let messages = Vec.new<Message>()
+    messages.push(Message.new(.System, system))
+    if question.images.is_empty() {
+        messages.push(Message.new(.User, prompt))
+    } else {
+        messages.push(Message.new_with_images(.User, prompt, question.images.clone()))
+    }
+    let run_config = config.clone()
+    run_config.capabilities = harness.tools.Capabilities.disabled()
+    let session = try {
+        ProviderSession.start(mut run_config, 0u64, messages.view_of())?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            if kind is std.sys.IoKind.Denied {
+                fail task_error("decision model request denied: ${path}")
+            } else {
+                fail task_error("decision model request failed: ${path}")
+            }
+        },
+        std.Malformed { .. } => fail task_error("decision model request encoding failed"),
+        std.json.Bad { .. } => fail task_error("decision model request encoding failed"),
+    }
+    let text = ""
+    let returned = match collect_session_text(session, MAX_DECISION_TEXT_BYTES) {
+        .Complete { session, text: collected } => {
+            text = collected
+            session
+        },
+        .Overflow => fail task_error("decision answer exceeded the output limit"),
+        .StreamFailed => fail task_error("decision model stream failed"),
+        .Malformed => fail task_error("decision model stream was malformed"),
+    }
+    let closed = try {
+        returned.close()?
+    } catch {
+        std.sys.IoError { .. } => fail task_error("decision model close failed"),
+        std.Malformed { .. } => fail task_error("decision model response was malformed"),
+        std.json.Bad { .. } => fail task_error("decision model response was malformed"),
+    }
+    match closed.status {
+        std.sys.Exit.Code { code: 0u8 } => (),
+        _ => {
+            let status = http_status(closed.stderr) ?? 0u64
+            if status > 0u64 { fail task_error("decision model provider failed with HTTP ${status}") }
+            fail task_error("decision model provider failed")
+        },
+    }
+    if !closed.completed { fail task_error("decision model response did not complete") }
+    if closed.reason != "stop" { fail task_error("decision model response stopped with ${closed.reason}") }
+    if !closed.tools.is_empty() { fail task_error("decision model returned tool calls instead of an answer") }
+    let answer = parse_decision_answer(question, text)?
+    let cost = ProviderConfig.usage_cost_micros(config, closed.usage.input, closed.usage.output, closed.usage.cache_read, closed.usage.cache_write) ?? 0u64
+    answer.usage = closed.usage
+    answer.cost_micros = cost
+    answer
+}
+
+/// Parse and validate an image-generation request document.
+/// Fields: prompt, optional size (`WxH`), aspectRatio, outputFormat
+/// (`png`|`jpeg`|`webp`), count (1..4), and optional input images.
+pub fn parse_image_request(text: str) -> ImageGenerationRequest fails { TaskError } {
+    try {
+        parse_image_request_inner(text)?
+    } catch {
+        TaskError { detail } => fail TaskError { detail },
+        std.json.Bad { .. } => fail task_error("image request is not valid JSON"),
+    }
+}
+
+priv fn parse_image_request_inner(text: str) -> ImageGenerationRequest fails { TaskError, std.json.Bad } {
+    let bytes = std.bytes.of_str(text)
+    if bytes.len() > MAX_IMAGE_REQUEST_BYTES { fail task_error("image request is oversized") }
+    let root = std.json.Cursor.new(bytes.view_of())
+    validate_object_fields(root, ["prompt", "size", "aspectRatio", "outputFormat", "count", "images"], "image request")?
+    if root.raw()?.len() != bytes.len() { fail task_error("image request must be exactly one JSON object") }
+    let prompt = require_string(root, "prompt", "image request")?
+    let size = optional_string(root, "size", "image request")? ?? ""
+    let aspect_ratio = optional_string(root, "aspectRatio", "image request")? ?? ""
+    let output_format = optional_string(root, "outputFormat", "image request")? ?? "png"
+    let count = optional_u64(root, "count", "image request")? ?? 1u64
+    let images = Vec.new<ImageBlock>()
+    match optional_field(root, "images")? {
+        .Some(cursor) => images = parse_image_blocks(cursor, "image request.images")?,
+        .None => (),
+    }
+    let request = ImageGenerationRequest { prompt, size, aspect_ratio, output_format, count, images }
+    validate_image_request(request.clone(), true)?
+    request
+}
+
+priv fn aspect_spec(ratio: str) -> Option<(u64, u64, str)> {
+    if ratio == "1:1" { return .Some((1u64, 1u64, "1024x1024")) }
+    if ratio == "4:3" { return .Some((4u64, 3u64, "1024x768")) }
+    if ratio == "3:4" { return .Some((3u64, 4u64, "768x1024")) }
+    if ratio == "3:2" { return .Some((3u64, 2u64, "1536x1024")) }
+    if ratio == "2:3" { return .Some((2u64, 3u64, "1024x1536")) }
+    if ratio == "16:9" { return .Some((16u64, 9u64, "1536x864")) }
+    if ratio == "9:16" { return .Some((9u64, 16u64, "864x1536")) }
+    if ratio == "21:9" { return .Some((21u64, 9u64, "1680x720")) }
+    .None
+}
+
+pub fn default_size_for_aspect(ratio: str) -> Option<str> {
+    match aspect_spec(ratio) {
+        .Some((_, _, size)) => .Some(size),
+        .None => .None,
+    }
+}
+
+priv fn aspect_pair(ratio: str) -> Option<(u64, u64)> {
+    match aspect_spec(ratio) {
+        .Some((width, height, _)) => .Some((width, height)),
+        .None => .None,
+    }
+}
+
+priv fn parse_image_size(size: str) -> Option<(u64, u64)> {
+    let parts = size.split("x")
+    if parts.len() != 2u64 { return .None }
+    let width_opt = parse_u64_option(parts[0])
+    let height_opt = parse_u64_option(parts[1])
+    let .Some(width) = width_opt else { return .None }
+    let .Some(height) = height_opt else { return .None }
+    if width < MIN_IMAGE_DIMENSION || height < MIN_IMAGE_DIMENSION || width > MAX_IMAGE_DIMENSION || height > MAX_IMAGE_DIMENSION {
+        return .None
+    }
+    if width * height > 16_777_216u64 { return .None }
+    .Some((width, height))
+}
+
+/// Validate an image-generation request and input-image capability.
+pub fn validate_image_request(request: ImageGenerationRequest, supports_images: bool) -> () fails { TaskError } {
+    if request.prompt.trim().is_empty() || request.prompt.len() > MAX_IMAGE_PROMPT_BYTES {
+        fail task_error("image prompt is empty or oversized")
+    }
+    for scalar in request.prompt.chars() {
+        if scalar == 0u32 { fail task_error("image prompt contains NUL") }
+    }
+    if request.output_format != "png" && request.output_format != "jpeg" && request.output_format != "webp" {
+        fail task_error("image outputFormat must be png, jpeg, or webp")
+    }
+    if request.count == 0u64 || request.count > MAX_IMAGE_BATCH {
+        fail task_error("image count must be in 1..${MAX_IMAGE_BATCH}")
+    }
+    if !validate_images(request.images.view_of()) { fail task_error("image request contains invalid image content blocks") }
+    if !request.images.is_empty() && !supports_images {
+        fail task_error("selected image model does not support input images")
+    }
+    let size_parts: Option<(u64, u64)> = .None
+    if !request.size.is_empty() {
+        let parsed = parse_image_size(request.size.clone())
+        if parsed is .None { fail task_error("image size must be WIDTHxHEIGHT within the dimension bounds") }
+        size_parts = parsed
+    }
+    if !request.aspect_ratio.is_empty() {
+        let ratio = aspect_pair(request.aspect_ratio.clone())
+        if ratio is .None { fail task_error("unsupported image aspectRatio") }
+        if size_parts is .Some(pair) && ratio is .Some(r) {
+            let (width, height) = pair
+            let (rw, rh) = r
+            let diff = if width * rh >= height * rw { width * rh - height * rw } else { height * rw - width * rh }
+            let scale = width * rh
+            if diff * 100u64 > scale * 2u64 { fail task_error("image size does not match aspectRatio") }
+        }
+    }
+}
+
+/// Effective request size after applying aspect-ratio defaults.
+pub fn image_effective_size(request: ImageGenerationRequest) -> str {
+    if !request.size.is_empty() { return request.size.clone() }
+    if !request.aspect_ratio.is_empty() {
+        if default_size_for_aspect(request.aspect_ratio.clone()) is .Some(size) { return size }
+    }
+    "1024x1024"
+}
+
+/// Canonical adapter-neutral image request body. Rejects invalid requests and
+/// input images when the selected model cannot accept them.
+pub fn encode_image_request_for(model: str, request: ImageGenerationRequest, supports_images: bool) -> str fails { TaskError } {
+    if !ProviderConfig.valid_model(model) { fail task_error("a valid image model id is required") }
+    validate_image_request(request.clone(), supports_images)?
+    let out = "{\"model\":${std.json.encode<str>(model)},\"prompt\":${std.json.encode<str>(request.prompt.clone())},\"size\":${std.json.encode<str>(image_effective_size(request.clone()))},\"aspectRatio\":${std.json.encode<str>(request.aspect_ratio.clone())},\"outputFormat\":${std.json.encode<str>(request.output_format.clone())},\"count\":${std.text.show(request.count)},\"images\":["
+    for index in 0..request.images.len() {
+        if index > 0u64 { out.push(",") }
+        out.push(std.json.encode<ImageBlock>(request.images[index].clone()))
+    }
+    out.push("]}")
+    out
+}
+
+pub fn encode_image_request(model: str, request: ImageGenerationRequest) -> str fails { TaskError } {
+    encode_image_request_for(model, request, true)?
+}
+
+pub fn image_cost_micros(config: ProviderConfig, usage: Usage) -> u64 {
+    ProviderConfig.usage_cost_micros(config, usage.input, usage.output, usage.cache_read, usage.cache_write) ?? 0u64
+}
+
+/// Encode an OpenAI-compatible `/images/generations` request body.
+pub fn encode_image_http_request(model: str, request: ImageGenerationRequest) -> str fails { TaskError } {
+    if !ProviderConfig.valid_model(model) { fail task_error("a valid image model id is required") }
+    validate_image_request(request.clone(), true)?
+    let out = "{\"model\":${std.json.encode<str>(model)},\"prompt\":${std.json.encode<str>(request.prompt.clone())},\"size\":${std.json.encode<str>(image_effective_size(request.clone()))},\"n\":${std.text.show(request.count)},\"response_format\":\"b64_json\""
+    if !request.aspect_ratio.is_empty() {
+        out.push(",\"aspect_ratio\":${std.json.encode<str>(request.aspect_ratio.clone())}")
+    }
+    if !request.output_format.is_empty() {
+        out.push(",\"output_format\":${std.json.encode<str>(request.output_format.clone())}")
+    }
+    if !request.images.is_empty() {
+        out.push(",\"images\":[")
+        for index in 0..request.images.len() {
+            if index > 0u64 { out.push(",") }
+            let image = request.images[index]
+            out.push("{\"image_url\":\"data:${image.mime_type};base64,${image.data}\"}")
+        }
+        out.push("]")
+    }
+    out.push("}")
+    out
+}
+
+/// Execute one image generation request over the bounded fixed-host HTTP
+/// transport (`POST <baseUrl>/images/generations`). Input limits, model
+/// image capability, response schema, usage, and catalog pricing are enforced.
+pub fn generate_image(config: ProviderConfig, request: ImageGenerationRequest) -> ImageGenerationResult needs { std.sys.Process } fails { TaskError } {
+    validate_image_request(request.clone(), config.image_input)?
+    if config.image_max_per_request > 0u64 && request.images.len() > config.image_max_per_request {
+        fail task_error("image request exceeds model inputLimits.images.maxPerRequest")
+    }
+    let body = encode_image_http_request(config.model.clone(), request.clone())?
+    if config.max_request_bytes > 0u64 && body.len() > config.max_request_bytes {
+        fail task_error("image request exceeds model inputLimits.maxRequestBytes")
+    }
+    let url = std.path.join(config.base_url(), "images/generations")
+    let result = try {
+        provider_http_request(config.clone(), "POST", url, body, MAX_IMAGE_RESPONSE_BYTES)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            if kind is std.sys.IoKind.Denied {
+                fail task_error("image model request denied: ${path}")
+            } else {
+                fail task_error("image model request failed: ${path}")
+            }
+        },
+    }
+    if result.status < 200u64 || result.status >= 300u64 {
+        fail task_error("image model provider failed with HTTP ${std.text.show(result.status)}")
+    }
+    parse_image_response(config, request, result.body)?
+}
+
+pub fn parse_image_response(config: ProviderConfig, request: ImageGenerationRequest, raw: str) -> ImageGenerationResult fails { TaskError } {
+    validate_image_request(request.clone(), true)?
+    let response_bytes = std.bytes.of_str(raw)
+    if response_bytes.len() > MAX_IMAGE_RESPONSE_BYTES { fail task_error("image response is oversized") }
+    let root = std.json.Cursor.new(response_bytes.view_of())
+    try {
+        parse_image_response_inner(config.clone(), request.clone(), root, response_bytes.len())?
+    } catch {
+        TaskError { detail } => fail TaskError { detail },
+        std.json.Bad { .. } => fail task_error("image response is not valid JSON"),
+    }
+}
+
+priv fn parse_image_response_inner(config: ProviderConfig, request: ImageGenerationRequest, root: std.json.Cursor, byte_len: u64) -> ImageGenerationResult fails { TaskError, std.json.Bad } {
+    validate_object_fields(root, ["created", "data", "usage"], "image response")?
+    if root.raw()?.len() != byte_len { fail task_error("image response must be exactly one JSON object") }
+    let _ = optional_u64(root, "created", "image response")?
+    let data_cursor = required_field(root, "data", "image response")?
+    if data_cursor.kind()? != .Array { fail task_error("image response.data must be an array") }
+    let mime = if request.output_format == "jpeg" { "image/jpeg" } else if request.output_format == "webp" { "image/webp" } else { "image/png" }
+    let images = Vec.new<ImageBlock>()
+    let revised_prompt = ""
+    let total_base64 = 0u64
+    let iter = data_cursor
+    loop {
+        let next = iter.next_elem()?
+        let .Some(item) = next else { break }
+        if images.len() >= MAX_IMAGE_BATCH { fail task_error("image response contains too many images") }
+        validate_object_fields(item, ["b64_json", "url", "revised_prompt"], "image response entry")?
+        let b64_opt = optional_string(item, "b64_json", "image response entry")?
+        let url_opt = optional_string(item, "url", "image response entry")?
+        let data = ""
+        if b64_opt.is_some() && url_opt.is_some() {
+            fail task_error("image response entry must not contain both b64_json and url")
+        } else if b64_opt is .Some(value) {
+            data = value
+        } else if url_opt is .Some(value) {
+            let prefix = "data:${mime};base64,"
+            if !value.starts_with(prefix.clone()) {
+                fail task_error("image response url must be a base64 data URL matching outputFormat")
+            }
+            data = value[prefix.len()..].clone()
+        } else {
+            fail task_error("image response entry requires b64_json or url")
+        }
+        let block = ImageBlock { kind: "image", data, mime_type: mime.clone() }
+        if !ImageBlock.valid(block) { fail task_error("image response contains an invalid image block") }
+        total_base64 += block.data.len()
+        if total_base64 > MAX_MESSAGE_IMAGE_BASE64_BYTES { fail task_error("image response exceeds aggregate image limits") }
+        images.push(block)
+        match optional_string(item, "revised_prompt", "image response entry")? {
+            .Some(prompt) if revised_prompt.is_empty() && !prompt.is_empty() => {
+                if prompt.len() > 4096u64 { fail task_error("image revised_prompt is oversized") }
+                revised_prompt = prompt
+            },
+            .Some(prompt) => {
+                if prompt.len() > 4096u64 { fail task_error("image revised_prompt is oversized") }
+            },
+            .None => (),
+        }
+    }
+    if images.len() != request.count {
+        fail task_error("image response image count does not match request count")
+    }
+    let usage = Usage.zero()
+    match optional_field(root, "usage")? {
+        .Some(usage_cursor) => usage = parse_image_usage(usage_cursor)?,
+        .None => (),
+    }
+    let cost = image_cost_micros(config, usage)
+    ImageGenerationResult { images, revised_prompt, usage, cost_micros: cost }
+}
+
+priv fn usage_token(root: std.json.Cursor, key: str) -> Option<u64> fails { TaskError, std.json.Bad } {
+    match optional_u64(root, key, "image response.usage")? {
+        .None => .None,
+        .Some(value) => {
+            if value > 1_000_000_000_000u64 { fail task_error("image response.usage.${key} is out of range") }
+            .Some(value)
+        },
+    }
+}
+
+priv fn parse_image_usage(cursor: std.json.Cursor) -> Usage fails { TaskError, std.json.Bad } {
+    validate_object_fields(cursor, ["input_tokens", "output_tokens", "prompt_tokens", "completion_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "reasoning_tokens"], "image response.usage")?
+    let input_opt = usage_token(cursor, "input_tokens")?
+    let prompt_opt = usage_token(cursor, "prompt_tokens")?
+    let output_opt = usage_token(cursor, "output_tokens")?
+    let completion_opt = usage_token(cursor, "completion_tokens")?
+    if input_opt is .Some(input) && prompt_opt is .Some(prompt) && input != prompt {
+        fail task_error("image response usage input token fields conflict")
+    }
+    if output_opt is .Some(output) && completion_opt is .Some(completion) && output != completion {
+        fail task_error("image response usage output token fields conflict")
+    }
+    Usage {
+        input: input_opt ?? prompt_opt ?? 0u64,
+        output: output_opt ?? completion_opt ?? 0u64,
+        cache_read: usage_token(cursor, "cache_read_input_tokens")? ?? 0u64,
+        cache_write: usage_token(cursor, "cache_creation_input_tokens")? ?? 0u64,
+        reasoning: usage_token(cursor, "reasoning_tokens")? ?? 0u64,
+    }
+}

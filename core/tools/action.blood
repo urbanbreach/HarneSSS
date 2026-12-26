@@ -7,6 +7,7 @@ pub enum ActionKind {
     Write { path: ResolvedPath, content: str, old_str: Option<str> }
     Shell { cwd: ResolvedPath, command: str, env: Vec<EnvEntry>, timeout_ms: u64, max_output_bytes: u64 }
     Capability { request: CapabilityRequest }
+    ToolSearch { query: str, limit: u64 }
 }
 
 @derive(Eq)
@@ -21,6 +22,7 @@ pub struct Action {
 pub struct Completion {
     pub content: str
     pub uncertain: bool
+    pub images: Vec<harness.provider.ImageBlock> = []
 }
 
 pub enum ActionStart {
@@ -30,34 +32,7 @@ pub enum ActionStart {
 }
 
 priv fn allow_fields(root: std.json.Cursor, allowed: [str]) -> () fails { std.sys.IoError, std.json.Bad } {
-    let iter = root
-    loop {
-        let next = iter.next_field()?
-        let .Some(field) = next else { break }
-        let key = std.json.key_str(field.key_raw)?
-        let known = for candidate in allowed {
-            if candidate == key { break true }
-        } else {
-            false
-        }
-        if !known {
-            fail std.sys.io(std.sys.IoKind.Invalid, "unknown tool argument ${key}")
-        }
-    }
-}
-
-priv fn optional_string(root: std.json.Cursor, key: str) -> Option<str> fails { std.json.Bad } {
-    match root.get_field(key)? {
-        .None => .None,
-        .Some(value) => .Some(value.as_str()?),
-    }
-}
-
-priv fn optional_u64(root: std.json.Cursor, key: str, default: u64) -> u64 fails { std.json.Bad } {
-    match root.get_field(key)? {
-        .None => default,
-        .Some(value) => value.as_u64()?,
-    }
+    harness.tools.strict_fields(root, allowed, "unknown tool argument")?
 }
 
 priv fn required_path(root: std.json.Cursor) -> str fails { std.sys.IoError, std.json.Bad } {
@@ -74,20 +49,18 @@ priv fn parse_env(root: std.json.Cursor) -> Vec<EnvEntry> fails { std.sys.IoErro
     }
     let out = Vec.new<EnvEntry>()
     let iter = root
-    let count = 0u64
     loop {
         let next = iter.next_field()?
         let .Some(field) = next else { break }
+        if out.len() >= 16u64 {
+            fail std.sys.io(std.sys.IoKind.Invalid, "shell env accepts at most 16 entries")
+        }
         let key = std.json.key_str(field.key_raw)?
         let value = field.value.as_str()?
         if !valid_env_key(key) || shell_has_nul(key) || shell_has_nul(value) {
             fail std.sys.io(std.sys.IoKind.Invalid, "shell environment key or value is invalid")
         }
         out.push(EnvEntry { key, value })
-        count += 1u64
-        if count > 16u64 {
-            fail std.sys.io(std.sys.IoKind.Invalid, "shell env accepts at most 16 entries")
-        }
     }
     out.sort_by(|a: EnvEntry, b: EnvEntry| -> Ordering { a.key.cmp(b.key) })
     out
@@ -106,7 +79,7 @@ priv fn capability_text_valid(text: str, maximum: u64, allow_empty: bool, reject
 }
 
 priv fn capability_limit(root: std.json.Cursor, default: u64, maximum: u64) -> u64 fails { std.sys.IoError, std.json.Bad } {
-    let limit = optional_u64(root, "limit", default)?
+    let limit = (json_optional_u64(root, "limit")?) ?? default
     if limit == 0u64 || limit > maximum {
         fail std.sys.io(std.sys.IoKind.Invalid, "capability limit is outside its allowed range")
     }
@@ -114,7 +87,7 @@ priv fn capability_limit(root: std.json.Cursor, default: u64, maximum: u64) -> u
 }
 
 priv fn capability_timeout(root: std.json.Cursor) -> u64 fails { std.sys.IoError, std.json.Bad } {
-    let timeout_ms = optional_u64(root, "timeout_ms", 30_000u64)?
+    let timeout_ms = (json_optional_u64(root, "timeout_ms")?) ?? 30_000u64
     if timeout_ms == 0u64 || timeout_ms > 60_000u64 {
         fail std.sys.io(std.sys.IoKind.Invalid, "capability timeout must be between 1 and 60000 ms")
     }
@@ -129,7 +102,41 @@ priv fn required_name(root: std.json.Cursor, key: str) -> str fails { std.sys.Io
     value
 }
 
-pub fn parse_action_for(workspace: str, name: str, arguments: str, caps: Capabilities) -> Action needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.json.Bad } {
+priv fn binding_target(workspace: str, name: str, clean: str, parent_call: str, label: str) -> (ResolvedPath, str) needs { std.sys.Process, std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    if clean.len() > 65_536u64 {
+        fail std.sys.io(std.sys.IoKind.Invalid, "${label} tool arguments exceed 64 KiB")
+    }
+    if parent_call.len() > 512u64 {
+        fail std.sys.io(std.sys.IoKind.Invalid, "tool parent call identity is invalid")
+    }
+    let root_path = resolve_action_path(workspace, ".", name)?
+    let preview = if clean.len() > 512u64 { clean[0..512u64].clone() } else { clean.clone() }
+    (root_path, preview)
+}
+
+pub fn legacy_tool_name(name: str) -> str {
+    if name == "bread" { return "read_file" }
+    if name == "blist" { return "list_files" }
+    if name == "bwrite" { return "write_file" }
+    if name == "bshell" { return "shell" }
+    if name == "bgrep" { return "search" }
+    if name == "bfind" { return "find" }
+    if name == "bjson" { return "json" }
+    if name == "bpick" { return "pick" }
+    if name == "bdiff" { return "diff" }
+    if name == "bweb" { return "web_search" }
+    name.clone()
+}
+
+pub fn parse_action_for(workspace: str, requested_name: str, arguments: str, caps: Capabilities) -> Action needs { std.sys.Process, std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.json.Bad } {
+    parse_action_for_with_options(workspace, requested_name, arguments, caps, "", false)?
+}
+
+pub fn parse_action_for_with_options(workspace: str, requested_name: str, arguments: str, caps: Capabilities, parent_call: str, full_result: bool) -> Action needs { std.sys.Process, std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.json.Bad } {
+    let name = legacy_tool_name(requested_name)
+    if !tool_allowed(caps, name.clone()) {
+        fail std.sys.io(std.sys.IoKind.Denied, "tool ${name} is disabled by configuration")
+    }
     let clean = arguments.trim()
     let bytes = std.bytes.of_str(clean)
     let root = std.json.Cursor.new(bytes)
@@ -144,8 +151,8 @@ pub fn parse_action_for(workspace: str, name: str, arguments: str, caps: Capabil
     }
     if name == "list_files" {
         allow_fields(root, ["path", "limit"])?
-        let raw_path = (optional_string(root, "path")?) ?? "."
-        let limit = optional_u64(root, "limit", 128u64)?
+        let raw_path = (json_optional_string(root, "path")?) ?? "."
+        let limit = (json_optional_u64(root, "limit")?) ?? 128u64
         if limit == 0u64 || limit > MAX_LIST_ENTRIES {
             fail std.sys.io(std.sys.IoKind.Invalid, "list_files limit must be between 1 and 512")
         }
@@ -157,7 +164,7 @@ pub fn parse_action_for(workspace: str, name: str, arguments: str, caps: Capabil
         allow_fields(root, ["path", "content", "old_str"])?
         let path = resolve_action_path(workspace, required_path(root)?, name)?
         let content = root.field("content")?.as_str()?
-        let old_str = optional_string(root, "old_str")?
+        let old_str = json_optional_string(root, "old_str")?
         if content.len() > MAX_WRITE_BYTES {
             fail std.sys.io(std.sys.IoKind.Invalid, "write_file content exceeds 1 MiB")
         }
@@ -174,13 +181,13 @@ pub fn parse_action_for(workspace: str, name: str, arguments: str, caps: Capabil
         if command.is_empty() || command.len() > MAX_SHELL_COMMAND || shell_has_nul(command) {
             fail std.sys.io(std.sys.IoKind.Invalid, "shell command is empty, too large, or contains NUL")
         }
-        let raw_cwd = (optional_string(root, "cwd")?) ?? "."
+        let raw_cwd = (json_optional_string(root, "cwd")?) ?? "."
         let cwd = resolve_action_path(workspace, raw_cwd, name)?
-        let timeout_ms = optional_u64(root, "timeout_ms", 10_000u64)?
+        let timeout_ms = (json_optional_u64(root, "timeout_ms")?) ?? 10_000u64
         if timeout_ms == 0u64 || timeout_ms > MAX_SHELL_TIMEOUT_MS {
             fail std.sys.io(std.sys.IoKind.Invalid, "shell timeout must be between 1 and 60000 ms")
         }
-        let max_output_bytes = optional_u64(root, "max_output_bytes", 65_536u64)?
+        let max_output_bytes = (json_optional_u64(root, "max_output_bytes")?) ?? 65_536u64
         if max_output_bytes == 0u64 || max_output_bytes > MAX_SHELL_OUTPUT {
             fail std.sys.io(std.sys.IoKind.Invalid, "shell output limit must be between 1 and 1048576 bytes")
         }
@@ -202,7 +209,7 @@ pub fn parse_action_for(workspace: str, name: str, arguments: str, caps: Capabil
         if !capability_text_valid(pattern, 4096u64, false, true) {
             fail std.sys.io(std.sys.IoKind.Invalid, "invalid search pattern")
         }
-        let raw_path = (optional_string(root, "path")?) ?? "."
+        let raw_path = (json_optional_string(root, "path")?) ?? "."
         let root_path = resolve_action_path(workspace, raw_path, name)?
         let limit = capability_limit(root, 100u64, 512u64)?
         let timeout_ms = capability_timeout(root)?
@@ -212,11 +219,11 @@ pub fn parse_action_for(workspace: str, name: str, arguments: str, caps: Capabil
     if name == "find" {
         require_capability(caps, name)?
         allow_fields(root, ["path", "pattern", "limit", "timeout_ms"])?
-        let pattern = (optional_string(root, "pattern")?) ?? ""
+        let pattern = (json_optional_string(root, "pattern")?) ?? ""
         if !capability_text_valid(pattern, 4096u64, true, false) {
             fail std.sys.io(std.sys.IoKind.Invalid, "invalid find pattern")
         }
-        let raw_path = (optional_string(root, "path")?) ?? "."
+        let raw_path = (json_optional_string(root, "path")?) ?? "."
         let root_path = resolve_action_path(workspace, raw_path, name)?
         let limit = capability_limit(root, 100u64, 512u64)?
         let timeout_ms = capability_timeout(root)?
@@ -228,7 +235,7 @@ pub fn parse_action_for(workspace: str, name: str, arguments: str, caps: Capabil
         allow_fields(root, ["file", "filter", "timeout_ms"])?
         let root_path = resolve_action_path(workspace, ".", name)?
         let file = resolve_action_path(workspace, required_name(root, "file")?, name)?
-        let filter = (optional_string(root, "filter")?) ?? "."
+        let filter = (json_optional_string(root, "filter")?) ?? "."
         if !capability_text_valid(filter, 4096u64, false, false) {
             fail std.sys.io(std.sys.IoKind.Invalid, "invalid JSON filter")
         }
@@ -241,7 +248,7 @@ pub fn parse_action_for(workspace: str, name: str, arguments: str, caps: Capabil
         allow_fields(root, ["file", "query", "limit", "timeout_ms"])?
         let root_path = resolve_action_path(workspace, ".", name)?
         let file = resolve_action_path(workspace, required_name(root, "file")?, name)?
-        let query = (optional_string(root, "query")?) ?? ""
+        let query = (json_optional_string(root, "query")?) ?? ""
         if !capability_text_valid(query, 4096u64, true, false) {
             fail std.sys.io(std.sys.IoKind.Invalid, "invalid pick query")
         }
@@ -260,6 +267,47 @@ pub fn parse_action_for(workspace: str, name: str, arguments: str, caps: Capabil
         let exact = "diff workspace=${std.json.encode<str>(root_path.resolved)} old=${std.json.encode<str>(old.resolved)} new=${std.json.encode<str>(new.resolved)} timeout_ms=${timeout_ms}"
         return Action { name: "diff", exact, ask: !old.inside || !new.inside, kind: .Capability { request: .Diff { workspace: root_path, old, new, timeout_ms } } }
     }
+    if name == "codemode" {
+        require_capability(caps, name)?
+        allow_fields(root, ["code", "timeout_ms"])?
+        let code = required_name(root, "code")?
+        if !capability_text_valid(code, 65_536u64, false, false) {
+            fail std.sys.io(std.sys.IoKind.Invalid, "codemode script is invalid")
+        }
+        let timeout_ms = capability_timeout(root)?
+        let root_path = resolve_action_path(workspace, ".", name)?
+        let exact = "codemode workspace=${std.json.encode<str>(root_path.resolved)} timeout_ms=${timeout_ms}\n${code}"
+        return Action { name: "codemode", exact, ask: true, kind: .Capability { request: .CodeMode { workspace: root_path, code, timeout_ms, parent_call: parent_call.clone() } } }
+    }
+    if name == "tool_search" {
+        if !has_deferred_mcp(caps) {
+            fail std.sys.io(std.sys.IoKind.Denied, "tool tool_search is disabled by configuration")
+        }
+        allow_fields(root, ["query", "limit"])?
+        let query = required_name(root, "query")?
+        if !capability_text_valid(query, 512u64, false, false) {
+            fail std.sys.io(std.sys.IoKind.Invalid, "tool_search query is invalid")
+        }
+        let limit = capability_limit(root, 8u64, 32u64)?
+        let exact = "tool_search query=${std.json.encode<str>(query)} limit=${limit}"
+        return Action { name: "tool_search", exact, ask: false, kind: .ToolSearch { query, limit } }
+    }
+    if name.starts_with("ext__") {
+        require_capability(caps, name.clone())?
+        let (root_path, preview) = binding_target(workspace, name.clone(), clean.clone(), parent_call.clone(), "extension")?
+        let exact = "extension tool=${std.json.encode<str>(name.clone())} arguments=${std.json.encode<str>(preview)}"
+        return Action { name: name.clone(), exact, ask: true, kind: .Capability { request: .ExtensionTool { workspace: root_path, tool: name.clone(), arguments: clean.clone(), timeout_ms: 60_000u64, parent_call: parent_call.clone() } } }
+    }
+    if name.starts_with("mcp__") {
+        require_capability(caps, name.clone())?
+        let binding_opt = mcp_tool_find(caps, name.clone())
+        let .Some(binding) = binding_opt else {
+            fail std.sys.io(std.sys.IoKind.Denied, "tool ${name} is disabled by configuration")
+        }
+        let (root_path, preview) = binding_target(workspace, name.clone(), clean.clone(), parent_call.clone(), "MCP")?
+        let exact = "mcp server=${std.json.encode<str>(binding.server)} tool=${std.json.encode<str>(binding.tool)} arguments=${std.json.encode<str>(preview)}"
+        return Action { name: name.clone(), exact, ask: true, kind: .Capability { request: .Mcp { workspace: root_path, server: binding.server, tool: binding.tool, arguments: clean.clone(), timeout_ms: 60_000u64, parent_call: parent_call.clone(), full_result, tui_elicitation: caps.mcp_elicitation } } }
+    }
     if name == "web_search" {
         require_capability(caps, name)?
         allow_fields(root, ["query", "limit"])?
@@ -274,18 +322,22 @@ pub fn parse_action_for(workspace: str, name: str, arguments: str, caps: Capabil
     fail std.sys.io(std.sys.IoKind.Invalid, "unsupported tool ${name}")
 }
 
-pub fn parse_action(workspace: str, name: str, arguments: str) -> Action needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.json.Bad } {
+pub fn parse_action(workspace: str, name: str, arguments: str) -> Action needs { std.sys.Process, std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.json.Bad } {
     parse_action_for(workspace, name, arguments, Capabilities.disabled())?
 }
 
-priv fn read_action(workspace: str, move path: ResolvedPath) -> Completion needs { std.sys.Fs, std.os.Libc } {
-    let content = try {
-        read_approved_path(workspace, path)?.content
+priv fn read_action(workspace: str, move path: ResolvedPath) -> Completion needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
+    let content = ""
+    let images = Vec.new<harness.provider.ImageBlock>()
+    try {
+        let result = read_approved_path(workspace, path)?
+        content = result.content
+        images = result.images
     } catch {
-        std.sys.IoError { kind, path: error_path } => "ERROR ${kind.message()}: ${error_path}",
-        std.Malformed { .. } => "ERROR read_file content is not UTF-8",
+        std.sys.IoError { kind, path: error_path } => content = "ERROR ${kind.message()}: ${error_path}",
+        std.Malformed { .. } => content = "ERROR read_file content is not UTF-8",
     }
-    Completion { content, uncertain: false }
+    Completion { content, images, uncertain: false }
 }
 
 priv fn list_action(workspace: str, move path: ResolvedPath, limit: u64) -> Completion needs { std.sys.Fs, std.os.Libc } {
@@ -341,6 +393,9 @@ priv fn capability_paths_current(workspace: str, request: CapabilityRequest) -> 
         .Json { workspace: root, file, .. } => resolution_matches(same_resolution(workspace, root, "json")) && resolution_matches(same_resolution(workspace, file, "json")),
         .Pick { workspace: root, file, .. } => resolution_matches(same_resolution(workspace, root, "pick")) && resolution_matches(same_resolution(workspace, file, "pick")),
         .Diff { workspace: root, old, new, .. } => resolution_matches(same_resolution(workspace, root, "diff")) && resolution_matches(same_resolution(workspace, old, "diff")) && resolution_matches(same_resolution(workspace, new, "diff")),
+        .CodeMode { workspace: root, .. } => resolution_matches(same_resolution(workspace, root, "codemode")),
+        .Mcp { workspace: root, .. } => resolution_matches(same_resolution(workspace, root, "mcp")),
+        .ExtensionTool { workspace: root, .. } => resolution_matches(same_resolution(workspace, root, "extension")),
         .WebSearch => true,
     }
 }
@@ -371,9 +426,42 @@ pub fn start_action_for(workspace: str, move action: Action, approved: bool, cap
         .Write { path, content, old_str } => .Complete { completion: write_action(workspace, move path, move content, move old_str) },
         .Shell { cwd, command, env, timeout_ms, max_output_bytes } => shell_action(workspace, move cwd, move command, env, timeout_ms, max_output_bytes),
         .Capability { request } => capability_action(workspace, request, spawn),
+        .ToolSearch { query, limit } => .Complete { completion: Completion { content: search_deferred_mcp(caps, query, limit), uncertain: false } },
     }
 }
 
 pub fn start_action(workspace: str, move action: Action, approved: bool) -> ActionStart needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
     start_action_for(workspace, move action, approved, Capabilities.disabled(), CapabilitySpawn.disabled())
+}
+
+pub fn run_action_for(workspace: str, move action: Action, approved: bool, caps: Capabilities, spawn: CapabilitySpawn) -> Completion needs { std.sys.Clock, std.sys.Process, std.sys.Fs, std.os.Libc } {
+    match start_action_for(workspace, move action, approved, caps, spawn) {
+        .Complete { completion } => completion,
+        .Running { shell } => {
+            let session = shell
+            let result = loop {
+                let (next, poll) = ShellSession.poll(move session)
+                session = next
+                match move poll {
+                    .Pending => std.time.sleep(std.time.millis(1)),
+                    .Complete { content, uncertain } => break Completion { content, uncertain },
+                }
+            }
+            ShellSession.abort(move session)
+            result
+        },
+        .RunningCapability { session } => {
+            let cap_session = session
+            let result = loop {
+                let (next, poll) = CapabilitySession.poll(move cap_session)
+                cap_session = next
+                match move poll {
+                    .Pending => std.time.sleep(std.time.millis(1)),
+                    .Complete { content, uncertain } => break Completion { content, uncertain },
+                }
+            }
+            CapabilitySession.abort(move cap_session)
+            result
+        },
+    }
 }

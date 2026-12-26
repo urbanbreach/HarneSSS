@@ -7,13 +7,83 @@ pub struct ReadFile {
     pub path: str
     pub content: str
     pub bytes: u64
+    pub images: Vec<harness.provider.ImageBlock> = []
+}
+
+priv fn build_read_file(display: str, bytes: std.bytes.Bytes, is_image: bool) -> ReadFile needs { std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    let size = bytes.len()
+    if !is_image {
+        let content = bytes.to_str()?
+        return ReadFile { path: display.clone(), content, bytes: size }
+    }
+    let limits = bimg.Limits.default()
+    let outcome = bimg.prepare(bytes.view_of(), limits)
+    let data = ""
+    let mime_out = ""
+    let width = 0u32
+    let height = 0u32
+    match outcome {
+        .Unchanged { mime, width: w, height: h } => {
+            mime_out = mime
+            width = w
+            height = h
+            data = std.enc.base64_str(bytes.view_of(), std.enc.Base64.Standard)
+        },
+        .Content { bytes: encoded, mime, width: w, height: h, .. } => {
+            mime_out = mime
+            width = w
+            height = h
+            data = std.enc.base64_str(encoded.view_of(), std.enc.Base64.Standard)
+        },
+        .SizeError { .. } | .DecodeError | .Unsupported | .TooLarge => fail std.sys.io(std.sys.IoKind.Invalid, display),
+    }
+    let block = harness.provider.ImageBlock { data, mime_type: mime_out.clone() }
+    if !harness.provider.ImageBlock.valid(block.clone()) {
+        fail std.sys.io(std.sys.IoKind.Invalid, display)
+    }
+    let images = Vec.new<harness.provider.ImageBlock>()
+    images.push(block)
+    let content = "Read image file [${mime_out}] (${width}x${height}, ${size} bytes)"
+    ReadFile { path: display.clone(), content, bytes: size, images }
+}
+
+/// Read one opened regular leaf whose bound depends on image magic: raster
+/// formats get the 20 MiB decode cap, all other content keeps 64 KiB.
+priv fn read_opened_classified(move fd: std.os.Fd, meta: std.sys.Stat, display: str) -> (std.bytes.Bytes, bool) needs { std.os.Libc } fails { std.sys.IoError } {
+    if !(meta.kind is std.sys.FileKind.File) {
+        let kind: std.sys.IoKind = if meta.kind is std.sys.FileKind.Dir { std.sys.IoKind.IsDir } else { std.sys.IoKind.Invalid }
+        close_fd_raw(move fd)
+        fail std.sys.io(kind, display)
+    }
+    let head_len = if meta.len < 16u64 { meta.len } else { 16u64 }
+    let is_image = false
+    if head_len > 0u64 {
+        let head = std.bytes.Bytes.zeroed(head_len)
+        let slice: [u8] = head.slice_mut(0u64, head_len)
+        let n: u64 = try {
+            fd.pread(mut slice, 0u64)?
+        } catch {
+            std.os.Errno { code } => {
+                close_fd_raw(move fd)
+                fail std.sys.io_of(code, display)
+            },
+        }
+        is_image = bimg.detect_mime(head.view_of()[0..n]).is_some()
+    }
+    let max_bytes = if is_image { bimg.MAX_SOURCE_BYTES } else { MAX_READ_BYTES }
+    if meta.len > max_bytes {
+        close_fd_raw(move fd)
+        fail std.sys.io(std.sys.IoKind.Invalid, display)
+    }
+    let bytes = read_opened_bounded(move fd, meta, max_bytes, display)?
+    (bytes, is_image)
 }
 
 /// Descriptor-relative form of the old path-based `read_resolved`: walk
 /// no-follow beneath `root` to the parent, then read the leaf bounded beneath
 /// it. `display` tags every error and becomes `ReadFile.path` (callers pass the
 /// resolved string, so output is byte-identical to today).
-pub fn read_resolved_at(move root: std.os.DirFd, resolved: str, display: str) -> ReadFile needs { std.os.Libc } fails { std.sys.IoError, std.Malformed } {
+pub fn read_resolved_at(move root: std.os.DirFd, resolved: str, display: str) -> ReadFile needs { std.sys.Process, std.os.Libc } fails { std.sys.IoError, std.Malformed } {
     if resolved == "/" {
         close_dir(move root)
         fail std.sys.io(std.sys.IoKind.IsDir, display)
@@ -21,21 +91,20 @@ pub fn read_resolved_at(move root: std.os.DirFd, resolved: str, display: str) ->
     let (parent, leaf): (std.os.DirFd, str) = walk_parent_at(move root, resolved, display)?
     defer close_dir(move parent)
     let leaf_bytes: Vec<u8> = std.bytes.of_str(leaf)
-    let bytes: std.bytes.Bytes = read_regular_bounded_at(parent, leaf_bytes.view_of(), MAX_READ_BYTES, display)?
-    let size = bytes.len()
-    let content = bytes.to_str()?
-    ReadFile { path: display.clone(), content, bytes: size }
+    let (fd, meta) = open_regular_leaf_at(parent, leaf_bytes.view_of(), display)?
+    let (bytes, is_image) = read_opened_classified(move fd, meta, display)?
+    build_read_file(display.clone(), bytes, is_image)?
 }
 
-priv fn read_verified_resolved_at(move parent: std.os.DirFd, approved: ResolvedPath) -> ReadFile needs { std.os.Libc } fails { std.sys.IoError, std.Malformed } {
+priv fn read_verified_resolved_at(move parent: std.os.DirFd, approved: ResolvedPath) -> ReadFile needs { std.sys.Process, std.os.Libc } fails { std.sys.IoError, std.Malformed } {
     defer close_dir(move parent)
     let display = approved.resolved
     if display == "/" {
         fail std.sys.io(std.sys.IoKind.IsDir, display)
     }
     let leaf_bytes: Vec<u8> = std.bytes.of_str(approved.leaf)
-    let bytes: std.bytes.Bytes = if approved.exists {
-        read_verified_bounded_at(parent, leaf_bytes.view_of(), MAX_READ_BYTES, display, approved.dev, approved.ino, "read_file path changed after approval")?
+    let (fd, meta) = if approved.exists {
+        open_verified_leaf_at(parent, leaf_bytes.view_of(), approved.dev, approved.ino, "read_file path changed after approval")?
     } else {
         // Use the actual operation open as the absent→present check; a separate
         // fstatat precheck would leave a creation race before the read. Success
@@ -47,21 +116,20 @@ priv fn read_verified_resolved_at(move parent: std.os.DirFd, approved: ResolvedP
             std.os.Errno { code } => .Err(std.sys.io_of(code, display)),
         }
         match move opened {
-            .Ok(fd) => {
-                close_fd_raw(move fd)
+            .Ok(opened_fd) => {
+                close_fd_raw(move opened_fd)
                 fail std.sys.io(std.sys.IoKind.Invalid, "read_file path changed after approval")
             },
             .Err(err) => fail err,
         }
     }
-    let size = bytes.len()
-    let content = bytes.to_str()?
-    ReadFile { path: display.clone(), content, bytes: size }
+    let (bytes, is_image) = read_opened_classified(move fd, meta, display)?
+    build_read_file(display.clone(), bytes, is_image)?
 }
 
 /// Consume the T2 handoff when capture produced one; otherwise retain the
 /// exact legacy root walk for the documented best-effort fallback.
-pub fn read_approved_path(workspace: str, approved: ResolvedPath) -> ReadFile needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.Malformed } {
+pub fn read_approved_path(workspace: str, approved: ResolvedPath) -> ReadFile needs { std.sys.Process, std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.Malformed } {
     match same_resolution(workspace, approved, "read_file") {
         .Changed => fail std.sys.io(std.sys.IoKind.Invalid, "read_file path changed after approval"),
         .LegacyFallback { resolved } => {
@@ -72,7 +140,7 @@ pub fn read_approved_path(workspace: str, approved: ResolvedPath) -> ReadFile ne
     }
 }
 
-pub fn read_file(workspace: str, path: str) -> ReadFile needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.Malformed } {
+pub fn read_file(workspace: str, path: str) -> ReadFile needs { std.sys.Process, std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.Malformed } {
     let resolved = resolve_action_path(workspace, path, "read_file")?
     let resolved = require_inside(move resolved, "read_file")?
     read_approved_path(workspace, resolved)?
