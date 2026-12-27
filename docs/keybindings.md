@@ -17,7 +17,7 @@ Core application chords:
 
 | Action id | Default chord | Behavior |
 | --- | --- | --- |
-| `app.interrupt` | `escape` | Cancel active turn/request, restore queued input, or double-tap within 500 ms to open tree/fork/none (`doubleEscapeAction`) |
+| `app.interrupt` | `escape` | Cancel active turn/request, clear a non-empty composer (or inline completion plus composer), restore queued input, or double-tap within 500 ms to open tree/fork/none (`doubleEscapeAction`) |
 | `app.clear` | `ctrl+c` | Clear the composer; second press within 500 ms exits |
 | `app.exit` | `ctrl+d` | Exit when the editor is empty (otherwise delete forward) |
 | `app.suspend` | `ctrl+z` | Suspend to the shell for durable sessions |

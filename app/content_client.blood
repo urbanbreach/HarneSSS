@@ -588,15 +588,56 @@ pub fn mutate_content_row(workspace: str, id: str, select: bool) -> ContentMutat
     mutate_content_row_timeout(workspace, id, select, CONTENT_INTERACTIVE_TIMEOUT_NS)
 }
 
+priv fn content_hook_text(value: str, limit: u64) -> str {
+    if value.len() <= limit { return value.clone() }
+    value[0..value.floor_char_boundary(limit)].clone()
+}
+
+/// Bounded `project_trust` payload: normalized workspace, decision, and short
+/// reason only; no content bodies or secrets.
+pub fn project_trust_hook_payload(workspace: str, trusted: bool, reason: str) -> str {
+    let bounded_workspace = content_hook_text(workspace, harness.extension.MAX_HOOK_PATH_BYTES)
+    let bounded_reason = content_hook_text(reason, harness.extension.MAX_HOOK_MESSAGE_BYTES)
+    std.json.encode(harness.extension.HookProjectTrust { workspace: bounded_workspace, trusted, reason: bounded_reason })
+}
+
+/// Apply a `project_trust` hook decision to the requested trust mutation.
+/// Deny (including fail-closed transport errors) aborts the mutation; a valid
+/// modification may flip the trusted flag for the same workspace only.
+priv fn project_trust_hook_effective_trust(workspace: str, add: bool, decision: HookDispatch) -> Option<bool> {
+    if decision.decision == "deny" { return .None }
+    if decision.decision == "modify" {
+        let parsed: Option<harness.extension.HookProjectTrust> = try {
+            .Some(std.json.decode<harness.extension.HookProjectTrust>(decision.payload)?)
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        let .Some(modified) = parsed else { return .None }
+        if modified.workspace != workspace { return .None }
+        return .Some(modified.trusted)
+    }
+    .Some(add)
+}
+
+priv fn resolve_workspace_trust(workspace: str, add: bool) -> Option<bool> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let reason = if add { "workspace trust granted" } else { "workspace trust revoked" }
+    let payload = project_trust_hook_payload(workspace.clone(), add, reason)
+    let decision = harness.app.dispatch_extension_hooks_in(workspace.clone(), "project_trust", payload, false, harness.app.EXTENSION_HOOK_TIMEOUT_NS)
+    project_trust_hook_effective_trust(workspace, add, decision)
+}
+
 /// Grant or revoke project content trust for the normalized workspace through
-/// the fixed-sibling manager. Success requires exit zero, no stderr, and the
-/// exact manager confirmation line; every other result is false (no claim of
-/// committed change).
-pub fn mutate_workspace_trust(workspace: str, add: bool) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
+/// the fixed-sibling manager. The `project_trust` hook is dispatched before
+/// the manager mutation: deny or invalid modification aborts with false, and
+/// a valid modification's `trusted` flag chooses add or remove. Success
+/// requires exit zero, no stderr, and the exact manager confirmation line;
+/// every other result is false (no claim of committed change).
+pub fn mutate_workspace_trust(workspace: str, add: bool) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
     if !workspace.starts_with("/") || workspace.len() > 4096u64 || workspace.contains("\0") { return false }
     let normalized = std.path.normalize(workspace)
     if !normalized.starts_with("/") || normalized.len() > 4096u64 { return false }
-    let operation = if add { "add" } else { "remove" }
+    let .Some(effective_add) = resolve_workspace_trust(normalized.clone(), add) else { return false }
+    let operation = if effective_add { "add" } else { "remove" }
     let args = Vec.new<str>()
     args.push("content")
     args.push("trust")
@@ -605,5 +646,6 @@ pub fn mutate_workspace_trust(workspace: str, add: bool) -> bool needs { std.sys
     let (_, captured) = launch_manager(args.view_of(), MAX_CONTENT_MUTATION_BYTES, CONTENT_INTERACTIVE_TIMEOUT_NS, normalized.clone())
     let .Some(stdout) = captured else { return false }
     let expected = "trust ${operation} ${normalized}\n"
-    stdout.view_of() == std.bytes.of_str(expected).view_of()
+    if stdout.view_of() != std.bytes.of_str(expected).view_of() { return false }
+    true
 }

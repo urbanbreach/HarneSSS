@@ -25,6 +25,7 @@ priv struct RpcCommand {
     images: Vec<harness.provider.ImageBlock> = []
     extension: str = ""
     kind: str = ""
+    target: str = ""
     approve: Option<bool> = .None
     tools: Vec<str> = []
     includeTools: Vec<str> = []
@@ -42,6 +43,7 @@ priv struct RpcCommand {
     excludeFromContext: bool = false
     parentSession: str = ""
     since: Option<str> = .None
+    internal: bool = false
 }
 
 @derive(std.Json)
@@ -125,6 +127,364 @@ pub const RPC_UI_MAX_OPTIONS: u64 = 64u64
 pub const RPC_UI_MAX_TIMEOUT_MS: u64 = 3_600_000u64
 pub const RPC_UI_MAX_WIDGET_LINES: u64 = 64u64
 
+// ---------- extension action payloads and shared hook helpers ---------------
+
+pub const RPC_HOOK_SWITCH_DENIED: str = "extension hook denied"
+
+pub fn rpc_action_payload(payload: str) -> Option<std.json.Value> {
+    if payload.is_empty() || payload.len() > MAX_EXTENSION_ACTION_PAYLOAD_BYTES { return .None }
+    let parsed: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(payload.clone())?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(value) = parsed else { return .None }
+    if !value.is_object() { return .None }
+    .Some(value)
+}
+
+pub fn rpc_action_str(root: std.json.Value, key: str) -> Option<str> {
+    harness.app.json_value_str(root, key)
+}
+
+pub fn rpc_action_first_str(root: std.json.Value, keys: [str]) -> Option<str> {
+    for key in keys {
+        let found = harness.app.json_value_str(root.clone(), key.clone())
+        if found is .Some(value) && !value.is_empty() { return .Some(value) }
+    }
+    .None
+}
+
+pub fn rpc_display_name_invalid(name: str) -> bool {
+    if name.is_empty() || name.len() > 64u64 { return true }
+    for scalar in name.chars() {
+        if scalar < 0x20u32 || scalar == 0x7fu32 || (scalar >= 0x80u32 && scalar <= 0x9fu32) { return true }
+    }
+    false
+}
+
+pub fn rpc_action_bool(root: std.json.Value, key: str, default: bool) -> bool {
+    let .Some(value) = root.get_view(key) else { return default }
+    value.as_bool() ?? default
+}
+
+pub fn rpc_action_u64(root: std.json.Value, key: str, default: u64) -> u64 {
+    let .Some(value) = root.get_view(key) else { return default }
+    value.as_u64() ?? default
+}
+
+pub fn rpc_action_str_list(root: std.json.Value, key: str) -> Option<Vec<str>> {
+    let out = Vec.new<str>()
+    let .Some(value) = root.get_view(key) else { return .Some(out) }
+    if !value.is_array() { return .None }
+    if value.len() > 256u64 { return .None }
+    for index in 0..value.len() {
+        let item_opt = value.at_view(index)
+        let .Some(item) = item_opt else { return .None }
+        let text_opt = item.as_str()
+        let .Some(text) = text_opt else { return .None }
+        out.push(text)
+    }
+    .Some(out)
+}
+
+pub fn rpc_action_arguments_json(root: std.json.Value, key: str) -> Option<str> {
+    let .Some(value) = root.get_view(key) else { return .Some("{}") }
+    if value.is_str() {
+        let text_opt = value.as_str()
+        let .Some(text) = text_opt else { return .None }
+        let parsed: Option<std.json.Value> = try {
+            .Some(std.json.Value.parse(text.clone())?)
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        let .Some(obj) = parsed else { return .None }
+        if !obj.is_object() { return .None }
+        return .Some(text)
+    }
+    if !value.is_object() { return .None }
+    let owned: Option<std.json.Value> = try {
+        .Some(std.json.Value.get(root.clone(), key.clone())?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    let .Some(obj) = owned else { return .None }
+    .Some(std.json.encode<std.json.Value>(obj))
+}
+
+pub fn rpc_hooks_approved(approve_all: bool, config: harness.provider.ProviderConfig) -> bool {
+    approve_all || config.permission_mode is .Auto
+}
+
+pub fn rpc_model_select_apply(mut config: harness.provider.ProviderConfig, turn: u64, previous: str, move model: str, approved: bool) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    rpc_model_select_apply_in(extension_current_workspace(), mut config, turn, previous, move model, approved)
+}
+
+pub fn rpc_model_select_apply_in(workspace: str, mut config: harness.provider.ProviderConfig, turn: u64, previous: str, move model: str, approved: bool) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    if !harness.provider.ProviderConfig.valid_model(model.clone()) { return .None }
+    config = harness.provider.ProviderConfig.with_model(config, model)
+    let payload = std.json.encode(harness.extension.HookModelSelect {
+        turn,
+        model: harness.provider.ProviderConfig.model(config.clone()),
+        previous: previous.clone(),
+        thinking_level: config.thinking.clone(),
+    })
+    let outcome = harness.app.run_extension_hooks_in(workspace, "model_select", payload, approved)
+    if outcome.decision == "modify" {
+        let parsed: Option<harness.extension.HookModelSelect> = try {
+            .Some(std.json.decode<harness.extension.HookModelSelect>(outcome.payload.clone())?)
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        if parsed is .Some(value) {
+            if harness.provider.ProviderConfig.valid_model(value.model.clone()) {
+                config = harness.provider.ProviderConfig.with_model(config, value.model.clone())
+            }
+            if !value.thinking_level.is_empty() && harness.provider.ProviderConfig.valid_thinking(value.thinking_level.clone()) {
+                config = harness.provider.ProviderConfig.with_thinking(config, value.thinking_level.clone())
+            }
+        }
+    }
+    .Some(harness.provider.ProviderConfig.model(config))
+}
+
+pub fn rpc_thinking_select_apply(mut config: harness.provider.ProviderConfig, turn: u64, previous: str, move level: str, approved: bool) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    rpc_thinking_select_apply_in(extension_current_workspace(), mut config, turn, previous, move level, approved)
+}
+
+pub fn rpc_thinking_select_apply_in(workspace: str, mut config: harness.provider.ProviderConfig, turn: u64, previous: str, move level: str, approved: bool) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    if !harness.provider.ProviderConfig.valid_thinking(level.clone()) { return .None }
+    config = harness.provider.ProviderConfig.with_thinking(config, level)
+    let payload = std.json.encode(harness.extension.HookThinkingLevelSelect {
+        turn,
+        level: config.thinking.clone(),
+        previous: previous.clone(),
+    })
+    let outcome = harness.app.run_extension_hooks_in(workspace, "thinking_level_select", payload, approved)
+    if outcome.decision == "modify" {
+        let parsed: Option<harness.extension.HookThinkingLevelSelect> = try {
+            .Some(std.json.decode<harness.extension.HookThinkingLevelSelect>(outcome.payload.clone())?)
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        if parsed is .Some(value) && harness.provider.ProviderConfig.valid_thinking(value.level.clone()) {
+            config = harness.provider.ProviderConfig.with_thinking(config, value.level.clone())
+        }
+    }
+    .Some(config.thinking.clone())
+}
+
+pub struct RpcSwitchOutcome {
+    pub allowed: bool
+    pub target: str
+    pub message: str
+}
+
+pub fn rpc_session_before_switch(event: str, from: str, to: str, approved: bool) -> RpcSwitchOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    rpc_session_before_switch_in(extension_current_workspace(), event, from, to, approved)
+}
+
+pub fn rpc_session_before_switch_in(workspace: str, event: str, from: str, to: str, approved: bool) -> RpcSwitchOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let payload = std.json.encode(harness.extension.HookSwitch { from: from.clone(), to: to.clone() })
+    let outcome = harness.app.run_extension_hooks_in(workspace, event.clone(), payload, approved)
+    if outcome.decision == "deny" {
+        return RpcSwitchOutcome { allowed: false, target: to.clone(), message: outcome.message }
+    }
+    if outcome.decision == "modify" {
+        let parsed: Option<harness.extension.HookSwitch> = try {
+            .Some(std.json.decode<harness.extension.HookSwitch>(outcome.payload.clone())?)
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        let .Some(value) = parsed else {
+            return RpcSwitchOutcome { allowed: false, target: to.clone(), message: "invalid ${event} modification" }
+        }
+        if value.to.is_empty() || value.to.len() > 4096u64 || value.to.contains("\0") {
+            return RpcSwitchOutcome { allowed: false, target: to.clone(), message: "invalid ${event} modification" }
+        }
+        return RpcSwitchOutcome { allowed: true, target: value.to, message: "" }
+    }
+    RpcSwitchOutcome { allowed: true, target: to.clone(), message: "" }
+}
+
+pub fn rpc_emit_session_switch(event: str, from: str, to: str, approved: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    rpc_emit_session_switch_in(extension_current_workspace(), event, from, to, approved)
+}
+
+pub fn rpc_emit_session_switch_in(workspace: str, event: str, from: str, to: str, approved: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let payload = std.json.encode(harness.extension.HookSwitch { from: from.clone(), to: to.clone() })
+    let _ = harness.app.run_extension_hooks_in(workspace, event, payload, approved)
+}
+
+pub fn rpc_emit_session_info_changed(session: str, name: str, workspace: str, approved: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let payload = std.json.encode(harness.extension.HookSessionInfo { session: session.clone(), name: name.clone(), workspace: workspace.clone() })
+    let _ = harness.app.run_extension_hooks_in(workspace, "session_info_changed", payload, approved)
+}
+
+pub fn rpc_emit_resources_discover(workspace: str, approved: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let payload = std.json.encode(harness.extension.HookResourcesDiscover { workspace: workspace.clone(), resources: [] })
+    let _ = harness.app.run_extension_hooks_in(workspace, "resources_discover", payload, approved)
+}
+
+pub struct RpcToolActionResult {
+    pub ok: bool
+    pub content: str
+    pub uncertain: bool
+    pub error: str
+}
+
+priv struct RpcToolActivation {
+    extension: str
+    tool: str
+    active: bool
+}
+
+pub fn rpc_action_tools_set_active(workspace: str, root: std.json.Value) -> (bool, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let active_opt = rpc_action_str_list(root.clone(), "active")
+    let .Some(active_entries) = active_opt else { return (false, "invalid active tool list") }
+    let inactive_opt = rpc_action_str_list(root.clone(), "inactive")
+    let .Some(inactive_entries) = inactive_opt else { return (false, "invalid inactive tool list") }
+    if active_entries.is_empty() && inactive_entries.is_empty() { return (false, "tools.setActive requires active or inactive tools") }
+    let all_tools = harness.app.list_extension_tools_all_in(workspace.clone())
+    let changes = Vec.new<RpcToolActivation>()
+    for entry in active_entries.view_of() {
+        let resolved = rpc_resolve_tool_activation(all_tools.view_of(), entry.clone())
+        let .Some(found) = resolved else { return (false, "unknown extension tool: ${entry}") }
+        changes.push(RpcToolActivation { extension: found.extension.clone(), tool: found.name.clone(), active: true })
+    }
+    for entry in inactive_entries.view_of() {
+        let resolved = rpc_resolve_tool_activation(all_tools.view_of(), entry.clone())
+        let .Some(found) = resolved else { return (false, "unknown extension tool: ${entry}") }
+        changes.push(RpcToolActivation { extension: found.extension.clone(), tool: found.name.clone(), active: false })
+    }
+    for change in changes.view_of() {
+        let (ok, error) = harness.app.extension_tool_set_active(change.extension.clone(), workspace.clone(), change.tool.clone(), change.active)
+        if !ok { return (false, error) }
+    }
+    (true, "")
+}
+
+priv fn rpc_resolve_tool_activation(tools: [harness.app.ExtensionToolSpec], requested: str) -> Option<harness.app.ExtensionToolSpec> {
+    let matched: Option<harness.app.ExtensionToolSpec> = .None
+    for tool in tools {
+        let match_id = tool.exposed_name == requested || tool.name == requested
+            || requested == "${tool.extension}.${tool.name}" || requested == "${tool.extension}:${tool.name}"
+        if !match_id { continue }
+        if matched.is_some() { return .None }
+        matched = .Some(tool.clone())
+    }
+    matched
+}
+
+priv fn rpc_action_shell_hooks_denial(workspace: str, action: harness.tools.Action, approved: bool) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let command = match action.kind {
+        .Shell { command, .. } => command.clone(),
+        _ => return "",
+    }
+    let payload = std.json.encode(harness.extension.HookUserShell { command: command.clone(), cwd: workspace.clone() })
+    let shell_hook = harness.app.run_extension_hooks_in(workspace.clone(), "user_shell", payload.clone(), approved)
+    if shell_hook.decision == "deny" { return "extension hook denied: ${shell_hook.message}" }
+    let bash_hook = harness.app.run_extension_hooks_in(workspace.clone(), "user_bash", payload, approved)
+    if bash_hook.decision == "deny" { return "extension hook denied: ${bash_hook.message}" }
+    ""
+}
+
+pub fn rpc_action_tools_execute(workspace: str, root: std.json.Value, approved: bool, mode: harness.tools.PermissionMode, caps: harness.tools.Capabilities, spawn: harness.tools.CapabilitySpawn) -> RpcToolActionResult needs { std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Fs, std.os.Libc } {
+    let .Some(tool) = rpc_action_first_str(root.clone(), ["tool", "name"]) else {
+        return RpcToolActionResult { ok: false, content: "", uncertain: false, error: "tools.execute requires tool" }
+    }
+    let args_opt = rpc_action_arguments_json(root, "arguments")
+    let .Some(arguments) = args_opt else {
+        return RpcToolActionResult { ok: false, content: "", uncertain: false, error: "invalid tool arguments" }
+    }
+    let parsed: Option<harness.tools.Action> = try {
+        .Some(harness.tools.parse_action_for_with_options(workspace, tool.clone(), arguments, caps.clone(), "", false)?)
+    } catch {
+        _ => .None,
+    }
+    let .Some(action) = parsed else {
+        return RpcToolActionResult { ok: false, content: "", uncertain: false, error: "invalid tool or arguments" }
+    }
+    let decision = harness.tools.permission_decision(mode, action.clone())
+    if decision is .Deny {
+        return RpcToolActionResult { ok: false, content: "", uncertain: false, error: "permission denied" }
+    }
+    if decision is .Ask && !approved {
+        return RpcToolActionResult { ok: false, content: "", uncertain: false, error: "permission required" }
+    }
+    let hook_denial = rpc_action_shell_hooks_denial(workspace.clone(), action.clone(), approved || mode is .Auto)
+    if !hook_denial.is_empty() {
+        return RpcToolActionResult { ok: false, content: "", uncertain: false, error: hook_denial }
+    }
+    let completion = harness.tools.run_action_for(workspace, move action, true, caps, spawn)
+    let ok = !completion.content.starts_with("ERROR")
+    RpcToolActionResult { ok, content: completion.content.clone(), uncertain: completion.uncertain, error: if ok { "" } else { completion.content } }
+}
+
+pub fn rpc_action_process_exec(workspace: str, root: std.json.Value, approved: bool, mode: harness.tools.PermissionMode, caps: harness.tools.Capabilities, spawn: harness.tools.CapabilitySpawn) -> RpcToolActionResult needs { std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Fs, std.os.Libc } {
+    let .Some(command) = rpc_action_str(root.clone(), "command") else {
+        return RpcToolActionResult { ok: false, content: "", uncertain: false, error: "process.exec requires command" }
+    }
+    if command.is_empty() || command.len() > harness.tools.MAX_SHELL_COMMAND || harness.tools.shell_has_nul(command.clone()) {
+        return RpcToolActionResult { ok: false, content: "", uncertain: false, error: "shell command is empty, too large, or contains NUL" }
+    }
+    let args_json = std.bytes.Bytes.new()
+    args_json.push_str("{\"command\":")
+    args_json.push_str(std.json.encode<str>(command.clone()))
+    let timeout_ms = rpc_action_u64(root.clone(), "timeout_ms", 0u64)
+    if timeout_ms > 0u64 {
+        args_json.push_str(",\"timeout_ms\":")
+        args_json.push_str(std.text.show(timeout_ms))
+    }
+    let cwd = rpc_action_first_str(root.clone(), ["cwd"])
+    if cwd is .Some(value) && !value.is_empty() {
+        args_json.push_str(",\"cwd\":")
+        args_json.push_str(std.json.encode<str>(value))
+    }
+    args_json.push_str("}")
+    let args_text = args_json.to_str() ?? ""
+    let parsed: Option<harness.tools.Action> = try {
+        .Some(harness.tools.parse_action_for_with_options(workspace, "shell", args_text, caps.clone(), "", false)?)
+    } catch {
+        _ => .None,
+    }
+    let .Some(action) = parsed else {
+        return RpcToolActionResult { ok: false, content: "", uncertain: false, error: "invalid shell command" }
+    }
+    let decision = harness.tools.permission_decision(mode, action.clone())
+    if decision is .Deny {
+        return RpcToolActionResult { ok: false, content: "", uncertain: false, error: "permission denied" }
+    }
+    if decision is .Ask && !approved {
+        return RpcToolActionResult { ok: false, content: "", uncertain: false, error: "permission required" }
+    }
+    let hook_denial = rpc_action_shell_hooks_denial(workspace.clone(), action.clone(), approved || mode is .Auto)
+    if !hook_denial.is_empty() {
+        return RpcToolActionResult { ok: false, content: "", uncertain: false, error: hook_denial }
+    }
+    let completion = harness.tools.run_action_for(workspace, move action, true, caps, spawn)
+    let ok = !completion.content.starts_with("ERROR")
+    RpcToolActionResult { ok, content: completion.content.clone(), uncertain: completion.uncertain, error: if ok { "" } else { completion.content } }
+}
+
+pub fn rpc_apply_usage_fields(mut agent: harness.agent.Agent, root: std.json.Value) {
+    agent.usage.input += rpc_action_u64(root.clone(), "input", rpc_action_u64(root.clone(), "usage_input", 0u64))
+    agent.usage.output += rpc_action_u64(root.clone(), "output", rpc_action_u64(root.clone(), "usage_output", 0u64))
+    agent.usage.cache_read += rpc_action_u64(root.clone(), "cacheRead", rpc_action_u64(root.clone(), "cache_read", rpc_action_u64(root.clone(), "usage_cache_read", 0u64)))
+    agent.usage.cache_write += rpc_action_u64(root.clone(), "cacheWrite", rpc_action_u64(root.clone(), "cache_write", rpc_action_u64(root.clone(), "usage_cache_write", 0u64)))
+    agent.usage.reasoning += rpc_action_u64(root.clone(), "reasoning", rpc_action_u64(root.clone(), "usage_reasoning", 0u64))
+    agent.total_cost_micros += rpc_action_u64(root.clone(), "costMicros", rpc_action_u64(root.clone(), "cost_micros", 0u64))
+}
+
+pub fn rpc_action_notice_line(action: ExtensionActionRequest, ok: bool, error: str, secrets: [str]) -> str {
+    let out = "{\"type\":\"extension_action_result\",\"id\":${std.text.show(action.id)},\"extension\":${std.json.encode<str>(action.extension.clone())},\"operation\":${std.json.encode<str>(action.operation.clone())},\"ok\":${if ok { "true" } else { "false" }}"
+    if !error.is_empty() {
+        out.push(",\"error\":${cli_redact_json(error, secrets)}")
+    }
+    out.push("}\n")
+    out
+}
+
 priv fn rpc_control_new() -> RpcControl {
     RpcControl {
         steering: Vec.new<str>(),
@@ -136,6 +496,16 @@ priv fn rpc_control_new() -> RpcControl {
         shutdown: false,
         eof: false,
     }
+}
+
+priv fn rpc_reply_if(internal: bool, value: str) needs { std.sys.Stdio } {
+    if internal { return }
+    let _ = cli_write_line(value)
+}
+
+pub fn rpc_emit_ui_prompt_hook(workspace: str, event: str, prompt: str, kind: str, result: str, approved: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let payload = std.json.encode(harness.extension.HookUiPrompt { prompt: prompt.clone(), kind: kind.clone(), result: result.clone() })
+    let _ = harness.app.run_extension_hooks_in(workspace, event, payload, approved)
 }
 
 priv fn rpc_response(command: str, id: str, success: bool, data: str, error: str, secrets: [str]) -> str {
@@ -620,6 +990,15 @@ priv fn rpc_generated_session(prefix: str, session_dir: Option<str>) -> Option<(
     .None
 }
 
+priv fn rpc_named_new_session(name: str, session_dir: Option<str>) -> Option<(str, SessionPaths)> needs { std.sys.Env, std.sys.Fs } {
+    if !valid_session_dir_name(name.clone()) { return .None }
+    let paths_opt = resolve_session_paths(name.clone(), session_dir)
+    let .Some(paths) = paths_opt else { return .None }
+    let dir = std.path.parent(paths.log) ?? "."
+    if std.sys.Fs.exists(dir) ?? false { return .None }
+    .Some((name.clone(), paths))
+}
+
 priv fn rpc_remove_session_dir(paths: SessionPaths) needs { std.sys.Fs } {
     let dir = std.path.parent(paths.log) ?? "."
     let _: Option<()> = try {
@@ -884,6 +1263,7 @@ priv fn rpc_start_agent_with_contexts(config: harness.provider.ProviderConfig, w
 }
 
 priv fn rpc_run_prompt(config: harness.provider.ProviderConfig, workspace: str, move prompt: str, move images: Vec<harness.provider.ImageBlock>, move contexts: Vec<str>, approve_all: bool, move store: SessionStore, move resume_state: Option<harness.session.AgentState>, initialized: bool, secrets: [str], input: std.sync.Channel<RpcInput>, mut control: RpcControl) -> (Option<harness.session.AgentState>, SessionStore, bool, bool, str) needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let pre_aborted = control.aborted || harness.app.extension_action_take_abort(workspace.clone())
     control.aborted = false
     let hooks_approved = approve_all || config.permission_mode is .Auto
     let resumed_state = resume_state.is_some()
@@ -904,11 +1284,24 @@ priv fn rpc_run_prompt(config: harness.provider.ProviderConfig, workspace: str, 
         return (.None, store, true, false, "RPC output failed")
     }
     cli_write_user_turn(prompt, secrets)
+    if pre_aborted {
+        control.aborted = true
+        control.steering.clear()
+        control.follow_up.clear()
+        let _ = cli_write_line(cli_queue_update_line(control.steering.view_of(), control.follow_up.view_of(), secrets))
+    }
     let failed = false
     let message = ""
     loop {
         rpc_drain_input(input, mut control, secrets)
-        if control.aborted {
+        let queued_abort = harness.app.extension_action_take_abort(workspace.clone())
+        if control.aborted || queued_abort {
+            control.aborted = true
+            control.steering.clear()
+            control.follow_up.clear()
+            if queued_abort {
+                let _ = cli_write_line(cli_queue_update_line(control.steering.view_of(), control.follow_up.view_of(), secrets))
+            }
             let snapshot = harness.agent.Agent.snapshot(agent)
             store = store.record(agent)
             let (next_store, flushed) = store.flush(agent, true)
@@ -916,11 +1309,13 @@ priv fn rpc_run_prompt(config: harness.provider.ProviderConfig, workspace: str, 
             if flushed {
                 let _ = cli_write_line(CLI_EVENT_AGENT_SETTLED_ABORTED)
             }
+            control.aborted = false
             session.abort()
             harness.agent.Agent.close(move agent)
             return (.Some(snapshot), store, true, false, message)
         }
-        let (next_agent, next_session, event) = harness.agent.Agent.next_with_hooks(move agent, move session, { event, payload => harness.app.extension_hook_decision(event, payload, hooks_approved) })
+        harness.app.attach_runtime_mcp_tools(mut agent.config, workspace.clone())
+        let (next_agent, next_session, event) = harness.agent.Agent.next_with_hooks(move agent, move session, { event, payload => harness.app.extension_hook_decision_in(workspace.clone(), event, payload, hooks_approved) })
         agent = next_agent
         session = next_session
         store = store.record(agent)
@@ -956,7 +1351,7 @@ priv fn rpc_run_prompt(config: harness.provider.ProviderConfig, workspace: str, 
                 } else {
                     let _ = cli_write_line(cli_permission_request_line(action, secrets))
                     agent = harness.agent.Agent.decide(move agent, false)
-                    let (rejected_agent, rejected_session, _) = harness.agent.Agent.next_with_hooks(move agent, move session, { event, payload => harness.app.extension_hook_decision(event, payload, hooks_approved) })
+                    let (rejected_agent, rejected_session, _) = harness.agent.Agent.next_with_hooks(move agent, move session, { event, payload => harness.app.extension_hook_decision_in(workspace.clone(), event, payload, hooks_approved) })
                     agent = rejected_agent
                     session = rejected_session
                     store = store.record(agent)
@@ -1020,6 +1415,7 @@ priv fn rpc_run_prompt(config: harness.provider.ProviderConfig, workspace: str, 
         if terminal { break }
     }
     let snapshot = harness.agent.Agent.snapshot(agent)
+    control.aborted = false
     session.abort()
     harness.agent.Agent.close(move agent)
     (.Some(snapshot), store, true, failed, message)
@@ -1084,10 +1480,16 @@ priv fn rpc_run_bash(command_id: str, workspace: str, raw_command: str, exclude_
         let _ = cli_write_line(rpc_response("bash", command_id, false, "", "shell command is empty, too large, or contains NUL", secrets))
         return
     }
+    let shell_approved = approved || mode is .Auto
     let shell_payload = std.json.encode(harness.extension.HookUserShell { command: raw_command.clone(), cwd: workspace.clone() })
-    let shell_hook = harness.app.run_extension_hooks("user_shell", shell_payload, approved || mode is .Auto)
+    let shell_hook = harness.app.run_extension_hooks_in(workspace.clone(), "user_shell", shell_payload.clone(), shell_approved)
     if shell_hook.decision == "deny" {
         let _ = cli_write_line(rpc_response("bash", command_id, false, "", "extension hook denied: ${shell_hook.message}", secrets))
+        return
+    }
+    let bash_hook = harness.app.run_extension_hooks_in(workspace.clone(), "user_bash", shell_payload, shell_approved)
+    if bash_hook.decision == "deny" {
+        let _ = cli_write_line(rpc_response("bash", command_id, false, "", "extension hook denied: ${bash_hook.message}", secrets))
         return
     }
     let args_json = "{\"command\":${std.json.encode<str>(raw_command.clone())}}"
@@ -1226,14 +1628,14 @@ priv fn rpc_ui_tui_only(kind: str) -> bool {
     kind == "widget" || kind == "header" || kind == "footer" || kind == "renderer"
 }
 
-priv fn rpc_ui_descriptors_json(interactive: bool) -> str needs { std.sys.Env, std.sys.Fs } {
+priv fn rpc_ui_descriptors_json(interactive: bool, workspace: str) -> str needs { std.sys.Env, std.sys.Fs } {
     let lock_opt: Option<ExtensionLock> = try {
         .Some(harness.app.load_lock()?)
     } catch {
         std.sys.IoError { .. } => .None,
     }
     let lock = match lock_opt { .Some(value) => value, .None => harness.app.empty_lock() }
-    let rows = harness.app.ui_renderer_rows(lock)
+    let rows = harness.app.ui_renderer_rows_with_registry(lock, workspace)
     let out = "{\"interactive\":${if interactive { "true" } else { "false" }},\"kinds\":[\"dialog\",\"picker\",\"notification\",\"widget\",\"header\",\"footer\",\"editor\",\"renderer\"],\"descriptors\":{\"renderers\":["
     let first = true
     for row in rows.view_of() {
@@ -1582,6 +1984,17 @@ priv fn rpc_ui_wait_response(input: std.sync.Channel<RpcInput>, mut control: Rpc
     }
 }
 
+pub fn rpc_ui_result_label(result: RpcUiResult) -> str {
+    if !result.ok { return "error" }
+    if result.cancelled { return "cancelled" }
+    if result.has_confirmed {
+        if result.confirmed { return "confirmed" }
+        return "rejected"
+    }
+    if result.has_value { return "value" }
+    "done"
+}
+
 priv fn rpc_ui_result_json(request_id: str, result: RpcUiResult) -> str {
     let out = "{\"requestId\":${std.json.encode<str>(request_id)},\"cancelled\":${if result.cancelled { "true" } else { "false" }}"
     if result.has_confirmed { out.push(",\"confirmed\":${if result.confirmed { "true" } else { "false" }}") }
@@ -1749,6 +2162,7 @@ pub fn rpc_main(args: [str]) -> u8 needs { std.sys.Env, std.sys.Process, std.sys
     if !session_label.is_empty() && !no_session {
         if !cli_write_session_meta(.Some(session_label.clone()), session_dir.clone(), display_name.clone(), workspace.clone(), config.clone()) { return 1u8 }
     }
+    rpc_emit_resources_discover(workspace.clone(), rpc_hooks_approved(approve_all, config.clone()))
     let resolved: Option<()> = resolve_startup_instructions_with_options(mut config, workspace, !config.no_context_files, resources.no_skills, resources.explicit_skills.view_of())
     if resolved.is_none() {
         std.sys.Stdio.eprintln("harness: content resolution failed; run harness doctor")
@@ -1787,6 +2201,12 @@ priv fn rpc_commands_payload(workspace: str, include_prompts: bool, include_skil
     let seen = Vec.new<str>()
     seen.push("compact")
     seen.push("reload")
+    let lock_opt: Option<ExtensionLock> = try {
+        .Some(harness.app.load_lock()?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let lock = match lock_opt { .Some(value) => value, .None => harness.app.empty_lock() }
     match harness.app.extension_manifest_rows_timeout(workspace.clone(), 2_000_000_000u64) {
         .Some(bundle) => {
             for command in bundle.commands.view_of() {
@@ -1796,6 +2216,12 @@ priv fn rpc_commands_payload(workspace: str, include_prompts: bool, include_skil
             }
         },
         .None => (),
+    }
+    let dynamic_commands = harness.app.extension_command_rows_in(lock.clone(), workspace.clone())
+    for command in dynamic_commands.view_of() {
+        if command.name.is_empty() || seen.contains(command.name.clone()) { continue }
+        seen.push(command.name.clone())
+        out.push(",{\"name\":${std.json.encode<str>(command.name.clone())},\"description\":${std.json.encode<str>(command.description.clone())},\"source\":\"extension\"}")
     }
     if include_prompts || include_skills || explicit_skills.len() > 0u64 || explicit_prompt_templates.len() > 0u64 {
         match harness.app.prompt_commands_timeout_with_options(workspace.clone(), 2_000_000_000u64, include_prompts, include_skills, explicit_prompt_templates, explicit_skills) {
@@ -1824,12 +2250,393 @@ priv fn rpc_commands_payload(workspace: str, include_prompts: bool, include_skil
             .None => (),
         }
     }
+    out.push("],\"shortcuts\":[")
+    let shortcuts = harness.app.extension_shortcut_rows_in(lock, workspace.clone())
+    let shortcut_first = true
+    for row in shortcuts.view_of() {
+        if !shortcut_first { out.push(",") }
+        shortcut_first = false
+        out.push("{\"extension\":${std.json.encode<str>(row.extension.clone())},\"chord\":${std.json.encode<str>(row.chord.clone())},\"kind\":${std.json.encode<str>(row.kind.clone())},\"target\":${std.json.encode<str>(row.target.clone())},\"active\":${if row.active { "true" } else { "false" }},\"conflict\":${std.json.encode<str>(row.conflict.clone())}}")
+    }
     out.push("]}")
     out
 }
 
+pub fn rpc_action_value(root: std.json.Value, key: str) -> Option<std.json.Value> {
+    let value: Option<std.json.Value> = try {
+        .Some(std.json.Value.get(root.clone(), key.clone())?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    value
+}
+
+priv fn rpc_persist_state_snapshot(move config: harness.provider.ProviderConfig, move workspace: str, move store: SessionStore, state: Option<harness.session.AgentState>) -> (SessionStore, bool) needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
+    if store.log_path().is_empty() || !(std.sys.Fs.exists(store.log_path()) ?? false) { return (store, true) }
+    let .Some(current) = state else { return (store, true) }
+    let agent = harness.agent.Agent.resume(config, workspace, current)
+    let next_store = store.record(agent)
+    let (flushed_store, ok) = next_store.flush(agent, true)
+    harness.agent.Agent.close(move agent)
+    (flushed_store, ok)
+}
+
+priv fn rpc_merge_compaction_state(previous: Option<harness.session.AgentState>, snapshot: harness.session.AgentState) -> harness.session.AgentState {
+    match previous {
+        .Some(base) => {
+            let merged = snapshot.clone()
+            merged.tree = base.tree.clone()
+            merged.leaf = base.leaf.clone()
+            merged.router_state = base.router_state.clone()
+            merged.custom_entries = base.custom_entries.clone()
+            merged.custom_messages = base.custom_messages.clone()
+            merged.session_name = base.session_name.clone()
+            merged.labels = base.labels.clone()
+            merged
+        },
+        .None => snapshot,
+    }
+}
+
+pub fn rpc_compact_session(move config: harness.provider.ProviderConfig, workspace: str, move store: SessionStore, resume_state: Option<harness.session.AgentState>, instructions: str, approved: bool) -> (SessionStore, Option<harness.session.AgentState>, bool, u64) needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let .Some(state) = resume_state else { return (store, .None, false, 0u64) }
+    let previous = state.clone()
+    let agent = harness.agent.Agent.resume(config, workspace.clone(), state)
+    let (next_agent, compacted) = harness.agent.Agent.compact_now_with_hooks(move agent, instructions, { event, payload => harness.app.extension_hook_decision_in(workspace.clone(), event, payload, approved) })
+    let snapshot = harness.agent.Agent.snapshot(next_agent)
+    let next_store = store.record(next_agent)
+    let (flushed_store, _ok) = next_store.flush(next_agent, true)
+    let summary_upto = snapshot.summary_upto
+    harness.agent.Agent.close(move next_agent)
+    let merged = rpc_merge_compaction_state(.Some(previous), snapshot)
+    (flushed_store, .Some(merged), compacted, summary_upto)
+}
+
+priv fn rpc_action_fail(move action: ExtensionActionRequest, move message: str, secrets: [str]) needs { std.sys.Stdio } {
+    let _ = cli_write_line(rpc_action_notice_line(action, false, message, secrets))
+}
+
+priv fn rpc_navigate_tree(move config: harness.provider.ProviderConfig, move workspace: str, move store: SessionStore, resume_state: Option<harness.session.AgentState>, move target: str, approved: bool) -> (SessionStore, Option<harness.session.AgentState>, bool, str) needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let (store_tree, store_leaf) = store.tree()
+    let state_opt: Option<harness.session.AgentState> = match resume_state.clone() {
+        .Some(current) => {
+            let normalized: Option<harness.session.AgentState> = try {
+                .Some(harness.session.ensure_agent_tree(current.clone())?)
+            } catch {
+                _ => .None,
+            }
+            normalized
+        },
+        .None => .None,
+    }
+    let tree: Vec<harness.session.TreeEntry> = if !store_tree.is_empty() { store_tree.clone() } else {
+        match state_opt.clone() {
+            .Some(state) => state.tree.clone(),
+            .None => Vec.new<harness.session.TreeEntry>(),
+        }
+    }
+    if tree.is_empty() { return (store, resume_state.clone(), false, "no session tree is available") }
+    let current_leaf = if !store_leaf.is_empty() { store_leaf.clone() } else {
+        match state_opt.clone() { .Some(state) => state.leaf.clone(), .None => "" }
+    }
+    let before = rpc_session_before_switch_in(workspace.clone(), "session_before_tree", current_leaf.clone(), target, approved)
+    if !before.allowed { return (store, resume_state.clone(), false, if before.message.is_empty() { "session_before_tree denied" } else { "extension hook denied: ${before.message}" }) }
+    let target_leaf = before.target
+    let messages_opt = harness.session.branch_messages(tree.view_of(), target_leaf.clone())
+    let .Some(messages) = messages_opt else { return (store, resume_state.clone(), false, "unknown session tree target") }
+    let (selected_store, leaf_ok) = store.select_leaf(target_leaf.clone())
+    let next_store = selected_store
+    if !leaf_ok { return (next_store, resume_state.clone(), false, "unknown session tree target") }
+    let updated_state: Option<harness.session.AgentState> = match resume_state.clone() {
+        .Some(state) => {
+            let base = match state_opt.clone() { .Some(value) => value, .None => state.clone() }
+            base.tree = tree.clone()
+            base.leaf = target_leaf.clone()
+            base.messages = messages.clone()
+            base.router_state = harness.session.router_state_for_leaf(tree.view_of(), target_leaf.clone()) ?? ""
+            .Some(base)
+        },
+        .None => .None,
+    }
+    let (persisted_store, ok) = rpc_persist_state_snapshot(config, workspace.clone(), next_store, updated_state.clone())
+    if !ok { return (persisted_store, updated_state, false, "session tree persistence failed") }
+    rpc_emit_session_switch_in(workspace.clone(), "session_tree", current_leaf, target_leaf, approved)
+    (persisted_store, updated_state, true, "")
+}
+
+priv fn rpc_drain_extension_actions(mut config: harness.provider.ProviderConfig, workspace: str, mut session_label: str, no_session: bool, no_extensions: bool, mut store: SessionStore, mut resume_state: Option<harness.session.AgentState>, mut initialized: bool, mut last_text: str, secrets: [str], approve_all: bool, mut control: RpcControl) needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let actions = harness.app.extension_action_drain(workspace.clone())
+    for action in actions.view_of() {
+        let request = action.clone()
+        if !harness.app.extension_action_operation_valid(action.operation.clone()) {
+            rpc_action_fail(move request, "unsupported extension action", secrets)
+            continue
+        }
+        let parsed = rpc_action_payload(action.payload.clone())
+        let .Some(root) = parsed else {
+            rpc_action_fail(move request, "malformed extension action payload", secrets)
+            continue
+        }
+        let approved = rpc_hooks_approved(approve_all, config.clone())
+        let operation = action.operation.clone()
+        if operation == "session.compact" {
+            let instructions = rpc_action_first_str(root.clone(), ["instructions", "summary", "reason"]) ?? ""
+            let (next_store, next_state, compacted, summary_upto) = rpc_compact_session(config.clone(), workspace.clone(), move store, resume_state, instructions, approved)
+            store = next_store
+            resume_state = next_state
+            let _ = cli_write_line(cli_compaction_line("manual", summary_upto, compacted, secrets))
+            if !compacted { rpc_action_fail(move request, "nothing to compact or summarization failed", secrets) }
+        } else if operation == "session.rename" {
+            let name_opt = rpc_action_first_str(root.clone(), ["name", "session", "target", "newName"])
+            let .Some(name) = name_opt else {
+                rpc_action_fail(move request, "session.rename requires name", secrets)
+                continue
+            }
+            if name.is_empty() || name.len() > 64u64 || rpc_display_name_invalid(name.clone()) {
+                rpc_action_fail(move request, "invalid session name", secrets)
+                continue
+            }
+            let log_path = store.log_path()
+            if log_path.is_empty() {
+                rpc_action_fail(move request, "session.rename requires a durable session", secrets)
+                continue
+            }
+            let paths = SessionPaths { log: log_path.clone(), snapshot: store.snapshot_path() }
+            let existing = read_session_meta(paths)
+            let cwd_value = if existing.cwd.is_empty() { workspace.clone() } else { existing.cwd.clone() }
+            let meta = SessionMeta { cwd: cwd_value, name: name.clone(), model: existing.model.clone(), thinking: existing.thinking.clone() }
+            if !write_session_meta(paths, meta) {
+                rpc_action_fail(move request, "session metadata write failed", secrets)
+                continue
+            }
+            if harness.session.valid_session_name(name.clone()) {
+                let labelled = store.set_session_name(name.clone())
+                store = labelled.0
+                match resume_state {
+                    .Some(state) => {
+                        let next_state = state.clone()
+                        harness.session.set_session_name(mut next_state, name.clone())
+                        resume_state = .Some(next_state)
+                    },
+                    .None => (),
+                }
+            }
+            let (persisted, ok) = rpc_persist_state_snapshot(config.clone(), workspace.clone(), move store, resume_state.clone())
+            store = persisted
+            if !ok {
+                rpc_action_fail(move request, "session rename persistence failed", secrets)
+                continue
+            }
+            let event = "{\"type\":\"session_info_changed\",\"name\":${std.json.encode<str>(name.clone())}}\n"
+            let _ = cli_write_line(event)
+            rpc_emit_session_info_changed(session_label.clone(), name, workspace.clone(), approved)
+        } else if operation == "session.label" {
+            let target = rpc_action_first_str(root.clone(), ["entry", "id", "target"]) ?? ""
+            let label_opt = rpc_action_str(root.clone(), "label")
+            let .Some(label) = label_opt else {
+                rpc_action_fail(move request, "session.label requires label", secrets)
+                continue
+            }
+            let (next_store, applied) = store.set_label(target.clone(), label.clone())
+            store = next_store
+            if !applied {
+                rpc_action_fail(move request, "session.label target not found or label invalid", secrets)
+                continue
+            }
+            match resume_state {
+                .Some(state) => {
+                    let next_state = state.clone()
+                    if harness.session.set_session_label(mut next_state, target.clone(), label.clone()) {
+                        resume_state = .Some(next_state)
+                    }
+                },
+                .None => (),
+            }
+            let (persisted, ok) = rpc_persist_state_snapshot(config.clone(), workspace.clone(), move store, resume_state.clone())
+            store = persisted
+            if !ok { rpc_action_fail(move request, "session label persistence failed", secrets) }
+        } else if operation == "session.appendEntry" {
+            let kind_opt = rpc_action_first_str(root.clone(), ["type", "kind"])
+            let .Some(kind) = kind_opt else {
+                rpc_action_fail(move request, "session.appendEntry requires type", secrets)
+                continue
+            }
+            let id = rpc_action_first_str(root.clone(), ["id", "entry"]) ?? "ext-entry-${request.id}"
+            let data_value = rpc_action_value(root.clone(), "data")
+            let data = match data_value {
+                .Some(value) => if value.is_str() { value.as_str() ?? "" } else { value.encode() },
+                .None => "",
+            }
+            let (tree, leaf) = store.tree()
+            let _ = tree
+            let entry = harness.session.CustomEntry { id: id.clone(), branch: leaf.clone(), kind: kind.clone(), data: data.clone() }
+            let (next_store, appended) = store.append_custom_entry(entry.clone())
+            store = next_store
+            if !appended {
+                rpc_action_fail(move request, "session.appendEntry was rejected", secrets)
+                continue
+            }
+            match resume_state {
+                .Some(state) => {
+                    let next_state = state.clone()
+                    harness.session.append_custom_entry(mut next_state, entry)
+                    resume_state = .Some(next_state)
+                },
+                .None => (),
+            }
+            let (persisted, ok) = rpc_persist_state_snapshot(config.clone(), workspace.clone(), move store, resume_state.clone())
+            store = persisted
+            if !ok { rpc_action_fail(move request, "session append persistence failed", secrets) }
+        } else if operation == "session.appendUsage" {
+            let .Some(state) = resume_state.clone() else {
+                rpc_action_fail(move request, "session.appendUsage requires an active session state", secrets)
+                continue
+            }
+            let next_state = state.clone()
+            next_state.usage_input += rpc_action_u64(root.clone(), "input", rpc_action_u64(root.clone(), "usage_input", 0u64))
+            next_state.usage_output += rpc_action_u64(root.clone(), "output", rpc_action_u64(root.clone(), "usage_output", 0u64))
+            let cache_read = rpc_action_u64(root.clone(), "cacheRead", rpc_action_u64(root.clone(), "cache_read", rpc_action_u64(root.clone(), "usage_cache_read", 0u64)))
+            let cache_write = rpc_action_u64(root.clone(), "cacheWrite", rpc_action_u64(root.clone(), "cache_write", rpc_action_u64(root.clone(), "usage_cache_write", 0u64)))
+            next_state.usage_cache_read += cache_read
+            next_state.usage_cache_write += cache_write
+            next_state.usage_reasoning += rpc_action_u64(root.clone(), "reasoning", rpc_action_u64(root.clone(), "usage_reasoning", 0u64))
+            next_state.cost_micros += rpc_action_u64(root.clone(), "costMicros", rpc_action_u64(root.clone(), "cost_micros", 0u64))
+            resume_state = .Some(next_state.clone())
+            let (persisted, ok) = rpc_persist_state_snapshot(config.clone(), workspace.clone(), move store, .Some(next_state))
+            store = persisted
+            if !ok { rpc_action_fail(move request, "session usage persistence failed", secrets) }
+        } else if operation == "session.abort" {
+            control.steering.clear()
+            control.follow_up.clear()
+            let _ = cli_write_line(cli_queue_update_line(control.steering.view_of(), control.follow_up.view_of(), secrets))
+            rpc_action_fail(move request, "session.abort requires an active prompt", secrets)
+        } else if operation == "session.reload" {
+            if !no_extensions { harness.app.attach_runtime_mcp_tools(mut config, workspace.clone()) }
+            let reload_payload = std.json.encode(harness.extension.HookReload { reason: "extension action" })
+            let _ = harness.app.run_extension_hooks_in(workspace.clone(), "reload", reload_payload, approved)
+            rpc_emit_resources_discover(workspace.clone(), approved)
+        } else if operation == "session.new" {
+            let line = "{\"type\":\"new_session\",\"internal\":true"
+            let name = rpc_action_first_str(root.clone(), ["name", "target"])
+            if name is .Some(value) && !value.is_empty() {
+                line.push(",\"name\":${std.json.encode<str>(value)}")
+            }
+            line.push("}\n")
+            control.pending.push(RpcInput { kind: RPC_KIND_LINE, line: line })
+        } else if operation == "session.switch" {
+            let target_opt = rpc_action_first_str(root.clone(), ["target", "name", "session"])
+            let .Some(target) = target_opt else {
+                rpc_action_fail(move request, "session.switch requires target", secrets)
+                continue
+            }
+            let clean = "{\"type\":\"switch_session\",\"sessionPath\":${std.json.encode<str>(target)},\"internal\":true}\n"
+            control.pending.push(RpcInput { kind: RPC_KIND_LINE, line: clean })
+        } else if operation == "session.fork" {
+            let entry = rpc_action_first_str(root.clone(), ["entry", "entryId", "id"]) ?? ""
+            if entry.is_empty() {
+                rpc_action_fail(move request, "session.fork requires entry", secrets)
+                continue
+            }
+            let line = "{\"type\":\"fork\",\"internal\":true,\"entryId\":${std.json.encode<str>(entry)}"
+            let name = rpc_action_first_str(root.clone(), ["name", "target"])
+            if name is .Some(value) && !value.is_empty() {
+                line.push(",\"name\":${std.json.encode<str>(value)}")
+            }
+            line.push("}\n")
+            control.pending.push(RpcInput { kind: RPC_KIND_LINE, line: line })
+        } else if operation == "session.navigateTree" {
+            let target = rpc_action_first_str(root.clone(), ["entry", "id", "leaf", "target"]) ?? ""
+            if target.is_empty() {
+                rpc_action_fail(move request, "session.navigateTree requires entry", secrets)
+                continue
+            }
+            let (next_store, next_state, ok, error) = rpc_navigate_tree(config.clone(), workspace.clone(), move store, resume_state, target, approved)
+            store = next_store
+            resume_state = next_state
+            if !ok { rpc_action_fail(move request, error, secrets) }
+        } else if operation == "model.set" {
+            let model_opt = rpc_action_first_str(root.clone(), ["model", "id"])
+            let .Some(model) = model_opt else {
+                rpc_action_fail(move request, "model.set requires model", secrets)
+                continue
+            }
+            let provider = rpc_action_first_str(root.clone(), ["provider"]) ?? ""
+            if !provider.is_empty() {
+                let current = if !config.provider_id.is_empty() { config.provider_id.clone() } else { harness.app.provider_kind_label(config.clone()) }
+                if provider != current && provider != harness.app.provider_kind_label(config.clone()) {
+                    rpc_action_fail(move request, "model provider switching is not supported", secrets)
+                    continue
+                }
+            }
+            let previous = harness.provider.ProviderConfig.model(config.clone())
+            let turn = match resume_state { .Some(state) => state.provider_turn, .None => 0u64 }
+            let selected = rpc_model_select_apply_in(workspace.clone(), mut config, turn, previous, model, approved)
+            let .Some(chosen) = selected else {
+                rpc_action_fail(move request, "invalid model id", secrets)
+                continue
+            }
+            match resume_state {
+                .Some(state) => {
+                    let next_state = state.clone()
+                    next_state.model = chosen
+                    next_state.thinking = config.thinking.clone()
+                    resume_state = .Some(next_state)
+                },
+                .None => (),
+            }
+        } else if operation == "thinking.set" {
+            let level_opt = rpc_action_first_str(root.clone(), ["level", "thinking"])
+            let .Some(level) = level_opt else {
+                rpc_action_fail(move request, "thinking.set requires level", secrets)
+                continue
+            }
+            let previous = config.thinking.clone()
+            let turn = match resume_state { .Some(state) => state.provider_turn, .None => 0u64 }
+            let selected = rpc_thinking_select_apply_in(workspace.clone(), mut config, turn, previous, level, approved)
+            let .Some(chosen) = selected else {
+                rpc_action_fail(move request, "invalid thinking level", secrets)
+                continue
+            }
+            let _ = cli_write_line("{\"type\":\"thinking_level_changed\",\"level\":${std.json.encode<str>(chosen.clone())}}\n")
+            match resume_state {
+                .Some(state) => {
+                    let next_state = state.clone()
+                    next_state.thinking = chosen
+                    resume_state = .Some(next_state)
+                },
+                .None => (),
+            }
+        } else if operation == "tools.setActive" {
+            if !no_extensions { harness.app.attach_runtime_mcp_tools(mut config, workspace.clone()) }
+            let (ok, error) = rpc_action_tools_set_active(workspace.clone(), root)
+            if !ok {
+                rpc_action_fail(move request, error, secrets)
+                continue
+            }
+            if !no_extensions { harness.app.attach_runtime_mcp_tools(mut config, workspace.clone()) }
+        } else if operation == "tools.execute" {
+            if !no_extensions { harness.app.attach_runtime_mcp_tools(mut config, workspace.clone()) }
+            let result = rpc_action_tools_execute(workspace.clone(), root, approved, config.permission_mode, config.capabilities.clone(), config.capability_spawn.clone())
+            if !result.ok {
+                rpc_action_fail(move request, if result.error.is_empty() { "tool execution failed" } else { result.error }, secrets)
+            }
+        } else if operation == "process.exec" {
+            let result = rpc_action_process_exec(workspace.clone(), root, approve_all, config.permission_mode, config.capabilities.clone(), config.capability_spawn.clone())
+            if !result.ok {
+                rpc_action_fail(move request, if result.error.is_empty() { "process execution failed" } else { result.error }, secrets)
+            }
+        } else {
+            rpc_action_fail(move request, "unsupported extension action", secrets)
+        }
+        let _ = initialized
+        let _ = last_text
+        let _ = no_session
+    }
+}
+
 priv fn rpc_server_loop(mut config: harness.provider.ProviderConfig, workspace: str, mut session_label: str, session_dir: Option<str>, no_session: bool, virtual_base: bool, system_override: Option<str>, append_system: Option<str>, no_skills: bool, no_prompt_templates: bool, no_extensions: bool, no_themes: bool, explicit_skills: Vec<str>, explicit_prompt_templates: Vec<str>, mut steering_mode: str, mut follow_up_mode: str, mut auto_compaction: bool, mut auto_retry: bool, mut extension_interactive: bool, mut ui_counter: u64, mut initialized: bool, mut last_text: str, mut store: SessionStore, mut resume_state: Option<harness.session.AgentState>, secrets: Vec<str>, approve_all: bool, input: std.sync.Channel<RpcInput>, mut control: RpcControl) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
     loop {
+        rpc_drain_extension_actions(mut config, workspace.clone(), mut session_label, no_session, no_extensions, mut store, mut resume_state, mut initialized, mut last_text, secrets.view_of(), approve_all, mut control)
         let next: Option<RpcInput> = if !control.pending.is_empty() {
             rpc_pop_pending(mut control.pending)
         } else {
@@ -1941,8 +2748,23 @@ priv fn rpc_server_loop(mut config: harness.provider.ProviderConfig, workspace: 
                 let _ = cli_write_line(rpc_response("set_thinking_level", id, false, "", "invalid thinking level", secrets.view_of()))
                 continue
             }
-            config = harness.provider.ProviderConfig.with_thinking(config, command.level.clone())
-            let _ = cli_write_line("{\"type\":\"thinking_level_changed\",\"level\":${std.json.encode<str>(command.level.clone())}}\n")
+            let approved = rpc_hooks_approved(approve_all, config.clone())
+            let previous = config.thinking.clone()
+            let turn = match resume_state { .Some(state) => state.provider_turn, .None => 0u64 }
+            let selected = rpc_thinking_select_apply_in(workspace.clone(), mut config, turn, previous, command.level.clone(), approved)
+            let .Some(chosen) = selected else {
+                let _ = cli_write_line(rpc_response("set_thinking_level", id, false, "", "invalid thinking level", secrets.view_of()))
+                continue
+            }
+            let _ = cli_write_line("{\"type\":\"thinking_level_changed\",\"level\":${std.json.encode<str>(chosen.clone())}}\n")
+            match resume_state {
+                .Some(state) => {
+                    let next_state = state.clone()
+                    next_state.thinking = chosen
+                    resume_state = .Some(next_state)
+                },
+                .None => (),
+            }
             let _ = cli_write_line(rpc_response("set_thinking_level", id, true, "{}", "", secrets.view_of()))
         } else if command.r#type == "set_permission_mode" {
             let parsed_mode = harness.tools.PermissionMode.parse(command.mode.clone())
@@ -1963,17 +2785,37 @@ priv fn rpc_server_loop(mut config: harness.provider.ProviderConfig, workspace: 
                 let _ = cli_write_line(rpc_response("set_model", id, false, "", "invalid model id", secrets.view_of()))
                 continue
             }
-            config = harness.provider.ProviderConfig.with_model(config, command.modelId.clone())
-            let data = "{\"provider\":${std.json.encode<str>(command.provider.clone())},\"id\":${std.json.encode<str>(command.modelId.clone())}}"
+            let approved = rpc_hooks_approved(approve_all, config.clone())
+            let previous = harness.provider.ProviderConfig.model(config.clone())
+            let turn = match resume_state { .Some(state) => state.provider_turn, .None => 0u64 }
+            let selected = rpc_model_select_apply_in(workspace.clone(), mut config, turn, previous, command.modelId.clone(), approved)
+            let .Some(chosen) = selected else {
+                let _ = cli_write_line(rpc_response("set_model", id, false, "", "invalid model id", secrets.view_of()))
+                continue
+            }
+            match resume_state {
+                .Some(state) => {
+                    let next_state = state.clone()
+                    next_state.model = chosen.clone()
+                    next_state.thinking = config.thinking.clone()
+                    resume_state = .Some(next_state)
+                },
+                .None => (),
+            }
+            let data = "{\"provider\":${std.json.encode<str>(command.provider.clone())},\"id\":${std.json.encode<str>(chosen)}}"
             let _ = cli_write_line(rpc_response("set_model", id, true, data, "", secrets.view_of()))
         } else if command.r#type == "set_session_name" {
             if !no_session && !session_label.is_empty() {
-                let .Some(paths) = resolve_session_paths(session_label, session_dir.clone()) else { continue }
+                let .Some(paths) = resolve_session_paths(session_label, session_dir.clone()) else {
+                    let _ = cli_write_line(rpc_response("set_session_name", id, false, "", "session path is unavailable", secrets.view_of()))
+                    continue
+                }
                 let existing = read_session_meta(paths)
-                let event = "{\"type\":\"session_info_changed\",\"name\":${std.json.encode<str>(command.name)}}\n"
-                let _ = write_session_meta(paths, SessionMeta { cwd: existing.cwd, name: move command.name, model: existing.model.clone(), thinking: existing.thinking.clone() })
+                let event = "{\"type\":\"session_info_changed\",\"name\":${std.json.encode<str>(command.name.clone())}}\n"
+                let _ = write_session_meta(paths, SessionMeta { cwd: existing.cwd, name: command.name.clone(), model: existing.model.clone(), thinking: existing.thinking.clone() })
                 let _ = cli_write_line(event)
             }
+            rpc_emit_session_info_changed(session_label.clone(), command.name.clone(), workspace.clone(), rpc_hooks_approved(approve_all, config.clone()))
             let _ = cli_write_line(rpc_response("set_session_name", id, true, "{}", "", secrets.view_of()))
         } else if command.r#type == "get_last_assistant_text" {
             let text_value = if !last_text.is_empty() {
@@ -2004,9 +2846,24 @@ priv fn rpc_server_loop(mut config: harness.provider.ProviderConfig, workspace: 
             let _ = cli_write_line(rpc_response("abort_bash", id, true, "{}", "", secrets.view_of()))
         } else if command.r#type == "cycle_thinking_level" {
             let next_level = rpc_thinking_level_next(config.thinking.clone())
-            config = harness.provider.ProviderConfig.with_thinking(config, next_level.clone())
-            let _ = cli_write_line("{\"type\":\"thinking_level_changed\",\"level\":${std.json.encode<str>(next_level.clone())}}\n")
-            let data = "{\"level\":${std.json.encode<str>(next_level)}}"
+            let approved = rpc_hooks_approved(approve_all, config.clone())
+            let previous = config.thinking.clone()
+            let turn = match resume_state { .Some(state) => state.provider_turn, .None => 0u64 }
+            let selected = rpc_thinking_select_apply_in(workspace.clone(), mut config, turn, previous, next_level, approved)
+            let .Some(chosen) = selected else {
+                let _ = cli_write_line(rpc_response("cycle_thinking_level", id, false, "", "invalid thinking level", secrets.view_of()))
+                continue
+            }
+            let _ = cli_write_line("{\"type\":\"thinking_level_changed\",\"level\":${std.json.encode<str>(chosen.clone())}}\n")
+            match resume_state {
+                .Some(state) => {
+                    let next_state = state.clone()
+                    next_state.thinking = chosen.clone()
+                    resume_state = .Some(next_state)
+                },
+                .None => (),
+            }
+            let data = "{\"level\":${std.json.encode<str>(chosen)}}"
             let _ = cli_write_line(rpc_response("cycle_thinking_level", id, true, data, "", secrets.view_of()))
         } else if command.r#type == "bash" {
             rpc_run_bash(command.id.clone(), workspace, command.command.clone(), command.excludeFromContext, approve_all || command.approve == .Some(true), config.permission_mode, secrets.view_of(), input, mut control)
@@ -2046,10 +2903,11 @@ priv fn rpc_server_loop(mut config: harness.provider.ProviderConfig, workspace: 
                 let _ = cli_write_line(rpc_response("set_tools", id, true, data, "", secrets.view_of()))
             }
         } else if command.r#type == "get_tools" {
+            if !no_extensions { harness.app.attach_runtime_mcp_tools(mut config, workspace.clone()) }
             let data = rpc_tools_json(config.clone())
             let _ = cli_write_line(rpc_response("get_tools", id, true, data, "", secrets.view_of()))
         } else if command.r#type == "get_extension_ui" {
-            let data = rpc_ui_descriptors_json(extension_interactive)
+            let data = rpc_ui_descriptors_json(extension_interactive, workspace.clone())
             let _ = cli_write_line(rpc_response("get_extension_ui", id, true, data, "", secrets.view_of()))
         } else if command.r#type == "set_extension_ui_interactive" {
             if command.interactive is .Some(value) { extension_interactive = value }
@@ -2065,7 +2923,7 @@ priv fn rpc_server_loop(mut config: harness.provider.ProviderConfig, workspace: 
                 continue
             }
             let approved = approve_all || command.approve == .Some(true)
-            let rendered = harness.app.render_extension_ui(command.extension.clone(), command.kind.clone(), approved)
+            let rendered = harness.app.render_extension_ui_hinted(command.extension.clone(), command.kind.clone(), command.target.clone(), command.name.clone(), approved)
             let doc_opt = rendered.0
             let err_opt = rendered.1
             let .Some(document) = doc_opt else {
@@ -2091,7 +2949,10 @@ priv fn rpc_server_loop(mut config: harness.provider.ProviderConfig, workspace: 
             request_line.push(harness.app.encode_ui_document(document.clone()))
             request_line.push("}\n")
             let _ = cli_write_line(request_line)
+            let ui_hooks_approved = rpc_hooks_approved(approve_all, config.clone()) || command.approve == .Some(true)
+            rpc_emit_ui_prompt_hook(workspace.clone(), "ui_prompt_start", command.kind.clone(), command.kind.clone(), "", ui_hooks_approved)
             let result = rpc_ui_wait_response(input, mut control, request_id.clone(), command.kind.clone(), document, secrets.view_of())
+            rpc_emit_ui_prompt_hook(workspace.clone(), "ui_prompt_end", command.kind.clone(), command.kind.clone(), rpc_ui_result_label(result), ui_hooks_approved)
             if !result.ok {
                 let _ = cli_write_line(rpc_response("extension_ui_render", id, false, "", result.error, secrets.view_of()))
                 continue
@@ -2180,43 +3041,60 @@ priv fn rpc_server_loop(mut config: harness.provider.ProviderConfig, workspace: 
                 let _ = cli_write_line(rpc_response("new_session", id, true, "{\"cancelled\":false}", "", secrets.view_of()))
                 continue
             }
-            let generated = rpc_generated_session("session", session_dir)
-            let .Some((target_name, paths)) = generated else {
-                let _ = cli_write_line(rpc_response("new_session", id, false, "", "session directory is unavailable", secrets.view_of()))
+            let generated_opt: Option<(str, SessionPaths)> = if !command.name.is_empty() {
+                rpc_named_new_session(command.name.clone(), session_dir)
+            } else {
+                rpc_generated_session("session", session_dir)
+            }
+            let .Some((target_name, paths)) = generated_opt else {
+                rpc_reply_if(command.internal, rpc_response("new_session", id, false, "", "session directory is unavailable", secrets.view_of()))
                 continue
             }
-            let switch_payload = std.json.encode(harness.extension.HookSwitch { from: session_label.clone(), to: target_name.clone() })
-            let switch_hook = harness.app.run_extension_hooks("session_switch", switch_payload, false)
-            if switch_hook.decision == "deny" {
-                let _ = cli_write_line(rpc_response("new_session", id, true, "{\"cancelled\":true}", "", secrets.view_of()))
+            let approved = rpc_hooks_approved(approve_all, config.clone())
+            let before = rpc_session_before_switch_in(workspace.clone(), "session_before_switch", session_label.clone(), target_name.clone(), approved)
+            if !before.allowed {
+                rpc_reply_if(command.internal, rpc_response("new_session", id, true, "{\"cancelled\":true}", "", secrets.view_of()))
                 continue
+            }
+            let target_name_final = target_name.clone()
+            let paths_final = paths.clone()
+            if before.target != target_name {
+                let renamed = rpc_named_new_session(before.target.clone(), session_dir)
+                let .Some(pair) = renamed else {
+                    rpc_reply_if(command.internal, rpc_response("new_session", id, false, "", "invalid session target", secrets.view_of()))
+                    continue
+                }
+                target_name_final = pair.0
+                paths_final = pair.1
             }
             let fresh = rpc_empty_state(config, workspace)
-            let opened = rpc_open_new_session(paths.clone(), fresh, secrets.view_of())
+            let opened = rpc_open_new_session(paths_final.clone(), fresh, secrets.view_of())
             let .Some((next_store, next_state)) = opened else {
-                rpc_remove_session_dir(paths)
-                let _ = cli_write_line(rpc_response("new_session", id, false, "", "session creation failed", secrets.view_of()))
+                rpc_remove_session_dir(paths_final)
+                rpc_reply_if(command.internal, rpc_response("new_session", id, false, "", "session creation failed", secrets.view_of()))
                 continue
             }
-            if !rpc_write_session_meta(paths.clone(), workspace, "", config.clone()) {
-                rpc_remove_session_dir(paths)
-                let _ = cli_write_line(rpc_response("new_session", id, false, "", "session metadata write failed", secrets.view_of()))
+            if !rpc_write_session_meta(paths_final.clone(), workspace, "", config.clone()) {
+                rpc_remove_session_dir(paths_final)
+                rpc_reply_if(command.internal, rpc_response("new_session", id, false, "", "session metadata write failed", secrets.view_of()))
                 continue
             }
             if !parent_session.is_empty() {
-                if !rpc_write_branch_meta(paths.clone(), parent_session.clone(), "new") {
-                    rpc_remove_session_dir(paths)
-                    let _ = cli_write_line(rpc_response("new_session", id, false, "", "session parent metadata failed", secrets.view_of()))
+                if !rpc_write_branch_meta(paths_final.clone(), parent_session.clone(), "new") {
+                    rpc_remove_session_dir(paths_final)
+                    rpc_reply_if(command.internal, rpc_response("new_session", id, false, "", "session parent metadata failed", secrets.view_of()))
                     continue
                 }
             }
-            session_label = target_name
+            let previous_label = session_label.clone()
+            session_label = target_name_final.clone()
             store = next_store
             resume_state = .Some(next_state)
             initialized = false
             last_text = ""
             control.contexts.clear()
-            let _ = cli_write_line(rpc_response("new_session", id, true, "{\"cancelled\":false}", "", secrets.view_of()))
+            rpc_emit_session_switch_in(workspace.clone(), "session_switch", previous_label, target_name_final, approved)
+            rpc_reply_if(command.internal, rpc_response("new_session", id, true, "{\"cancelled\":false}", "", secrets.view_of()))
         } else if command.r#type == "switch_session" {
             if no_session {
                 let _ = cli_write_line(rpc_response("switch_session", id, false, "", "session switching requires a durable session", secrets.view_of()))
@@ -2224,16 +3102,23 @@ priv fn rpc_server_loop(mut config: harness.provider.ProviderConfig, workspace: 
             }
             let requested = command.sessionPath.clone()
             if requested.is_empty() || requested.len() > 4096u64 || requested.contains("\0") {
-                let _ = cli_write_line(rpc_response("switch_session", id, false, "", "invalid sessionPath", secrets.view_of()))
+                rpc_reply_if(command.internal, rpc_response("switch_session", id, false, "", "invalid sessionPath", secrets.view_of()))
                 continue
             }
-            let paths_opt = resolve_session_paths(requested.clone(), session_dir)
+            let approved = rpc_hooks_approved(approve_all, config.clone())
+            let before = rpc_session_before_switch_in(workspace.clone(), "session_before_switch", session_label.clone(), requested.clone(), approved)
+            if !before.allowed {
+                rpc_reply_if(command.internal, rpc_response("switch_session", id, true, "{\"cancelled\":true}", "", secrets.view_of()))
+                continue
+            }
+            let target_label = before.target
+            let paths_opt = resolve_session_paths(target_label.clone(), session_dir)
             let .Some(paths) = paths_opt else {
-                let _ = cli_write_line(rpc_response("switch_session", id, false, "", "invalid session path", secrets.view_of()))
+                rpc_reply_if(command.internal, rpc_response("switch_session", id, false, "", "invalid session path", secrets.view_of()))
                 continue
             }
             if !(std.sys.Fs.exists(paths.log.clone()) ?? false) {
-                let _ = cli_write_line(rpc_response("switch_session", id, false, "", "session not found", secrets.view_of()))
+                rpc_reply_if(command.internal, rpc_response("switch_session", id, false, "", "session not found", secrets.view_of()))
                 continue
             }
             let opened: Option<(SessionStore, Option<harness.session.AgentState>)> = try {
@@ -2242,28 +3127,23 @@ priv fn rpc_server_loop(mut config: harness.provider.ProviderConfig, workspace: 
                 _ => .None,
             }
             let .Some(pair) = opened else {
-                let _ = cli_write_line(rpc_response("switch_session", id, false, "", "session open failed", secrets.view_of()))
+                rpc_reply_if(command.internal, rpc_response("switch_session", id, false, "", "session open failed", secrets.view_of()))
                 continue
             }
             let .Some(next_state) = pair.1 else {
-                let _ = cli_write_line(rpc_response("switch_session", id, false, "", "session has no resumable state", secrets.view_of()))
+                rpc_reply_if(command.internal, rpc_response("switch_session", id, false, "", "session has no resumable state", secrets.view_of()))
                 continue
             }
-            let target_label = requested.clone()
-            let switch_payload = std.json.encode(harness.extension.HookSwitch { from: session_label.clone(), to: target_label.clone() })
-            let switch_hook = harness.app.run_extension_hooks("session_switch", switch_payload, false)
-            if switch_hook.decision == "deny" {
-                let _ = cli_write_line(rpc_response("switch_session", id, true, "{\"cancelled\":true}", "", secrets.view_of()))
-                continue
-            }
+            let previous_label = session_label.clone()
             let loaded_text = rpc_last_assistant_text(next_state, secrets.view_of())
-            session_label = target_label
+            session_label = target_label.clone()
             store = pair.0
             resume_state = .Some(next_state)
             initialized = false
             last_text = loaded_text
             control.contexts.clear()
-            let _ = cli_write_line(rpc_response("switch_session", id, true, "{\"cancelled\":false}", "", secrets.view_of()))
+            rpc_emit_session_switch_in(workspace.clone(), "session_switch", previous_label, target_label, approved)
+            rpc_reply_if(command.internal, rpc_response("switch_session", id, true, "{\"cancelled\":false}", "", secrets.view_of()))
         } else if command.r#type == "fork" || command.r#type == "clone" {
             let is_fork = command.r#type == "fork"
             if no_session || store.log_path().is_empty() || !(std.sys.Fs.exists(store.log_path()) ?? false) {
@@ -2271,6 +3151,7 @@ priv fn rpc_server_loop(mut config: harness.provider.ProviderConfig, workspace: 
                 continue
             }
             let current_state = rpc_state_for_current(store, resume_state, no_session, config.clone(), workspace, secrets.view_of())
+            let source_leaf = current_state.leaf.clone()
             let fork_text = ""
             if is_fork {
                 let entry_id = command.entryId.clone()
@@ -2349,47 +3230,67 @@ priv fn rpc_server_loop(mut config: harness.provider.ProviderConfig, workspace: 
                 rpc_filter_branch_custom_state(mut current_state)
             }
             let prefix = if is_fork { "fork" } else { "clone" }
-            let generated = rpc_generated_session(prefix, session_dir)
-            let .Some((target_name, paths)) = generated else {
-                let _ = cli_write_line(rpc_response(command.r#type.clone(), id, false, "", "session directory is unavailable", secrets.view_of()))
+            let generated_opt: Option<(str, SessionPaths)> = if !command.name.is_empty() {
+                rpc_named_new_session(command.name.clone(), session_dir)
+            } else {
+                rpc_generated_session(prefix, session_dir)
+            }
+            let .Some((target_name, paths)) = generated_opt else {
+                rpc_reply_if(command.internal, rpc_response(command.r#type.clone(), id, false, "", "session directory is unavailable", secrets.view_of()))
                 continue
             }
-            let switch_payload = std.json.encode(harness.extension.HookSwitch { from: session_label.clone(), to: target_name.clone() })
-            let switch_hook = harness.app.run_extension_hooks("session_switch", switch_payload, false)
-            if switch_hook.decision == "deny" {
-                let _ = cli_write_line(rpc_response(command.r#type.clone(), id, true, "{\"cancelled\":true}", "", secrets.view_of()))
+            let approved = rpc_hooks_approved(approve_all, config.clone())
+            let before_event = if is_fork { "session_before_fork" } else { "session_before_switch" }
+            let before = rpc_session_before_switch_in(workspace.clone(), before_event, session_label.clone(), target_name.clone(), approved)
+            if !before.allowed {
+                rpc_reply_if(command.internal, rpc_response(command.r#type.clone(), id, true, "{\"cancelled\":true}", "", secrets.view_of()))
                 continue
             }
-            let opened = rpc_open_new_session(paths.clone(), move current_state, secrets.view_of())
+            let target_name_final = target_name.clone()
+            let paths_final = paths.clone()
+            if before.target != target_name {
+                let renamed = rpc_named_new_session(before.target.clone(), session_dir)
+                let .Some(pair) = renamed else {
+                    rpc_reply_if(command.internal, rpc_response(command.r#type.clone(), id, false, "", "invalid session target", secrets.view_of()))
+                    continue
+                }
+                target_name_final = pair.0
+                paths_final = pair.1
+            }
+            let opened = rpc_open_new_session(paths_final.clone(), move current_state, secrets.view_of())
             let .Some((next_store, next_state)) = opened else {
-                rpc_remove_session_dir(paths)
-                let _ = cli_write_line(rpc_response(command.r#type.clone(), id, false, "", "session branch creation failed", secrets.view_of()))
+                rpc_remove_session_dir(paths_final)
+                rpc_reply_if(command.internal, rpc_response(command.r#type.clone(), id, false, "", "session branch creation failed", secrets.view_of()))
                 continue
             }
             let parent_label = rpc_parent_session_label(session_label.clone(), store.log_path())
             let branch_kind = if is_fork { "fork" } else { "clone" }
-            if !rpc_write_branch_meta(paths.clone(), parent_label, branch_kind) {
-                rpc_remove_session_dir(paths)
-                let _ = cli_write_line(rpc_response(command.r#type.clone(), id, false, "", "session lineage metadata failed", secrets.view_of()))
+            if !rpc_write_branch_meta(paths_final.clone(), parent_label, branch_kind) {
+                rpc_remove_session_dir(paths_final)
+                rpc_reply_if(command.internal, rpc_response(command.r#type.clone(), id, false, "", "session lineage metadata failed", secrets.view_of()))
                 continue
             }
-            if !rpc_write_session_meta(paths.clone(), workspace, "", config.clone()) {
-                rpc_remove_session_dir(paths)
-                let _ = cli_write_line(rpc_response(command.r#type.clone(), id, false, "", "session metadata write failed", secrets.view_of()))
+            if !rpc_write_session_meta(paths_final.clone(), workspace, "", config.clone()) {
+                rpc_remove_session_dir(paths_final)
+                rpc_reply_if(command.internal, rpc_response(command.r#type.clone(), id, false, "", "session metadata write failed", secrets.view_of()))
                 continue
             }
             let next_text = rpc_last_assistant_text(next_state, secrets.view_of())
-            session_label = target_name
+            let previous_label = session_label.clone()
+            let next_leaf = next_state.leaf.clone()
+            session_label = target_name_final.clone()
             store = next_store
             resume_state = .Some(next_state)
             initialized = false
             last_text = next_text
             control.contexts.clear()
+            rpc_emit_session_switch_in(workspace.clone(), "session_switch", previous_label, target_name_final, approved)
+            rpc_emit_session_switch_in(workspace.clone(), "session_tree", source_leaf, next_leaf, approved)
             if is_fork {
                 let data = "{\"text\":${std.json.encode<str>(fork_text)},\"cancelled\":false}"
-                let _ = cli_write_line(rpc_response("fork", id, true, data, "", secrets.view_of()))
+                rpc_reply_if(command.internal, rpc_response("fork", id, true, data, "", secrets.view_of()))
             } else {
-                let _ = cli_write_line(rpc_response("clone", id, true, "{\"cancelled\":false}", "", secrets.view_of()))
+                rpc_reply_if(command.internal, rpc_response("clone", id, true, "{\"cancelled\":false}", "", secrets.view_of()))
             }
         } else if rpc_ui_method_valid(command.r#type.clone()) {
             let ui_parsed: Option<RpcUiMethodCommand> = try {
@@ -2423,7 +3324,11 @@ priv fn rpc_server_loop(mut config: harness.provider.ProviderConfig, workspace: 
                 let _ = cli_write_line(rpc_response(method, id, true, data, "", secrets.view_of()))
             } else {
                 let options = if method == "select" { ui_command.options.clone() } else { Vec.new<str>() }
+                let prompt_text = if ui_command.title.is_empty() { method.clone() } else { ui_command.title.clone() }
+                let ui_hooks_approved = rpc_hooks_approved(approve_all, config.clone()) || command.approve == .Some(true)
+                rpc_emit_ui_prompt_hook(workspace.clone(), "ui_prompt_start", prompt_text.clone(), method.clone(), "", ui_hooks_approved)
                 let result = rpc_ui_wait_method_response(input, mut control, request_id.clone(), method.clone(), options.view_of(), ui_command.timeout, secrets.view_of())
+                rpc_emit_ui_prompt_hook(workspace.clone(), "ui_prompt_end", prompt_text, method.clone(), rpc_ui_result_label(result), ui_hooks_approved)
                 if !result.ok {
                     let _ = cli_write_line(rpc_response(method, id, false, "", result.error, secrets.view_of()))
                 } else {
@@ -2450,7 +3355,7 @@ priv fn rpc_server_loop(mut config: harness.provider.ProviderConfig, workspace: 
             let provider = if !config.provider_id.is_empty() { config.provider_id.clone() } else { harness.app.provider_kind_label(config.clone()) }
             let current_model = harness.provider.ProviderConfig.model(config)
             let catalog_opt: Option<Vec<harness.app.ModelEntry>> = try {
-                .Some(harness.app.all_models()?)
+                .Some(harness.app.all_models_in(workspace.clone())?)
             } catch {
                 std.sys.IoError { .. } => .None,
             }
@@ -2500,23 +3405,13 @@ priv fn rpc_server_loop(mut config: harness.provider.ProviderConfig, workspace: 
             let data = "{\"tree\":[]}"
             let _ = cli_write_line(rpc_response("get_tree", id, true, data, "", secrets.view_of()))
         } else if command.r#type == "compact" {
-            let compacted = false
-            let compacted_upto = 0u64
-            match resume_state {
-                .None => (),
-                .Some(state) => {
-                    let agent = harness.agent.Agent.resume(config.clone(), workspace.clone(), state)
-                    let (next_agent, ok) = harness.agent.Agent.compact_now(move agent, command.instructions.clone())
-                    let snapshot = harness.agent.Agent.snapshot(next_agent)
-                    compacted_upto = snapshot.summary_upto
-                    harness.agent.Agent.close(move next_agent)
-                    resume_state = .Some(snapshot)
-                    compacted = ok
-                },
-            }
+            let approved = rpc_hooks_approved(approve_all, config.clone())
+            let (next_store, next_state, compacted, compacted_upto) = rpc_compact_session(config.clone(), workspace.clone(), move store, resume_state, command.instructions.clone(), approved)
+            store = next_store
+            resume_state = next_state
+            let event = cli_compaction_line("manual", compacted_upto, compacted, secrets.view_of())
+            let _ = cli_write_line(event)
             if compacted {
-                let event = "{\"type\":\"compaction\",\"reason\":\"manual\",\"summaryUpto\":${std.text.show(compacted_upto)},\"changed\":true}\n"
-                let _ = cli_write_line(event)
                 let _ = cli_write_line(rpc_response("compact", id, true, "{\"compacted\":true}", "", secrets.view_of()))
             } else {
                 let _ = cli_write_line(rpc_response("compact", id, false, "", "nothing to compact or summarization failed", secrets.view_of()))

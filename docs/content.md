@@ -91,6 +91,10 @@ and respects workspace trust.
 ## Current boundaries
 
 Extension-command precedence and manifest-declared static commands are
-implemented; dynamic extension-command registration, network command approval
-prompts, and unified package management remain parity work tracked in
-`docs/parity.md`.
+implemented, and API v3 extensions can publish dynamic command metadata through
+the `registry` callback; dynamic rows merge with static declarations under the
+same deterministic precedence and completion path. Extension-command invocation
+shares the extension permission gate (network-permission plugins require
+explicit approval and are not auto-approved for slash commands), and project
+content still requires workspace trust. Remaining platform-dependent work is
+tracked in `docs/parity.md`.

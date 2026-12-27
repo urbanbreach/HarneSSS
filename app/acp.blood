@@ -406,13 +406,21 @@ priv fn acp_take_session(mut sessions: Vec<AcpSession>, id: str) -> Option<AcpSe
 
 /// Consume the server, closing every remaining agent so no child outlives the
 /// connection.
-priv fn acp_close_sessions(move server: AcpServer) -> () needs { std.sys.Process, std.sys.Fs } {
+priv fn acp_close_sessions(move server: AcpServer) -> () needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
     let AcpServer { sessions, .. } = move server
     sessions.drain_with(|move session: AcpSession| -> () {
-        let AcpSession { agent, .. } = move session
+        let AcpSession { agent, store, .. } = move session
         match move agent {
-            .Some(agent) => harness.agent.Agent.close(move agent),
-            .None => (),
+            .Some(agent) => {
+                let recorded = store.record(agent)
+                let (next_store, flushed) = recorded.flush(agent, true)
+                let _ = next_store
+                let _ = flushed
+                harness.agent.Agent.close(move agent)
+            },
+            .None => {
+                let _ = store
+            },
         }
     })
 }
@@ -473,6 +481,24 @@ priv fn acp_startup(fake: bool, cwd: str, system_override: str, append_system: s
     if resolved.is_none() { return .None }
     filter_instruction_resources_with_explicit(mut config, no_skills, no_prompt_templates, no_extensions, no_themes, explicit_skills.len() > 0u64)
     .Some(AcpStartup { config, secrets })
+}
+
+priv fn acp_open_named(name: str, secrets: [str]) -> Option<SessionStore> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let paths_opt: Option<SessionPaths> = try {
+        .Some(session_paths(name.clone())?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(paths) = paths_opt else { return .None }
+    if std.sys.Fs.exists(paths.log.clone()) ?? false { return .None }
+    let opened: Option<(SessionStore, Option<harness.session.AgentState>)> = try {
+        .Some(SessionStore.open(paths.log, paths.snapshot, std.slice.to_vec(secrets))?)
+    } catch {
+        _ => .None,
+    }
+    let .Some((store, state)) = opened else { return .None }
+    if state.is_some() { return .None }
+    .Some(store)
 }
 
 /// Allocate the next "acp-<n>" id, probing the log beneath its walked directory
@@ -548,7 +574,7 @@ priv fn handle_initialize(mut server: AcpServer, line: [u8], id_raw: str) -> Acp
     if emit(respond_result(id_raw, body)) { .Continue } else { .Exit { code: 1u8 } }
 }
 
-priv fn handle_session_new(mut server: AcpServer, line: [u8], id_raw: str) -> AcpIdleAction needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+priv fn handle_session_new(mut server: AcpServer, line: [u8], id_raw: str) -> AcpIdleAction needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
     let root = std.json.Cursor.new(line)
     let params_opt: Option<Option<std.json.Cursor>> = try root.opt_field("params")
     let .Some(params_inner) = params_opt else { return invalid_params(id_raw) }
@@ -566,9 +592,39 @@ priv fn handle_session_new(mut server: AcpServer, line: [u8], id_raw: str) -> Ac
     let startup = acp_startup(server.fake, cwd, server.system_prompt_override.clone(), server.append_system_prompt.clone(), server.no_context_files, server.no_skills, server.no_prompt_templates, server.no_extensions, server.no_themes, server.explicit_skills.view_of(), server.permission_mode, server.yes)
     let .Some(startup) = startup else { return internal_error(id_raw, "session startup failed") }
     let AcpStartup { config, secrets } = move startup
-    let opened = acp_open_fresh(mut server, secrets.view_of())
-    let .Some(opened) = opened else { return internal_error(id_raw, "session open failed") }
-    let (candidate, store) = move opened
+    let approved = server.yes || config.permission_mode is .Auto
+    let proposed = "acp-"
+    std.text.push_u64(mut proposed, server.session_counter + 1u64)
+    let before = rpc_session_before_switch_in(cwd.clone(), "session_before_switch", "", proposed.clone(), approved)
+    if !before.allowed {
+        return internal_error(id_raw, if before.message.is_empty() { "extension hook denied" } else { "extension hook denied: ${before.message}" })
+    }
+    let target = before.target
+    if target == proposed {
+        let opened = acp_open_fresh(mut server, secrets.view_of())
+        let .Some(opened) = opened else { return internal_error(id_raw, "session open failed") }
+        let (candidate, store) = move opened
+        let body = r#"{"sessionId":"#
+        push_redacted(mut body, candidate, secrets.view_of())
+        body.push("}")
+        server.sessions.push_linear(AcpSession {
+            id: candidate.clone(),
+            cwd: cwd.clone(),
+            config: .Some(move config),
+            secrets: move secrets,
+            store: move store,
+            agent: .None,
+            cursor: 0u64,
+            allow: [],
+            deny: [],
+        })
+        rpc_emit_session_switch_in(cwd.clone(), "session_switch", "", candidate, approved)
+        rpc_emit_resources_discover(cwd, approved)
+        return if emit(respond_result(id_raw, body)) { .Continue } else { .Exit { code: 1u8 } }
+    }
+    let named = acp_open_named(target.clone(), secrets.view_of())
+    let .Some(store) = named else { return internal_error(id_raw, "session open failed") }
+    let candidate = target
     let body = r#"{"sessionId":"#
     push_redacted(mut body, candidate, secrets.view_of())
     body.push("}")
@@ -583,10 +639,12 @@ priv fn handle_session_new(mut server: AcpServer, line: [u8], id_raw: str) -> Ac
         allow: [],
         deny: [],
     })
-    if emit(respond_result(id_raw, body)) { .Continue } else { .Exit { code: 1u8 } }
+    rpc_emit_session_switch_in(cwd.clone(), "session_switch", "", candidate, approved)
+    rpc_emit_resources_discover(cwd, approved)
+    return if emit(respond_result(id_raw, body)) { .Continue } else { .Exit { code: 1u8 } }
 }
 
-priv fn handle_session_load(mut server: AcpServer, line: [u8], id_raw: str) -> AcpIdleAction needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+priv fn handle_session_load(mut server: AcpServer, line: [u8], id_raw: str) -> AcpIdleAction needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
     let root = std.json.Cursor.new(line)
     let params_opt: Option<Option<std.json.Cursor>> = try root.opt_field("params")
     let .Some(params_inner) = params_opt else { return invalid_params(id_raw) }
@@ -601,16 +659,26 @@ priv fn handle_session_load(mut server: AcpServer, line: [u8], id_raw: str) -> A
     if cwd.is_empty() || !cwd.starts_with("/") { return invalid_params(id_raw) }
     if acp_mcp_servers_empty(params) != .Some(true) { return invalid_params(id_raw) }
     // Validate the id format before any filesystem access.
-    let paths: Option<SessionPaths> = try session_paths(session_id)
-    let .Some(paths) = paths else { return invalid_params(id_raw) }
+    let requested_paths: Option<SessionPaths> = try session_paths(session_id)
+    let .Some(requested_paths) = requested_paths else { return invalid_params(id_raw) }
+    let _ = requested_paths
     if acp_find_session(server.sessions.view_of(), session_id).is_some() { return invalid_params(id_raw) }
-    let startup = acp_startup(server.fake, cwd, server.system_prompt_override.clone(), server.append_system_prompt.clone(), server.no_context_files, server.no_skills, server.no_prompt_templates, server.no_extensions, server.no_themes, server.explicit_skills.view_of(), server.permission_mode, server.yes)
+    let startup = acp_startup(server.fake, cwd.clone(), server.system_prompt_override.clone(), server.append_system_prompt.clone(), server.no_context_files, server.no_skills, server.no_prompt_templates, server.no_extensions, server.no_themes, server.explicit_skills.view_of(), server.permission_mode, server.yes)
     let .Some(startup) = startup else { return internal_error(id_raw, "session startup failed") }
     let AcpStartup { config, secrets } = move startup
+    let approved = server.yes || config.permission_mode is .Auto
+    let before = rpc_session_before_switch_in(cwd.clone(), "session_before_switch", "", session_id.clone(), approved)
+    if !before.allowed {
+        return internal_error(id_raw, if before.message.is_empty() { "extension hook denied" } else { "extension hook denied: ${before.message}" })
+    }
+    let active_id = before.target
+    let paths: Option<SessionPaths> = try session_paths(active_id.clone())
+    let .Some(paths) = paths else { return invalid_params(id_raw) }
+    if acp_find_session(server.sessions.view_of(), active_id.clone()).is_some() { return invalid_params(id_raw) }
     let opened: Option<(SessionStore, Option<harness.session.AgentState>)> = try SessionStore.open(paths.log, paths.snapshot, std.slice.to_vec(secrets.view_of()))
     let .Some(opened) = opened else { return internal_error(id_raw, "session open failed") }
     let (store, state) = move opened
-    let .Some(state) = state else { return unknown_session(id_raw, session_id) }
+    let .Some(state) = state else { return unknown_session(id_raw, active_id) }
     // Replay history as session/update notifications BEFORE the load result.
     for message in state.messages.view_of() {
         let update: str = if message.role is .User {
@@ -624,18 +692,18 @@ priv fn handle_session_load(mut server: AcpServer, line: [u8], id_raw: str) -> A
         } else {
             continue
         }
-        if !emit(session_update_frame(session_id, update, secrets.view_of())) { return .Exit { code: 1u8 } }
+        if !emit(session_update_frame(active_id.clone(), update, secrets.view_of())) { return .Exit { code: 1u8 } }
         if message.role is .User {
             for image in message.images.view_of() {
                 let image_update = image_chunk_update("user_message_chunk", image, secrets.view_of())
-                if !emit(session_update_frame(session_id, image_update, secrets.view_of())) { return .Exit { code: 1u8 } }
+                if !emit(session_update_frame(active_id.clone(), image_update, secrets.view_of())) { return .Exit { code: 1u8 } }
             }
         }
     }
     let agent = harness.agent.Agent.resume(move config, cwd.clone(), state)
     let cursor = harness.agent.Agent.messages(agent).len()
     server.sessions.push_linear(AcpSession {
-        id: session_id.clone(),
+        id: active_id.clone(),
         cwd: cwd.clone(),
         config: .None,
         secrets: move secrets,
@@ -645,6 +713,8 @@ priv fn handle_session_load(mut server: AcpServer, line: [u8], id_raw: str) -> A
         allow: [],
         deny: [],
     })
+    rpc_emit_session_switch_in(cwd.clone(), "session_switch", "", active_id, approved)
+    rpc_emit_resources_discover(cwd, approved)
     if emit(respond_result(id_raw, "{}")) { .Continue } else { .Exit { code: 1u8 } }
 }
 
@@ -1089,7 +1159,9 @@ priv fn acp_apply_action(move agent: harness.agent.Agent, move action: AcpTurnLi
 /// The main thread is the sole stdout writer; the turn never blocks on inbound.
 priv fn run_turn(input: std.sync.Channel<AcpInput>, move session: AcpSession, prompt_id_raw: str, yes: bool, mut server_counter: u64) -> AcpTurnOutcome needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
     let AcpSession { id, cwd, config, secrets, store, agent, cursor, allow, deny } = move session
-    let .Some(agent) = agent else { return .Exit { code: 1u8 } }
+    let .Some(mut_agent) = agent else { return .Exit { code: 1u8 } }
+    let agent = mut_agent
+    harness.app.attach_runtime_mcp_tools(mut agent.config, cwd.clone())
     let store = store
     let cursor = cursor
     let allow = allow
@@ -1103,6 +1175,10 @@ priv fn run_turn(input: std.sync.Channel<AcpInput>, move session: AcpSession, pr
     let eof = false
     let answered = false
     loop {
+        if harness.app.extension_action_take_abort(cwd.clone()) {
+            pending = .None
+            agent = harness.agent.Agent.cancel(move agent)
+        }
         if pending.is_some() {
             // An unanswered permission means the core cannot advance, so block on
             // inbound instead of busy-polling: an idle client must never pin a core.
@@ -1141,7 +1217,7 @@ priv fn run_turn(input: std.sync.Channel<AcpInput>, move session: AcpSession, pr
             }
         }
         if failed || eof { break }
-        let (next_agent, next_session, event) = harness.agent.Agent.next_with_hooks(move agent, move provider_session, { event, payload => harness.app.extension_hook_decision(event, payload, hooks_approved) })
+        let (next_agent, next_session, event) = harness.agent.Agent.next_with_hooks(move agent, move provider_session, { event, payload => harness.app.extension_hook_decision_in(cwd.clone(), event, payload, hooks_approved) })
         agent = next_agent
         provider_session = next_session
         store = store.record(agent)
@@ -1231,6 +1307,412 @@ priv fn run_turn(input: std.sync.Channel<AcpInput>, move session: AcpSession, pr
     .Closed { server_counter }
 }
 
+priv fn acp_session_config_approved(session: AcpSession, yes: bool, mode: Option<harness.tools.PermissionMode>) -> bool {
+    if yes { return true }
+    if mode is .Some(value) && value is .Auto { return true }
+    match session.config.clone() {
+        .Some(cfg) => cfg.permission_mode is .Auto,
+        .None => false,
+    }
+}
+
+priv fn acp_refresh_agent_capabilities(mut agent: harness.agent.Agent, workspace: str) needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    harness.app.attach_runtime_mcp_tools(mut agent.config, workspace)
+}
+
+priv fn acp_apply_usage_fields(mut agent: harness.agent.Agent, root: std.json.Value) {
+    agent.usage.input += rpc_action_u64(root.clone(), "input", rpc_action_u64(root.clone(), "usage_input", 0u64))
+    agent.usage.output += rpc_action_u64(root.clone(), "output", rpc_action_u64(root.clone(), "usage_output", 0u64))
+    agent.usage.cache_read += rpc_action_u64(root.clone(), "cacheRead", rpc_action_u64(root.clone(), "cache_read", rpc_action_u64(root.clone(), "usage_cache_read", 0u64)))
+    agent.usage.cache_write += rpc_action_u64(root.clone(), "cacheWrite", rpc_action_u64(root.clone(), "cache_write", rpc_action_u64(root.clone(), "usage_cache_write", 0u64)))
+    agent.usage.reasoning += rpc_action_u64(root.clone(), "reasoning", rpc_action_u64(root.clone(), "usage_reasoning", 0u64))
+    agent.total_cost_micros += rpc_action_u64(root.clone(), "costMicros", rpc_action_u64(root.clone(), "cost_micros", 0u64))
+}
+
+priv fn acp_action_session_new(mut server: AcpServer, cwd: str, root: std.json.Value) -> bool needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let startup = acp_startup(server.fake, cwd.clone(), server.system_prompt_override.clone(), server.append_system_prompt.clone(), server.no_context_files, server.no_skills, server.no_prompt_templates, server.no_extensions, server.no_themes, server.explicit_skills.view_of(), server.permission_mode, server.yes)
+    let .Some(startup) = startup else { return false }
+    let AcpStartup { config, secrets } = move startup
+    let approved = server.yes || config.permission_mode is .Auto
+    let proposed = "acp-"
+    std.text.push_u64(mut proposed, server.session_counter + 1u64)
+    let requested = rpc_action_first_str(root, ["name", "target"]) ?? proposed.clone()
+    let before = rpc_session_before_switch_in(cwd.clone(), "session_before_switch", "", requested, approved)
+    if !before.allowed { return false }
+    let target = before.target
+    if target == proposed {
+        let opened = acp_open_fresh(mut server, secrets.view_of())
+        let .Some(opened) = opened else { return false }
+        let (candidate, store) = move opened
+        server.sessions.push_linear(AcpSession {
+            id: candidate.clone(),
+            cwd: cwd.clone(),
+            config: .Some(move config),
+            secrets: move secrets,
+            store: move store,
+            agent: .None,
+            cursor: 0u64,
+            allow: [],
+            deny: [],
+        })
+        rpc_emit_session_switch_in(cwd.clone(), "session_switch", "", candidate, approved)
+        return true
+    }
+    let named = acp_open_named(target.clone(), secrets.view_of())
+    let .Some(store) = named else { return false }
+    let candidate = target
+    server.sessions.push_linear(AcpSession {
+        id: candidate.clone(),
+        cwd: cwd.clone(),
+        config: .Some(move config),
+        secrets: move secrets,
+        store: move store,
+        agent: .None,
+        cursor: 0u64,
+        allow: [],
+        deny: [],
+    })
+    rpc_emit_session_switch_in(cwd.clone(), "session_switch", "", candidate, approved)
+    true
+}
+
+priv fn acp_action_session_load(mut server: AcpServer, cwd: str, root: std.json.Value) -> bool needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let requested_opt = rpc_action_first_str(root, ["session", "target", "name", "sessionId", "sessionPath"])
+    let .Some(requested) = requested_opt else { return false }
+    let paths_check: Option<SessionPaths> = try session_paths(requested.clone())
+    let .Some(paths_check) = paths_check else { return false }
+    let _ = paths_check
+    let startup = acp_startup(server.fake, cwd.clone(), server.system_prompt_override.clone(), server.append_system_prompt.clone(), server.no_context_files, server.no_skills, server.no_prompt_templates, server.no_extensions, server.no_themes, server.explicit_skills.view_of(), server.permission_mode, server.yes)
+    let .Some(startup) = startup else { return false }
+    let AcpStartup { config, secrets } = move startup
+    let approved = server.yes || config.permission_mode is .Auto
+    let before = rpc_session_before_switch_in(cwd.clone(), "session_before_switch", "", requested, approved)
+    if !before.allowed { return false }
+    let active_id = before.target
+    let paths_opt: Option<SessionPaths> = try session_paths(active_id.clone())
+    let .Some(paths) = paths_opt else { return false }
+    if acp_find_session(server.sessions.view_of(), active_id.clone()).is_some() { return false }
+    let opened: Option<(SessionStore, Option<harness.session.AgentState>)> = try SessionStore.open(paths.log, paths.snapshot, std.slice.to_vec(secrets.view_of()))
+    let .Some(opened) = opened else { return false }
+    let (store, state_opt) = move opened
+    let .Some(state) = state_opt else { return false }
+    let agent = harness.agent.Agent.resume(move config, cwd.clone(), state)
+    let cursor = harness.agent.Agent.messages(agent).len()
+    server.sessions.push_linear(AcpSession {
+        id: active_id.clone(),
+        cwd: cwd.clone(),
+        config: .None,
+        secrets: move secrets,
+        store: move store,
+        agent: .Some(move agent),
+        cursor,
+        allow: [],
+        deny: [],
+    })
+    rpc_emit_session_switch_in(cwd.clone(), "session_switch", "", active_id, approved)
+    rpc_emit_resources_discover(cwd, approved)
+    true
+}
+
+priv fn acp_apply_session_actions(mut server: AcpServer, move session: AcpSession, actions: Vec<ExtensionActionRequest>, no_extensions: bool) -> AcpSession needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let current = move session
+    for action in actions.view_of() {
+        current = acp_apply_session_action(mut server, move current, action.clone(), no_extensions)
+    }
+    current
+}
+
+priv fn acp_apply_session_action(mut server: AcpServer, move session: AcpSession, action: ExtensionActionRequest, no_extensions: bool) -> AcpSession needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let approved_session = acp_session_config_approved(session, server.yes, server.permission_mode)
+    let AcpSession { id, cwd, config, secrets, store, agent, cursor, allow, deny } = move session
+    let applied = false
+    {
+        let parsed = rpc_action_payload(action.payload.clone())
+        let .Some(root) = parsed else { return AcpSession { id, cwd, config, secrets, store, agent, cursor, allow, deny } }
+        let operation = action.operation.clone()
+        let approved = approved_session
+        if operation == "model.set" {
+            let model_opt = rpc_action_first_str(root.clone(), ["model", "id"])
+            let .Some(model) = model_opt else { return AcpSession { id, cwd, config, secrets, store, agent, cursor, allow, deny } }
+            agent = match move agent {
+                .Some(current) => {
+                    let mut_cfg = current.config.clone()
+                    let agent_approved = server.yes || mut_cfg.permission_mode is .Auto
+                    let previous = harness.provider.ProviderConfig.model(mut_cfg.clone())
+                    let turn = harness.agent.Agent.provider_turn(current)
+                    let selected = rpc_model_select_apply_in(cwd.clone(), mut mut_cfg, turn, previous, model, agent_approved)
+                    if selected is .Some(chosen) {
+                        current.config = mut_cfg.clone()
+                        applied = true
+                        let cfg_opt = std.mem.take(mut config)
+                        match move cfg_opt {
+                            .Some(cfg_value) => config = .Some(harness.provider.ProviderConfig.with_thinking(harness.provider.ProviderConfig.with_model(cfg_value, chosen), current.config.thinking.clone())),
+                            .None => config = .None,
+                        }
+                    } else {
+                        applied = false
+                    }
+                    .Some(move current)
+                },
+                .None => {
+                    let cfg_opt = std.mem.take(mut config)
+                    match move cfg_opt {
+                        .Some(cfg_value) => {
+                            let mut_cfg = cfg_value
+                            let cfg_approved = server.yes || mut_cfg.permission_mode is .Auto
+                            let previous = harness.provider.ProviderConfig.model(mut_cfg.clone())
+                            let selected = rpc_model_select_apply_in(cwd.clone(), mut mut_cfg, 0u64, previous, model, cfg_approved)
+                            if selected is .Some(_) { applied = true }
+                            config = .Some(mut_cfg)
+                        },
+                        .None => config = .None,
+                    }
+                    .None
+                },
+            }
+        } else if operation == "thinking.set" {
+            let level_opt = rpc_action_first_str(root.clone(), ["level", "thinking"])
+            let .Some(level) = level_opt else { return AcpSession { id, cwd, config, secrets, store, agent, cursor, allow, deny } }
+            agent = match move agent {
+                .Some(current) => {
+                    let mut_cfg = current.config.clone()
+                    let agent_approved = server.yes || mut_cfg.permission_mode is .Auto
+                    let previous = mut_cfg.thinking.clone()
+                    let turn = harness.agent.Agent.provider_turn(current)
+                    let selected = rpc_thinking_select_apply_in(cwd.clone(), mut mut_cfg, turn, previous, level, agent_approved)
+                    if selected is .Some(chosen) {
+                        current.config = mut_cfg.clone()
+                        applied = true
+                        let cfg_opt = std.mem.take(mut config)
+                        match move cfg_opt {
+                            .Some(cfg_value) => config = .Some(harness.provider.ProviderConfig.with_thinking(cfg_value, chosen)),
+                            .None => config = .None,
+                        }
+                    }
+                    .Some(move current)
+                },
+                .None => {
+                    let cfg_opt = std.mem.take(mut config)
+                    match move cfg_opt {
+                        .Some(cfg_value) => {
+                            let mut_cfg = cfg_value
+                            let cfg_approved = server.yes || mut_cfg.permission_mode is .Auto
+                            let previous = mut_cfg.thinking.clone()
+                            let selected = rpc_thinking_select_apply_in(cwd.clone(), mut mut_cfg, 0u64, previous, level, cfg_approved)
+                            if selected is .Some(_) { applied = true }
+                            config = .Some(mut_cfg)
+                        },
+                        .None => config = .None,
+                    }
+                    .None
+                },
+            }
+        } else if operation == "tools.setActive" {
+            if !no_extensions {
+                let (ok, _err) = rpc_action_tools_set_active(cwd.clone(), root)
+                if ok {
+                    applied = true
+                    agent = match move agent {
+                        .Some(current) => {
+                            acp_refresh_agent_capabilities(mut current, cwd.clone())
+                            .Some(move current)
+                        },
+                        .None => .None,
+                    }
+                    let cfg_opt = std.mem.take(mut config)
+                    match move cfg_opt {
+                        .Some(cfg_value) => {
+                            let mut_cfg = cfg_value
+                            harness.app.attach_runtime_mcp_tools(mut mut_cfg, cwd.clone())
+                            config = .Some(mut_cfg)
+                        },
+                        .None => config = .None,
+                    }
+                }
+            }
+        } else if operation == "session.appendEntry" {
+            let kind_opt = rpc_action_first_str(root.clone(), ["type", "kind"])
+            let .Some(kind) = kind_opt else { return AcpSession { id, cwd, config, secrets, store, agent, cursor, allow, deny } }
+            let id_value = rpc_action_first_str(root.clone(), ["id", "entry"]) ?? "ext-entry-${action.id}"
+            let data_value = rpc_action_value(root.clone(), "data")
+            let data = match data_value {
+                .Some(value) => if value.is_str() { value.as_str() ?? "" } else { value.encode() },
+                .None => "",
+            }
+            let (_tree, leaf) = store.tree()
+            let entry = harness.session.CustomEntry { id: id_value, branch: leaf, kind, data }
+            let (next_store, ok) = store.append_custom_entry(entry)
+            store = next_store
+            if ok { applied = true }
+        } else if operation == "session.appendUsage" {
+            agent = match move agent {
+                .Some(current) => {
+                    acp_apply_usage_fields(mut current, root)
+                    applied = true
+                    .Some(move current)
+                },
+                .None => .None,
+            }
+        } else if operation == "session.label" {
+            let target = rpc_action_first_str(root.clone(), ["entry", "id", "target"]) ?? ""
+            let label_opt = rpc_action_str(root.clone(), "label")
+            let .Some(label) = label_opt else { return AcpSession { id, cwd, config, secrets, store, agent, cursor, allow, deny } }
+            let (next_store, ok) = store.set_label(target, label)
+            store = next_store
+            if ok { applied = true }
+        } else if operation == "session.rename" {
+            let name_opt = rpc_action_first_str(root.clone(), ["name", "session", "target", "newName"])
+            let .Some(name) = name_opt else { return AcpSession { id, cwd, config, secrets, store, agent, cursor, allow, deny } }
+            if name.is_empty() || !harness.session.valid_session_name(name.clone()) { return AcpSession { id, cwd, config, secrets, store, agent, cursor, allow, deny } }
+            let log_path = store.log_path()
+            let meta_ok = if log_path.is_empty() {
+                true
+            } else {
+                let paths = SessionPaths { log: log_path.clone(), snapshot: store.snapshot_path() }
+                let existing = read_session_meta(paths)
+                let cwd_value = if existing.cwd.is_empty() { cwd.clone() } else { existing.cwd.clone() }
+                let meta = SessionMeta { cwd: cwd_value, name: name.clone(), model: existing.model.clone(), thinking: existing.thinking.clone() }
+                write_session_meta(paths, meta)
+            }
+            if meta_ok {
+                let (next_store, ok) = store.set_session_name(name.clone())
+                store = next_store
+                if ok {
+                    applied = true
+                    agent = match move agent {
+                        .Some(current) => .Some(harness.agent.Agent.with_hook_session(move current, name.clone())),
+                        .None => .None,
+                    }
+                    rpc_emit_session_info_changed(id.clone(), name, cwd.clone(), approved)
+                }
+            }
+        } else if operation == "session.compact" {
+            let instructions = rpc_action_first_str(root.clone(), ["instructions", "summary", "reason"]) ?? ""
+            agent = match move agent {
+                .Some(current) => {
+                    let compact_approved = server.yes || current.config.permission_mode is .Auto
+                    let (next_agent, compacted) = harness.agent.Agent.compact_now_with_hooks(move current, instructions, { event, payload => harness.app.extension_hook_decision_in(cwd.clone(), event, payload, compact_approved) })
+                    if compacted { applied = true }
+                    .Some(next_agent)
+                },
+                .None => .None,
+            }
+        } else if operation == "session.abort" {
+            agent = match move agent {
+                .Some(current) => {
+                    applied = true
+                    .Some(harness.agent.Agent.cancel(move current))
+                },
+                .None => .None,
+            }
+        } else if operation == "session.reload" {
+            if !no_extensions {
+                agent = match move agent {
+                    .Some(current) => {
+                        acp_refresh_agent_capabilities(mut current, cwd.clone())
+                        .Some(move current)
+                    },
+                    .None => .None,
+                }
+                let cfg_opt = std.mem.take(mut config)
+                match move cfg_opt {
+                    .Some(cfg_value) => {
+                        let mut_cfg = cfg_value
+                        harness.app.attach_runtime_mcp_tools(mut mut_cfg, cwd.clone())
+                        config = .Some(mut_cfg)
+                    },
+                    .None => config = .None,
+                }
+            }
+            let reload_payload = std.json.encode(harness.extension.HookReload { reason: "extension action" })
+            let _ = harness.app.run_extension_hooks_in(cwd.clone(), "reload", reload_payload, approved)
+            rpc_emit_resources_discover(cwd.clone(), approved)
+        } else if operation == "session.navigateTree" {
+            let target_opt = rpc_action_first_str(root.clone(), ["entry", "id", "leaf", "target"])
+            let .Some(target) = target_opt else { return AcpSession { id, cwd, config, secrets, store, agent, cursor, allow, deny } }
+            agent = match move agent {
+                .Some(current) => {
+                    let (tree, leaf_value) = store.tree()
+                    let current_leaf = if !leaf_value.is_empty() { leaf_value } else { current_leaf_for_agent(current) }
+                    let tree_approved = server.yes || current.config.permission_mode is .Auto
+                    let before = rpc_session_before_switch_in(cwd.clone(), "session_before_tree", current_leaf.clone(), target.clone(), tree_approved)
+                    if !before.allowed {
+                        .Some(move current)
+                    } else {
+                        let target_leaf = before.target
+                        let messages_opt = harness.session.branch_messages(tree.view_of(), target_leaf.clone())
+                        match messages_opt {
+                            .Some(messages) => {
+                                let (next_store, leaf_ok) = store.select_leaf(target_leaf.clone())
+                                if leaf_ok {
+                                    store = next_store
+                                    let state = harness.agent.Agent.snapshot(current)
+                                    state.tree = tree.clone()
+                                    state.leaf = target_leaf.clone()
+                                    state.messages = messages.clone()
+                                    state.router_state = harness.session.router_state_for_leaf(tree.view_of(), target_leaf.clone()) ?? ""
+                                    let cfg_value = current.config.clone()
+                                    harness.agent.Agent.close(move current)
+                                    let next_agent = harness.agent.Agent.resume(cfg_value, cwd.clone(), state)
+                                    cursor = harness.agent.Agent.messages(next_agent).len()
+                                    rpc_emit_session_switch_in(cwd.clone(), "session_tree", current_leaf, target_leaf, tree_approved)
+                                    applied = true
+                                    .Some(next_agent)
+                                } else {
+                                    store = next_store
+                                    .Some(move current)
+                                }
+                            },
+                            .None => .Some(move current),
+                        }
+                    }
+                },
+                .None => .None,
+            }
+        } else if operation == "session.new" {
+            let created = acp_action_session_new(mut server, cwd.clone(), root)
+            let _ = created
+        } else if operation == "session.load" {
+            let loaded = acp_action_session_load(mut server, cwd.clone(), root)
+            let _ = loaded
+        } else {
+            let _ = operation
+        }
+    }
+    if applied {
+        match move agent {
+            .Some(current) => {
+                let recorded = store.record(current)
+                let (next_store, flushed) = recorded.flush(current, true)
+                let _ = flushed
+                return AcpSession { id, cwd, config, secrets, store: next_store, agent: .Some(move current), cursor, allow, deny }
+            },
+            .None => {
+                return AcpSession { id, cwd, config, secrets, store, agent: .None, cursor, allow, deny }
+            },
+        }
+    }
+    AcpSession { id, cwd, config, secrets, store, agent, cursor, allow, deny }
+}
+
+priv fn current_leaf_for_agent(agent: harness.agent.Agent) -> str {
+    let state = harness.agent.Agent.snapshot(agent)
+    state.leaf
+}
+
+priv fn acp_drain_extension_actions(mut server: AcpServer) needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let count = server.sessions.len_linear()
+    let processed = 0u64
+    while processed < count {
+        let popped: Option<AcpSession> = try server.sessions.pop_linear()
+        let .Some(session) = popped else { break }
+        let actions = harness.app.extension_action_drain(session.cwd.clone())
+        let next_session = acp_apply_session_actions(mut server, move session, actions, server.no_extensions)
+        server.sessions.push_linear(move next_session)
+        processed += 1u64
+    }
+}
+
 // ---------- stdin framing (forked task) ----------
 
 /// Split stdin on LF into lines bounded at ACP_MAX_LINE_BYTES. On overflow the
@@ -1295,6 +1777,7 @@ priv fn server_loop(input: std.sync.Channel<AcpInput>, fake: bool, yes: bool, pe
     }
     let code = 0u8
     loop {
+        acp_drain_extension_actions(mut server)
         let message: Option<AcpInput> = try input.recv()
         let .Some(message) = message else { break }
         match move message {

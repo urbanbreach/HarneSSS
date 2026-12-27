@@ -30,6 +30,15 @@ priv fn final_stream() -> str {
     "data: {\"choices\":[{\"delta\":{\"content\":\"Done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
 }
 
+priv fn delta_stream() -> str {
+    let out = ""
+    out.push(r#"data: {"choices":[{"delta":{"content":"Hel"},"finish_reason":null}]}"#)
+    out.push("\n\n")
+    out.push(r#"data: {"choices":[{"delta":{"content":"lo"},"finish_reason":"stop"}]}"#)
+    out.push("\n\ndata: [DONE]\n\n")
+    out
+}
+
 priv fn parallel_read_stream() -> str {
     let out = ""
     out.push(r#"data: {"choices":[{"delta":{"content":"Reading both"},"finish_reason":null}]}"#)
@@ -2100,6 +2109,310 @@ test "extension hooks deny input and before_tool_call fail closed" {
             if message.role is .ToolResult && message.content.contains("tool blocked") { found_denied = true }
         }
         assert found_denied
+        session.abort()
+        Agent.close(move agent)
+    }
+}
+
+priv fn hook_policy_stream_and_tools(event: str, payload: str) -> str {
+    if event == "message_update" {
+        let parsed: Option<harness.extension.HookMessageEvent> = try { .Some(std.json.decode<harness.extension.HookMessageEvent>(payload.clone())?) } catch { std.json.Bad { .. } => .None }
+        let .Some(message) = parsed else { return r#"{"action":"allow"}"# }
+        if message.delta == "Hel" {
+            message.delta = "Hooked"
+            message.content = "Hooked"
+            return std.json.encode(harness.extension.HookDecision { action: "modify", payload: std.json.encode(message), message: "" })
+        }
+        return r#"{"action":"allow"}"#
+    }
+    if event == "tools" {
+        let parsed: Option<harness.extension.HookTools> = try { .Some(std.json.decode<harness.extension.HookTools>(payload.clone())?) } catch { std.json.Bad { .. } => .None }
+        let .Some(tools) = parsed else { return r#"{"action":"allow"}"# }
+        let names = Vec.new<str>()
+        names.push("read_file")
+        tools.names = names
+        return std.json.encode(harness.extension.HookDecision { action: "modify", payload: std.json.encode(tools), message: "" })
+    }
+    r#"{"action":"allow"}"#
+}
+
+priv fn hook_policy_chain_prompt(event: str, payload: str) -> str {
+    if event == "context" || event == "context_with_system" || event == "before_provider_request" || event == "model_request" {
+        let parsed: Option<harness.extension.HookModelRequest> = try { .Some(std.json.decode<harness.extension.HookModelRequest>(payload.clone())?) } catch { std.json.Bad { .. } => .None }
+        let .Some(request) = parsed else { return r#"{"action":"allow"}"# }
+        request.system_prompt = "${request.system_prompt}|${event}"
+        return std.json.encode(harness.extension.HookDecision { action: "modify", payload: std.json.encode(request), message: "" })
+    }
+    r#"{"action":"allow"}"#
+}
+
+priv fn hook_policy_invalid_prompt(event: str, payload: str) -> str {
+    if event == "context_with_system" {
+        let parsed: Option<harness.extension.HookModelRequest> = try { .Some(std.json.decode<harness.extension.HookModelRequest>(payload.clone())?) } catch { std.json.Bad { .. } => .None }
+        let .Some(request) = parsed else { return r#"{"action":"allow"}"# }
+        request.turn += 1u64
+        return std.json.encode(harness.extension.HookDecision { action: "modify", payload: std.json.encode(request), message: "" })
+    }
+    r#"{"action":"allow"}"#
+}
+
+test "agent loop chains context and provider prompt hook modifications" {
+    provide { std.sys.Host, std.os.Libc } {
+        let streams = Vec.new<str>()
+        streams.push(final_stream())
+        let config = harness.test_support.fake_config(move streams)
+        config.system_prompt_override = "base"
+        let agent = Agent.new(move config, "/tmp", "hookprompt")
+        let session = harness.provider.ProviderSession.inactive()
+        let events = Vec.new<AgentEvent>()
+        loop {
+            let (next_agent, next_session, event) = Agent.next_with_hooks(move agent, move session, { name, payload => hook_policy_chain_prompt(name, payload) })
+            agent = next_agent
+            session = next_session
+            let terminal = event is .Done || event is .Error || event is .Cancelled
+            events.push(event)
+            if terminal { break }
+        }
+        assert events[events.len() - 1u64] == .Done { text: "Done" }
+        let messages = Agent.messages(agent)
+        assert messages[0u64].role is .System
+        assert messages[0u64].content == "base|context|context_with_system|before_provider_request|model_request"
+        session.abort()
+        Agent.close(move agent)
+    }
+}
+
+test "agent loop rejects invalid prompt hook modifications" {
+    provide { std.sys.Host, std.os.Libc } {
+        let streams = Vec.new<str>()
+        streams.push(final_stream())
+        let agent = Agent.new(harness.test_support.fake_config(move streams), "/tmp", "hookbadprompt")
+        let session = harness.provider.ProviderSession.inactive()
+        let (failed, failed_session, event) = Agent.next_with_hooks(move agent, move session, { name, payload => hook_policy_invalid_prompt(name, payload) })
+        let rejected = match move event { .Error { message } => message.contains("invalid context_with_system modification"), _ => false }
+        assert rejected && Agent.status(failed) is .Failed
+        failed_session.abort()
+        Agent.close(move failed)
+    }
+}
+
+priv fn hook_policy_tool_call_effective(event: str, payload: str) -> str {
+    if event == "before_tool_call" {
+        return r#"{"action":"modify","arguments":{"path":"README.md"}}"#
+    }
+    if event == "tool_call" {
+        let parsed: Option<harness.extension.HookToolEvent> = try { .Some(std.json.decode<harness.extension.HookToolEvent>(payload.clone())?) } catch { std.json.Bad { .. } => .None }
+        let .Some(call) = parsed else { return r#"{"action":"deny","reason":"invalid tool_call payload"}"# }
+        if call.arguments.encode().contains("README.md") {
+            return r#"{"action":"allow"}"#
+        }
+        return r#"{"action":"deny","reason":"stale arguments"}"#
+    }
+    r#"{"action":"allow"}"#
+}
+
+priv fn hook_policy_tool_result_effective(event: str, payload: str) -> str {
+    if event == "before_tool_call" {
+        return r#"{"action":"modify","arguments":{"path":"README.md"}}"#
+    }
+    if event == "after_tool_call" {
+        let parsed: Option<harness.extension.HookToolResultEvent> = try { .Some(std.json.decode<harness.extension.HookToolResultEvent>(payload.clone())?) } catch { std.json.Bad { .. } => .None }
+        let .Some(call) = parsed else { return r#"{"action":"deny","reason":"invalid after_tool_call payload"}"# }
+        let args = call.arguments.encode()
+        if args.contains("README.md") && !args.contains("LICENSE") && call.result.content == "readme" {
+            return r#"{"action":"modify","content":"after-ok","uncertain":false,"isError":false}"#
+        }
+        return r#"{"action":"modify","content":"after-stale","uncertain":false,"isError":false}"#
+    }
+    if event == "tool_result" {
+        let parsed: Option<harness.extension.HookToolResultEvent> = try { .Some(std.json.decode<harness.extension.HookToolResultEvent>(payload.clone())?) } catch { std.json.Bad { .. } => .None }
+        let .Some(call) = parsed else { return r#"{"action":"deny","reason":"invalid tool_result payload"}"# }
+        let args = call.arguments.encode()
+        if args.contains("README.md") && !args.contains("LICENSE") && call.result.content == "after-ok" {
+            return r#"{"action":"modify","content":"tool-result-ok","uncertain":false,"isError":false}"#
+        }
+        return r#"{"action":"modify","content":"hook-saw-stale","uncertain":false,"isError":false}"#
+    }
+    r#"{"action":"allow"}"#
+}
+
+priv fn hook_policy_compaction_deny(event: str, payload: str) -> str {
+    let _ = payload
+    if event == "session_before_compact" {
+        return r#"{"action":"deny","reason":"compaction blocked"}"#
+    }
+    r#"{"action":"allow"}"#
+}
+
+priv fn hook_policy_compaction_modify(event: str, payload: str) -> str {
+    if event == "session_before_compact" || event == "compaction" {
+        let parsed: Option<harness.extension.HookCompaction> = try { .Some(std.json.decode<harness.extension.HookCompaction>(payload.clone())?) } catch { std.json.Bad { .. } => .None }
+        let .Some(item) = parsed else { return r#"{"action":"allow"}"# }
+        if event == "session_before_compact" {
+            item.summary = "custom instructions"
+        } else {
+            item.summary = "Hooked summary"
+        }
+        return std.json.encode(harness.extension.HookDecision { action: "modify", payload: std.json.encode(item), message: "" })
+    }
+    r#"{"action":"allow"}"#
+}
+
+priv fn hook_policy_deny_session_end(event: str, payload: str) -> str {
+    let _ = payload
+    if event == "session_end" {
+        return r#"{"action":"deny","reason":"stay open"}"#
+    }
+    r#"{"action":"allow"}"#
+}
+
+test "agent loop applies tools snapshot and message_update hook modifications" {
+    provide { std.sys.Host, std.os.Libc } {
+        let streams = Vec.new<str>()
+        streams.push(delta_stream())
+        let agent = Agent.new(harness.test_support.fake_config(move streams), "/tmp", "hookstream")
+        let session = harness.provider.ProviderSession.inactive()
+        let events = Vec.new<AgentEvent>()
+        loop {
+            let (next_agent, next_session, event) = Agent.next_with_hooks(move agent, move session, { name, payload => hook_policy_stream_and_tools(name, payload) })
+            agent = next_agent
+            session = next_session
+            let terminal = event is .Done || event is .Error || event is .Cancelled
+            events.push(event)
+            if terminal { break }
+        }
+        assert events[events.len() - 1u64] == .Done { text: "Hookedlo" }
+        let assistant_content = ""
+        for message in Agent.messages(agent) {
+            if message.role is .Assistant { assistant_content = message.content.clone() }
+        }
+        assert assistant_content == "Hookedlo"
+        assert agent.config.capabilities.tools_include.len() == 1u64
+        assert agent.config.capabilities.tools_include[0u64] == "read_file"
+        session.abort()
+        Agent.close(move agent)
+    }
+}
+
+test "tool_call hook observes effective arguments after before_tool_call modification" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-agent-hooks-toolcall")?
+        defer temp.close()?
+        let root = temp.path().clone()
+        std.sys.Fs.write(std.path.join(root.clone(), "LICENSE"), std.bytes.of_str("license"))?
+        std.sys.Fs.write(std.path.join(root.clone(), "README.md"), std.bytes.of_str("readme"))?
+        let streams = Vec.new<str>()
+        streams.push(harness.test_support.tool_stream())
+        streams.push(final_stream())
+        let agent = Agent.new(harness.test_support.fake_config(move streams), root, "hooktoolcall")
+        let session = harness.provider.ProviderSession.inactive()
+        let events = Vec.new<AgentEvent>()
+        loop {
+            let (next_agent, next_session, event) = Agent.next_with_hooks(move agent, move session, { name, payload => hook_policy_tool_call_effective(name, payload) })
+            agent = next_agent
+            session = next_session
+            let terminal = event is .Done || event is .Error || event is .Cancelled
+            events.push(event)
+            if terminal { break }
+        }
+        assert events[events.len() - 1u64] == .Done { text: "Done" }
+        let tool_content = ""
+        for message in Agent.messages(agent) {
+            if message.role is .ToolResult { tool_content = message.content.clone() }
+        }
+        assert tool_content == "readme"
+        session.abort()
+        Agent.close(move agent)
+    }
+}
+
+test "after_tool_call and tool_result hooks observe effective modified arguments" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-agent-hooks-result-args")?
+        defer temp.close()?
+        let root = temp.path().clone()
+        std.sys.Fs.write(std.path.join(root.clone(), "LICENSE"), std.bytes.of_str("license"))?
+        std.sys.Fs.write(std.path.join(root.clone(), "README.md"), std.bytes.of_str("readme"))?
+        let streams = Vec.new<str>()
+        streams.push(harness.test_support.tool_stream())
+        streams.push(final_stream())
+        let agent = Agent.new(harness.test_support.fake_config(move streams), root, "hookresultargs")
+        let session = harness.provider.ProviderSession.inactive()
+        let events = Vec.new<AgentEvent>()
+        loop {
+            let (next_agent, next_session, event) = Agent.next_with_hooks(move agent, move session, { name, payload => hook_policy_tool_result_effective(name, payload) })
+            agent = next_agent
+            session = next_session
+            let terminal = event is .Done || event is .Error || event is .Cancelled
+            events.push(event)
+            if terminal { break }
+        }
+        assert events[events.len() - 1u64] == .Done { text: "Done" }
+        let tool_content = ""
+        for message in Agent.messages(agent) {
+            if message.role is .ToolResult { tool_content = message.content.clone() }
+        }
+        assert tool_content == "tool-result-ok"
+        session.abort()
+        Agent.close(move agent)
+    }
+}
+
+test "manual compaction hooks respect deny modify and emit lifecycle" {
+    provide { std.sys.Host, std.os.Libc } {
+        let summary_stream = "data: {\"choices\":[{\"delta\":{\"content\":\"Compact summary of work\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+        let streams = Vec.new<str>()
+        streams.push(final_stream())
+        let config = harness.test_support.fake_config(move streams)
+        config.fake_compaction_chunks.push(harness.test_support.chunk(summary_stream.clone()))
+        config.fake_compaction_chunks.push(harness.test_support.chunk(summary_stream))
+        let agent = Agent.new(move config, "/tmp", "old")
+        agent.messages.push(harness.provider.Message.new(.Assistant, std.text.repeat("X", 60_000u64).clone()))
+        agent.messages.push(harness.provider.Message.new(.User, "latest"))
+        let (denied, denied_ok) = Agent.compact_now_with_hooks(move agent, "focus", { name, payload => hook_policy_compaction_deny(name, payload) })
+        assert !denied_ok && denied.context_summary.is_empty() && denied.summary_upto == 0u64
+        let (compacted, ok) = Agent.compact_now_with_hooks(move denied, "focus", { name, payload => hook_policy_compaction_modify(name, payload) })
+        assert ok
+        assert compacted.context_summary == "Hooked summary"
+        assert compacted.summary_upto == 3u64
+        Agent.close(move compacted)
+    }
+}
+
+test "threshold compaction deny leaves context untouched" {
+    provide { std.sys.Host, std.os.Libc } {
+        let streams = Vec.new<str>()
+        streams.push(final_stream())
+        let config = harness.test_support.fake_config(move streams)
+        config.context_window = 4096u64
+        let agent = Agent.new(move config, "/tmp", "old")
+        agent.messages.push(harness.provider.Message.new(.Assistant, std.text.repeat("Z", 50_000u64).clone()))
+        agent.messages.push(harness.provider.Message.new(.User, "latest"))
+        let compacted = maybe_compact_for_provider_with_hooks(move agent, { name, payload => hook_policy_compaction_deny(name, payload) })
+        assert compacted.context_summary.is_empty() && compacted.summary_upto == 0u64
+        assert compacted.pending_event is .None
+        Agent.close(move compacted)
+    }
+}
+
+test "session_end hook deny turns terminal completion into an error" {
+    provide { std.sys.Host, std.os.Libc } {
+        let streams = Vec.new<str>()
+        streams.push(final_stream())
+        let agent = Agent.new(harness.test_support.fake_config(move streams), "/tmp", "hooksend")
+        let session = harness.provider.ProviderSession.inactive()
+        let events = Vec.new<AgentEvent>()
+        loop {
+            let (next_agent, next_session, event) = Agent.next_with_hooks(move agent, move session, { name, payload => hook_policy_deny_session_end(name, payload) })
+            agent = next_agent
+            session = next_session
+            let terminal = event is .Done || event is .Error || event is .Cancelled
+            events.push(event)
+            if terminal { break }
+        }
+        let rejected = match events[events.len() - 1u64] { .Error { message } => message.contains("session end") && message.contains("stay open"), _ => false }
+        assert rejected
+        assert Agent.status(agent) is .Failed
         session.abort()
         Agent.close(move agent)
     }

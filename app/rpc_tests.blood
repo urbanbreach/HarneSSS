@@ -192,3 +192,133 @@ test "HTML export escaping is total" {
     assert rpc_export_escape_html("<&\"x>") == "&lt;&amp;&quot;x&gt;"
     assert rpc_export_escape_html("plain") == "plain"
 }
+
+priv fn rpc_test_write_hook_lock() -> () needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let manifest = ExtensionManifest {
+        id: "hook-ext",
+        version: "1.0.0",
+        api_version: 3u64,
+        entry_point: "missing-entry",
+        capabilities: ["hooks"],
+        permissions: [],
+        dependencies: [],
+        sha256: std.text.repeat("0", 64u64),
+        config_schema: std.json.Value.parse("{\"type\":\"object\",\"properties\":{}}") ?? .Null,
+    }
+    let lock = ExtensionLock {
+        format_version: EXTENSION_FORMAT_VERSION,
+        extensions: [LockedExtension { manifest, enabled: true, trusted: true }],
+    }
+    let path = extension_lock_path()?
+    std.sys.Fs.make_dir_all(std.path.parent(path.clone()) ?? ".")?
+    std.sys.Fs.write(path, std.bytes.of_str(std.json.encode(lock)))?
+}
+
+test "RPC extension tool and process actions enforce permission mode and tool filters" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Clock.Live, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-rpc-actions")?
+        defer temp.close()?
+        std.sys.Env.Test.set("HARNESS_AGENT_DIR", temp.path().clone())
+        let ws = std.path.join(temp.path(), "workspace")
+        std.sys.Fs.make_dir_all(ws.clone())?
+        let caps = harness.tools.Capabilities.disabled()
+        let spawn = harness.tools.CapabilitySpawn.disabled()
+
+        let write_root = std.json.Value.parse("{\"tool\":\"write_file\",\"arguments\":{\"path\":\"out.txt\",\"content\":\"ok\"}}") ?? .Null
+        let read_only = rpc_action_tools_execute(ws.clone(), write_root.clone(), true, .ReadOnly, caps.clone(), spawn.clone())
+        assert !read_only.ok && read_only.error == "permission denied"
+        let asked = rpc_action_tools_execute(ws.clone(), write_root.clone(), false, .Ask, caps.clone(), spawn.clone())
+        assert !asked.ok && asked.error == "permission required"
+        let auto_edit = rpc_action_tools_execute(ws.clone(), write_root.clone(), false, .AutoEdit, caps.clone(), spawn.clone())
+        assert auto_edit.ok && auto_edit.error.is_empty()
+        assert std.sys.Fs.exists(std.path.join(ws.clone(), "out.txt")) ?? false
+        let auto = rpc_action_tools_execute(ws.clone(), write_root.clone(), false, .Auto, caps.clone(), spawn.clone())
+        assert auto.ok && auto.error.is_empty()
+
+        let filtered_caps = caps.clone()
+        filtered_caps.tools_exclude = ["write_file"]
+        let excluded = rpc_action_tools_execute(ws.clone(), write_root.clone(), true, .Auto, filtered_caps, spawn.clone())
+        assert !excluded.ok
+
+        let shell_root = std.json.Value.parse("{\"tool\":\"shell\",\"arguments\":{\"command\":\"/bin/true\"}}") ?? .Null
+        let auto_shell = rpc_action_tools_execute(ws.clone(), shell_root.clone(), true, .Auto, caps.clone(), spawn.clone())
+        assert auto_shell.ok && auto_shell.error.is_empty()
+        let shell_excluded_caps = caps.clone()
+        shell_excluded_caps.tools_exclude = ["shell"]
+        let excluded_shell = rpc_action_tools_execute(ws.clone(), shell_root, true, .Auto, shell_excluded_caps.clone(), spawn.clone())
+        assert !excluded_shell.ok
+
+        let process_root = std.json.Value.parse("{\"command\":\"/bin/true\"}") ?? .Null
+        let proc_denied = rpc_action_process_exec(ws.clone(), process_root.clone(), true, .ReadOnly, caps.clone(), spawn.clone())
+        assert !proc_denied.ok && proc_denied.error == "permission denied"
+        let proc_ask = rpc_action_process_exec(ws.clone(), process_root.clone(), false, .Ask, caps.clone(), spawn.clone())
+        assert !proc_ask.ok && proc_ask.error == "permission required"
+        let proc_excluded = rpc_action_process_exec(ws.clone(), process_root.clone(), true, .Auto, shell_excluded_caps, spawn.clone())
+        assert !proc_excluded.ok
+        let proc_auto = rpc_action_process_exec(ws.clone(), process_root, true, .Auto, caps, spawn)
+        assert proc_auto.ok && proc_auto.error.is_empty()
+    }
+}
+
+test "RPC shell actions run hooks and deny on hook failure" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Clock.Live, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-rpc-hooks")?
+        defer temp.close()?
+        std.sys.Env.Test.set("HARNESS_AGENT_DIR", temp.path().clone())
+        let ws = std.path.join(temp.path(), "workspace")
+        std.sys.Fs.make_dir_all(ws.clone())?
+        std.sys.Env.Test.set("HARNESS_WORKSPACE", ws.clone())
+        rpc_test_write_hook_lock()?
+        let caps = harness.tools.Capabilities.disabled()
+        let spawn = harness.tools.CapabilitySpawn.disabled()
+
+        std.sys.Fs.write(std.path.join(ws.clone(), "read.txt"), std.bytes.of_str("hello"))?
+        let read_root = std.json.Value.parse("{\"tool\":\"read_file\",\"arguments\":{\"path\":\"read.txt\"}}") ?? .Null
+        let read_result = rpc_action_tools_execute(ws.clone(), read_root, false, .Ask, caps.clone(), spawn.clone())
+        assert read_result.ok && read_result.content == "hello"
+
+        let shell_root = std.json.Value.parse("{\"tool\":\"shell\",\"arguments\":{\"command\":\"/bin/true\"}}") ?? .Null
+        let tool_denied = rpc_action_tools_execute(ws.clone(), shell_root, true, .Auto, caps.clone(), spawn.clone())
+        assert !tool_denied.ok && tool_denied.error.starts_with("extension hook denied")
+
+        let process_root = std.json.Value.parse("{\"command\":\"/bin/true\"}") ?? .Null
+        let proc_denied = rpc_action_process_exec(ws.clone(), process_root, true, .Auto, caps, spawn)
+        assert !proc_denied.ok && proc_denied.error.starts_with("extension hook denied")
+    }
+}
+
+test "idle extension session.abort does not poison the next prompt" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Clock.Live, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-rpc-idle-abort")?
+        defer temp.close()?
+        std.sys.Env.Test.set("HARNESS_AGENT_DIR", temp.path().clone())
+        let workspace = std.path.join(temp.path(), "workspace")
+        std.sys.Fs.make_dir_all(workspace.clone())?
+        std.sys.Stdio.Capture.clear_stdout()
+        let queued = extension_action_enqueue("demo-ext", workspace.clone(), "session.abort", "{}") ?? 0u64
+        assert queued > 0u64
+
+        let config = harness.provider.ProviderConfig.fake([])
+        let store = SessionStore.disabled_with_secrets([])
+        let session_label = "idle"
+        let resume_state: Option<harness.session.AgentState> = .None
+        let initialized = false
+        let last_text = ""
+        let control = RpcControl {
+            steering: Vec.new<str>(),
+            follow_up: Vec.new<str>(),
+            contexts: Vec.new<str>(),
+            pending: Vec.new<RpcInput>(),
+            aborted: false,
+            bash_aborted: false,
+            shutdown: false,
+            eof: false,
+        }
+        rpc_drain_extension_actions(mut config, workspace.clone(), mut session_label, false, true, mut store, mut resume_state, mut initialized, mut last_text, [], false, mut control)
+        assert !control.aborted
+        assert extension_action_drain(workspace.clone()).is_empty()
+        let out_opt: Option<str> = try std.sys.Stdio.Capture.stdout_text()
+        let .Some(out) = out_opt else { assert false; return }
+        assert out.contains("\"type\":\"extension_action_result\"") && out.contains("\"operation\":\"session.abort\"") && out.contains("\"ok\":false")
+    }
+}

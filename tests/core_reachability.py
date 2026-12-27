@@ -10,11 +10,13 @@ import hashlib
 import json
 from pathlib import Path
 
-# Launcher and ACP keep the 2 MiB ceiling; the heavy image codec is isolated in
-# the uncapped harness-bimg helper so core startup RSS and size stay bounded.
+# Launcher keeps the 2 MiB ceiling; the heavy image codec is isolated in the
+# uncapped harness-bimg helper so core startup RSS and size stay bounded.
 CORE_LIMIT = 2_097_152
-# Runtime ceiling re-baselined to 3.328 MiB by the full catalog decision.
-RUNTIME_LIMIT = 3_489_792
+# ACP and runtime ceilings re-baselined for the extension parity increment
+# (bench/gates.sh and docs/decisions.md): 2.5 MiB and 4.5 MiB.
+ACP_LIMIT = 2_621_440
+RUNTIME_LIMIT = 4_718_592
 REQUIRED = (
     b"installer/config.json",
     b"--harness-internal-manager-delegate",
@@ -205,14 +207,14 @@ def main():
             "evidence_scope": "raw byte markers only; not call-graph reachability proof",
             "path": str(args.acp),
             "size_bytes": len(acp_raw),
-            "size_limit": CORE_LIMIT,
-            "size_ok": len(acp_raw) <= CORE_LIMIT,
+            "size_limit": ACP_LIMIT,
+            "size_ok": len(acp_raw) <= ACP_LIMIT,
             "sha256": hashlib.sha256(acp_raw).hexdigest(),
             "required_markers": [marker.decode() for marker in ACP_REQUIRED],
             "missing_required_markers": acp_missing,
             "forbidden_markers": [marker.decode() for marker in ACP_FORBIDDEN],
             "linked_forbidden_markers": acp_linked,
-            "ok": not acp_missing and not acp_linked and len(acp_raw) <= CORE_LIMIT,
+            "ok": not acp_missing and not acp_linked and len(acp_raw) <= ACP_LIMIT,
         }
         report["ok"] = report["ok"] and report["acp"]["ok"]
     if args.output:

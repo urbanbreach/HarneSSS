@@ -87,6 +87,137 @@ pub struct AskOptions {
     pub secrets: Vec<str>
     pub mode: AskMode
     pub images: Vec<harness.provider.ImageBlock> = []
+    pub session_label: str = ""
+    pub session_dir: Option<str> = .None
+}
+
+pub struct AskActionOutcome {
+    pub config: harness.provider.ProviderConfig
+    pub store: SessionStore
+    pub agent: harness.agent.Agent
+}
+
+priv fn ask_persist_action_store(move store: SessionStore, agent: harness.agent.Agent) -> SessionStore needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
+    if store.log_path().is_empty() || !(std.sys.Fs.exists(store.log_path()) ?? false) { return store }
+    let recorded = store.record(agent)
+    let (next_store, _ok) = recorded.flush(agent, true)
+    next_store
+}
+
+pub fn ask_drain_extension_actions(move config: harness.provider.ProviderConfig, move store: SessionStore, move agent: harness.agent.Agent, workspace: str, session_label: str, session_dir: Option<str>, secrets: [str], approve_all: bool) -> AskActionOutcome needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let actions = harness.app.extension_action_drain(workspace.clone())
+    let approved = approve_all || config.permission_mode is .Auto
+    for action in actions.view_of() {
+        let parsed = rpc_action_payload(action.payload.clone())
+        let .Some(root) = parsed else { continue }
+        let operation = action.operation.clone()
+        if operation == "session.appendEntry" {
+            let kind_opt = rpc_action_first_str(root.clone(), ["type", "kind"])
+            let .Some(kind) = kind_opt else { continue }
+            let id_value = rpc_action_first_str(root.clone(), ["id", "entry"]) ?? "ext-entry-${action.id}"
+            let data_value = rpc_action_value(root.clone(), "data")
+            let data = match data_value {
+                .Some(value) => if value.is_str() { value.as_str() ?? "" } else { value.encode() },
+                .None => "",
+            }
+            let (_tree, leaf) = store.tree()
+            let entry = harness.session.CustomEntry { id: id_value, branch: leaf, kind, data }
+            let (next_store, ok) = store.append_custom_entry(entry)
+            store = next_store
+            if ok { store = ask_persist_action_store(store, agent) }
+        } else if operation == "session.label" {
+            let target = rpc_action_first_str(root.clone(), ["entry", "id", "target"]) ?? ""
+            let label_opt = rpc_action_str(root.clone(), "label")
+            let .Some(label) = label_opt else { continue }
+            let (next_store, ok) = store.set_label(target, label)
+            store = next_store
+            if ok { store = ask_persist_action_store(store, agent) }
+        } else if operation == "session.rename" {
+            let name_opt = rpc_action_first_str(root.clone(), ["name", "session", "target", "newName"])
+            let .Some(name) = name_opt else { continue }
+            if name.is_empty() || !harness.session.valid_session_name(name.clone()) { continue }
+            let log_path = store.log_path()
+            if !log_path.is_empty() {
+                let paths = SessionPaths { log: log_path.clone(), snapshot: store.snapshot_path() }
+                let existing = read_session_meta(paths)
+                let cwd_value = if existing.cwd.is_empty() { workspace.clone() } else { existing.cwd.clone() }
+                let meta = SessionMeta { cwd: cwd_value, name: name.clone(), model: existing.model.clone(), thinking: existing.thinking.clone() }
+                let _ = write_session_meta(paths, meta)
+            }
+            let (next_store, ok) = store.set_session_name(name.clone())
+            store = next_store
+            if ok { store = ask_persist_action_store(store, agent) }
+            rpc_emit_session_info_changed(session_label.clone(), name, workspace.clone(), approved)
+        } else if operation == "session.appendUsage" {
+            rpc_apply_usage_fields(mut agent, root)
+            store = ask_persist_action_store(store, agent)
+        } else if operation == "model.set" {
+            let model_opt = rpc_action_first_str(root.clone(), ["model", "id"])
+            let .Some(model) = model_opt else { continue }
+            let provider = rpc_action_first_str(root.clone(), ["provider"]) ?? ""
+            if !provider.is_empty() {
+                let current = if !config.provider_id.is_empty() { config.provider_id.clone() } else { harness.app.provider_kind_label(config.clone()) }
+                if provider != current && provider != harness.app.provider_kind_label(config.clone()) { continue }
+            }
+            let previous = harness.provider.ProviderConfig.model(config.clone())
+            let turn = harness.agent.Agent.provider_turn(agent)
+            let mut_cfg = config
+            let selected = rpc_model_select_apply_in(workspace.clone(), mut mut_cfg, turn, previous, model, approved)
+            config = mut_cfg
+            if selected is .Some(chosen) {
+                let next_agent_cfg = harness.provider.ProviderConfig.with_model(agent.config.clone(), chosen)
+                agent.config = harness.provider.ProviderConfig.with_thinking(next_agent_cfg, config.thinking.clone())
+            }
+        } else if operation == "thinking.set" {
+            let level_opt = rpc_action_first_str(root.clone(), ["level", "thinking"])
+            let .Some(level) = level_opt else { continue }
+            let previous = config.thinking.clone()
+            let turn = harness.agent.Agent.provider_turn(agent)
+            let mut_cfg = config
+            let selected = rpc_thinking_select_apply_in(workspace.clone(), mut mut_cfg, turn, previous, level, approved)
+            config = mut_cfg
+            if selected is .Some(chosen) {
+                agent.config = harness.provider.ProviderConfig.with_thinking(agent.config.clone(), chosen)
+            }
+        } else if operation == "tools.setActive" {
+            let (ok, _error) = rpc_action_tools_set_active(workspace.clone(), root)
+            if ok {
+                if !config.no_extensions {
+                    harness.app.attach_runtime_mcp_tools(mut config, workspace.clone())
+                    agent.config = config.clone()
+                }
+            }
+        } else if operation == "session.compact" {
+            let instructions = rpc_action_first_str(root.clone(), ["instructions", "summary", "reason"]) ?? ""
+            let (next_agent, compacted) = harness.agent.Agent.compact_now_with_hooks(move agent, instructions, { event, payload => harness.app.extension_hook_decision_in(workspace.clone(), event, payload, approved) })
+            agent = next_agent
+            if compacted { store = ask_persist_action_store(store, agent) }
+        } else if operation == "session.abort" {
+            agent = harness.agent.Agent.cancel(move agent)
+        } else if operation == "session.reload" {
+            if !config.no_extensions {
+                harness.app.attach_runtime_mcp_tools(mut config, workspace.clone())
+                agent.config = config.clone()
+            }
+            let reload_payload = std.json.encode(harness.extension.HookReload { reason: "extension action" })
+            let _ = harness.app.run_extension_hooks_in(workspace.clone(), "reload", reload_payload, approved)
+            rpc_emit_resources_discover(workspace.clone(), approved)
+        } else if operation == "tools.execute" {
+            if !config.no_extensions {
+                harness.app.attach_runtime_mcp_tools(mut config, workspace.clone())
+                agent.config = config.clone()
+            }
+            let result = rpc_action_tools_execute(workspace.clone(), root, approved, config.permission_mode, config.capabilities.clone(), config.capability_spawn.clone())
+            let _ = result
+        } else if operation == "process.exec" {
+            let result = rpc_action_process_exec(workspace.clone(), root, approve_all, config.permission_mode, config.capabilities.clone(), config.capability_spawn.clone())
+            let _ = result
+        } else {
+            let _ = operation
+            let _ = session_dir
+        }
+    }
+    AskActionOutcome { config, store, agent }
 }
 
 priv fn ask_fail(move agent: harness.agent.Agent, move session: harness.provider.ProviderSession, message: str) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } {
@@ -97,10 +228,18 @@ priv fn ask_fail(move agent: harness.agent.Agent, move session: harness.provider
 }
 
 pub fn ask_json(move config: harness.provider.ProviderConfig, workspace: str, move prompt: str, move options: AskOptions) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError } {
-    let AskOptions { approve_all, store, resume_state, secrets, mode, images } = move options
+    let AskOptions { approve_all, store, resume_state, secrets, mode, images, session_label, session_dir } = move options
     let hooks_approved = approve_all || config.permission_mode is .Auto
+    let startup_model = harness.provider.ProviderConfig.model(config.clone())
+    let selected_model = rpc_model_select_apply_in(workspace.clone(), mut config, 0u64, "", startup_model, hooks_approved)
+    let _ = selected_model
+    let startup_level = if config.thinking.is_empty() { "off" } else { config.thinking.clone() }
+    if harness.provider.ProviderConfig.valid_thinking(startup_level.clone()) {
+        let selected_level = rpc_thinking_select_apply_in(workspace.clone(), mut config, 0u64, "", startup_level, hooks_approved)
+        let _ = selected_level
+    }
     let resumed = resume_state.is_some()
-    let (agent, session) = cli_start_agent(config, workspace, prompt, move images, move resume_state)
+    let (agent, session) = cli_start_agent(config.clone(), workspace, prompt, move images, move resume_state)
     let initialized: Option<SessionStore> = if resumed {
         let recorded = store.record(agent)
         let (next, ok) = recorded.flush(agent, false)
@@ -114,7 +253,11 @@ pub fn ask_json(move config: harness.provider.ProviderConfig, workspace: str, mo
     }
     let code: u8 = 0u8
     loop {
-        let (next_agent, next_session, event) = harness.agent.Agent.next_with_hooks(move agent, move session, { event, payload => harness.app.extension_hook_decision(event, payload, hooks_approved) })
+        if !config.no_extensions {
+            harness.app.attach_runtime_mcp_tools(mut config, workspace.clone())
+            agent.config = config.clone()
+        }
+        let (next_agent, next_session, event) = harness.agent.Agent.next_with_hooks(move agent, move session, { event, payload => harness.app.extension_hook_decision_in(workspace.clone(), event, payload, hooks_approved) })
         agent = next_agent
         session = next_session
         store = store.record(agent)
@@ -125,6 +268,10 @@ pub fn ask_json(move config: harness.provider.ProviderConfig, workspace: str, mo
         if !flushed {
             return ask_fail(move agent, move session, "session persistence failed")
         }
+        let action_outcome = ask_drain_extension_actions(config, store, agent, workspace.clone(), session_label.clone(), session_dir.clone(), secrets.view_of(), approve_all)
+        config = action_outcome.config
+        store = action_outcome.store
+        agent = action_outcome.agent
         if event is .Permission {
             if mode is .Json {
                 let line = event_json_with_secrets(event.clone(), secrets.view_of())
@@ -148,7 +295,7 @@ pub fn ask_json(move config: harness.provider.ProviderConfig, workspace: str, mo
             }
             if !approve_all {
                 agent = harness.agent.Agent.decide(move agent, false)
-                let (next_agent, next_session, _) = harness.agent.Agent.next_with_hooks(move agent, move session, { event, payload => harness.app.extension_hook_decision(event, payload, hooks_approved) })
+                let (next_agent, next_session, _) = harness.agent.Agent.next_with_hooks(move agent, move session, { event, payload => harness.app.extension_hook_decision_in(workspace.clone(), event, payload, hooks_approved) })
                 agent = next_agent
                 session = next_session
                 store = store.record(agent)
@@ -739,10 +886,6 @@ pub fn ask_main(args: [str]) -> u8 needs { std.sys.Env, std.sys.Process, std.sys
     }
     let CliRunFlags { fake, approve_all, resume, continue_latest, no_session } = run_flags
     let CliSessionOptions { name: session_name, dir: session_dir, display_name: session_display_name, thinking: thinking_override, explicit_session } = session_opts
-    if scope_patterns is .Some(patterns) {
-        let scoped = harness.app.resolve_scoped_models(patterns, "")
-        if scoped.models.is_empty() { return ask_usage() }
-    }
     if resources.no_tools && !tool_filters.include.is_empty() {
         return ask_usage()
     }
@@ -789,6 +932,10 @@ pub fn ask_main(args: [str]) -> u8 needs { std.sys.Env, std.sys.Process, std.sys
     if resume {
         workspace = harness.app.session_cwd_override(session_name.clone(), session_dir.clone(), workspace.clone())
     }
+    if scope_patterns is .Some(patterns) {
+        let scoped = harness.app.resolve_scoped_models_in(workspace.clone(), patterns, "")
+        if scoped.models.is_empty() { return ask_usage() }
+    }
     let prompt_opt = assemble_prompt(args, start, workspace)
     let .Some(assembled) = prompt_opt else {
         return ask_usage()
@@ -804,15 +951,37 @@ pub fn ask_main(args: [str]) -> u8 needs { std.sys.Env, std.sys.Process, std.sys
         return code
     }
     config = apply_permission_mode_override(config, permission_options, approve_all)
+    let one_shot_approved = approve_all || config.permission_mode is .Auto
+    let switch_target = session_name.clone()
+    if session_name is .Some(target) {
+        let before = rpc_session_before_switch_in(workspace.clone(), "session_before_switch", "", target.clone(), one_shot_approved)
+        if !before.allowed {
+            std.sys.Stdio.eprintln("harness: extension hook denied: ${before.message}")
+            return 1u8
+        }
+        if before.target != target {
+            let resolved = resolve_session_paths(before.target.clone(), session_dir.clone())
+            if resolved.is_none() {
+                std.sys.Stdio.eprintln("harness: invalid session target")
+                return 1u8
+            }
+            session_name = .Some(before.target)
+        }
+    }
     let completed = cli_complete_startup_session(mut config, workspace.clone(), session_name.clone(), resume, session_dir.clone(), session_display_name.clone(), no_session, virtual_mode, routed_state, resources, move prompt)
     let .Some(startup_session) = completed else { return 1u8 }
+    if switch_target is .Some(label) {
+        let actual_label = match session_name { .Some(value) => value.clone(), .None => label.clone() }
+        rpc_emit_session_switch_in(workspace.clone(), "session_switch", "", actual_label, one_shot_approved)
+    }
     let CliStartupSession { secrets, store, resume_state, prompt } = move startup_session
     let prompt_images_opt = prepare_prompt_images(config.clone(), move prompt_sources)
     let .Some(prompt_images) = prompt_images_opt else {
         std.sys.Stdio.eprintln("harness: invalid or oversized image attachment")
         return 2u8
     }
-    let options = AskOptions { approve_all, store, resume_state, secrets: secrets.clone(), mode, images: prompt_images }
+    let one_shot_label = match session_name { .Some(value) => value.clone(), .None => "" }
+    let options = AskOptions { approve_all, store, resume_state, secrets: secrets.clone(), mode, images: prompt_images, session_label: one_shot_label, session_dir: session_dir.clone() }
     try {
         ask_json(move config, workspace, move prompt, move options)?
     } catch {
