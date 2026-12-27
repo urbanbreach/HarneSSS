@@ -56,7 +56,8 @@ Top-level commands: `ask`, `resume`, `tui`, `rpc`, `json-v2`, `acp`, `tool`,
 
 `harness ask` accepts `--json`, `--print`, `--mode text|json|json-v2|rpc`
 (with `=` forms for `--mode` and `--thinking`), `--fake`, `--yes`,
-`--provider NAME`, `--model NAME`, `--session NAME`, `--resume`,
+`--permission-mode MODE` (or `--permission-mode=MODE`; `ask|auto-edit|auto|read-only`,
+default `ask`; `--yes` approves gated prompts while `auto` suppresses them), `--provider NAME`, `--model NAME`, `--session NAME`, `--resume`,
 `--continue`/`-c`, `--session-id ID`, `--fork SOURCE`, `--session-dir DIR`,
 `--no-session`, `--name NAME`, `--thinking LEVEL`, `--models PATTERNS`,
 `--tools LIST`, `--exclude-tools LIST`, `--no-tools`, `--no-skills`,
@@ -108,7 +109,8 @@ prints help on stdout with exit 0.
 
 - Legacy `ask --json` remains the frozen v1 NDJSON stream.
 - `--mode json-v2` / `harness json-v2` starts with a version-2 session header
-  and emits message/thinking/tool/usage/retry/permission/end events.
+  and emits message/thinking/tool/usage/retry/permission/end events; it accepts
+  the same `--permission-mode MODE` flag as `ask`/`resume`/`rpc`/`tui`/`acp`.
 - `harness rpc` is a long-lived strict-LF JSONL server on stdin/stdout with
   command IDs, `prompt`, `steer`, `follow_up`, `get_state`, `get_messages`,
   `set_model`, `set_thinking_level`, `set_session_name`,
@@ -118,8 +120,10 @@ prints help on stdout with exit 0.
   `get_available_models`, `cycle_model`, `get_session_stats`, `get_tree`,
   `compact`, `set_tools`, `get_tools`, `get_extension_ui`,
   `set_extension_ui_interactive`, `extension_ui_render`,
-  `extension_ui_response`, and `shutdown`, plus session events and
-  `permission_request` when `--yes` is absent. See [RPC](rpc.md) for framing,
+  `extension_ui_response`, `set_permission_mode`, `get_permission_mode`, and
+  `shutdown`, plus session events and `permission_request` when an approval
+  prompt is reached without `--yes`. `get_state` includes `permissionMode`;
+  mode changes emit `permission_mode_changed`. See [RPC](rpc.md) for framing,
   asynchronous control rules, backpressure, tool filters, and the extension UI
   request-response subprotocol.
 - `harness extension commands [--rows|--json]` lists enabled API v2 extension

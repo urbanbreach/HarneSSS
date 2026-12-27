@@ -242,6 +242,30 @@ def main() -> int:
         check("RPC tool filters disable excluded tools during a run",
               code == 0 and stderr == "" and tool_results
               and "invalid or disabled tool call" in json.dumps(tool_results), tool_results)
+        mode_commands = [
+            json.dumps({"id": "m0", "type": "get_permission_mode"}),
+            json.dumps({"id": "m1", "type": "set_permission_mode", "mode": "auto-edit"}),
+            json.dumps({"id": "m2", "type": "get_permission_mode"}),
+            json.dumps({"id": "m3", "type": "set_permission_mode", "mode": "bogus"}),
+            json.dumps({"id": "m4", "type": "set_permission_mode", "mode": "auto"}),
+            json.dumps({"id": "mb", "type": "bash", "command": "printf mode-ok"}),
+            json.dumps({"id": "m5", "type": "get_state"}),
+            json.dumps({"id": "m6", "type": "set_permission_mode", "mode": "read-only"}),
+            json.dumps({"id": "md", "type": "bash", "command": "printf denied"}),
+            json.dumps({"id": "x", "type": "shutdown"}),
+        ]
+        code, rows, stderr = run_rpc(mode_commands, ws, root / "permission-env", ["--fake", "--no-session"])
+        by_id = responses(rows)
+        mode_events = [row.get("mode") for row in rows if row.get("type") == "permission_mode_changed"]
+        check("RPC permission mode get/set validates and updates state",
+              code == 0 and stderr == "" and by_id["m0"]["data"] == {"mode": "ask"}
+              and by_id["m1"]["data"] == {"mode": "auto-edit"} and by_id["m2"]["data"] == {"mode": "auto-edit"}
+              and not by_id["m3"]["success"] and by_id["m5"]["data"]["permissionMode"] == "auto"
+              and mode_events == ["auto-edit", "auto", "read-only"], (code, stderr, by_id, mode_events))
+        check("RPC permission modes govern bash approval",
+              by_id["mb"]["success"] and by_id["mb"]["data"]["output"] == "mode-ok"
+              and not by_id["md"]["success"] and "permission denied" in by_id["md"]["error"],
+              (by_id.get("mb"), by_id.get("md")))
 
         # ---- extension UI subprotocol --------------------------------------
         ui_env = root / "ui-env"

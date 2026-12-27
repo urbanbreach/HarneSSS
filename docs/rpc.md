@@ -26,7 +26,8 @@ Session and state: `prompt`, `steer`, `follow_up` (alias `followUp`), `abort`,
 `get_session_stats`, `get_tree`, `set_session_name`, `get_commands`,
 `get_available_thinking_levels`, `get_available_models`, `cycle_model`,
 `set_steering_mode`, `set_follow_up_mode`, `set_auto_compaction`,
-`set_auto_retry`, `abort_retry`, `compact`, and `shutdown`.
+`set_auto_retry`, `abort_retry`, `set_permission_mode`, `get_permission_mode`,
+`compact`, and `shutdown`.
 
 Session management: `new_session {parentSession?}` starts a fresh durable
 session (or clears in-memory state under `--no-session`) and replies
@@ -47,8 +48,10 @@ theme-aware HTML export via atomic mode-0600 replacement (defaulting to
 
 Bash: `bash {command, excludeFromContext?}` executes through the same bounded
 shell action, permission gate, cwd pinning, and secret redaction as model shell
-calls. Without `--yes` (or `approve:true`) it emits `permission_request` and
-fails closed with `permission required`. Output is bounded to 64 KiB by the
+calls, governed by the active permission mode: `auto` runs without approval,
+`read-only` returns `permission denied`, and `ask`/`auto-edit` require
+`--yes` or `approve:true`; without approval `ask`/`auto-edit` emit
+`permission_request` and fail closed with `permission required`. Output is bounded to 64 KiB by the
 shell action; truncated results report `truncated:true` and
 `fullOutputError`. Successful completions report `output`, `exitCode`,
 `cancelled:false`, and `truncated`; non-zero exits keep their exit code.
@@ -67,6 +70,12 @@ Model and thinking: `set_model {provider, modelId}` validates the model id;
 advances to the next level (wrapping after `max`), updates the active config,
 emits `thinking_level_changed`, and replies `{level}`.
 
+Permissions: `set_permission_mode {mode}` validates `ask`, `auto-edit`, `auto`,
+or `read-only` (aliases accepted), updates the active config for subsequent
+prompts and `bash` commands, emits `permission_mode_changed`, and replies
+`{mode}`. `get_permission_mode` replies `{mode}`; `get_state` also includes
+`permissionMode`. Invalid modes fail closed without changing state.
+
 Tool controls: `set_tools {tools|includeTools, excludeTools|exclude_tools,
 reset}` and `get_tools`. Entries use the same canonical names and aliases as
 the CLI (`read`/`read_file`, `list`, `write`, `shell`, `search`, `find`,
@@ -77,7 +86,7 @@ currently exposed canonical tools plus the include/exclude lists. Tool filters
 affect both advertised schemas and action parsing for subsequent prompts.
 
 Prompt responses are immediate with `data.disposition == "started"`; a prompt
-that blocks for permission without `--yes` returns `permission_request` and a
+that blocks for permission under `ask`/`auto-edit` without `--yes` returns `permission_request` and a
 later `prompt_run` failure. Events follow the v2 session lifecycle
 (`agent_start`, `message_start`/`message_end`, `turn_start`/`turn_end`,
 `message_update` deltas/usage, `tool_execution_end`, `auto_retry_start`,
@@ -102,7 +111,7 @@ in the active run when no earlier command is waiting ahead of them:
   cleanly.
 
 Commands that are not live controls (including a later `prompt`, inspection
-commands, and model/thinking changes) are queued behind the active prompt in
+commands, and model/thinking/permission changes) are queued behind the active prompt in
 arrival order, so multiple pipelined prompts execute one at a time and produce
 one `agent_start`/`agent_settled` lifecycle each. `get_state` reports
 `pendingMessageCount` from the steering/follow-up queues between runs.

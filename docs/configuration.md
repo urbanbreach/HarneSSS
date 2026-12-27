@@ -6,9 +6,10 @@ HarneSSS follows XDG paths, requires absolute `HOME` or `XDG_CONFIG_HOME`, and r
 
 File: `$XDG_CONFIG_HOME/harness/config.json` (fallback `$HOME/.config/harness/config.json`). It must be a regular, non-symlink file with **mode 0600**.
 
-Allowed keys: `provider` (`openai` or `anthropic`), `base_url`, `model`, `api_key`, `theme`, `timeout_ms`.
+Allowed keys: `provider` (`openai` or `anthropic`), `base_url`, `model`, `api_key`, `theme`, `timeout_ms`, `thinking`, `context_window`, `compaction_reserve_tokens`, `compaction_keep_tokens`, `sessionShareDestination`, `permission_mode`.
 
-- Defaults: `provider=openai`, `base_url` defaults to `https://api.openai.com/v1` or `https://api.anthropic.com/v1`, `timeout_ms=30000` (1..300000). A nonempty `model` and `api_key` (≤4096 bytes, single line) are required at provider load.
+- Defaults: `provider=openai`, `base_url` defaults to `https://api.openai.com/v1` or `https://api.anthropic.com/v1`, `timeout_ms=30000` (1..300000), `permission_mode=ask`. A nonempty `model` and `api_key` (≤4096 bytes, single line) are required at provider load.
+- `permission_mode` selects the model tool permission policy: `ask` (default), `auto-edit` (workspace-local file edits only), `auto` (all gated actions), or `read-only` (deny gated actions). Aliases `default`, `accept-edits`/`acceptEdits`, `auto-approve`/`bypass`/`yolo`, and `plan`/`deny` are accepted and normalized; invalid values fail closed. See [permissions.md](permissions.md).
 - An `api_key` (config or provider-specific environment variable) beginning with `!` is run as a secret command through `/bin/sh -c` with a 10-second timeout and bounded 8 KiB capture; its trimmed stdout must be one non-empty line ≤4096 bytes. Nonzero exit, empty output, multiline output, timeout, truncation, or non-UTF-8 output fails closed with an actionable diagnostic. The stored config keeps the `!` command; the resolved key goes only to the mode-0600 provider header file, and TUI/launcher processes resolve at provider load (reloading only on explicit credential changes).
 - `base_url` ≤2048 bytes and validated as **HTTPS or exact loopback HTTP** (`localhost`, `::1`, `127.0.0.1`) with no userinfo, backslash, query, or fragment. Remote plaintext HTTP is rejected.
 - `theme` is TUI-only and defaults to `system`; user config may set any valid theme name (built-in `dark`, `light`, `system`, or a custom JSON theme), project config cannot. Custom themes live in `$XDG_CONFIG_HOME/harness/themes/<name>.json` (fallback `$HOME/.config/harness/themes/<name>.json`) and `<workspace>/.harness/themes/<name>.json`; workspace files override user files. Theme JSON uses `name`, optional `appearance` (`dark`/`light`), optional `vars`, required `colors`, and optional `export`; values accept empty terminal default, 256-color indices, `#rgb`/`#rrggbb`, `oklch()`, `okhsl()`, and variable references. Invalid files are ignored by the picker and rejected at startup. Press `/reload` to reload changed theme files.
@@ -21,7 +22,7 @@ File: `<workspace>/.harness/config.json` (optional). Only these keys are writabl
 - `model`
 - `timeout_ms` (may only *lower* the user/environment value)
 
-`.harness` must be a real directory (symlinks refused). Project config cannot set provider, `base_url`, `api_key`, theme, approval, or unknown keys.
+`.harness` must be a real directory (symlinks refused). Project config cannot set provider, `base_url`, `api_key`, theme, `permission_mode`/approval, or unknown keys.
 
 ## Environment overrides
 
@@ -34,6 +35,7 @@ Environment is applied after user + project configuration:
 | `HARNESS_OPENAI_API_KEY`, `HARNESS_ANTHROPIC_API_KEY` | API key (single line, nonempty) |
 | `HARNESS_OPENAI_MODEL`, `HARNESS_ANTHROPIC_MODEL` | Model name |
 | `HARNESS_TIMEOUT_MS` | Provider timeout in ms (1..300000) |
+| `HARNESS_PERMISSION_MODE` | Tool permission mode: `ask` (default), `auto-edit`, `auto`, or `read-only` (aliases accepted; invalid fails closed) |
 | `HARNESS_BRANCH_SUMMARY_SKIP` | `1`/`true` skips branch-summary provider calls while still tracking touched files (`0`/`false`/empty disables skipping) |
 | `HARNESS_BRANCH_SUMMARY_RESERVE_TOKENS` | Branch-summary byte budget in tokens (64..1000000, ×4 bytes, capped at 32 KiB; default 2048) |
 | `HARNESS_THEME` | Startup TUI theme (`dark`/`light`/`system`/custom); also accepted in user config |
@@ -54,7 +56,7 @@ Internal `HARNESS_*_DELEGATING` markers prevent delegation recursion. Do not set
 | `$XDG_CONFIG_HOME/harness/extensions/guard.lock` | Stable flock guard for shared calls/exclusive mutations |
 | `$XDG_CONFIG_HOME/harness/content/lock.json`, `$XDG_CONFIG_HOME/harness/content/<id>/<version>/...` | Versioned skill/theme/prompt/agent content |
 | `$XDG_CONFIG_HOME/harness/themes/<name>.json` (fallback `$HOME/.config/harness/themes/<name>.json`), `<workspace>/.harness/themes/<name>.json` | Custom TUI theme files (`dark`/`light`/`system` are built in) |
-| `$XDG_CONFIG_HOME/harness/tui.json` (0600) | Persisted TUI settings, last selected theme, and `scoped_models` (`version: 1`; strict schema, invalid files ignored fail-closed) |
+| `$XDG_CONFIG_HOME/harness/tui.json` (0600) | Persisted TUI settings, last selected theme, and `scoped_models` (`version: 1`; strict schema, invalid files ignored fail-closed); the permission mode is session-local and is not persisted here |
 | `$XDG_CONFIG_HOME/harness/trust.json` | Exact normalized workspace trust roots for project content/AGENTS injection |
 | `$XDG_CONFIG_HOME/harness/providers/<provider>.header` (0600) | Provider auth header file passed to curl |
 | `$XDG_STATE_HOME/harness/sessions/<name>/session.log`, `snapshot.bin` | Durable sessions (name `[A-Za-z0-9_-]{1,64}`) |
@@ -63,4 +65,4 @@ Web-search auth files are administrator-provided, absolute, traversal-free, non-
 
 ## Fake, offline, and fail-closed modes
 
-`--fake` injects a scripted provider with no network calls for deterministic testing/TUI/ACP flows. `--fake` still exercises the real agent, permission, session, and tool paths. Invalid configuration, unknown settings, missing HOME/XDG, weak file modes, or symlinked paths fail closed rather than silently falling back to defaults. See [troubleshooting.md](troubleshooting.md).
+`--fake` injects a scripted provider with no network calls for deterministic testing/TUI/ACP flows. `--fake` still exercises the real agent, permission, session, and tool paths. Invalid configuration, unknown settings, invalid `permission_mode`, missing HOME/XDG, weak file modes, or symlinked paths fail closed rather than silently falling back to defaults. See [troubleshooting.md](troubleshooting.md).

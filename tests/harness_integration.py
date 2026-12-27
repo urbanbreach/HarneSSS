@@ -283,6 +283,31 @@ try:
     save("ask-write-denied.ndjson", denied.stdout)
     checks.append("headless write is denied by default with exact permission NDJSON and no file effect")
 
+    auto_edit = run_process([BIN, "ask", "--json", "--permission-mode", "auto-edit", "write"],
+                            cwd=WORKSPACE, env=environment(base), timeout=10)
+    assert auto_edit.returncode == 0, (auto_edit.returncode, auto_edit.stdout, auto_edit.stderr)
+    auto_edit_rows = json_rows(auto_edit.stdout)
+    assert event_names(auto_edit_rows) == ["tool_result", "text", "done"] and note.read_text() == "written"
+    auto = run_process([BIN, "ask", "--json", "--permission-mode=auto", "write"],
+                       cwd=WORKSPACE, env=environment(base), timeout=10)
+    assert auto.returncode == 0, (auto.returncode, auto.stdout, auto.stderr)
+    assert event_names(json_rows(auto.stdout)) == ["tool_result", "text", "done"] and note.read_text() == "written"
+    note.unlink()
+    read_only = run_process([BIN, "ask", "--json", "--permission-mode", "read-only", "write"],
+                            cwd=WORKSPACE, env=environment(base), timeout=10)
+    assert read_only.returncode == 0, (read_only.returncode, read_only.stdout, read_only.stderr)
+    read_only_rows = json_rows(read_only.stdout)
+    assert event_names(read_only_rows) == ["tool_result", "text", "done"]
+    assert read_only_rows[0]["name"] == "write_file" and read_only_rows[0]["content"] == "ERROR permission denied"
+    assert not note.exists()
+    auto_edit_shell = run_process([BIN, "ask", "--json", "--permission-mode", "auto-edit", "shell"],
+                                  cwd=WORKSPACE, env=environment(base), timeout=10)
+    assert auto_edit_shell.returncode == 3 and not (WORKSPACE / "subdir" / "shell-marker").exists()
+    assert json_rows(auto_edit_shell.stdout)[0]["event"] == "permission"
+    expected_requests += 4
+    save("ask-permission-modes.ndjson", auto_edit.stdout + auto.stdout + read_only.stdout + auto_edit_shell.stdout)
+    checks.append("headless permission modes auto-edit, auto, read-only, and auto-edit shell fail-closed")
+
     project_dir = WORKSPACE / ".harness"
     project_dir.mkdir()
     project_file = project_dir / "config.json"

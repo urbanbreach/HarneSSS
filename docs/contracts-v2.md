@@ -62,7 +62,8 @@ existing v1 clients and migrated 0.1.0 session files.
 - Additive command surface: `cycle_thinking_level`, `bash {command,
   excludeFromContext?}`, `abort_bash`, `export_html {outputPath?}`,
   `new_session {parentSession?}`, `switch_session {sessionPath}`,
-  `fork {entryId}`, `clone`, `get_fork_messages`, and `get_entries {since?}`.
+  `fork {entryId}`, `clone`, `get_fork_messages`, `get_entries {since?}`,
+  `set_permission_mode {mode}`, and `get_permission_mode`.
   Bash uses the existing bounded shell action, permission, cwd-pinning, and
   redaction path (ignored output can be excluded from context), supports abort
   with `bash_execution_update` events carrying the command id, and injects
@@ -86,7 +87,8 @@ existing v1 clients and migrated 0.1.0 session files.
   `message_update` (`text_delta`, `thinking_delta`, usage, error),
   `tool_execution_end`, `turn_end`, `message_end`, `agent_end`,
   `agent_settled`, `auto_retry_start`, `compaction`, `thinking_level_changed`,
-  `session_info_changed`, and `permission_request` when `--yes` is absent.
+  `permission_mode_changed`, `session_info_changed`, and `permission_request`
+  when a gated action reaches `ask`/`auto-edit` approval without `--yes`.
 - Prompt responses are emitted before the run (`disposition: started`); events
   stream after acceptance. The server currently executes one run at a time and
   handles the next command after that run settles; concurrent in-run steering
