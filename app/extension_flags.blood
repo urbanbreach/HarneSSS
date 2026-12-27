@@ -1,0 +1,836 @@
+namespace harness.app
+
+// Per-workspace effective extension flag values. Each CLI capture resets
+// registered flag rows to their defaults and applies this invocation's
+// extension flags (qualified `--ext.<extension>.<flag>` or unique registered
+// unqualified `--<name>` / `--no-<name>`). State lives under the harness state
+// root at extension-flags/<sha256(workspace)>.json, is strict-decoded
+// fail-closed, bounded to 64 KiB, and written atomically with mode 0600.
+pub const EXTENSION_FLAGS_FORMAT_VERSION: u64 = 1u64
+pub const MAX_EXTENSION_FLAGS_BYTES: u64 = 65_536u64
+pub const MAX_EXTENSION_FLAG_VALUE_BYTES: u64 = 4096u64
+pub const MAX_EXTENSION_FLAGS: u64 = 256u64
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct ExtensionFlagValue {
+    pub extension: str,
+    pub name: str,
+    pub kind: str,
+    @std.Json(rename: "bool")
+    pub bool_value: bool,
+    @std.Json(rename: "str")
+    pub str_value: str
+}
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct ExtensionFlagsFile {
+    pub format_version: u64,
+    pub workspace: str,
+    pub values: Vec<ExtensionFlagValue>
+}
+
+priv struct ExtensionFlagDef {
+    extension: str,
+    name: str,
+    kind: str,
+    default_bool: bool,
+    default_str: str
+}
+
+priv struct ExtensionFlagParsed {
+    extension: str,
+    name: str,
+    kind: str,
+    bool_value: bool,
+    str_value: str
+}
+
+priv enum ExtensionFlagQualified {
+    NotQualified
+    Error(str)
+    Valid(ExtensionFlagParsed)
+}
+
+priv enum ExtensionFlagLookup {
+    Missing
+    Ambiguous(u64)
+    Unique(u64)
+}
+
+/// State root shared with action/tool state: HARNESS_AGENT_DIR wins, then
+/// XDG_STATE_HOME/harness, then HOME/.local/state/harness.
+priv fn extension_flags_root() -> Option<str> needs { std.sys.Env } {
+    let root = match std.sys.Env.var("HARNESS_AGENT_DIR") {
+        .Some(path) if path.starts_with("/") && path.len() > 1u64 => std.path.join(path, "extension-flags"),
+        _ => match std.sys.Env.var("XDG_STATE_HOME") {
+            .Some(path) if path.starts_with("/") && path.len() > 1u64 => std.path.join(path, "harness/extension-flags"),
+            _ => match std.sys.Env.var("HOME") {
+                .Some(path) if path.starts_with("/") && path.len() > 1u64 => std.path.join(path, ".local/state/harness/extension-flags"),
+                _ => return .None,
+            },
+        },
+    }
+    .Some(root)
+}
+
+pub fn extension_flags_path(workspace: str) -> Option<str> needs { std.sys.Env } {
+    if !extension_flags_workspace_valid(workspace.clone()) { return .None }
+    let root = extension_flags_root() ?? return .None
+    let digest = harness.crypto.sha256_hex(std.bytes.of_str(workspace).view_of())
+    .Some(std.path.join(root, "${digest}.json"))
+}
+
+priv fn extension_flags_workspace_valid(workspace: str) -> bool {
+    if workspace.is_empty() || workspace.len() > 4096u64 { return false }
+    for scalar in workspace.chars() {
+        if scalar < 0x20u32 || scalar == 0x7fu32 { return false }
+    }
+    true
+}
+
+priv fn extension_flags_extension_valid(extension: str) -> bool {
+    if extension.is_empty() || extension.len() > 64u64 || extension == "." || extension == ".." { return false }
+    for scalar in extension.chars() {
+        let valid = (scalar >= 'a' && scalar <= 'z') || (scalar >= '0' && scalar <= '9') || scalar == '.' || scalar == '_' || scalar == '-'
+        if !valid { return false }
+    }
+    true
+}
+
+/// Bounded printable flag value: no C0/DEL/C1 controls or bidi overrides.
+priv fn extension_flags_value_valid(value: str) -> bool {
+    if value.len() > MAX_EXTENSION_FLAG_VALUE_BYTES { return false }
+    for scalar in value.chars() {
+        if scalar < 0x20u32 || scalar == 0x7fu32 { return false }
+        if scalar >= 0x80u32 && scalar <= 0x9fu32 { return false }
+        if scalar >= 0x202au32 && scalar <= 0x202eu32 { return false }
+        if scalar >= 0x2066u32 && scalar <= 0x2069u32 { return false }
+        if scalar == 0x200eu32 || scalar == 0x200fu32 { return false }
+    }
+    true
+}
+
+priv fn extension_flags_record_valid(record: ExtensionFlagValue) -> bool {
+    if !extension_flags_extension_valid(record.extension.clone()) { return false }
+    if !extension_registry_name_valid(record.name.clone()) { return false }
+    if record.kind != "boolean" && record.kind != "string" { return false }
+    if record.kind == "boolean" {
+        if !record.str_value.is_empty() { return false }
+        return true
+    }
+    if record.bool_value { return false }
+    extension_flags_value_valid(record.str_value.clone())
+}
+
+/// Strict state decode: format/workspace/type/duplicate/token/value mismatches
+/// fail closed as .None.
+pub fn extension_flags_decode(bytes: [u8], workspace: str) -> Option<ExtensionFlagsFile> {
+    if bytes.len() == 0u64 || bytes.len() > MAX_EXTENSION_FLAGS_BYTES { return .None }
+    if !extension_flags_workspace_valid(workspace.clone()) { return .None }
+    let text_opt = utf8_text(bytes)
+    let .Some(text) = text_opt else { return .None }
+    let outcome: Option<ExtensionFlagsFile> = try {
+        .Some(std.json.decode<ExtensionFlagsFile>(text)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(file) = outcome else { return .None }
+    if file.format_version != EXTENSION_FLAGS_FORMAT_VERSION { return .None }
+    if file.workspace != workspace { return .None }
+    if file.values.len() > MAX_EXTENSION_FLAGS { return .None }
+    for i in 0..file.values.len() {
+        if !extension_flags_record_valid(file.values[i].clone()) { return .None }
+        for j in 0..i {
+            if file.values[i].extension == file.values[j].extension && file.values[i].name == file.values[j].name {
+                return .None
+            }
+        }
+    }
+    .Some(file)
+}
+
+/// Read the current effective value for one extension flag as JSON text:
+/// `"true"` / `"false"` for booleans or a JSON-encoded string. State entries
+/// override registered defaults; when no state entry exists (for example on
+/// management surfaces that skip CLI capture) fall back to the registered
+/// flag row default. Malformed or invalid state fails closed as .None.
+pub fn extension_flag_value(workspace: str, extension: str, name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if !extension_flags_extension_valid(extension.clone()) { return .None }
+    if !extension_registry_name_valid(name.clone()) { return .None }
+    let path_opt = extension_flags_path(workspace.clone())
+    if path_opt is .Some(path) {
+        let present: Option<bool> = try {
+            .Some(std.sys.Fs.exists(path.clone())?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let exists = present ?? false
+        if exists {
+            let bytes_opt = read_bounded_optional(path, MAX_EXTENSION_FLAGS_BYTES)
+            let .Some(bytes) = bytes_opt else { return .None }
+            let file_opt = extension_flags_decode(bytes.view_of(), workspace.clone())
+            let .Some(file) = file_opt else { return .None }
+            for record in file.values.view_of() {
+                if record.extension == extension && record.name == name {
+                    if record.kind == "boolean" {
+                        if record.bool_value { return .Some("true") }
+                        return .Some("false")
+                    }
+                    return .Some(std.json.encode<str>(record.str_value.clone()))
+                }
+            }
+        }
+    }
+    for row in extension_registry_flag_rows(workspace.clone()).view_of() {
+        if row.extension != extension || row.name != name { continue }
+        let spec_opt = extension_registry_flag_spec(row.payload.clone())
+        let .Some(spec) = spec_opt else { return .None }
+        if spec.kind == "boolean" {
+            if spec.default_bool { return .Some("true") }
+            return .Some("false")
+        }
+        return .Some(std.json.encode<str>(spec.default_str.clone()))
+    }
+    .None
+}
+
+priv fn extension_flags_builtin_option(name: str) -> bool {
+    str_list_contains([
+        "help", "h", "version", "v", "agent-dir",
+        "mode", "print", "json", "format", "theme", "output", "export", "list-models", "search",
+        "session", "session-id", "session-dir", "name", "thinking", "fork", "no-session", "resume", "continue", "r",
+        "workspace", "cwd",
+        "model", "models", "provider", "api-key", "base-url", "api-version", "max-tokens", "temperature",
+        "tools", "include-tools", "exclude-tools", "deny-tools", "no-tools", "no-builtin-tools",
+        "extension", "extensions", "no-extensions", "no-approve", "approve", "yes", "yolo", "fake",
+        "offline", "verbose", "permission-mode",
+        "code", "runtime", "script",
+        "prompt-template", "skill",
+        "no-skills", "no-prompts", "no-prompt-templates", "no-themes", "no-resources", "no-context-files", "no-mcp",
+        "system-prompt", "append-system-prompt",
+        "use-theme", "tui-mode", "regular", "inline", "fullscreen",
+        "all", "self", "packages", "catalog", "check", "force", "project", "trust-project", "profile",
+        "available", "exposed", "inspect", "lines", "rows", "show", "destination", "dry-run",
+    ], name)
+}
+
+/// Unqualified built-in CLI options are reserved for the harness parser and
+/// must never be consumed as extension flags. Both positive and `--no-*`
+/// spellings are reserved so an extension cannot shadow a built-in negation.
+priv fn extension_flags_reserved_unqualified(name: str) -> bool {
+    if extension_flags_builtin_option(name.clone()) { return true }
+    if name.starts_with("no-") && name.len() > 3u64 {
+        if extension_flags_builtin_option(name[3..].clone()) { return true }
+    }
+    false
+}
+
+pub fn extension_flags_option_takes_value(name: str) -> bool {
+    str_list_contains([
+        "--agent-dir", "--mode", "--format", "--theme", "--output", "--export",
+        "--model", "--models", "--provider", "--api-key", "--base-url", "--max-tokens", "--temperature",
+        "--permission-mode", "--thinking", "--name", "-n", "--workspace", "--cwd", "--fork",
+        "--session", "--session-id", "--session-dir",
+        "--tools", "-t", "--include-tools", "--exclude-tools", "-xt", "--deny-tools",
+        "--system-prompt", "--append-system-prompt", "--skill", "--prompt-template",
+        "--use-theme", "--tui-mode", "--code", "--runtime", "--script",
+    ], name)
+}
+
+/// Derive the effective workspace for an invocation before extension flag
+/// capture. Resumed sessions (`--resume`/`--continue`, an existing `--session`
+/// on auto-resume surfaces, or `--fork SOURCE`) use the saved session cwd
+/// override exactly like the run surface will. Fast path: no session options
+/// means no session/state reads.
+pub fn extension_flags_workspace_for_args(args: [str]) -> str needs { std.sys.Env, std.sys.Fs } {
+    let fallback = extension_current_workspace()
+    extension_flags_session_workspace(args, fallback)
+}
+
+pub fn extension_flags_session_workspace(args: [str], fallback: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let session_name: Option<str> = .None
+    let session_dir: Option<str> = .None
+    let fork_source: Option<str> = .None
+    let resume = false
+    let continue_latest = false
+    let no_session = false
+    let index = 0u64
+    while index < args.len() {
+        let arg = args[index]
+        if arg == "--" { break }
+        if arg == "--session" || arg == "--session-id" {
+            if index + 1u64 < args.len() && session_name.is_none() {
+                session_name = .Some(args[index + 1u64].clone())
+                index += 2u64
+                continue
+            }
+            index += 1u64
+            continue
+        }
+        if arg.starts_with("--session=") || arg.starts_with("--session-id=") {
+            let value = match extension_flags_find_byte(arg.clone(), '=') {
+                .Some(position) => arg[position + 1u64..].clone(),
+                .None => "",
+            }
+            if !value.is_empty() && session_name.is_none() { session_name = .Some(value) }
+            index += 1u64
+            continue
+        }
+        if arg == "--session-dir" {
+            if index + 1u64 < args.len() && session_dir.is_none() {
+                session_dir = .Some(args[index + 1u64].clone())
+                index += 2u64
+                continue
+            }
+            index += 1u64
+            continue
+        }
+        if arg.starts_with("--session-dir=") {
+            let value = match extension_flags_find_byte(arg.clone(), '=') {
+                .Some(position) => arg[position + 1u64..].clone(),
+                .None => "",
+            }
+            if !value.is_empty() && session_dir.is_none() { session_dir = .Some(value) }
+            index += 1u64
+            continue
+        }
+        if arg == "--resume" || arg == "-r" {
+            resume = true
+            index += 1u64
+            continue
+        }
+        if arg == "--continue" || arg == "-c" {
+            continue_latest = true
+            index += 1u64
+            continue
+        }
+        if arg == "--no-session" {
+            no_session = true
+            index += 1u64
+            continue
+        }
+        if arg == "--fork" {
+            if index + 1u64 < args.len() && fork_source.is_none() {
+                fork_source = .Some(args[index + 1u64].clone())
+                index += 2u64
+                continue
+            }
+            index += 1u64
+            continue
+        }
+        if arg.starts_with("--fork=") {
+            let value = match extension_flags_find_byte(arg.clone(), '=') {
+                .Some(position) => arg[position + 1u64..].clone(),
+                .None => "",
+            }
+            if !value.is_empty() && fork_source.is_none() { fork_source = .Some(value) }
+            index += 1u64
+            continue
+        }
+        if arg.starts_with("-") && extension_flags_find_byte(arg.clone(), '=').is_none() && extension_flags_option_takes_value(arg.clone()) {
+            index += 2u64
+            continue
+        }
+        index += 1u64
+    }
+    if no_session { return fallback.clone() }
+    if fork_source is .Some(source) {
+        if resume || continue_latest { return fallback.clone() }
+        return session_cwd_override(.Some(source), session_dir, fallback)
+    }
+    let first = if args.len() > 0u64 { args[0].clone() } else { "" }
+    let auto_resume_existing = first != "tui"
+    if continue_latest {
+        let root_opt: Option<str> = match session_dir {
+            .Some(root) if !root.is_empty() => .Some(root.clone()),
+            _ => try { .Some(session_root()?) } catch {
+                std.sys.IoError { .. } => .None,
+            },
+        }
+        if root_opt is .Some(root) {
+            match latest_session_in(root, fallback.clone()) {
+                .Some(name) => {
+                    session_name = .Some(name)
+                    resume = true
+                },
+                .None => (),
+            }
+        }
+    }
+    if !resume && auto_resume_existing {
+        if session_name is .Some(candidate) {
+            if resolve_session_paths(candidate.clone(), session_dir.clone()) is .Some(paths) {
+                let present: Option<bool> = try { .Some(std.sys.Fs.exists(paths.log)?) } catch {
+                    std.sys.IoError { .. } => .None,
+                }
+                if present ?? false { resume = true }
+            }
+        }
+    }
+    if !resume { return fallback.clone() }
+    match session_name {
+        .Some(name) => session_cwd_override(.Some(name), session_dir, fallback),
+        .None => fallback.clone(),
+    }
+}
+
+/// True when an argv carries a `--...` option before `--`; used to skip
+/// registry/state reads for flag-free startup.
+pub fn extension_flags_has_flag_args(args: [str]) -> bool {
+    for arg in args {
+        if arg == "--" { return false }
+        if arg.starts_with("--") && arg.len() > 2u64 { return true }
+    }
+    false
+}
+
+priv fn extension_flags_find_byte(text: str, needle: u8) -> Option<u64> {
+    let index = 0u64
+    while index < text.len() {
+        if text.byte(index) == needle { return .Some(index) }
+        index += 1u64
+    }
+    .None
+}
+
+priv fn extension_flags_find_last_byte(text: str, needle: u8) -> Option<u64> {
+    let found: Option<u64> = .None
+    let index = 0u64
+    while index < text.len() {
+        if text.byte(index) == needle { found = .Some(index) }
+        index += 1u64
+    }
+    found
+}
+
+priv fn extension_flags_clone_args(args: [str]) -> Vec<str> {
+    let out = Vec.with_capacity<str>(args.len())
+    for arg in args {
+        out.push(arg.clone())
+    }
+    out
+}
+
+priv fn extension_flags_failure(args: [str], message: str) -> (Vec<str>, Option<str>) {
+    (extension_flags_clone_args(args), .Some(message.clone()))
+}
+
+/// Parse `--ext.<extension>.<flag>[=VALUE]`. Malformed flag forms are left
+/// untouched; malformed values on a valid qualified flag are errors.
+/// Qualified parsing is metadata-independent (bootstraps first run):
+/// no `=` means boolean true; `=true`/`=false` mean boolean; anything else is
+/// a string value.
+priv fn extension_flags_parse_qualified(arg: str) -> ExtensionFlagQualified {
+    let eq_opt = extension_flags_find_byte(arg.clone(), '=')
+    let token_end = match eq_opt {
+        .Some(position) => position,
+        .None => arg.len(),
+    }
+    let token = arg[0..token_end].clone()
+    let suffix = token[6..].clone()
+    let dot_opt = extension_flags_find_last_byte(suffix.clone(), '.')
+    let .Some(dot) = dot_opt else { return ExtensionFlagQualified.NotQualified }
+    let extension = suffix[0..dot].clone()
+    let name = suffix[dot + 1u64..].clone()
+    if !extension_flags_extension_valid(extension.clone()) || !extension_registry_name_valid(name.clone()) {
+        return ExtensionFlagQualified.NotQualified
+    }
+    match eq_opt {
+        .None => ExtensionFlagQualified.Valid(ExtensionFlagParsed {
+            extension,
+            name,
+            kind: "boolean",
+            bool_value: true,
+            str_value: "",
+        }),
+        .Some(position) => {
+            let raw = arg[position + 1u64..].clone()
+            if !extension_flags_value_valid(raw.clone()) {
+                return ExtensionFlagQualified.Error("extension flag --${token}: value must be printable and at most ${MAX_EXTENSION_FLAG_VALUE_BYTES} bytes")
+            }
+            if raw == "true" {
+                return ExtensionFlagQualified.Valid(ExtensionFlagParsed {
+                    extension,
+                    name,
+                    kind: "boolean",
+                    bool_value: true,
+                    str_value: "",
+                })
+            }
+            if raw == "false" {
+                return ExtensionFlagQualified.Valid(ExtensionFlagParsed {
+                    extension,
+                    name,
+                    kind: "boolean",
+                    bool_value: false,
+                    str_value: "",
+                })
+            }
+            ExtensionFlagQualified.Valid(ExtensionFlagParsed {
+                extension,
+                name,
+                kind: "string",
+                bool_value: false,
+                str_value: raw,
+            })
+        },
+    }
+}
+
+priv fn extension_flags_override_kind_error(defs: [ExtensionFlagDef], extension: str, name: str, kind: str) -> Option<str> {
+    for def in defs {
+        if def.extension != extension || def.name != name { continue }
+        if def.kind == kind { return .None }
+        if def.kind == "boolean" {
+            return .Some("extension flag --ext.${extension}.${name}: expected true or false")
+        }
+        return .Some("extension flag --ext.${extension}.${name}: expected a string value")
+    }
+    .None
+}
+
+priv fn extension_flags_record_override(mut overrides: Vec<ExtensionFlagParsed>, move entry: ExtensionFlagParsed) {
+    let existing = std.u64.MAX
+    for i in 0..overrides.len() {
+        if overrides[i].extension == entry.extension && overrides[i].name == entry.name {
+            existing = i
+            break
+        }
+    }
+    if existing != std.u64.MAX {
+        overrides[existing] = entry
+    } else {
+        overrides.push(entry)
+    }
+}
+
+priv fn extension_flags_lookup(defs: [ExtensionFlagDef], name: str) -> ExtensionFlagLookup {
+    let count = 0u64
+    let found = 0u64
+    for i in 0..defs.len() {
+        if defs[i].name == name {
+            count += 1u64
+            found = i
+        }
+    }
+    if count == 0u64 { return ExtensionFlagLookup.Missing }
+    if count == 1u64 { return ExtensionFlagLookup.Unique(found) }
+    ExtensionFlagLookup.Ambiguous(count)
+}
+
+/// Capture one invocation's extension flags from argv. Returns the argv with
+/// recognized flags stripped plus .None, or the original argv plus an error
+/// message when parsing or state persistence fails.
+pub fn extension_flags_capture(workspace: str, args: [str]) -> (Vec<str>, Option<str>) needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    if !extension_flags_workspace_valid(workspace.clone()) {
+        if extension_flags_has_flag_args(args) {
+            return extension_flags_failure(args, "extension flags: invalid workspace path")
+        }
+        return (extension_flags_clone_args(args), .None)
+    }
+    let has_flag_args = extension_flags_has_flag_args(args)
+    let registry_exists = match extension_registry_path(workspace.clone()) {
+        .Some(path) => {
+            let present: Option<bool> = try { .Some(std.sys.Fs.exists(path)?) } catch { std.sys.IoError { .. } => .None }
+            present ?? false
+        },
+        .None => false,
+    }
+    let state_path_opt = extension_flags_path(workspace.clone())
+    let state_exists = match state_path_opt {
+        .Some(path) => {
+            let present: Option<bool> = try { .Some(std.sys.Fs.exists(path)?) } catch { std.sys.IoError { .. } => .None }
+            present ?? false
+        },
+        .None => false,
+    }
+    // Flag-free startup with no registry or flag state has nothing to capture
+    // and must not allocate state reads.
+    if !has_flag_args && !registry_exists && !state_exists {
+        return (extension_flags_clone_args(args), .None)
+    }
+
+    let defs = Vec.new<ExtensionFlagDef>()
+    if registry_exists {
+        let rows = extension_registry_flag_rows(workspace.clone())
+        for row in rows.view_of() {
+            if !extension_flags_extension_valid(row.extension.clone()) { continue }
+            if !extension_registry_name_valid(row.name.clone()) { continue }
+            let spec_opt = extension_registry_flag_spec(row.payload.clone())
+            let .Some(spec) = spec_opt else { continue }
+            if spec.kind != "boolean" && spec.kind != "string" { continue }
+            let default_bool = if spec.kind == "boolean" { spec.default_bool } else { false }
+            let default_str = if spec.kind == "string" { spec.default_str.clone() } else { "" }
+            if spec.kind == "string" && !extension_flags_value_valid(default_str.clone()) { continue }
+            let duplicate = false
+            for existing in defs.view_of() {
+                if existing.extension == row.extension && existing.name == row.name { duplicate = true }
+            }
+            if duplicate { continue }
+            defs.push(ExtensionFlagDef {
+                extension: row.extension.clone(),
+                name: row.name.clone(),
+                kind: spec.kind.clone(),
+                default_bool,
+                default_str,
+            })
+        }
+    }
+
+    let out = Vec.with_capacity<str>(args.len())
+    let overrides = Vec.new<ExtensionFlagParsed>()
+    let index = 0u64
+    let stopped = false
+    while index < args.len() {
+        let arg = args[index]
+        if stopped {
+            out.push(arg.clone())
+            index += 1u64
+            continue
+        }
+        if arg == "--" {
+            stopped = true
+            out.push(arg.clone())
+            index += 1u64
+            continue
+        }
+        if extension_flags_option_takes_value(arg.clone()) && extension_flags_find_byte(arg.clone(), '=').is_none() {
+            out.push(arg.clone())
+            if index + 1u64 < args.len() {
+                out.push(args[index + 1u64].clone())
+                index += 2u64
+            } else {
+                index += 1u64
+            }
+            continue
+        }
+        if arg.starts_with("--ext.") {
+            let parsed = extension_flags_parse_qualified(arg.clone())
+            match parsed {
+                .NotQualified => {
+                    out.push(arg.clone())
+                    index += 1u64
+                },
+                .Error(message) => return extension_flags_failure(args, message),
+                .Valid(value) => {
+                    let kind_error = extension_flags_override_kind_error(defs.view_of(), value.extension.clone(), value.name.clone(), value.kind.clone())
+                    if kind_error is .Some(message) { return extension_flags_failure(args, message) }
+                    extension_flags_record_override(mut overrides, move value)
+                    index += 1u64
+                },
+            }
+            continue
+        }
+        if arg.starts_with("--") && arg.len() > 2u64 {
+            let eq_opt = extension_flags_find_byte(arg.clone(), '=')
+            let base_end = match eq_opt {
+                .Some(position) => position,
+                .None => arg.len(),
+            }
+            if base_end <= 2u64 {
+                out.push(arg.clone())
+                index += 1u64
+                continue
+            }
+            let base = arg[2..base_end].clone()
+            if extension_flags_reserved_unqualified(base.clone()) {
+                out.push(arg.clone())
+                index += 1u64
+                continue
+            }
+            let lookup = extension_flags_lookup(defs.view_of(), base.clone())
+            match lookup {
+                .Ambiguous(count) => {
+                    return extension_flags_failure(args, "extension flag --${base} is ambiguous across ${count} extensions; use --ext.<extension>.<name>")
+                },
+                .Unique(def_index) => {
+                    let extension = defs[def_index].extension.clone()
+                    let name = defs[def_index].name.clone()
+                    let kind = defs[def_index].kind.clone()
+                    if kind == "boolean" {
+                        let bool_value = true
+                        if eq_opt is .Some(position) {
+                            let raw = arg[position + 1u64..].clone()
+                            if raw == "true" {
+                                bool_value = true
+                            } else if raw == "false" {
+                                bool_value = false
+                            } else {
+                                return extension_flags_failure(args, "extension flag --${base}: expected true or false")
+                            }
+                        }
+                        extension_flags_record_override(mut overrides, ExtensionFlagParsed {
+                            extension,
+                            name,
+                            kind: "boolean",
+                            bool_value,
+                            str_value: "",
+                        })
+                        index += 1u64
+                    } else {
+                        if eq_opt is .Some(position) {
+                            let raw = arg[position + 1u64..].clone()
+                            if !extension_flags_value_valid(raw.clone()) {
+                                return extension_flags_failure(args, "extension flag --${base}: value must be printable and at most ${MAX_EXTENSION_FLAG_VALUE_BYTES} bytes")
+                            }
+                            extension_flags_record_override(mut overrides, ExtensionFlagParsed {
+                                extension,
+                                name,
+                                kind: "string",
+                                bool_value: false,
+                                str_value: raw,
+                            })
+                            index += 1u64
+                        } else {
+                            if index + 1u64 >= args.len() || args[index + 1u64].starts_with("--") {
+                                return extension_flags_failure(args, "extension flag --${base} requires a value")
+                            }
+                            let raw = args[index + 1u64].clone()
+                            if !extension_flags_value_valid(raw.clone()) {
+                                return extension_flags_failure(args, "extension flag --${base}: value must be printable and at most ${MAX_EXTENSION_FLAG_VALUE_BYTES} bytes")
+                            }
+                            extension_flags_record_override(mut overrides, ExtensionFlagParsed {
+                                extension,
+                                name,
+                                kind: "string",
+                                bool_value: false,
+                                str_value: raw,
+                            })
+                            index += 2u64
+                        }
+                    }
+                },
+                .Missing => {
+                    if base.starts_with("no-") && base.len() > 3u64 {
+                        let positive = base[3..].clone()
+                        match extension_flags_lookup(defs.view_of(), positive) {
+                            .Missing => {
+                                out.push(arg.clone())
+                                index += 1u64
+                            },
+                            .Ambiguous(count) => {
+                                return extension_flags_failure(args, "extension flag --${base} is ambiguous across ${count} extensions; use --ext.<extension>.<name>")
+                            },
+                            .Unique(def_index) => {
+                                if eq_opt is .Some(_) {
+                                    return extension_flags_failure(args, "extension flag --${base} does not accept a value")
+                                }
+                                if defs[def_index].kind != "boolean" {
+                                    return extension_flags_failure(args, "extension flag --${base} can only negate a boolean flag")
+                                }
+                                extension_flags_record_override(mut overrides, ExtensionFlagParsed {
+                                    extension: defs[def_index].extension.clone(),
+                                    name: defs[def_index].name.clone(),
+                                    kind: "boolean",
+                                    bool_value: false,
+                                    str_value: "",
+                                })
+                                index += 1u64
+                            },
+                        }
+                    } else {
+                        out.push(arg.clone())
+                        index += 1u64
+                    }
+                },
+            }
+            continue
+        }
+        out.push(arg.clone())
+        index += 1u64
+    }
+
+    let values = Vec.with_capacity<ExtensionFlagValue>(defs.len() + overrides.len())
+    for def in defs.view_of() {
+        let matched = false
+        for ov in overrides.view_of() {
+            if ov.extension == def.extension && ov.name == def.name {
+                values.push(ExtensionFlagValue {
+                    extension: def.extension.clone(),
+                    name: def.name.clone(),
+                    kind: ov.kind.clone(),
+                    bool_value: ov.bool_value,
+                    str_value: ov.str_value.clone(),
+                })
+                matched = true
+                break
+            }
+        }
+        if !matched {
+            if def.kind == "boolean" {
+                values.push(ExtensionFlagValue {
+                    extension: def.extension.clone(),
+                    name: def.name.clone(),
+                    kind: "boolean",
+                    bool_value: def.default_bool,
+                    str_value: "",
+                })
+            } else {
+                values.push(ExtensionFlagValue {
+                    extension: def.extension.clone(),
+                    name: def.name.clone(),
+                    kind: "string",
+                    bool_value: false,
+                    str_value: def.default_str.clone(),
+                })
+            }
+        }
+    }
+    for ov in overrides.view_of() {
+        let registered = false
+        for def in defs.view_of() {
+            if def.extension == ov.extension && def.name == ov.name {
+                registered = true
+                break
+            }
+        }
+        if !registered {
+            values.push(ExtensionFlagValue {
+                extension: ov.extension.clone(),
+                name: ov.name.clone(),
+                kind: ov.kind.clone(),
+                bool_value: ov.bool_value,
+                str_value: ov.str_value.clone(),
+            })
+        }
+    }
+
+    if values.is_empty() {
+        let .Some(path) = state_path_opt else { return (out, .None) }
+        let _: Option<()> = try {
+            std.sys.Fs.remove(path)?
+            .Some(())
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        return (out, .None)
+    }
+
+    let .Some(path) = state_path_opt else {
+        return extension_flags_failure(args, "extension flags state path is unavailable")
+    }
+    let file_state = ExtensionFlagsFile {
+        format_version: EXTENSION_FLAGS_FORMAT_VERSION,
+        workspace: workspace.clone(),
+        values,
+    }
+    let encoded = std.json.encode<ExtensionFlagsFile>(file_state)
+    let bytes = std.text.into_bytes(encoded)
+    if bytes.len() > MAX_EXTENSION_FLAGS_BYTES || extension_flags_decode(bytes.view_of(), workspace.clone()).is_none() {
+        return extension_flags_failure(args, "refusing to write an invalid extension flags state")
+    }
+    let saved: Option<()> = try {
+        let parent = std.path.parent(path.clone()) ?? "."
+        std.sys.Fs.make_dir_all(parent)?
+        harness.tools.atomic_private_write(path.clone(), bytes.view_of(), 384u32, true)?
+        .Some(())
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if saved.is_none() {
+        return extension_flags_failure(args, "extension flags state write failed")
+    }
+    (out, .None)
+}

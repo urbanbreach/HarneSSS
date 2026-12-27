@@ -1,0 +1,306 @@
+namespace harness.app.ui
+
+priv fn v3_test_ui_case(capacity: u64) -> (ViewState, std.sync.Channel<Command>, terminal.WakeChannel, terminal.Waker) needs { terminal.TermWakeCtlSys, std.os.Libc } {
+    let wch = terminal.WakeChannel.open()
+    assert wch.is_open()
+    let waker = wch.waker()
+    (ViewState.new(), std.sync.Channel.new<Command>(capacity), wch, waker)
+}
+
+priv fn v3_action(id: u64, workspace: str, operation: str, payload: str) -> harness.app.ExtensionActionRequest {
+    harness.app.ExtensionActionRequest {
+        id,
+        extension: "demo-ext",
+        workspace: workspace.clone(),
+        operation: operation.clone(),
+        payload: payload.clone(),
+        created_ms: 0u64,
+    }
+}
+
+test "deferred extension actions fail closed on malformed and ungated requests" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Clock.Live, terminal.TermWakeSys, terminal.TermWakeCtlSys, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-v3-actions-reject")?
+        defer temp.close()?
+        std.sys.Env.Test.set("HOME", temp.path())
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", temp.path())
+        std.sys.Env.Test.set("XDG_STATE_HOME", temp.path())
+        let ws = temp.path().clone()
+        let (s, commands, wch, waker) = v3_test_ui_case(8u64)
+
+        let unknown = apply_extension_host_action(mut s, v3_action(1u64, ws.clone(), "session.unknown", "{}"), commands, waker)
+        assert unknown is .Redraw
+        assert s.notice.contains("unsupported operation session.unknown")
+        assert s.rows[s.rows.len() - 1u64].text.contains("extension action rejected")
+
+        let model_malformed = apply_extension_host_action(mut s, v3_action(2u64, ws.clone(), "model.set", "{\"model\":\"m1\",\"unknown\":true}"), commands, waker)
+        assert model_malformed is .Redraw
+        assert s.notice.contains("invalid model.set payload")
+
+        let dup_model = apply_extension_host_action(mut s, v3_action(3u64, ws.clone(), "model.set", "{\"model\":\"m1\",\"model\":\"m2\"}"), commands, waker)
+        assert dup_model is .Redraw && s.notice.contains("invalid model.set payload")
+
+        let usage_bad = apply_extension_host_action(mut s, v3_action(4u64, ws.clone(), "session.appendUsage", "{\"input\":\"ten\"}"), commands, waker)
+        assert usage_bad is .Redraw && s.notice.contains("invalid session.appendUsage input")
+
+        let label_bad = apply_extension_host_action(mut s, v3_action(5u64, ws.clone(), "session.label", "{\"label\":\"bad label\"}"), commands, waker)
+        assert label_bad is .Redraw && s.notice.contains("session label")
+
+        let compact_busy = apply_extension_host_action(mut s, v3_action(6u64, ws.clone(), "session.compact", "{\"instructions\":\"focus\"}"), commands, waker)
+        assert compact_busy is .Redraw
+        match commands.try_recv() {
+            .Ok(.Compact { instructions }) => assert instructions == "focus",
+            _ => assert false,
+        }
+
+        s.busy = true
+        let compact_rejected = apply_extension_host_action(mut s, v3_action(7u64, ws.clone(), "session.compact", "{}"), commands, waker)
+        assert compact_rejected is .Redraw && s.notice.contains("unavailable while busy")
+        s.busy = false
+
+        s.permission_mode = .Ask
+        let exec_rejected = apply_extension_host_action(mut s, v3_action(8u64, ws.clone(), "process.exec", "{\"command\":\"echo nope\"}"), commands, waker)
+        assert exec_rejected is .Redraw && s.notice.contains("requires permission mode auto")
+        let tool_rejected = apply_extension_host_action(mut s, v3_action(9u64, ws.clone(), "tools.execute", "{\"tool\":\"shell\",\"arguments\":\"{\\\"command\\\":\\\"echo nope\\\"}\"}"), commands, waker)
+        assert tool_rejected is .Redraw && s.notice.contains("requires permission mode auto")
+        let exec_bad_timeout = apply_extension_host_action(mut s, v3_action(10u64, ws.clone(), "process.exec", "{\"command\":\"echo hi\",\"timeout_ms\":0}"), commands, waker)
+        assert exec_bad_timeout is .Redraw && s.notice.contains("timeout")
+
+        match commands.try_recv() {
+            .Err(.Empty) => (),
+            _ => assert false,
+        }
+        std.sync.Channel.release<Command>(move commands)
+        terminal.WakeChannel.close(move wch)
+    }
+}
+
+test "deferred extension actions dispatch allowed host and worker operations" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Stdio.Capture, terminal.TermWakeSys, terminal.TermWakeCtlSys, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-v3-actions-ok")?
+        defer temp.close()?
+        std.sys.Env.Test.set("HOME", temp.path())
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", temp.path())
+        std.sys.Env.Test.set("XDG_STATE_HOME", temp.path())
+        let ws = temp.path().clone()
+        let (s, commands, wch, waker) = v3_test_ui_case(16u64)
+        s.workspace = ws.clone()
+        s.permission_mode = .Auto
+
+        let thinking = apply_extension_host_action(mut s, v3_action(1u64, ws.clone(), "thinking.set", "{\"level\":\"high\"}"), commands, waker)
+        assert thinking is .Redraw && s.thinking is .High && s.notice == "thinking high"
+        match commands.try_recv() {
+            .Ok(.Thinking { level }) => assert level == "high",
+            _ => assert false,
+        }
+
+        let exec = apply_extension_host_action(mut s, v3_action(2u64, ws.clone(), "process.exec", "{\"command\":\"echo hi\",\"timeout_ms\":1234}"), commands, waker)
+        assert exec is .Redraw && s.notice == "executing command..."
+        match commands.try_recv() {
+            .Ok(.HostProcessExec { action_id, command, timeout_ms }) => {
+                assert action_id == 2u64 && command == "echo hi" && timeout_ms == 1234u64
+            },
+            _ => assert false,
+        }
+
+        let tool_exec = apply_extension_host_action(mut s, v3_action(3u64, ws.clone(), "tools.execute", "{\"tool\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"echo hi\\\"}\"}"), commands, waker)
+        assert tool_exec is .Redraw && s.notice == "executing tool shell..."
+        match commands.try_recv() {
+            .Ok(.HostToolExec { action_id, tool, arguments }) => {
+                assert action_id == 3u64 && tool == "shell" && arguments == "{\"command\":\"echo hi\"}"
+            },
+            _ => assert false,
+        }
+
+        let entry = apply_extension_host_action(mut s, v3_action(4u64, ws.clone(), "session.appendEntry", "{\"type\":\"note\",\"data\":\"hello\"}"), commands, waker)
+        assert entry is .Redraw
+        match commands.try_recv() {
+            .Ok(.HostAppendEntry { action_id, kind, data }) => {
+                assert action_id == 4u64 && kind == "note" && data == "hello"
+            },
+            _ => assert false,
+        }
+
+        let usage = apply_extension_host_action(mut s, v3_action(5u64, ws.clone(), "session.appendUsage", "{\"input\":10,\"output\":5,\"cache_read\":2,\"cache_write\":1,\"reasoning\":3,\"cost_micros\":7}"), commands, waker)
+        assert usage is .Redraw
+        match commands.try_recv() {
+            .Ok(.HostAppendUsage { action_id, input, output, cache_read, cache_write, reasoning, cost_micros }) => {
+                assert action_id == 5u64 && input == 10u64 && output == 5u64 && cache_read == 2u64
+                    && cache_write == 1u64 && reasoning == 3u64 && cost_micros == 7u64
+            },
+            _ => assert false,
+        }
+
+        let label = apply_extension_host_action(mut s, v3_action(6u64, ws.clone(), "session.label", "{\"entry\":\"node-1\",\"label\":\"reviewed\"}"), commands, waker)
+        assert label is .Redraw
+        match commands.try_recv() {
+            .Ok(.HostLabel { action_id, target, label }) => {
+                assert action_id == 6u64 && target == "node-1" && label == "reviewed"
+            },
+            _ => assert false,
+        }
+
+        s.pending = .Some(PendingRequest { id: 42u64, kind: .Prompt })
+        let abort = apply_extension_host_action(mut s, v3_action(7u64, ws.clone(), "session.abort", "{}"), commands, waker)
+        assert abort is .Redraw && s.notice == "abort requested"
+        match commands.try_recv() {
+            .Ok(.CancelPending { request_id }) => assert request_id == 42u64,
+            _ => assert false,
+        }
+        s.pending = .None
+
+        let compact = apply_extension_host_action(mut s, v3_action(8u64, ws.clone(), "session.compact", "{\"instructions\":\"keep decisions\"}"), commands, waker)
+        assert compact is .Redraw && s.notice == "compacting..."
+        match commands.try_recv() {
+            .Ok(.Compact { instructions }) => assert instructions == "keep decisions",
+            _ => assert false,
+        }
+
+        s.session_name = "current"
+        let switch_same = apply_extension_host_action(mut s, v3_action(10u64, ws.clone(), "session.switch", "{\"target\":\"current\"}"), commands, waker)
+        assert switch_same is .Redraw && s.notice.contains("already on session current")
+
+        match commands.try_recv() {
+            .Err(.Empty) => (),
+            _ => assert false,
+        }
+        std.sync.Channel.release<Command>(move commands)
+        terminal.WakeChannel.close(move wch)
+    }
+}
+
+test "extension host drain polls abort while busy and pending" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Stdio.Capture, terminal.TermWakeSys, terminal.TermWakeCtlSys, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-v3-drain-abort")?
+        defer temp.close()?
+        std.sys.Env.Test.set("HOME", temp.path())
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", temp.path())
+        std.sys.Env.Test.set("XDG_STATE_HOME", temp.path())
+        let ws = temp.path().clone()
+        let (s, commands, wch, waker) = v3_test_ui_case(8u64)
+        s.workspace = ws.clone()
+
+        assert harness.app.extension_action_enqueue("demo-ext", ws.clone(), "session.abort", "{}") is .Some(_)
+        s.busy = true
+        let busy_abort = drain_extension_host_actions(mut s, commands, waker)
+        assert busy_abort is .Redraw && s.notice == "abort requested"
+        match commands.try_recv() {
+            .Ok(.Cancel) => (),
+            _ => assert false,
+        }
+        assert harness.app.extension_action_drain(ws.clone()).is_empty()
+        s.busy = false
+        s.notice = ""
+
+        assert harness.app.extension_action_enqueue("demo-ext", ws.clone(), "session.abort", "{}") is .Some(_)
+        s.pending = .Some(PendingRequest { id: 77u64, kind: .Prompt })
+        let pending_abort = drain_extension_host_actions(mut s, commands, waker)
+        assert pending_abort is .Redraw && s.notice == "abort requested"
+        match commands.try_recv() {
+            .Ok(.CancelPending { request_id }) => assert request_id == 77u64,
+            _ => assert false,
+        }
+        assert harness.app.extension_action_drain(ws.clone()).is_empty()
+        s.pending = .None
+
+        s.busy = true
+        let idle_busy = drain_extension_host_actions(mut s, commands, waker)
+        assert idle_busy is .None
+        s.busy = false
+        std.sync.Channel.release<Command>(move commands)
+        terminal.WakeChannel.close(move wch)
+    }
+}
+
+test "extension host drain re-enqueues remaining batch actions before switch quit" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Stdio.Capture, terminal.TermWakeSys, terminal.TermWakeCtlSys, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-v3-drain-requeue")?
+        defer temp.close()?
+        std.sys.Env.Test.set("HOME", temp.path())
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", temp.path())
+        std.sys.Env.Test.set("XDG_STATE_HOME", temp.path())
+        let ws = temp.path().clone()
+        let (s, commands, wch, waker) = v3_test_ui_case(16u64)
+        s.workspace = ws.clone()
+        s.session_name = "current"
+
+        assert harness.app.extension_action_enqueue("demo-ext", ws.clone(), "session.new", "{\"name\":\"next-session\"}") is .Some(_)
+        assert harness.app.extension_action_enqueue("demo-ext", ws.clone(), "thinking.set", "{\"level\":\"high\"}") is .Some(_)
+        assert harness.app.extension_action_enqueue("demo-ext", ws.clone(), "model.set", "{\"model\":\"m1\"}") is .Some(_)
+        let switched = drain_extension_host_actions(mut s, commands, waker)
+        assert switched is .Quit && s.session_switch && s.session_target == "next-session"
+        match commands.try_recv() {
+            .Ok(.Quit) => (),
+            _ => assert false,
+        }
+        let remaining = harness.app.extension_action_drain(ws.clone())
+        assert remaining.len() == 2u64
+        assert remaining[0u64].operation == "thinking.set" && remaining[0u64].payload == "{\"level\":\"high\"}"
+        assert remaining[1u64].operation == "model.set" && remaining[1u64].payload == "{\"model\":\"m1\"}"
+        assert remaining[0u64].id > 3u64 && remaining[1u64].id > remaining[0u64].id
+        std.sync.Channel.release<Command>(move commands)
+        terminal.WakeChannel.close(move wch)
+    }
+}
+
+test "extension UI styles cover rich node styles and refresh preserves live modal state" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Clock.Live, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-v3-extui-style")?
+        defer temp.close()?
+        std.sys.Env.Test.set("HOME", temp.path())
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", temp.path())
+        std.sys.Env.Test.set("XDG_STATE_HOME", temp.path())
+        let p = Palette.dark()
+        let border_line = harness.app.UiLine { text: "x", theme: "fg", node_id: "", focus: false, focusable: false, selected: false, style: "border" }
+        assert style_for_ui_line(p, border_line).foreground == p.border
+        let bg_line = harness.app.UiLine { text: "x", theme: "fg", node_id: "", focus: false, focusable: false, selected: false, style: "bg" }
+        assert style_for_ui_line(p, bg_line).background == p.selected_bg
+        let selection_line = harness.app.UiLine { text: "x", theme: "fg", node_id: "", focus: false, focusable: false, selected: false, style: "selection" }
+        assert style_for_ui_line(p, selection_line).background == p.selected_bg
+        let accent_line = harness.app.UiLine { text: "x", theme: "fg", node_id: "", focus: false, focusable: false, selected: false, style: "accent" }
+        let accent_style = style_for_ui_line(p, accent_line)
+        assert accent_style.foreground == p.accent && accent_style.bold
+        let muted_line = harness.app.UiLine { text: "x", theme: "muted", node_id: "", focus: false, focusable: false, selected: false, style: "" }
+        assert style_for_ui_line(p, muted_line).dim
+
+        let rich_json = "{\"version\":1,\"kind\":\"dialog\",\"id\":\"d1\",\"title\":\"Rich\",\"children\":[{\"kind\":\"tabs\",\"id\":\"tabs\",\"children\":[{\"kind\":\"tab\",\"id\":\"t1\",\"text\":\"One\",\"selected\":true},{\"kind\":\"tab\",\"id\":\"t2\",\"text\":\"Two\"}]},{\"kind\":\"progress\",\"id\":\"p1\",\"percent\":50,\"style\":\"warning\"},{\"kind\":\"scroll\",\"id\":\"s1\",\"scroll\":1,\"children\":[{\"kind\":\"text\",\"text\":\"line1\"},{\"kind\":\"text\",\"text\":\"line2\"},{\"kind\":\"text\",\"text\":\"line3\"}]},{\"kind\":\"table\",\"id\":\"tbl\",\"children\":[{\"kind\":\"table_row\",\"id\":\"r1\",\"style\":\"border\",\"children\":[{\"kind\":\"cell\",\"text\":\"A\",\"style\":\"bold\"},{\"kind\":\"cell\",\"text\":\"B\",\"style\":\"selection\",\"align\":\"right\"}]}]}]}"
+        let (doc_opt, _) = parse_component_document(rich_json, "dialog")
+        let .Some(doc) = doc_opt else { assert false; return }
+        let mut_doc = doc
+        apply_ui_tab(mut mut_doc, "t2")
+        apply_ui_scroll(mut mut_doc, "s1", 2u64)
+        let frame = harness.app.ui_layout(mut_doc.clone(), 40u64, 12u64)
+        let text = ""
+        for line in frame.lines.view_of() { text.push(line.text.clone()); text.push("\n") }
+        assert text.contains("One") && text.contains("[Two]")
+        assert text.contains("[#####.....] 50%")
+        assert text.contains("line3") && !text.contains("line1")
+        assert text.contains("A") && text.contains("B")
+        let styled = ui_frame_lines(p, frame, 40u16)
+        let has_border = false
+        for line in styled.view_of() {
+            for span in line.spans.view_of() {
+                if span.fg == p.border { has_border = true }
+            }
+        }
+        assert has_border
+
+        let s = ViewState.new()
+        s.workspace = temp.path().clone()
+        let (modal_opt, _) = parse_component_document(INPUT_V3_MODAL_JSON, "dialog")
+        let .Some(modal) = modal_opt else { assert false; return }
+        s.extension_ui.set_document(modal)
+        s.extension_ui.focus = "a"
+        s.extension_ui.bridge_id = "req1"
+        s.extension_ui.bridge_path = "/tmp/response.json"
+        s.extension_ui.bridge_method = "document"
+        let error_opt = refresh_extension_ui_state(mut s)
+        assert error_opt is .None
+        assert s.extension_ui.active_modal_index() is .Some(_)
+        assert s.extension_ui.focus == "a"
+        assert s.extension_ui.bridge_id == "req1" && s.extension_ui.bridge_path == "/tmp/response.json"
+    }
+}
+
+priv const INPUT_V3_MODAL_JSON: str = "{\"version\":1,\"kind\":\"dialog\",\"id\":\"d2\",\"title\":\"Pick\",\"children\":[{\"kind\":\"list_item\",\"id\":\"a\",\"text\":\"Alpha\",\"value\":\"alpha\",\"focusable\":true}]}"
+

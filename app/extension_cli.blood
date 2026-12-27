@@ -1,7 +1,22 @@
 namespace harness.app
 
 priv fn extension_usage() -> u8 needs { std.sys.Stdio } {
-    cli_usage("usage: harness extension discover|commands|shortcuts|install|update|enable|disable|remove|call|doctor|config|config-rows|config-cycle [--json] [ARGS]")
+    cli_usage("usage: harness extension discover|commands|shortcuts|install|update|enable|disable|remove|call|doctor|config|config-rows|config-cycle|init|manifest|dev|tools|hooks|provider|mcp-rows|mcp-register|mcp-unregister|ui [--json] [ARGS]")
+}
+
+/// CLI workspace resolution: explicit env override, then process cwd, then PWD.
+priv fn extension_cli_workspace() -> str needs { std.sys.Env, std.sys.FsSys } {
+    match std.sys.Env.var("HARNESS_WORKSPACE") {
+        .Some(path) if !path.is_empty() => return path.clone(),
+        _ => (),
+    }
+    let cwd = std.sys.cwd() ?? ""
+    if !cwd.is_empty() { return cwd }
+    match std.sys.Env.var("PWD") {
+        .Some(path) if !path.is_empty() => return path.clone(),
+        _ => (),
+    }
+    "/"
 }
 
 priv fn extension_error(path: str) -> u8 needs { std.sys.Stdio } {
@@ -15,6 +30,26 @@ priv fn extension_output(text: str) -> u8 needs { std.sys.Stdio } {
 
 priv fn extension_payload_size_valid(size: u64) -> bool {
     size <= harness.extension.MAX_MESSAGE_BYTES
+}
+
+/// `extension call` historically carries host context fields (workspace/cwd,
+/// session, provider, model) inside the JSON payload. Use an explicit payload
+/// workspace when present so callbacks/actions key the workspace the caller
+/// named; otherwise fall back to the CLI workspace.
+priv fn extension_call_workspace(payload: str) -> str needs { std.sys.Env, std.sys.FsSys } {
+    let fallback = extension_cli_workspace()
+    if payload.is_empty() || payload.len() > harness.extension.MAX_MESSAGE_BYTES { return fallback }
+    let parsed: Option<std.json.Value> = try std.json.Value.parse(payload)
+    let .Some(root) = parsed else { return fallback }
+    if !root.is_object() { return fallback }
+    for key in ["workspace", "cwd"] {
+        let view_opt = root.get_view(key)
+        if view_opt is .Some(view) && view.is_str() {
+            let .Some(text) = view.as_str() else { return fallback }
+            if !text.is_empty() && text.len() <= 4096u64 && !text.contains("\0") { return text.clone() }
+        }
+    }
+    fallback
 }
 
 priv fn extension_stdin_bounded(limit: u64) -> Option<Vec<u8>> needs { std.sys.Stdio } {
@@ -123,21 +158,90 @@ priv fn extension_hooks_cmd(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, 
     extension_output(out)
 }
 
-priv fn extension_tools_cmd(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, std.sys.Stdio } {
+priv fn extension_tools_cmd(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock, std.os.Libc, std.sys.Stdio } {
+    let activation_action = ""
+    let activation_base = 0u64
+    if args.len() >= 3u64 && (args[1] == "tools" || args[1] == "tool") && (args[2] == "activate" || args[2] == "enable" || args[2] == "deactivate" || args[2] == "disable" || args[2] == "set-active") {
+        activation_action = args[2].clone()
+        activation_base = 3u64
+    } else if args.len() >= 2u64 && (args[1] == "activate" || args[1] == "enable" || args[1] == "deactivate" || args[1] == "disable" || args[1] == "set-active") {
+        activation_action = args[1].clone()
+        activation_base = 2u64
+    }
+    if !activation_action.is_empty() {
+        let set_mode = activation_action == "set-active"
+        let extension_index = activation_base
+        let tool_index = activation_base + 1u64
+        let value_index = activation_base + 2u64
+        let minimum = if set_mode { value_index + 1u64 } else { tool_index + 1u64 }
+        if args.len() < minimum || args.len() > minimum + 3u64 { return extension_usage() }
+        let extension = args[extension_index].clone()
+        let tool_name = args[tool_index].clone()
+        let active = activation_action == "activate" || activation_action == "enable"
+        let json = false
+        let workspace = extension_cli_workspace()
+        let index = tool_index + 1u64
+        if set_mode {
+            if args[value_index] == "true" || args[value_index] == "on" || args[value_index] == "1" {
+                active = true
+            } else if args[value_index] == "false" || args[value_index] == "off" || args[value_index] == "0" {
+                active = false
+            } else {
+                return extension_usage()
+            }
+            index = value_index + 1u64
+        }
+        while index < args.len() {
+            if args[index] == "--json" && !json {
+                json = true
+                index += 1u64
+            } else if args[index] == "--workspace" && index + 1u64 < args.len() {
+                workspace = args[index + 1u64].clone()
+                index += 2u64
+            } else {
+                return extension_usage()
+            }
+        }
+        let (ok, message) = extension_tool_set_active(extension.clone(), workspace, tool_name.clone(), active)
+        if !ok {
+            if message.is_empty() {
+                std.sys.Stdio.eprintln("extension tool activation failed")
+            } else {
+                std.sys.Stdio.eprintln(message)
+            }
+            return 1u8
+        }
+        if json {
+            return extension_output("{\"extension\":${std.json.encode<str>(extension)},\"tool\":${std.json.encode<str>(tool_name)},\"active\":${json_bool_text(active)}}\n")
+        }
+        let action = if active { "activated" } else { "deactivated" }
+        return extension_output("${action} ${extension}/${tool_name}\n")
+    }
     if args.len() >= 2u64 && args[1] == "tool" {
-        if args.len() < 4u64 || args.len() > 6u64 { return extension_usage() }
+        if args.len() < 4u64 || args.len() > 8u64 { return extension_usage() }
         let approved = false
         let json = false
-        for index in 4u64..args.len() {
-            if args[index] == "--yes" && !approved { approved = true }
-            else if args[index] == "--json" && !json { json = true }
-            else { return extension_usage() }
+        let workspace = extension_cli_workspace()
+        let index = 4u64
+        while index < args.len() {
+            if args[index] == "--yes" && !approved {
+                approved = true
+                index += 1u64
+            } else if args[index] == "--json" && !json {
+                json = true
+                index += 1u64
+            } else if args[index] == "--workspace" && index + 1u64 < args.len() {
+                workspace = args[index + 1u64].clone()
+                index += 2u64
+            } else {
+                return extension_usage()
+            }
         }
         if !approved {
             std.sys.Stdio.eprintln("ERROR permission denied; pass --yes")
             return 3u8
         }
-        let (result_opt, error_opt) = call_extension_tool_exposed(args[2].clone(), args[3].clone(), approved)
+        let (result_opt, error_opt) = call_extension_tool_exposed_in(workspace, args[2].clone(), args[3].clone(), approved)
         let .Some(result) = result_opt else {
             let message = error_opt ?? "extension tool failed"
             std.sys.Stdio.eprintln(message)
@@ -154,9 +258,25 @@ priv fn extension_tools_cmd(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, 
         if result.is_error { return 1u8 }
         written
     }
-    if args.len() > 3u64 || (args.len() == 3u64 && args[2] != "--json") { return extension_usage() }
-    let json = args.len() == 3u64 && args[2] == "--json"
-    let tools = list_extension_tools()
+    let json = false
+    let all = false
+    let workspace = extension_cli_workspace()
+    let index = 2u64
+    while index < args.len() {
+        if args[index] == "--json" && !json {
+            json = true
+            index += 1u64
+        } else if args[index] == "--all" && !all {
+            all = true
+            index += 1u64
+        } else if args[index] == "--workspace" && index + 1u64 < args.len() {
+            workspace = args[index + 1u64].clone()
+            index += 2u64
+        } else {
+            return extension_usage()
+        }
+    }
+    let tools = if all { list_extension_tools_all_in(workspace) } else { list_extension_tools_in(workspace) }
     if json { return extension_output("${extension_tool_catalog_json(tools)}\n") }
     let out = ""
     for tool in tools.view_of() {
@@ -165,15 +285,29 @@ priv fn extension_tools_cmd(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, 
     extension_output(out)
 }
 
-priv fn extension_provider_cmd(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, std.sys.Stdio } {
+priv fn extension_provider_cmd(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock, std.os.Libc, std.sys.Stdio } {
     if args.len() < 3u64 { return extension_usage() }
     let action = args[2]
     if action == "list" {
-        if args.len() > 4u64 { return extension_usage() }
-        let json = args.len() == 4u64 && args[3] == "--json"
-        if args.len() == 4u64 && !json && args[3] != "--yes" { return extension_usage() }
-        let approved = args.len() == 4u64 && args[3] == "--yes"
-        let registry = extension_provider_registry(approved)
+        let json = false
+        let approved = false
+        let workspace = extension_cli_workspace()
+        let index = 3u64
+        while index < args.len() {
+            if args[index] == "--json" && !json {
+                json = true
+                index += 1u64
+            } else if args[index] == "--yes" && !approved {
+                approved = true
+                index += 1u64
+            } else if args[index] == "--workspace" && index + 1u64 < args.len() {
+                workspace = args[index + 1u64].clone()
+                index += 2u64
+            } else {
+                return extension_usage()
+            }
+        }
+        let registry = extension_provider_registry_in(workspace, approved)
         if json { return extension_output(encode_provider_rows(registry.providers, registry.models)) }
         let out = ""
         for row in registry.providers.view_of() {
@@ -352,7 +486,7 @@ priv fn extension_mcp_cmd(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, st
     extension_usage()
 }
 
-priv fn extension_ui_cmd(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, std.sys.Stdio } {
+priv fn extension_ui_cmd(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock, std.os.Libc, std.sys.Stdio } {
     if args.len() < 3u64 { return extension_usage() }
     let action = args[2]
     if action == "descriptors" {
@@ -365,7 +499,7 @@ priv fn extension_ui_cmd(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std
         } catch {
             std.sys.IoError { path, .. } => return extension_error(path),
         }
-        let renderers = ui_renderer_rows(lock)
+        let renderers = ui_renderer_rows_with_registry(lock, extension_cli_workspace())
         if json { return extension_output(encode_ui_renderer_rows(renderers)) }
         return extension_output(ui_renderer_rows_text(renderers))
     }
@@ -394,15 +528,30 @@ priv fn extension_ui_cmd(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std
         extension_output(out)
     }
     if action == "render" {
-        if args.len() < 5u64 || args.len() > 7u64 { return extension_usage() }
+        if args.len() < 5u64 { return extension_usage() }
         let approved = false
         let json = false
-        for index in 5u64..args.len() {
-            if args[index] == "--yes" && !approved { approved = true }
-            else if args[index] == "--json" && !json { json = true }
-            else { return extension_usage() }
+        let target = ""
+        let name = ""
+        let index = 5u64
+        while index < args.len() {
+            if args[index] == "--yes" && !approved {
+                approved = true
+                index += 1u64
+            } else if args[index] == "--json" && !json {
+                json = true
+                index += 1u64
+            } else if args[index] == "--target" && target.is_empty() && index + 1u64 < args.len() {
+                target = args[index + 1u64].clone()
+                index += 2u64
+            } else if args[index] == "--name" && name.is_empty() && index + 1u64 < args.len() {
+                name = args[index + 1u64].clone()
+                index += 2u64
+            } else {
+                return extension_usage()
+            }
         }
-        let (doc_opt, error_opt) = render_extension_ui(args[3].clone(), args[4].clone(), approved)
+        let (doc_opt, error_opt) = render_extension_ui_hinted(args[3].clone(), args[4].clone(), target, name, approved)
         let .Some(document) = doc_opt else {
             let message = error_opt ?? "extension UI render failed"
             std.sys.Stdio.eprintln(message)
@@ -417,9 +566,804 @@ priv fn extension_ui_cmd(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std
     extension_usage()
 }
 
+priv fn extension_path_basename(path: str) -> str {
+    let trimmed = path.trim().clone()
+    let parts = std.text.split(trimmed, "/")
+    if parts.len() == 0u64 { return "" }
+    parts[parts.len() - 1u64].clone()
+}
+
+priv fn extension_trim_dir(path: str) -> str {
+    let out = path.trim().clone()
+    while out.len() > 1u64 && out.ends_with("/") {
+        out = out[0..out.len() - 1u64].clone()
+    }
+    out
+}
+
+priv fn extension_id_from_dir(dir: str) -> str needs { std.sys.FsSys } {
+    let trimmed = extension_trim_dir(dir.clone())
+    let raw = if trimmed == "." || trimmed == "/" {
+        extension_path_basename(std.sys.cwd() ?? "extension")
+    } else {
+        extension_path_basename(trimmed)
+    }
+    let out = ""
+    for scalar in raw.chars() {
+        let code: u32 = scalar
+        let lower: u32 = if code >= 65u32 && code <= 90u32 { code + 32u32 } else { code }
+        let keep = (lower >= 'a' && lower <= 'z') || (lower >= '0' && lower <= '9')
+            || lower == '.' || lower == '_' || lower == '-'
+        if keep {
+            out.push(std.text.from_scalar(lower))
+        } else {
+            out.push("-")
+        }
+    }
+    while out.len() > 1u64 && (out.starts_with("-") || out.starts_with(".")) {
+        out = out[1u64..].clone()
+    }
+    while out.len() > 1u64 && (out.ends_with("-") || out.ends_with(".")) {
+        out = out[0..out.len() - 1u64].clone()
+    }
+    if out.is_empty() || out == "." || out == ".." { return "extension" }
+    if out.len() > 64u64 { return out[0..64u64].clone() }
+    out
+}
+
+priv fn extension_parse_csv(raw: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let trimmed = raw.trim().clone()
+    if trimmed.is_empty() { return out }
+    for part in std.text.split(trimmed, ",") {
+        let value = part.trim().clone()
+        if !value.is_empty() { out.push(value) }
+    }
+    out
+}
+
+priv fn extension_write_file(path: str, content: str, mode: u32) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let parent = std.path.parent(path.clone()) ?? "."
+    let saved: Option<()> = try {
+        std.sys.Fs.make_dir_all(parent)?
+        harness.tools.atomic_private_write(path, content, mode, true)?
+        .Some(())
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    saved.is_some()
+}
+
+priv fn extension_default_schema() -> std.json.Value {
+    std.json.Value.parse("{\"type\":\"object\",\"properties\":{\"enabled\":{\"type\":\"boolean\"}}}") ?? .Null
+}
+
+priv fn extension_ts_starter() -> str {
+    """
+#!/usr/bin/env node
+// Starter extension generated by `harness extension init --language ts`.
+// Dependency-free plain Node ESM (Node >= 18, no package imports) speaking
+// protocol v3 with an API version 3 manifest.
+const CAPABILITIES = ["tools", "commands", "hooks", "registry"];
+const PROTOCOL_V3 = 3;
+
+function crc32c(buf) {
+  let crc = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) {
+    crc ^= buf[i];
+    for (let b = 0; b < 8; b++) {
+      crc = (crc >>> 1) ^ ((crc & 1) ? 0x82f63b78 : 0);
+    }
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function frame(payload) {
+  const header = Buffer.alloc(20);
+  header.write("HNS1", 0, "ascii");
+  header[4] = 1;
+  header.writeBigUInt64LE(BigInt(payload.length), 8);
+  header.writeUInt32LE(crc32c(payload), 16);
+  return Buffer.concat([header, payload]);
+}
+
+function send(obj) {
+  process.stdout.write(frame(Buffer.from(JSON.stringify(obj), "utf8")));
+}
+
+function respond(id, payload, ok, error) {
+  send({ version: PROTOCOL_V3, id, ok, payload: payload || "", error: error || "", protocol: PROTOCOL_V3 });
+}
+
+function echoTool() {
+  return {
+    name: "echo",
+    description: "Echo text from the starter extension",
+    parameters: { type: "object", properties: { text: { type: "string" } }, required: ["text"], additionalProperties: false },
+    idempotent: true
+  };
+}
+
+function parsePayload(text) {
+  try { return JSON.parse(text); } catch (_) { return null; }
+}
+
+function handle(request) {
+  if (!request || typeof request !== "object") { return; }
+  if (typeof request.kind === "string" && request.kind !== "request") { return; }
+  if (typeof request.operation !== "string") { return; }
+  const id = request.id || 0;
+  if (request.operation === "hello") {
+    if (id !== 0) { respond(0, "", false, "invalid extension handshake"); return; }
+    send({ version: 1, id: 0, ok: true, payload: JSON.stringify(CAPABILITIES), error: "", protocol: PROTOCOL_V3 });
+    return;
+  }
+  if (request.capability === "tools") {
+    if (request.operation === "list") {
+      respond(id, JSON.stringify([echoTool()]), true, "");
+      return;
+    }
+    if (request.operation === "call") {
+      const root = parsePayload(request.payload || "{}");
+      if (!root || root.name !== "echo") { respond(id, "", false, "unknown tool"); return; }
+      const args = root.arguments || {};
+      if (typeof args.text !== "string") { respond(id, "", false, "text is required"); return; }
+      respond(id, JSON.stringify({ content: "echo:" + args.text }), true, "");
+      return;
+    }
+    respond(id, "", false, "unsupported tools operation");
+    return;
+  }
+  if (request.capability === "commands") {
+    if (request.operation !== "call") { respond(id, "", false, "unsupported commands operation"); return; }
+    const root = parsePayload(request.payload || "{}");
+    if (!root || root.name !== "echo") { respond(id, "", false, "unknown command"); return; }
+    const args = typeof root.arguments === "string" ? root.arguments : "";
+    respond(id, JSON.stringify({ action: "prompt", text: "Extension echo: " + args }), true, "");
+    return;
+  }
+  if (request.capability === "hooks") {
+    respond(id, JSON.stringify({ action: "allow" }), true, "");
+    return;
+  }
+  if (request.capability === "registry") {
+    respond(id, JSON.stringify({ status: "ok" }), true, "");
+    return;
+  }
+  respond(id, "", false, "unsupported capability");
+}
+
+let pending = Buffer.alloc(0);
+process.stdin.on("data", function (chunk) {
+  pending = Buffer.concat([pending, chunk]);
+  while (pending.length >= 20) {
+    if (pending.toString("ascii", 0, 4) !== "HNS1" || pending[4] !== 1) { process.exit(2); }
+    const length = Number(pending.readBigUInt64LE(8));
+    if (length > 64 * 1024 * 1024) { process.exit(2); }
+    const total = 20 + length;
+    if (pending.length < total) { break; }
+    const body = pending.subarray(20, total);
+    if (crc32c(body) !== pending.readUInt32LE(16)) { process.exit(2); }
+    pending = pending.subarray(total);
+    let request = null;
+    try { request = JSON.parse(body.toString("utf8")); } catch (_) { process.exit(2); }
+    handle(request);
+  }
+});
+process.stdin.on("end", function () { process.exit(0); });
+"""
+}
+
+priv fn extension_blood_ident(id: str) -> str {
+    let out = "starter_"
+    for scalar in id.chars() {
+        let keep = (scalar >= 'a' && scalar <= 'z') || (scalar >= '0' && scalar <= '9')
+            || scalar == '_' || scalar == '-'
+        if keep {
+            out.push(std.text.from_scalar(scalar))
+        } else if scalar == '.' {
+            out.push("_")
+        }
+    }
+    out
+}
+
+priv fn extension_blood_starter(id: str) -> str {
+    let ns = extension_blood_ident(id.clone())
+    """
+namespace harness.${ns}
+
+priv fn tools_list_payload() -> str {
+    let descriptors = Vec.new<str>()
+    let descriptor = harness.sdk.ext.tool_descriptor("echo", "Echo text from the starter extension", r#"{"type":"object","properties":{"text":{"type":"string"}},"required":["text"],"additionalProperties":false}"#) ?? return "[]"
+    descriptors.push(descriptor)
+    harness.sdk.ext.tools_list_payload(descriptors.view_of()) ?? "[]"
+}
+
+priv fn respond(request: harness.extension.Request) -> harness.extension.Response {
+    let id = request.id
+    if request.capability == "tools" {
+        if request.operation == "list" { return harness.extension.ok_response(id, tools_list_payload()) }
+        if request.operation != "call" { return harness.extension.error_response(id, "unsupported tools operation") }
+        let parsed: Option<std.json.Value> = try std.json.Value.parse(request.payload)
+        let .Some(root) = parsed else { return harness.extension.error_response(id, "tool call payload is not JSON") }
+        if !root.is_object() { return harness.extension.error_response(id, "tool call payload must be an object") }
+        let name_view = root.get_view("name") ?? return harness.extension.error_response(id, "tool name is required")
+        let .Some(name) = name_view.as_str() else { return harness.extension.error_response(id, "tool name must be a string") }
+        if name != "echo" { return harness.extension.error_response(id, "unknown tool") }
+        let args_view = root.get_view("arguments") ?? return harness.extension.error_response(id, "tool arguments are required")
+        if !args_view.is_object() { return harness.extension.error_response(id, "tool arguments must be an object") }
+        let text_view = args_view.get_view("text") ?? return harness.extension.error_response(id, "text is required")
+        let .Some(text) = text_view.as_str() else { return harness.extension.error_response(id, "text must be a string") }
+        let result = harness.sdk.ext.tool_result_text("echo:$${text}") ?? r#"{"content":"echo"}"#
+        return harness.extension.ok_response(id, result)
+    }
+    if request.capability == "commands" {
+        if request.operation != "call" { return harness.extension.error_response(id, "unsupported commands operation") }
+        let parsed: Option<std.json.Value> = try std.json.Value.parse(request.payload)
+        let .Some(root) = parsed else { return harness.extension.error_response(id, "command payload is not JSON") }
+        let name_view = root.get_view("name") ?? return harness.extension.error_response(id, "command name is required")
+        let .Some(name) = name_view.as_str() else { return harness.extension.error_response(id, "command name must be a string") }
+        if name != "echo" { return harness.extension.error_response(id, "unknown command") }
+        let args_view = root.get_view("arguments") ?? return harness.extension.error_response(id, "command arguments are required")
+        let .Some(arguments) = args_view.as_str() else { return harness.extension.error_response(id, "command arguments must be a string") }
+        let text = "Extension echo: $${arguments}"
+        let parts = Vec.new<str>()
+        parts.push(r#"{"action":"prompt","text":"#.clone())
+        parts.push(std.json.encode<str>(text))
+        parts.push(r#""}"#.clone())
+        return harness.extension.ok_response(id, std.text.join(parts, ""))
+    }
+    if request.capability == "hooks" {
+        return harness.extension.ok_response(id, r#"{"action":"allow"}"#)
+    }
+    harness.extension.error_response(id, "unsupported capability")
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        harness.extension.serve_main(["tools", "commands", "hooks", "registry"], respond)
+    }
+}
+"""
+}
+
+priv fn extension_blood_package(id: str) -> str {
+    let ns = extension_blood_ident(id.clone())
+    """
+Package {
+    name: "harness.${ns}"
+    version: "0.1.0"
+    entry: "harness.${ns}.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "harness.frame", source: .Path { path: "../../frame" } },
+        Dep { name: "harness.extension", source: .Path { path: "../../extension" } },
+        Dep { name: "harness.sdk.ext", source: .Path { path: "../../sdk/ext" } }
+    ]
+}
+"""
+}
+
+priv fn extension_init_readme(id: str, language: str, entry_point: str) -> str {
+    if language == "ts" {
+        """
+# ${id}
+
+Starter extension generated by `harness extension init` (API version 3, protocol v3).
+
+- `index.mjs` is a dependency-free Node ESM entry (Node >= 18) implementing the
+  `echo` tool, the `echo` command, an allow hook, and the `registry` capability.
+- `manifest.json` pins the exact entry SHA-256 and validates with
+  `harness extension install manifest.json index.mjs`.
+
+Install and exercise it:
+
+```sh
+harness extension install manifest.json index.mjs --json
+harness extension call ${id} tools list '{}' --json
+harness extension call ${id} tools call '{"name":"echo","arguments":{"text":"hi"}}' --json
+```
+"""
+    } else {
+        """
+# ${id}
+
+Starter extension generated by `harness extension init` (API version 3). It
+mirrors `templates/blood-plugin`: `main.blood` answers tools, commands, and
+hooks through `harness.sdk.ext` helpers.
+
+1. Build the entry binary from `package.blood`.
+2. Update `entry_point` and `sha256` in `manifest.json` (or regenerate with
+   `harness extension manifest --entry BINARY --id ${id} --out manifest.json`).
+3. Install and exercise:
+
+```sh
+harness extension install manifest.json BINARY --json
+harness extension call ${id} tools list '{}' --json
+```
+"""
+    }
+}
+
+priv fn extension_init_cmd(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock, std.os.Libc, std.sys.Stdio } {
+    let dir = ""
+    let id = ""
+    let language = "ts"
+    let index = 2u64
+    while index < args.len() {
+        if args[index] == "--id" && index + 1u64 < args.len() {
+            id = args[index + 1u64].clone()
+            index += 2u64
+        } else if args[index] == "--language" && index + 1u64 < args.len() {
+            language = args[index + 1u64].clone()
+            index += 2u64
+        } else if args[index].starts_with("-") {
+            return extension_usage()
+        } else if dir.is_empty() {
+            dir = args[index].clone()
+            index += 1u64
+        } else {
+            return extension_usage()
+        }
+    }
+    if dir.is_empty() { dir = "." }
+    if language != "ts" && language != "blood" { return extension_usage() }
+    let resolved_id = if id.is_empty() { extension_id_from_dir(dir.clone()) } else { id.clone() }
+    if !valid_name(resolved_id.clone()) {
+        return extension_error("extension init: invalid extension id")
+    }
+    let resolved_dir = extension_trim_dir(dir.clone())
+    if !resolved_dir.starts_with("/") {
+        let cwd = std.sys.cwd() ?? ""
+        if !cwd.is_empty() { resolved_dir = std.path.normalize(std.path.join(cwd, resolved_dir.clone())) }
+    }
+    let exists_opt: Option<bool> = try {
+        .Some(std.sys.Fs.exists(resolved_dir.clone())?)
+    } catch {
+        std.sys.IoError { path, .. } => return extension_error(path),
+    }
+    let .Some(exists) = exists_opt else { return extension_error("extension init: directory state is unknown") }
+    if exists {
+        let listed: Option<Vec<std.sys.DirEntry>> = try {
+            .Some(std.sys.Fs.list(resolved_dir.clone())?)
+        } catch {
+            std.sys.IoError { path, .. } => return extension_error(path),
+        }
+        let .Some(entries) = listed else { return extension_error("extension init: directory is unreadable") }
+        if !entries.is_empty() {
+            return extension_error("extension init: directory is not empty")
+        }
+    } else {
+        let made: Option<()> = try {
+            std.sys.Fs.make_dir_all(resolved_dir.clone())?
+            .Some(())
+        } catch {
+            std.sys.IoError { path, .. } => return extension_error(path),
+        }
+        if made.is_none() { return extension_error("extension init: failed to create directory") }
+    }
+    let entry_point = if language == "ts" { "index.mjs" } else { "main.blood" }
+    let entry_content = if language == "ts" { extension_ts_starter() } else { extension_blood_starter(resolved_id.clone()) }
+    let entry_path = std.path.join(resolved_dir.clone(), entry_point.clone())
+    let entry_mode: u32 = if language == "ts" { 493u32 } else { 384u32 }
+    if !extension_write_file(entry_path, entry_content.clone(), entry_mode) {
+        return extension_error("extension init: failed to write starter entry")
+    }
+    let digest_opt: Option<str> = try {
+        .Some(harness.tools.sha256_bytes(std.bytes.of_str(entry_content.clone()))?)
+    } catch {
+        std.sys.IoError { path, .. } => return extension_error(path),
+    }
+    let .Some(digest) = digest_opt else { return extension_error("extension init: entry hashing failed") }
+    let manifest = ExtensionManifest {
+        id: resolved_id.clone(),
+        version: "1.0.0",
+        api_version: 3u64,
+        entry_point: entry_point.clone(),
+        capabilities: ["tools", "commands", "hooks", "registry"],
+        permissions: [],
+        dependencies: [],
+        sha256: digest,
+        config_schema: extension_default_schema(),
+        commands: [ExtensionCommandSpec { name: "echo", description: "Echo arguments" }],
+        hooks: [ExtensionHookSpec { event: "input" }],
+    }
+    let valid_opt: Option<ExtensionManifest> = try {
+        .Some(validate_manifest(manifest.clone())?)
+    } catch {
+        std.sys.IoError { path, .. } => return extension_error(path),
+    }
+    let .Some(validated) = valid_opt else { return extension_error("extension init: generated manifest is invalid") }
+    let encoded = std.json.encode(validated)
+    let manifest_path = std.path.join(resolved_dir.clone(), "manifest.json")
+    if !extension_write_file(manifest_path, encoded, 384u32) {
+        return extension_error("extension init: failed to write manifest.json")
+    }
+    let readme = extension_init_readme(resolved_id.clone(), language.clone(), entry_point.clone())
+    if !extension_write_file(std.path.join(resolved_dir.clone(), "README.md"), readme, 384u32) {
+        return extension_error("extension init: failed to write README.md")
+    }
+    if language == "blood" {
+        let pkg = extension_blood_package(resolved_id.clone())
+        if !extension_write_file(std.path.join(resolved_dir.clone(), "package.blood"), pkg, 384u32) {
+            return extension_error("extension init: failed to write package.blood")
+        }
+    }
+    extension_output("initialized ${resolved_id} (${language}) in ${resolved_dir}\nentry: ${entry_path}\nmanifest: ${manifest_path}\n")
+}
+
+priv fn extension_manifest_cmd(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc, std.sys.Stdio } {
+    let entry_path = ""
+    let id = ""
+    let version = "1.0.0"
+    let api_version_text = "3"
+    let capabilities_text = ""
+    let capabilities_set = false
+    let permissions_text = ""
+    let hooks_text = ""
+    let commands_text = ""
+    let out_path = ""
+    let index = 2u64
+    while index < args.len() {
+        let flag = args[index].clone()
+        if flag == "--entry" || flag == "--id" || flag == "--version" || flag == "--api-version" || flag == "--capabilities" || flag == "--permissions" || flag == "--out" || flag == "--hooks" || flag == "--commands" {
+            if index + 1u64 >= args.len() { return extension_usage() }
+            let value = args[index + 1u64].clone()
+            if flag == "--entry" { entry_path = value.clone() }
+            else if flag == "--id" { id = value.clone() }
+            else if flag == "--version" { version = value.clone() }
+            else if flag == "--api-version" { api_version_text = value.clone() }
+            else if flag == "--capabilities" { capabilities_text = value.clone(); capabilities_set = true }
+            else if flag == "--permissions" { permissions_text = value.clone() }
+            else if flag == "--out" { out_path = value.clone() }
+            else if flag == "--hooks" { hooks_text = value.clone() }
+            else if flag == "--commands" { commands_text = value.clone() }
+            index += 2u64
+        } else {
+            return extension_usage()
+        }
+    }
+    if entry_path.is_empty() || id.is_empty() { return extension_usage() }
+    let api_opt: Option<u64> = try {
+        .Some(std.num.parse_u64(api_version_text.clone())?)
+    } catch {
+        _ => .None,
+    }
+    let .Some(api_version) = api_opt else { return extension_usage() }
+    let entry_point = extension_path_basename(entry_path.clone())
+    if entry_point.is_empty() { return extension_error("extension manifest: invalid entry path") }
+    let bytes_opt = read_bounded_optional(entry_path.clone(), MAX_ENTRY_BYTES)
+    let .Some(bytes) = bytes_opt else { return extension_error("extension manifest: entry is missing, unreadable, or oversized") }
+    let digest_opt: Option<str> = try {
+        .Some(harness.tools.sha256_bytes(bytes.view_of())?)
+    } catch {
+        std.sys.IoError { path, .. } => return extension_error(path),
+    }
+    let .Some(digest) = digest_opt else { return extension_error("extension manifest: entry hashing failed") }
+    let capabilities = if capabilities_set {
+        extension_parse_csv(capabilities_text.clone())
+    } else {
+        let defaults = Vec.new<str>()
+        defaults.push("tools")
+        defaults
+    }
+    let permissions = extension_parse_csv(permissions_text.clone())
+    let commands = Vec.new<ExtensionCommandSpec>()
+    for name in extension_parse_csv(commands_text.clone()).view_of() {
+        commands.push(ExtensionCommandSpec { name: name.clone() })
+        if !capabilities.contains("commands") { capabilities.push("commands") }
+    }
+    let hooks = Vec.new<ExtensionHookSpec>()
+    for event in extension_parse_csv(hooks_text.clone()).view_of() {
+        hooks.push(ExtensionHookSpec { event: event.clone() })
+        if !capabilities.contains("hooks") { capabilities.push("hooks") }
+    }
+    let manifest = ExtensionManifest {
+        id: id.clone(),
+        version: version.clone(),
+        api_version,
+        entry_point: entry_point.clone(),
+        capabilities: capabilities.clone(),
+        permissions: permissions.clone(),
+        dependencies: [],
+        sha256: digest,
+        config_schema: extension_default_schema(),
+        commands: commands.clone(),
+        hooks: hooks.clone(),
+    }
+    let valid_opt: Option<ExtensionManifest> = try {
+        .Some(validate_manifest(manifest.clone())?)
+    } catch {
+        std.sys.IoError { path, .. } => return extension_error(path),
+    }
+    let .Some(validated) = valid_opt else { return extension_error("extension manifest: generated manifest is invalid") }
+    let encoded = std.json.encode(validated)
+    if !out_path.is_empty() {
+        if !extension_write_file(out_path.clone(), encoded.clone(), 384u32) {
+            return extension_error("extension manifest: failed to write output file")
+        }
+    }
+    let output = encoded.clone()
+    output.push("\n")
+    extension_output(output)
+}
+
+priv fn extension_dev_cmd(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, std.sys.Stdio } {
+    let dir = ""
+    let once = false
+    let iterations_opt: Option<u64> = .None
+    let interval_ms = 250u64
+    let seconds = 30u64
+    let json = false
+    let index = 2u64
+    while index < args.len() {
+        if args[index] == "--once" {
+            once = true
+            index += 1u64
+        } else if args[index] == "--json" {
+            json = true
+            index += 1u64
+        } else if (args[index] == "--iterations" || args[index] == "--interval-ms" || args[index] == "--seconds") && index + 1u64 < args.len() {
+            let flag = args[index].clone()
+            let parsed: Option<u64> = try {
+                .Some(std.num.parse_u64(args[index + 1u64].clone())?)
+            } catch {
+                _ => .None,
+            }
+            let .Some(value) = parsed else { return extension_usage() }
+            if flag == "--iterations" { iterations_opt = .Some(value) }
+            else if flag == "--interval-ms" { interval_ms = value }
+            else { seconds = value }
+            index += 2u64
+        } else if args[index].starts_with("-") {
+            return extension_usage()
+        } else if dir.is_empty() {
+            dir = args[index].clone()
+            index += 1u64
+        } else {
+            return extension_usage()
+        }
+    }
+    if dir.is_empty() { return extension_usage() }
+    if interval_ms == 0u64 { interval_ms = 1u64 }
+    let iterations = if once {
+        1u64
+    } else if iterations_opt is .Some(value) {
+        if value == 0u64 { 1u64 } else if value > 100000u64 { 100000u64 } else { value }
+    } else {
+        let total_ms = seconds * 1000u64
+        let count = (total_ms + interval_ms - 1u64) / interval_ms
+        if count == 0u64 { 1u64 } else if count > 100000u64 { 100000u64 } else { count }
+    }
+    let resolved_dir = extension_trim_dir(dir.clone())
+    let manifest_path = std.path.join(resolved_dir.clone(), "manifest.json")
+    let last_key = ""
+    let iteration = 0u64
+    while iteration < iterations {
+        let manifest_bytes_opt = read_bounded_optional(manifest_path.clone(), MAX_MANIFEST_BYTES)
+        let .Some(manifest_bytes) = manifest_bytes_opt else {
+            return extension_error("extension dev: manifest.json is missing, unreadable, or oversized")
+        }
+        let decoded: Option<ExtensionManifest> = try {
+            .Some(decode_manifest(manifest_bytes.view_of())?)
+        } catch {
+            _ => .None,
+        }
+        let .Some(manifest) = decoded else {
+            return extension_error("extension dev: manifest.json is invalid")
+        }
+        let entry_path = std.path.join(resolved_dir.clone(), manifest.entry_point.clone())
+        let entry_bytes_opt = read_bounded_optional(entry_path, MAX_ENTRY_BYTES)
+        let .Some(entry_bytes) = entry_bytes_opt else {
+            return extension_error("extension dev: entry point is missing, unreadable, or oversized")
+        }
+        let digest_opt: Option<str> = try {
+            .Some(harness.tools.sha256_bytes(entry_bytes.view_of())?)
+        } catch {
+            std.sys.IoError { path, .. } => return extension_error(path),
+        }
+        let .Some(entry_sha) = digest_opt else { return extension_error("extension dev: entry hashing failed") }
+        let effective = manifest.clone()
+        effective.sha256 = entry_sha.clone()
+        let encoded_manifest = std.json.encode(effective)
+        let effective_bytes = std.text.into_bytes(encoded_manifest.clone())
+        let validated: Option<ExtensionManifest> = try {
+            .Some(decode_manifest(effective_bytes.view_of())?)
+        } catch {
+            _ => .None,
+        }
+        if validated.is_none() { return extension_error("extension dev: effective manifest is invalid") }
+        let key = harness.crypto.sha256_hex(std.bytes.of_str("${encoded_manifest}:${entry_sha}").view_of())
+        if key != last_key {
+            let existing = locked_extension_loaded(effective.id.clone())
+            let same_installed = if existing is .Some(item) {
+                item.manifest.version == effective.version && item.manifest.sha256 == entry_sha
+            } else {
+                false
+            }
+            if !same_installed {
+                let action = if existing is .Some(_) { "updated" } else { "installed" }
+                let immutable_mismatch = false
+                let attempt: Option<ExtensionLock> = try {
+                    .Some(install_extension_bytes(effective_bytes.view_of(), entry_bytes.view_of(), false, false)?)
+                } catch {
+                    std.sys.IoError { kind, path } => {
+                        if kind is std.sys.IoKind.Exists
+                            && (path == "immutable extension version has different content"
+                                || path == "immutable extension lock has different content") {
+                            immutable_mismatch = true
+                        }
+                        .None
+                    },
+                }
+                let installed = attempt.is_some()
+                if !installed {
+                    if immutable_mismatch {
+                        let .Some(prior) = existing else {
+                            return extension_error("extension dev: install or update failed")
+                        }
+                        let prior_manifest_path_opt: Option<str> = try {
+                            .Some(extension_manifest_path(prior.manifest.id.clone(), prior.manifest.version.clone())?)
+                        } catch {
+                            std.sys.IoError { .. } => .None,
+                        }
+                        let prior_entry_path_opt: Option<str> = try {
+                            .Some(extension_entry_path(prior.manifest.clone())?)
+                        } catch {
+                            std.sys.IoError { .. } => .None,
+                        }
+                        let .Some(prior_manifest_path) = prior_manifest_path_opt else {
+                            return extension_error("extension dev: install or update failed; prior snapshot path unavailable")
+                        }
+                        let .Some(prior_entry_path) = prior_entry_path_opt else {
+                            return extension_error("extension dev: install or update failed; prior snapshot path unavailable")
+                        }
+                        let prior_manifest_opt = read_bounded_optional(prior_manifest_path, MAX_MANIFEST_BYTES)
+                        let prior_entry_opt = read_bounded_optional(prior_entry_path, MAX_ENTRY_BYTES)
+                        let .Some(prior_manifest_bytes) = prior_manifest_opt else {
+                            return extension_error("extension dev: install or update failed; prior snapshot unavailable")
+                        }
+                        let .Some(prior_entry_bytes) = prior_entry_opt else {
+                            return extension_error("extension dev: install or update failed; prior snapshot unavailable")
+                        }
+                        let removed: Option<ExtensionLock> = try {
+                            .Some(remove_extension(effective.id.clone())?)
+                        } catch {
+                            std.sys.IoError { .. } => .None,
+                        }
+                        if removed is .Some(_) {
+                            let retry: Option<ExtensionLock> = try {
+                                .Some(install_extension_bytes(effective_bytes.view_of(), entry_bytes.view_of(), false, false)?)
+                            } catch {
+                                std.sys.IoError { .. } => .None,
+                            }
+                            if retry is .Some(_) {
+                                installed = true
+                                if !prior.enabled {
+                                    let disabled: Option<bool> = try {
+                                        let _ = set_extension_enabled(effective.id.clone(), false)?
+                                        .Some(true)
+                                    } catch {
+                                        std.sys.IoError { .. } => .None,
+                                    }
+                                    if disabled is .None {
+                                        return extension_error("extension dev: update installed but could not preserve disabled state")
+                                    }
+                                }
+                            } else {
+                                let restored: Option<ExtensionLock> = try {
+                                    .Some(install_extension_bytes(prior_manifest_bytes.view_of(), prior_entry_bytes.view_of(), false, false)?)
+                                } catch {
+                                    std.sys.IoError { .. } => .None,
+                                }
+                                let .Some(_) = restored else {
+                                    return extension_error("extension dev: install or update failed and prior snapshot restore failed")
+                                }
+                                if !prior.enabled {
+                                    let disabled: Option<bool> = try {
+                                        let _ = set_extension_enabled(effective.id.clone(), false)?
+                                        .Some(true)
+                                    } catch {
+                                        std.sys.IoError { .. } => .None,
+                                    }
+                                    if disabled is .None {
+                                        return extension_error("extension dev: prior snapshot restored but disabled state could not be restored")
+                                    }
+                                }
+                                return extension_error("extension dev: install or update failed; prior snapshot restored")
+                            }
+                        }
+                    }
+                }
+                if !installed {
+                    return extension_error("extension dev: install or update failed")
+                }
+                if json {
+                    let notice = "{\"action\":\"${action}\",\"id\":${std.json.encode<str>(effective.id.clone())},\"version\":${std.json.encode<str>(effective.version.clone())},\"sha256\":${std.json.encode<str>(entry_sha.clone())}}\n"
+                    extension_output(notice)
+                } else {
+                    let short_sha = if entry_sha.len() >= 12u64 { entry_sha[0..12u64].clone() } else { entry_sha.clone() }
+                    extension_output("extension dev: ${action} ${effective.id}@${effective.version} sha256=${short_sha}\n")
+                }
+            }
+            last_key = key
+        }
+        iteration += 1u64
+        if iteration < iterations {
+            std.sys.Clock.sleep(std.time.millis(interval_ms.to_i64()))
+        }
+    }
+    0u8
+}
+
+@derive(std.Json, Eq)
+pub struct ExtensionProjectRow {
+    pub id: str,
+    pub version: str,
+    pub path: str,
+    pub installed: bool,
+    pub trusted: bool
+}
+
+/// Scan `<workspace>/.harness/extensions/*/manifest.json` and report project
+/// manifests with install/trust state. Malformed manifests are skipped
+/// fail-closed; ordering is deterministic by directory name.
+pub fn extension_project_rows(workspace: str, lock: ExtensionLock) -> Vec<ExtensionProjectRow> needs { std.sys.Fs } {
+    let out = Vec.new<ExtensionProjectRow>()
+    let root = std.path.join(workspace, ".harness/extensions")
+    let listed: Option<Vec<std.sys.DirEntry>> = try {
+        .Some(std.sys.Fs.list(root.clone())?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(entries) = listed else { return out }
+    let names = Vec.new<str>()
+    for entry in entries.view_of() {
+        if entry.name.is_empty() || entry.name == "." || entry.name == ".." || entry.name.contains("/") { continue }
+        if entry.kind is std.sys.FileKind.Dir { names.push(entry.name.clone()) }
+    }
+    names.sort()
+    for name in names.view_of() {
+        let manifest_path = std.path.join(std.path.join(root.clone(), name.clone()), "manifest.json")
+        let bytes_opt = read_bounded_optional(manifest_path.clone(), MAX_MANIFEST_BYTES)
+        let .Some(bytes) = bytes_opt else { continue }
+        let decoded: Option<ExtensionManifest> = try {
+            .Some(decode_manifest(bytes.view_of())?)
+        } catch {
+            _ => .None,
+        }
+        let .Some(manifest) = decoded else { continue }
+        let locked_opt = locked_extension(lock.clone(), manifest.id.clone())
+        let installed = false
+        let trusted = false
+        if locked_opt is .Some(item) {
+            if item.manifest.version == manifest.version { installed = true }
+            trusted = item.trusted
+        }
+        out.push(ExtensionProjectRow {
+            id: manifest.id.clone(),
+            version: manifest.version.clone(),
+            path: manifest_path,
+            installed,
+            trusted,
+        })
+    }
+    out
+}
+
 pub fn extension_main(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
     if args.len() < 2u64 { return extension_usage() }
     let operation = args[1]
+    if operation == "init" {
+        return extension_init_cmd(args)
+    }
+    if operation == "manifest" {
+        return extension_manifest_cmd(args)
+    }
+    if operation == "dev" {
+        return extension_dev_cmd(args)
+    }
     if operation == "hooks" {
         return extension_hooks_cmd(args)
     }
@@ -451,7 +1395,8 @@ pub fn extension_main(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sy
         return extension_output("${value}\n")
     }
     if operation == "command-call" {
-        if args.len() != 3u64 { return extension_usage() }
+        if args.len() != 3u64 && !(args.len() == 5u64 && args[3] == "--workspace") { return extension_usage() }
+        let workspace = if args.len() == 5u64 { args[4].clone() } else { extension_cli_workspace() }
         let .Some(raw) = extension_stdin_bounded(MAX_EXTENSION_COMMAND_OUTPUT) else {
             std.sys.Stdio.eprintln("extension command arguments are invalid or oversized")
             return 2u8
@@ -470,7 +1415,7 @@ pub fn extension_main(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sy
         } catch {
             std.sys.IoError { path, .. } => return extension_error(path),
         }
-        let rows = extension_command_rows(lock)
+        let rows = extension_command_rows_in(lock, workspace)
         let found_extension = ""
         for row in rows.view_of() {
             if row.name == args[2] {
@@ -483,7 +1428,7 @@ pub fn extension_main(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sy
             return 1u8
         }
         let payload = "{\"name\":${std.json.encode<str>(args[2])},\"arguments\":${std.json.encode<str>(arguments)}}"
-        let (resident, response, error) = call_extension_with_permission(found_extension, "commands", "call", payload, 30_000_000_000u64, false)
+        let (resident, response, error) = call_extension_with_permission_in(workspace, found_extension, "commands", "call", payload, 30_000_000_000u64, false)
         match move resident {
             .Some(resident) => Resident.abort(move resident),
             .None => (),
@@ -505,15 +1450,28 @@ pub fn extension_main(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sy
         return extension_output(out)
     }
     if operation == "commands" {
-        if args.len() > 3u64 || (args.len() == 3u64 && args[2] != "--rows" && args[2] != "--json") { return extension_usage() }
+        let mode = ""
+        let workspace = extension_cli_workspace()
+        let index = 2u64
+        while index < args.len() {
+            if (args[index] == "--rows" || args[index] == "--json") && mode.is_empty() {
+                mode = args[index].clone()
+                index += 1u64
+            } else if args[index] == "--workspace" && index + 1u64 < args.len() {
+                workspace = args[index + 1u64].clone()
+                index += 2u64
+            } else {
+                return extension_usage()
+            }
+        }
         let lock = try {
             load_lock()?
         } catch {
             std.sys.IoError { path, .. } => return extension_error(path),
         }
-        let rows = extension_command_rows(lock)
-        let shortcut_rows = extension_shortcut_rows(lock)
-        if args.len() == 3u64 {
+        let rows = extension_command_rows_in(lock.clone(), workspace.clone())
+        let shortcut_rows = extension_shortcut_rows_in(lock, workspace)
+        if !mode.is_empty() {
             return extension_output(encode_extension_manifest_rows(rows, shortcut_rows))
         }
         let out = ""
@@ -534,14 +1492,27 @@ pub fn extension_main(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sy
         return extension_output(out)
     }
     if operation == "shortcuts" {
-        if args.len() > 3u64 || (args.len() == 3u64 && args[2] != "--rows" && args[2] != "--json") { return extension_usage() }
+        let mode = ""
+        let workspace = extension_cli_workspace()
+        let index = 2u64
+        while index < args.len() {
+            if (args[index] == "--rows" || args[index] == "--json") && mode.is_empty() {
+                mode = args[index].clone()
+                index += 1u64
+            } else if args[index] == "--workspace" && index + 1u64 < args.len() {
+                workspace = args[index + 1u64].clone()
+                index += 2u64
+            } else {
+                return extension_usage()
+            }
+        }
         let lock = try {
             load_lock()?
         } catch {
             std.sys.IoError { path, .. } => return extension_error(path),
         }
-        let rows = extension_shortcut_rows(lock)
-        if args.len() == 3u64 {
+        let rows = extension_shortcut_rows_in(lock, workspace)
+        if !mode.is_empty() {
             return extension_output(encode_extension_shortcuts(rows))
         }
         let out = ""
@@ -565,13 +1536,41 @@ pub fn extension_main(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sy
             }
             return extension_output(discover_rows_text(lock))
         }
-        if args.len() > 3u64 || (args.len() == 3u64 && args[2] != "--json") { return extension_usage() }
+        let json = false
+        let workspace = extension_cli_workspace()
+        let index = 2u64
+        while index < args.len() {
+            if args[index] == "--json" && !json {
+                json = true
+                index += 1u64
+            } else if args[index] == "--workspace" && index + 1u64 < args.len() {
+                workspace = args[index + 1u64].clone()
+                index += 2u64
+            } else {
+                return extension_usage()
+            }
+        }
         let lock = try {
             load_lock()?
         } catch {
             std.sys.IoError { path, .. } => return extension_error(path),
         }
-        return lock_output(lock, args.len() == 3u64, "discover")
+        let project_rows = extension_project_rows(workspace, lock.clone())
+        if project_rows.is_empty() {
+            return lock_output(lock, json, "discover")
+        }
+        if json {
+            let out = "{\"format_version\":${EXTENSION_FORMAT_VERSION},\"extensions\":${std.json.encode(lock.extensions)},\"project\":${std.json.encode(project_rows)}}\n"
+            return extension_output(out)
+        }
+        let out = ""
+        for entry in lock.extensions.view_of() {
+            out.push("${entry.manifest.id}@${entry.manifest.version} enabled=${entry.enabled} trusted=${entry.trusted}\n")
+        }
+        for row in project_rows.view_of() {
+            out.push("project ${row.id}@${row.version} installed=${json_bool_text(row.installed)} trusted=${json_bool_text(row.trusted)} path=${row.path}\n")
+        }
+        return extension_output(out)
     }
     if operation == "capability-status" {
         // Additive manager-side lock validation for the runtime web
@@ -624,7 +1623,8 @@ pub fn extension_main(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sy
             std.sys.Stdio.eprintln("extension payload exceeds protocol maximum")
             return 2u8
         }
-        let (resident, response, error) = call_extension_with_permission(args[2].clone(), args[3].clone(), args[4].clone(), args[5].clone(), 30_000_000_000u64, approved)
+        let call_workspace = extension_call_workspace(args[5].clone())
+        let (resident, response, error) = call_extension_with_permission_in(call_workspace, args[2].clone(), args[3].clone(), args[4].clone(), args[5].clone(), 30_000_000_000u64, approved)
         match move resident {
             .Some(resident) => Resident.abort(move resident),
             .None => (),

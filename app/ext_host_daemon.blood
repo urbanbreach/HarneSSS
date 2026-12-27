@@ -238,7 +238,7 @@ priv fn extension_host_client_call(extension: str, capability: str, operation: s
     if !reply.ok {
         return .Some(ExtensionHostCallResult {
             response: .None,
-            error: .Some(harness.extension.ClientError { kind: extension_host_error_kind(reply.error_kind.clone()), message: if reply.error.is_empty() { "extension host call failed".clone() } else { reply.error } }),
+            error: .Some(harness.extension.ClientError { kind: extension_host_error_kind(reply.error_kind.clone()), message: if reply.error.is_empty() { "extension host call failed" } else { reply.error } }),
             payload: "",
             chunks: 0u64,
         })
@@ -283,32 +283,39 @@ struct ExtensionHostDaemonState {
     prewarmed: bool
     last_context: str
     next_tick_ns: u64
+    event_cursor: u64
 }
 
-priv fn extension_host_default_context(workspace: str) -> str {
-    let ctx = ExtensionHostContext { cwd: workspace.clone(), workspace: workspace.clone(), sessionName: "", sessionFile: "", provider: "", model: "", thinking: "", hasUI: true, tools: Vec.new<str>() }
+priv fn extension_host_resident_tickable(resident: Resident, extension: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if Resident.supports_capability(resident, "runtime") || Resident.supports_capability(resident, "events") { return true }
+    extension_tickable(extension)
+}
+
+priv fn extension_host_default_context(workspace: str, extension: str) -> str {
+    let ctx = ExtensionHostContext { cwd: workspace.clone(), workspace: workspace.clone(), sessionName: "", sessionFile: "", provider: "", model: "", thinking: "", hasUI: true, tools: Vec.new<str>(), extension: extension.clone() }
     std.json.encode<ExtensionHostContext>(ctx)
 }
 
-priv fn extension_host_context_for_daemon(state: ExtensionHostDaemonState, context_json: str, payload: str) -> str {
+priv fn extension_host_context_for_daemon(state: ExtensionHostDaemonState, context_json: str, payload: str) -> str needs { std.sys.Env } {
     let raw = if !context_json.is_empty() && context_json.len() <= 262_144u64 {
         context_json.clone()
     } else {
         let derived = extension_host_context_from_payload(state.workspace.clone(), payload)
+        let derived = extension_host_context_with_extension(derived, state.extension.clone())
         std.json.encode<ExtensionHostContext>(derived)
     }
     let parsed: Option<ExtensionHostContext> = try { .Some(std.json.decode<ExtensionHostContext>(raw)?) } catch { _ => .None }
     let .Some(ctx) = parsed else {
-        return extension_host_default_context(state.workspace.clone())
+        return extension_host_default_context(state.workspace.clone(), state.extension.clone())
     }
-    let updated = ctx
+    let updated = extension_host_context_pinned(ctx, state.workspace.clone(), state.extension.clone())
     updated.hasUI = !state.bridge_root.is_empty()
     std.json.encode<ExtensionHostContext>(updated)
 }
 
 priv fn extension_host_forward_notifications(notifications: [harness.extension.Notification], bridge_root: str) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
     for notification in notifications {
-        if notification.version != harness.extension.PROTOCOL_V2 { continue }
+        if notification.version != harness.extension.PROTOCOL_V2 && notification.version != harness.extension.PROTOCOL_V3 { continue }
         if !notification.topic.starts_with("ui.") || notification.payload.len() > 65_536u64 { continue }
         let operation = notification.topic[3u64..].clone()
         let allowed = operation == "notify" || operation == "setStatus" || operation == "setWidget"
@@ -316,7 +323,7 @@ priv fn extension_host_forward_notifications(notifications: [harness.extension.N
             || operation == "set_editor_text" || operation == "setEditorText" || operation == "pasteToEditor"
         if !allowed { continue }
         let request = harness.extension.CallbackRequest {
-            version: harness.extension.PROTOCOL_V2,
+            version: if notification.version == harness.extension.PROTOCOL_V3 { harness.extension.PROTOCOL_V3 } else { harness.extension.PROTOCOL_V2 },
             kind: "callback",
             id: if notification.id == 0u64 { 1u64 } else { notification.id },
             capability: "ui",
@@ -369,7 +376,7 @@ priv fn extension_host_prewarm(mut state: ExtensionHostDaemonState) needs { std.
         Resident.abort(move failed)
         return
     }
-    state.runtime = Resident.supports_capability(resident, "runtime")
+    state.runtime = extension_host_resident_tickable(resident, state.extension.clone())
     state.next_tick_ns = std.sys.Clock.now()
     let unlocked = extension_host_unlock_resident(move resident)
     extension_host_put_resident(mut state, move unlocked)
@@ -395,15 +402,16 @@ priv fn extension_host_tick(mut state: ExtensionHostDaemonState) needs { std.sys
         state.next_tick_ns = std.sys.Clock.now() + 1_000_000_000u64
         return
     }
-    let now_ms = std.sys.Clock.now()
-    let payload = "{\"nowMs\":${std.text.show(now_ms)},\"intervalMs\":${std.text.show(state.tick_ms)}}"
+    let now_ms = std.sys.Clock.now() / 1_000_000u64
+    let (payload, next_cursor) = extension_events_tick_payload(state.workspace.clone(), state.extension.clone(), state.event_cursor, now_ms, state.tick_ms)
     let outcome = Resident.call_capture_host_at(move locked_resident, "runtime", "tick", payload, EXTENSION_HOST_TICK_TIMEOUT_NS, state.last_context.clone(), state.bridge_root.clone())
     let ResidentCaptureOutcome { resident, response, error, notifications } = move outcome
     let failed = error.is_some() || (match response { .Some(reply) => !reply.ok, .None => true })
     extension_host_forward_notifications(notifications.view_of(), state.bridge_root.clone())
-    state.runtime = Resident.supports_capability(resident, "runtime")
+    state.runtime = extension_host_resident_tickable(resident, state.extension.clone())
     let unlocked = extension_host_unlock_resident(move resident)
     extension_host_put_resident(mut state, move unlocked)
+    if !failed { state.event_cursor = next_cursor }
     let interval = state.tick_ms * 1_000_000u64
     state.next_tick_ns = if failed { std.sys.Clock.now() + 1_000_000_000u64 } else { std.sys.Clock.now() + interval }
 }
@@ -423,7 +431,7 @@ priv fn extension_host_handle_call(mut state: ExtensionHostDaemonState, request:
         let .Some(resident) = opened else {
             let failure: (str, harness.extension.ClientErrorKind) = match open_error {
                 .Some(value) => (value.message, value.kind),
-                .None => ("extension resident failed to open".clone(), .Transport),
+                .None => ("extension resident failed to open", .Transport),
             }
             let kind = extension_host_client_kind_label(failure.1)
             return ExtensionHostReply { ok: false, error: failure.0, error_kind: kind, extension: state.extension.clone() }
@@ -443,7 +451,7 @@ priv fn extension_host_handle_call(mut state: ExtensionHostDaemonState, request:
         let outcome = Resident.call_stream_capture_host_at(move locked_resident, request.capability.clone(), request.operation.clone(), request.payload.clone(), timeout_ms * 1_000_000u64, context, state.bridge_root.clone())
         let ResidentStreamCaptureOutcome { resident, payload, chunks, error, notifications } = move outcome
         extension_host_forward_notifications(notifications.view_of(), state.bridge_root.clone())
-        state.runtime = Resident.supports_capability(resident, "runtime")
+        state.runtime = extension_host_resident_tickable(resident, state.extension.clone())
         let protocol = Resident.protocol(resident)
         let unlocked = extension_host_unlock_resident(move resident)
         extension_host_put_resident(mut state, move unlocked)
@@ -457,7 +465,7 @@ priv fn extension_host_handle_call(mut state: ExtensionHostDaemonState, request:
     let outcome = Resident.call_capture_host_at(move locked_resident, request.capability.clone(), request.operation.clone(), request.payload.clone(), timeout_ms * 1_000_000u64, context, state.bridge_root.clone())
     let ResidentCaptureOutcome { resident, response, error, notifications } = move outcome
     extension_host_forward_notifications(notifications.view_of(), state.bridge_root.clone())
-    state.runtime = Resident.supports_capability(resident, "runtime")
+    state.runtime = extension_host_resident_tickable(resident, state.extension.clone())
     let protocol = Resident.protocol(resident)
     let unlocked = extension_host_unlock_resident(move resident)
     extension_host_put_resident(mut state, move unlocked)
@@ -571,8 +579,9 @@ priv fn extension_host_serve_command(socket_path: str, workspace: str, extension
         resident: .None,
         runtime: false,
         prewarmed: false,
-        last_context: extension_host_default_context(workspace.clone()),
+        last_context: extension_host_default_context(workspace.clone(), extension.clone()),
         next_tick_ns: 0u64,
+        event_cursor: 0u64,
     }
     extension_host_prewarm(mut state)
     let stop = false
@@ -775,9 +784,22 @@ pub fn extension_host_cli_main(args: [str]) -> u8 needs { std.sys.Env, std.sys.F
     2u8
 }
 
+/// True only when the installed lock has an enabled, trusted API v2+ extension
+/// that can issue host callbacks. With no extension state the TUI must not
+/// spawn the manager for host discovery or teardown.
+pub fn extension_host_needed() -> bool needs { std.sys.Env, std.sys.Fs } {
+    let loaded = load_lock_option()
+    let .Some(lock) = loaded else { return false }
+    for entry in lock.extensions.view_of() {
+        if entry.enabled && entry.trusted && entry.manifest.api_version >= 2u64 { return true }
+    }
+    false
+}
+
 /// Start session daemons for all enabled extensions. Called by the TUI parent
 /// before worker threads or tool subprocesses can issue extension calls.
 pub fn start_extension_hosts(workspace: str, host_pid: u64, bridge_root: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
+    if !extension_host_needed() { return false }
     let args = Vec.new<str>()
     for value in ["extension-host", "start", "--workspace", workspace.clone(), "--host-pid", std.text.show(host_pid), "--bridge-root", bridge_root.clone()] {
         args.push(value.clone())

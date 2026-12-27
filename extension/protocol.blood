@@ -6,6 +6,9 @@ pub const API_VERSION: u64 = 1u64
 /// Framed bidirectional protocol version. Negotiated through the hello
 /// response `protocol` field so v1 sidecars never see v2 control frames.
 pub const PROTOCOL_V2: u64 = 2u64
+/// Protocol v3 adds host action, registry, event, and context flag callbacks
+/// while keeping the v1 hello envelope and v2 control-frame shapes.
+pub const PROTOCOL_V3: u64 = 3u64
 pub const MAX_MESSAGE_BYTES: u64 = 1024u64 * 1024u64
 pub const MAX_TOKEN_BYTES: u64 = 64u64
 pub const MAX_CAPABILITIES: u64 = 64u64
@@ -13,6 +16,7 @@ pub const MAX_STREAM_CHUNKS: u64 = 4096u64
 pub const MAX_CALLBACKS_PER_CALL: u64 = 64u64
 pub const MAX_NOTIFICATIONS: u64 = 64u64
 pub const MAX_CONTROL_BYTES: u64 = 65_536u64
+pub const MAX_EVENT_TOPIC_CHARS: u64 = 128u64
 
 @derive(std.Json, Eq)
 pub struct Request {
@@ -108,8 +112,35 @@ priv fn valid_token(text: str) -> bool {
     true
 }
 
+/// Control operations and notification topics keep camelCase names such as
+/// `session.navigateTree` and `ui.setStatus`; capabilities stay lowercase.
+priv fn valid_control_operation(text: str) -> bool {
+    if text.is_empty() || text.len() > MAX_TOKEN_BYTES { return false }
+    for scalar in text.chars() {
+        let valid = (scalar >= 'a' && scalar <= 'z') || (scalar >= 'A' && scalar <= 'Z')
+            || (scalar >= '0' && scalar <= '9') || scalar == '.' || scalar == '_' || scalar == '-'
+        if !valid { return false }
+    }
+    true
+}
+
+/// Event bus topics keep 1..=128 characters from `[A-Za-z0-9._:-]`.
+pub fn event_topic_valid(topic: str) -> bool {
+    if topic.is_empty() || topic.len() > MAX_EVENT_TOPIC_CHARS { return false }
+    for scalar in topic.chars() {
+        let valid = (scalar >= 'a' && scalar <= 'z') || (scalar >= 'A' && scalar <= 'Z')
+            || (scalar >= '0' && scalar <= '9') || scalar == '.' || scalar == '_' || scalar == ':' || scalar == '-'
+        if !valid { return false }
+    }
+    true
+}
+
 pub fn valid_protocol_version(version: u64) -> bool {
-    version == API_VERSION || version == PROTOCOL_V2
+    version == API_VERSION || version == PROTOCOL_V2 || version == PROTOCOL_V3
+}
+
+pub fn valid_control_protocol_version(version: u64) -> bool {
+    version == PROTOCOL_V2 || version == PROTOCOL_V3
 }
 
 priv fn validate_object(bytes: [u8]) fails { std.sys.IoError, std.json.Bad } {
@@ -144,19 +175,19 @@ priv fn validate_response(response: Response) fails { std.sys.IoError } {
 }
 
 priv fn validate_notification(message: Notification) fails { std.sys.IoError } {
-    if message.version != PROTOCOL_V2 || !valid_token(message.topic) || message.payload.len() > MAX_MESSAGE_BYTES {
+    if !valid_control_protocol_version(message.version) || !valid_control_operation(message.topic) || message.payload.len() > MAX_MESSAGE_BYTES {
         fail std.sys.io(std.sys.IoKind.Invalid, "invalid extension notification")
     }
 }
 
 priv fn validate_callback(message: CallbackRequest) fails { std.sys.IoError } {
-    if message.version != PROTOCOL_V2 || message.id == 0u64 || !valid_token(message.capability) || !valid_token(message.operation) || message.payload.len() > MAX_MESSAGE_BYTES {
+    if !valid_control_protocol_version(message.version) || message.id == 0u64 || !valid_token(message.capability) || !valid_control_operation(message.operation) || message.payload.len() > MAX_MESSAGE_BYTES {
         fail std.sys.io(std.sys.IoKind.Invalid, "invalid extension callback request")
     }
 }
 
 priv fn validate_callback_response(message: CallbackResponse) fails { std.sys.IoError } {
-    if message.version != PROTOCOL_V2 || message.id == 0u64 || message.payload.len() > MAX_MESSAGE_BYTES || message.error.len() > 4096u64 {
+    if !valid_control_protocol_version(message.version) || message.id == 0u64 || message.payload.len() > MAX_MESSAGE_BYTES || message.error.len() > 4096u64 {
         fail std.sys.io(std.sys.IoKind.Invalid, "invalid extension callback response")
     }
     if message.ok {
@@ -167,7 +198,7 @@ priv fn validate_callback_response(message: CallbackResponse) fails { std.sys.Io
 }
 
 priv fn validate_stream(message: StreamChunk) fails { std.sys.IoError } {
-    if message.version != PROTOCOL_V2 || message.id == 0u64 || message.payload.len() > MAX_MESSAGE_BYTES || message.error.len() > 4096u64 {
+    if !valid_control_protocol_version(message.version) || message.id == 0u64 || message.payload.len() > MAX_MESSAGE_BYTES || message.error.len() > 4096u64 {
         fail std.sys.io(std.sys.IoKind.Invalid, "invalid extension stream frame")
     }
     if message.seq >= MAX_STREAM_CHUNKS { fail std.sys.io(std.sys.IoKind.Invalid, "extension stream chunk limit exceeded") }
@@ -179,7 +210,7 @@ priv fn validate_stream(message: StreamChunk) fails { std.sys.IoError } {
 }
 
 priv fn validate_cancel(message: Cancel) fails { std.sys.IoError } {
-    if message.version != PROTOCOL_V2 || message.id == 0u64 {
+    if !valid_control_protocol_version(message.version) || message.id == 0u64 {
         fail std.sys.io(std.sys.IoKind.Invalid, "invalid extension cancel frame")
     }
 }
@@ -210,6 +241,20 @@ pub fn encode_response(response: Response) -> Vec<u8> fails { std.sys.IoError } 
 
 pub fn decode_response(bytes: [u8], expected_id: u64) -> Response fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     decode_response_for(bytes, expected_id, API_VERSION)?
+}
+
+/// Decode a handshake response without fixing its envelope version: v3
+/// sidecars may advertise protocol 3 while keeping the v1 hello envelope.
+pub fn decode_hello_response(bytes: [u8]) -> Response fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    if bytes.len() > MAX_MESSAGE_BYTES + 4096u64 { fail std.sys.io(std.sys.IoKind.Invalid, "extension handshake response is oversized") }
+    validate_object(bytes)?
+    let response = std.json.decode<Response>(std.text.from_utf8_slice(bytes)?)?
+    validate_response(response)?
+    if response.id != 0u64 { fail std.sys.io(std.sys.IoKind.Invalid, "extension handshake response ID does not match") }
+    if response.version != API_VERSION && response.version != response.protocol {
+        fail std.sys.io(std.sys.IoKind.Invalid, "extension handshake response version does not match its advertised protocol")
+    }
+    response
 }
 
 pub fn decode_response_for(bytes: [u8], expected_id: u64, expected_version: u64) -> Response fails { std.sys.IoError, std.Malformed, std.json.Bad } {
@@ -383,6 +428,12 @@ pub fn hello_response_v2(capabilities: [str]) -> Response fails { std.sys.IoErro
     Response { version: API_VERSION, id: 0u64, ok: true, payload: encode_capabilities(capabilities)?, error: "", protocol: PROTOCOL_V2 }
 }
 
+/// Hello response that advertises v3 action/registry callback support while
+/// keeping the v1 hello envelope for backward compatibility.
+pub fn hello_response_v3(capabilities: [str]) -> Response fails { std.sys.IoError } {
+    Response { version: API_VERSION, id: 0u64, ok: true, payload: encode_capabilities(capabilities)?, error: "", protocol: PROTOCOL_V3 }
+}
+
 pub fn error_response(id: u64, move message: str) -> Response {
     Response { version: API_VERSION, id, ok: false, payload: "", error: message, protocol: API_VERSION }
 }
@@ -397,4 +448,12 @@ pub fn ok_response(id: u64, move payload: str) -> Response {
 
 pub fn ok_response_v2(id: u64, move payload: str) -> Response {
     Response { version: PROTOCOL_V2, id, ok: true, payload, error: "", protocol: PROTOCOL_V2 }
+}
+
+pub fn error_response_v3(id: u64, move message: str) -> Response {
+    Response { version: PROTOCOL_V3, id, ok: false, payload: "", error: message, protocol: PROTOCOL_V3 }
+}
+
+pub fn ok_response_v3(id: u64, move payload: str) -> Response {
+    Response { version: PROTOCOL_V3, id, ok: true, payload, error: "", protocol: PROTOCOL_V3 }
 }

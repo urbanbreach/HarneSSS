@@ -112,10 +112,7 @@ priv fn validate_command_row(row: ExtensionCommandRow) -> bool {
     true
 }
 
-/// Deterministically flatten enabled trusted manifests into slash command rows.
-/// Ordering is command name then extension id; the first row for a command name
-/// wins when two installed extensions declare the same name.
-pub fn extension_command_rows(lock: ExtensionLock) -> Vec<ExtensionCommandRow> {
+priv fn manifest_command_rows(lock: ExtensionLock) -> Vec<ExtensionCommandRow> {
     let raw = Vec.new<ExtensionCommandRow>()
     for entry in lock.extensions.view_of() {
         if !entry.enabled || !entry.trusted { continue }
@@ -129,6 +126,10 @@ pub fn extension_command_rows(lock: ExtensionLock) -> Vec<ExtensionCommandRow> {
             })
         }
     }
+    raw
+}
+
+priv fn finalize_command_rows(move raw: Vec<ExtensionCommandRow>) -> Vec<ExtensionCommandRow> {
     raw.sort_by(|a: ExtensionCommandRow, b: ExtensionCommandRow| -> Ordering {
         if a.name != b.name { return a.name.cmp(b.name) }
         a.extension.cmp(b.extension)
@@ -146,10 +147,7 @@ pub fn extension_command_rows(lock: ExtensionLock) -> Vec<ExtensionCommandRow> {
     out
 }
 
-/// Deterministically flatten enabled trusted manifests into keyboard shortcut
-/// rows. Ordering is chord then extension id; the first active row for a chord
-/// wins and later rows carry an explicit conflict reason for reporting.
-pub fn extension_shortcut_rows(lock: ExtensionLock) -> Vec<ExtensionShortcutRow> {
+priv fn manifest_shortcut_rows(lock: ExtensionLock) -> Vec<ExtensionShortcutRow> {
     let raw = Vec.new<ExtensionShortcutRow>()
     for entry in lock.extensions.view_of() {
         if !entry.enabled || !entry.trusted { continue }
@@ -167,6 +165,10 @@ pub fn extension_shortcut_rows(lock: ExtensionLock) -> Vec<ExtensionShortcutRow>
             })
         }
     }
+    raw
+}
+
+priv fn finalize_shortcut_rows(move raw: Vec<ExtensionShortcutRow>) -> Vec<ExtensionShortcutRow> {
     raw.sort_by(|a: ExtensionShortcutRow, b: ExtensionShortcutRow| -> Ordering {
         if a.chord != b.chord { return a.chord.cmp(b.chord) }
         if a.extension != b.extension { return a.extension.cmp(b.extension) }
@@ -190,6 +192,173 @@ pub fn extension_shortcut_rows(lock: ExtensionLock) -> Vec<ExtensionShortcutRow>
         }
     }
     out
+}
+
+/// Deterministically flatten enabled trusted manifests into slash command rows.
+/// Ordering is command name then extension id; the first row for a command name
+/// wins when two installed extensions declare the same name.
+pub fn extension_command_rows(lock: ExtensionLock) -> Vec<ExtensionCommandRow> {
+    finalize_command_rows(manifest_command_rows(lock))
+}
+
+/// Deterministically flatten enabled trusted manifests into keyboard shortcut
+/// rows. Ordering is chord then extension id; the first active row for a chord
+/// wins and later rows carry an explicit conflict reason for reporting.
+pub fn extension_shortcut_rows(lock: ExtensionLock) -> Vec<ExtensionShortcutRow> {
+    finalize_shortcut_rows(manifest_shortcut_rows(lock))
+}
+
+priv fn registry_command_row(entry: ExtensionRegistration) -> Option<ExtensionCommandRow> {
+    if !valid_name(entry.name.clone()) || is_reserved_command_name(entry.name.clone()) { return .None }
+    let trimmed = entry.payload.trim().clone()
+    let outcome: Option<ExtensionCommandRow> = try {
+        let root = json_object_cursor(std.bytes.of_str(trimmed), "registry command payload must be one object")?
+        harness.tools.strict_fields_unique(root, ["name", "description", "argument_hint", "completions"], "unknown registry command field", "duplicate registry command field")?
+        if root.opt_str("name")? is .Some(payload_name) {
+            if payload_name != entry.name { fail std.sys.io(std.sys.IoKind.Invalid, "registry command name mismatch") }
+        }
+        let description = (root.opt_str("description")?) ?? ""
+        let argument_hint = (root.opt_str("argument_hint")?) ?? ""
+        if !valid_command_text(description.clone(), 4096u64) || !valid_command_text(argument_hint.clone(), 256u64) {
+            fail std.sys.io(std.sys.IoKind.Invalid, "invalid registry command metadata")
+        }
+        let completions = Vec.new<str>()
+        if root.opt_field("completions")? is .Some(cursor) {
+            if cursor.kind()? != .Array { fail std.sys.io(std.sys.IoKind.Invalid, "registry command completions must be an array") }
+            let iter = cursor
+            loop {
+                let next = iter.next_elem()?
+                let .Some(item) = next else { break }
+                if completions.len() >= 64u64 { fail std.sys.io(std.sys.IoKind.Invalid, "too many registry command completions") }
+                let value = item.as_str()?
+                if value.is_empty() || !valid_command_text(value.clone(), 256u64) {
+                    fail std.sys.io(std.sys.IoKind.Invalid, "invalid registry command completion")
+                }
+                if completions.contains(value.clone()) { fail std.sys.io(std.sys.IoKind.Invalid, "duplicate registry command completion") }
+                completions.push(value.clone())
+            }
+        }
+        let row = ExtensionCommandRow {
+            extension: entry.extension.clone(),
+            name: entry.name.clone(),
+            description: description.clone(),
+            argument_hint: argument_hint.clone(),
+            completions: completions.clone(),
+        }
+        if !validate_command_row(row.clone()) { fail std.sys.io(std.sys.IoKind.Invalid, "invalid registry command row") }
+        .Some(row)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.json.Bad { .. } => .None,
+    }
+    outcome
+}
+
+/// Dynamic commands registered by enabled, trusted API v3+ extensions with the
+/// commands capability are merged with manifest declarations before the shared
+/// sort/dedupe/cap pass.
+pub fn extension_command_rows_in(lock: ExtensionLock, workspace: str) -> Vec<ExtensionCommandRow> needs { std.sys.Env, std.sys.Fs } {
+    let raw = manifest_command_rows(lock.clone())
+    let entries = extension_registry_load(workspace)
+    for entry in entries.view_of() {
+        if entry.kind != "command" { continue }
+        let locked_opt = locked_extension(lock.clone(), entry.extension.clone())
+        let .Some(locked) = locked_opt else { continue }
+        if !locked.enabled || !locked.trusted || locked.manifest.api_version < 3u64 { continue }
+        if !manifest_declares_capability(locked.manifest, "commands") { continue }
+        let parsed = registry_command_row(entry.clone())
+        if parsed is .Some(row) { raw.push(row) }
+    }
+    finalize_command_rows(raw)
+}
+
+priv fn registry_shortcut_row(entry: ExtensionRegistration, command_names: [str]) -> Option<ExtensionShortcutRow> {
+    let trimmed = entry.payload.trim().clone()
+    let outcome: Option<ExtensionShortcutRow> = try {
+        let root = json_object_cursor(std.bytes.of_str(trimmed), "registry shortcut payload must be one object")?
+        harness.tools.strict_fields_unique(root, ["chord", "command", "action", "kind", "target"], "unknown registry shortcut field", "duplicate registry shortcut field")?
+        let payload_chord = (root.opt_str("chord")?) ?? ""
+        let chord = if payload_chord.is_empty() { entry.name.clone() } else { payload_chord.clone() }
+        if shortcut_chord_error(chord.clone()) is .Some(_) { fail std.sys.io(std.sys.IoKind.Invalid, "invalid registry shortcut chord") }
+        if is_reserved_shortcut_chord(chord.clone()) { fail std.sys.io(std.sys.IoKind.Invalid, "reserved registry shortcut chord") }
+        let command = (root.opt_str("command")?) ?? ""
+        let action = (root.opt_str("action")?) ?? ""
+        let mut_command = command.clone()
+        let mut_action = action.clone()
+        if mut_command.is_empty() && mut_action.is_empty() {
+            let kind = (root.opt_str("kind")?) ?? ""
+            let target = (root.opt_str("target")?) ?? ""
+            if kind == "command" { mut_command = target.clone() }
+            else if kind == "action" { mut_action = target.clone() }
+            else { fail std.sys.io(std.sys.IoKind.Invalid, "registry shortcut must bind a command or action") }
+        }
+        let has_command = !mut_command.is_empty()
+        let has_action = !mut_action.is_empty()
+        if has_command && has_action { fail std.sys.io(std.sys.IoKind.Invalid, "registry shortcut must bind exactly one target") }
+        if !has_command && !has_action { fail std.sys.io(std.sys.IoKind.Invalid, "registry shortcut must bind a command or action") }
+        if has_command {
+            if !valid_name(mut_command.clone()) || is_reserved_command_name(mut_command.clone()) {
+                fail std.sys.io(std.sys.IoKind.Invalid, "invalid registry shortcut command")
+            }
+            if !str_list_contains(command_names, mut_command.clone()) {
+                fail std.sys.io(std.sys.IoKind.Invalid, "registry shortcut references undeclared command")
+            }
+        } else if !is_allowed_shortcut_action(mut_action.clone()) {
+            fail std.sys.io(std.sys.IoKind.Invalid, "invalid registry shortcut action")
+        }
+        let kind = if has_command { "command" } else { "action" }
+        let target = if has_command { mut_command.clone() } else { mut_action.clone() }
+        let row = ExtensionShortcutRow {
+            extension: entry.extension.clone(),
+            chord: chord.clone(),
+            kind,
+            target,
+            active: true,
+            conflict: "",
+        }
+        if !validate_shortcut_row(row.clone()) { fail std.sys.io(std.sys.IoKind.Invalid, "invalid registry shortcut row") }
+        .Some(row)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.json.Bad { .. } => .None,
+    }
+    outcome
+}
+
+/// Dynamic shortcuts registered by enabled, trusted API v3+ extensions with the
+/// commands capability (and, for command targets, a declared or registered
+/// command in the same extension). Duplicate same-extension chords are ignored
+/// deterministically; cross-extension conflicts keep the existing first-wins
+/// conflict reporting.
+pub fn extension_shortcut_rows_in(lock: ExtensionLock, workspace: str) -> Vec<ExtensionShortcutRow> needs { std.sys.Env, std.sys.Fs } {
+    let raw = manifest_shortcut_rows(lock.clone())
+    let entries = extension_registry_load(workspace)
+    for entry in entries.view_of() {
+        if entry.kind != "shortcut" { continue }
+        let locked_opt = locked_extension(lock.clone(), entry.extension.clone())
+        let .Some(locked) = locked_opt else { continue }
+        if !locked.enabled || !locked.trusted || locked.manifest.api_version < 3u64 { continue }
+        if !manifest_declares_capability(locked.manifest, "commands") { continue }
+        let allowed_names = Vec.new<str>()
+        for spec in locked.manifest.commands.view_of() {
+            allowed_names.push(spec.name.clone())
+        }
+        for command_entry in entries.view_of() {
+            if command_entry.kind != "command" || command_entry.extension != entry.extension { continue }
+            let parsed_command = registry_command_row(command_entry.clone())
+            if parsed_command is .Some(command_row) { allowed_names.push(command_row.name.clone()) }
+        }
+        let parsed = registry_shortcut_row(entry.clone(), allowed_names.view_of())
+        let .Some(row) = parsed else { continue }
+        let duplicate = for existing in raw.view_of() {
+            if existing.extension == row.extension && existing.chord == row.chord { break true }
+        } else {
+            false
+        }
+        if duplicate { continue }
+        raw.push(row)
+    }
+    finalize_shortcut_rows(raw)
 }
 
 pub fn encode_extension_commands(rows: Vec<ExtensionCommandRow>) -> str {
@@ -262,7 +431,7 @@ priv fn extension_state_present() -> bool needs { std.sys.Env, std.sys.Fs } {
 }
 
 pub fn extension_manifest_rows_timeout(workspace: str, timeout_ns: u64) -> Option<ExtensionManifestRows> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
-    let captured = run_manager_timeout(["extension", "commands", "--rows"], MAX_EXTENSION_COMMAND_BYTES, timeout_ns, workspace)
+    let captured = run_manager_timeout(["extension", "commands", "--rows", "--workspace", workspace.clone()], MAX_EXTENSION_COMMAND_BYTES, timeout_ns, workspace)
     match captured {
         .Some(stdout) => decode_extension_manifest_rows(stdout.view_of()),
         .None => {
@@ -332,7 +501,7 @@ pub fn invoke_extension_command_timeout(workspace: str, move name: str, move arg
     }
     if !found { return .Unknown }
     let input = std.bytes.of_str(arguments)
-    let captured = run_manager_with_input_timeout(["extension", "command-call", name.clone()], input.view_of(), MAX_EXTENSION_COMMAND_BYTES, timeout_ns, workspace)
+    let captured = run_manager_with_input_timeout(["extension", "command-call", name.clone(), "--workspace", workspace.clone()], input.view_of(), MAX_EXTENSION_COMMAND_BYTES, timeout_ns, workspace)
     let .Some(raw) = captured else { return .Unavailable }
     if raw.is_empty() || raw[raw.len() - 1u64] != 10u8 { return .Invalid }
     let payload_bytes = raw[0..raw.len() - 1u64]

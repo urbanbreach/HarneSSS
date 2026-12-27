@@ -4,23 +4,48 @@ Installed extensions are immutable, versioned sidecar binaries under the
 extension store, pinned by manifest and entry SHA-256 hashes and tracked in a
 mode-0600 lock file. Manifests strictly declare id, version, API version,
 entry point, capabilities, declarative permissions, dependencies, config schema,
-and hashes; unknown fields fail closed. The framed `HNS1` protocol has bounded
-message sizes and deadlines; child environments are scrubbed.
+commands, shortcuts, hooks, renderer descriptors, and hashes; unknown fields
+fail closed. The framed `HNS1` protocol has bounded message sizes and
+deadlines; child environments are scrubbed. Extensions are trusted user
+executables, not an OS sandbox, and permissions remain declarative.
 
-CLI surface:
+The manager CLI is exposed under `harness extension ...` (top-level aliases
+exist for `list`, `update`, `remove`, and `config`):
 
 ```sh
-harness extension discover|list [--json]   # or top-level: harness list [--json]
-harness extension commands [--rows|--json]
-harness extension shortcuts [--rows|--json]
-harness extension install MANIFEST ENTRY [--json] [--project]
-harness extension update MANIFEST ENTRY [--json] [--project]   # or top-level: harness update ...
-harness extension enable|disable|remove ID [--json]   # remove/uninstall by top level too
-harness extension call ID CAPABILITY PAYLOAD [--yes] [--json]
+harness extension discover|list [--json] [--rows] [--workspace DIR]
+harness extension commands [--rows|--json] [--workspace DIR]
+harness extension shortcuts [--rows|--json] [--workspace DIR]
+harness extension install MANIFEST ENTRY [--json] [--project [--trust-project]]
+harness extension update MANIFEST ENTRY [--json] [--project [--trust-project]]
+harness extension enable|disable|remove ID [--json]
+harness extension call ID CAPABILITY OPERATION PAYLOAD [--yes] [--json]
 harness extension doctor [--json]
-harness extension config ID [KEY=VALUE ...] [--schema|--json|--reset]   # or top-level: harness config ID ...
+harness extension config ID [KEY=VALUE ...] [--schema|--json|--reset]
 harness extension config-rows
 harness extension config-cycle ID KEY
+harness extension init [DIR] [--id ID] [--language ts|blood]
+harness extension manifest --entry ENTRY --id ID [--version V] [--api-version 3]
+  [--capabilities CSV] [--permissions CSV] [--commands CSV] [--hooks CSV]
+  [--out FILE]
+harness extension dev DIR [--once] [--iterations N] [--interval-ms 250] [--seconds 30] [--json]
+harness extension tools [--json] [--all] [--workspace DIR]
+harness extension tools activate|deactivate|enable|disable EXT TOOL [--json] [--workspace DIR]
+harness extension tools set-active EXT TOOL true|false|on|off|1|0 [--json] [--workspace DIR]
+harness extension tool EXPOSED_NAME ARGUMENTS_JSON [--yes] [--json] [--workspace DIR]
+harness extension hooks [--rows|--json]
+harness extension hooks dispatch EVENT PAYLOAD [--yes] [--json]
+harness extension provider list [--json] [--workspace DIR] [--yes]
+harness extension provider auth ID PROVIDER [--yes] [--json]
+harness extension provider login ID PROVIDER METHOD CREDENTIALS_JSON [--yes] [--json]
+harness extension provider stream ID PROVIDER MODEL REQUEST_JSON|- [--yes] [--json]
+harness extension mcp-rows [--json] [--session NAME] [--workspace DIR] [--legacy] [--no-refresh] [--yes]
+harness extension mcp-register EXTENSION [DECLARATION_JSON|-] [--session NAME]
+harness extension mcp-unregister EXTENSION SERVER [--session NAME]
+harness extension ui descriptors [--json|--rows]
+harness extension ui validate FILE|-
+harness extension ui render EXTENSION KIND [--yes] [--json]
+harness extension command-call COMMAND [--workspace DIR]   # raw args on stdin
 ```
 
 `config` renders strict `config_schema` metadata and values; assignments are
@@ -33,153 +58,912 @@ lock or schema parsing. Manifest schemas use a strict JSON Schema subset:
 `additionalProperties: false`; field types `string`, `integer`, and `boolean`
 with optional `enum`, bounds, and bounded printable descriptions.
 
-Manifests accept API version 1 and 2. API v2 adds a `tools` capability
-(`list`/`call`) demonstrated by `plugin/tool_echo` and
-`tests/extension_v2_integration.py`, plus static slash-command declarations
-(`commands`) demonstrated by `plugin/command_echo` and
-`tests/extension_commands_integration.py`, and keyboard shortcuts/keybinding
-overrides (`shortcuts`) demonstrated by
-`tests/extension_shortcuts_integration.py`. The Blood SDK wraps typed
-manifest/config, command, and protocol helpers. Permissions are declarative
-(trusted user executables, no OS sandbox); `--trust-project`/workspace trust
-governs project-scoped content.
+## Manifests, capabilities, and authoring
 
-## Extension commands (API v2)
+Manifests accept API version 1, 2, or 3 (`api_version`). API v2 adds the
+`tools` capability (`list`/`call`), static slash-command declarations
+(`commands`), keyboard shortcuts (`shortcuts`), hook declarations (`hooks`),
+providers/MCP/UI capabilities, and the v2 control-frame protocol. API v3 adds
+host action and dynamic registry callbacks, sidecar-free dynamic capability
+publication, rich UI component documents, the TypeScript and Python SDKs, and the
+`init`/`manifest`/`dev` authoring CLI. API version gates are fail-closed:
+commands and shortcuts require API v2+, dynamic registry commands/shortcuts/
+renderers require API v3, and the extension store validates the manifest again
+on every install/update/enable/call.
 
-An API v2 manifest that declares the `commands` capability may include a
-bounded `commands` array of `{name, description, argument_hint, completions}`
-descriptors. Command names use the content prompt ID alphabet (1-64 lowercase
-letters, digits, `.`, `_`, `-`); descriptions are at most 4096 bytes, argument
-hints 256 bytes, and each command may declare up to 64 completion values of at
-most 256 bytes. Control characters, duplicates, declarations without the
-`commands` capability, and declarations on API v1 fail closed.
+Manifest fields (strict `deny_unknown_fields`, max 64 KiB):
 
-The metadata is static manifest data, so `harness extension commands` and TUI
-completion never spawn sidecars. Enabled, trusted extensions are flattened in
-deterministic command-name/extension-id order; the first extension for a
-duplicate name supplies that command. Extension commands take precedence over
-prompt templates with the same ID, while resumed prompt templates become
-reachable again when the extension is disabled.
+- `id`, `version`: `[a-z0-9._-]`, 1-64 chars, not `.`/`..`.
+- `api_version`: `1`, `2`, or `3`.
+- `entry_point`: relative path only, no traversal or empty components, <=256
+  chars. Installed under the immutable version directory and executed from the
+  verified descriptor.
+- `capabilities`: 1-64 unique tokens (`[a-z0-9._-]`, <=64 chars). Capabilities
+  select which sidecar operations and manifest declarations are legal; the host
+  checks that a call's capability is declared and that the extension is
+  enabled and trusted. `tools`, `commands`, `hooks`, `providers`, `mcp`, `ui`,
+  `runtime`, `events`, `web-search`, and `echo` are stateless/request
+  capabilities; `action`, `registry`, and `events` authorize v3 callbacks
+  (`events` gates inter-extension emit/poll callbacks).
+- `permissions`: unique subset of `fs.read`, `fs.write`, `process`, `network`.
+  `network` and `web-search` require explicit `--yes` approval before spawn;
+  other permissions are declarative.
+- `dependencies`: unique `id@version` pins; no self-dependency; enabled
+  dependents protect updates/disable/remove.
+- `sha256`: exactly 64 lowercase hex for the exact entry bytes; verified at
+  install/update/doctor and every call.
+- `config_schema`: strict bounded object schema (at most 64 properties).
+- `commands` (API v2+, requires `commands`): up to 64 static slash-command
+  descriptors `{name, description, argument_hint, completions}`. Names use the
+  prompt-ID alphabet; metadata is bounded and validated at install time.
+- `shortcuts` (API v2+, requires `commands`): up to 32 entries
+  `{chord, command}` or `{chord, action}`; exactly one target. Canonical
+  lowercase chords, reserved built-in chords and reserved commands rejected,
+  cross-extension chord conflicts rejected at install/update/enable.
+- `hooks` (API v2+): up to 32 `{event, capability?, operation?}` declarations.
+  `event` must be one of the 53 canonical hook events; `capability` defaults to
+  `hooks` and must be declared; `operation` defaults to the normalized hook
+  operation.
+- `renderers` (API v2+, requires `ui`): up to 32
+  `{target, name, capability?, operation?}` descriptors with `target` `tool`,
+  `message`, `entry`, `markdown`, or `component`, capability `ui`, and bounded
+  operation token (`render`; markdown transformers use `transform`).
 
-Invocation sends the framed `commands` capability `call` operation with
-`{"name":NAME,"arguments":RAW_TEXT}` and expects
+### Dynamic extension flags
+
+API v3 extensions may publish flags as registry entries of kind `flag` through
+the `registry` callback. Flag rows require the owning extension to be
+installed, enabled, trusted, API v3+, and declaring the `registry` capability
+(stale/ineligible rows are ignored/filtered). The payload is a strict JSON
+object
+`{description, type: "boolean"|"string", default}`; boolean defaults must be
+booleans, string defaults are bounded safe text (<=4,096 bytes), and unknown
+fields are rejected. Registry state is sidecar-free under the shared
+`extension-registry/<sha256(workspace)>.json` state file.
+
+Normal run invocations capture extension flags from argv on `tui`, `ask`,
+`resume`, and top-level run options; management/internal/diagnostic
+subcommands and help/version/export/list-models forms skip capture and fall
+back to registered flag defaults. Forms:
+
+- Qualified `--ext.<extension>.<flag>[=VALUE]` works on first run before any
+  registry or state exists (metadata-independent): no `=` means boolean
+  `true`, `=true`/`=false` mean boolean, and any other value is a string. For
+  a registered flag, a qualified override must match the registered type
+  (`=true`/`=false` for boolean, any other value for string); mismatches fail
+  with exit 2 before state is written.
+- Once a flag is registered (and the unqualified name is unique across
+  enabled/trusted extensions), `--<flag>` (boolean true, or a string flag
+  taking the next argv item), `--<flag>=VALUE`, and boolean-only
+  `--no-<flag>` are accepted. Ambiguous unqualified names and values invalid
+  for the registered type fail with exit 2. Unrecognized options pass through;
+  `--` ends extension-flag parsing (tokens after `--` are prompt text and are
+  never parsed or stripped, and the flag-free startup fast path stops at `--`).
+- Built-in options that take a value consume their following argv item before
+  extension-flag scanning (including `--fork SOURCE`), so a built-in value is
+  never mistaken for an extension flag or a `--no-*` negation.
+- Each capture resets registered flags to defaults, applies this invocation's
+  overrides, and writes per-workspace state at
+  `extension-flags/<sha256(workspace)>.json` (mode 0600, <=64 KiB, <=256 flags,
+  values <=4,096 printable bytes, format_version 1; under
+  `HARNESS_AGENT_DIR`, then XDG state, then HOME state root). Malformed or
+  oversized state fails closed as unset; a flag-free invocation with no
+  registry or state does not read state, and a capture with no effective
+  values removes stale state. When state is absent, registered defaults
+  resolve for management surfaces.
+
+Before capture, flag state resolves its workspace from the effective session
+surface: `--resume`/`-r`, `--continue`/`-c`, an existing `--session` on
+auto-resume surfaces (non-TUI), and `--fork SOURCE` use that session's saved
+cwd override (looked up under `--session-dir` when supplied); `--no-session`
+returns the invocation workspace, as does `--fork` combined with
+`--resume`/`--continue`, and TUI `--session` without `--resume` does not
+auto-resume. Without session options, no session or state is read. `--fork`
+is both a reserved built-in and a value-taking option; its reserved status
+prevents an unqualified extension flag from shadowing it.
+
+Reserved built-in CLI options are never consumed by unqualified extension
+flags, and both positive and `--no-*` spellings are reserved so an extension
+cannot shadow a built-in negation. Use `--ext.<extension>.<name>` for flag
+names that collide with built-ins. Built-ins considered: `help`, `h`,
+`version`, `v`, `agent-dir`, `mode`, `print`, `json`, `format`, `theme`,
+`output`, `export`, `list-models`, `search`, `session`, `session-id`,
+`session-dir`, `name`, `thinking`, `fork`, `no-session`, `resume`, `continue`,
+`r`, `workspace`, `cwd`, `model`, `models`, `provider`, `api-key`, `base-url`,
+`api-version`, `max-tokens`, `temperature`, `tools`, `include-tools`,
+`exclude-tools`, `deny-tools`, `no-tools`, `no-builtin-tools`, `extension`,
+`extensions`, `no-extensions`, `no-approve`, `approve`, `yes`, `yolo`, `fake`,
+`offline`, `verbose`, `permission-mode`, `code`, `runtime`, `script`,
+`prompt-template`, `skill`, `no-skills`, `no-prompts`, `no-prompt-templates`,
+`no-themes`, `no-resources`, `no-context-files`, `no-mcp`, `system-prompt`,
+`append-system-prompt`, `use-theme`, `tui-mode`, `regular`, `inline`,
+`fullscreen`, `all`, `self`, `packages`, `catalog`, `check`, `force`,
+`project`, `trust-project`, `profile`, `available`, `exposed`, `inspect`,
+`lines`, `rows`, `show`, `destination`, `dry-run` (plus `--no-<name>` forms
+for these).
+
+The sidecar reads effective values through capability `context` or `host`,
+operation `flag`, payload `{name}`; the host answers `{name, value}` with the
+typed JSON value (state override first, else registered default) and returns a
+structured callback error for unknown, invalid, or unset flags.
+
+### Extension commands (API v2 and dynamic v3)
+
+Static command metadata lives in the manifest so `harness extension commands`
+and TUI completion never spawn sidecars. Enabled, trusted extensions are
+flattened deterministically by command name then extension id; the first
+extension for a duplicate name supplies the command. Extension commands take
+precedence over prompt templates with the same ID; disabling the extension
+restores prompt template expansion.
+
+API v3 extensions may also register commands dynamically through the `registry`
+capability; those rows are merged with manifest declarations before the same
+sort/dedupe pass. Invocation sends `commands` `call` with
+`{"name":NAME,"arguments":RAW_TEXT}` and expects exactly
 `{"action":"prompt"|"message","text":"..."}`. Both actions inject redacted
-input into the new user turn (prompt-style expansion or direct message
-injection); raw arguments travel to the manager on stdin, never in argv.
-Existing permission rules apply: network-permission plugins are not
-auto-approved for slash commands and fail closed without explicit approval.
-The TUI completes command names and per-command argument values (Tab accepts
-the selected value).
+input into the new user turn; raw arguments travel to the manager on stdin,
+never in argv. Existing permission rules apply: network-permission plugins are
+not auto-approved for slash commands.
 
-## Extension shortcuts and keybindings (API v2)
+### Extension shortcuts and keybindings
 
-An API v2 manifest that declares the `commands` capability may include a
-bounded `shortcuts` array of at most 32 entries. Each entry is
-`{"chord": "alt+e", "command": "echo"}` or
-`{"chord": "ctrl+alt+r", "action": "reload"}`; exactly one of `command` or
-`action` is required.
+Shortcut entries must use canonical lowercase syntax: modifiers in fixed
+`ctrl+`, `alt+`, `shift+` order followed by a single lowercase `a-z`/`0-9`,
+`f1`-`f12`, or a named key (`enter`, `escape`, `tab`, `backspace`, `delete`,
+`insert`, `left`, `right`, `up`, `down`, `home`, `end`, `pageup`,
+`pagedown`, `space`). Letter and digit chords require `ctrl` or `alt`.
+Reserved built-in chords and reserved command names are rejected; overrides of
+reserved built-ins are intentionally not implemented.
 
-- `chord` uses canonical lowercase syntax: modifiers in fixed
-  `ctrl+`, `alt+`, `shift+` order followed by a single lowercase `a-z`/`0-9`,
-  `f1`-`f12`, or a named key (`enter`, `escape`, `tab`, `backspace`, `delete`,
-  `insert`, `left`, `right`, `up`, `down`, `home`, `end`, `pageup`,
-  `pagedown`, `space`). Letter and digit chords require `ctrl` or `alt`, so
-  shortcuts never hijack ordinary typing. Noncanonical order, uppercase
-  modifiers, unknown keys, empty segments, control bytes, and oversized chords
-  fail closed with an actionable diagnostic.
-- `command` must name one of the same manifest's declared `commands` and must
-  not be a reserved built-in command name. `action` must be an allowed local
-  built-in action (`help`, `clear`, `pick`, `plugins`, `model`, `search`,
-  `next`, `prev`, `copy`, `paste`, `content`, `settings`, `theme`, `thinking`,
-  `hotkeys`, `session`, `reload`, `tree`, `scoped-models`, `trust`, `mcp`).
-- Duplicate chords within one manifest are rejected. Chords reserved by the
-  built-in TUI (`ctrl+c`, `ctrl+o`, `escape`, `shift+enter`, `alt+up`, the
-  arrow/edit keys, and the other documented built-ins) are rejected; override
-  semantics for reserved built-ins are intentionally not implemented so
-  built-in shortcuts keep their behavior.
-- Another enabled, trusted extension claiming the same chord fails closed at
-  install, update, or enable with the conflicting extension id. If a
-  hand-edited or legacy lock contains a conflict, manager rows still report it
-  deterministically: rows are sorted by chord then extension id, the first
-  active row wins, and later rows carry `"conflict": "conflicts with <id>"`.
+`command` targets must be declared in the manifest (or, for API v3 registry
+shortcuts, declared or registered by the same extension); `action` targets
+must be in the built-in action allowlist (`help`, `clear`, `pick`, `plugins`,
+`model`, `search`, `next`, `prev`, `copy`, `paste`, `content`, `settings`,
+`theme`, `thinking`, `permissions`, `hotkeys`, `session`, `reload`, `tree`,
+`scoped-models`, `trust`, `mcp`). Rows are sorted by chord then extension id;
+the first active row wins and later conflicts carry
+`"conflict": "conflicts with <id>"`. `harness extension shortcuts [--rows|--json]`
+emits `{extension, chord, kind, target, active, conflict}` without reading
+config values or secrets. TUI refreshes commands/shortcuts on startup and
+`/reload`; built-in key handlers run first and shortcuts stay inactive while a
+permission decision is pending.
 
-The manager route `harness extension shortcuts [--rows|--json]` loads enabled,
-trusted manifests and emits normalized rows
-`{extension, chord, kind, target, active, conflict}` without reading config
-values or secrets. `harness extension commands --rows` additively includes the
-same `shortcuts` array so the size-constrained runtime never parses the lock.
-The TUI refreshes commands and shortcuts on startup and `/reload`; active
-shortcuts map key events to `/target` through the existing submission and
-command path (an extension command or a built-in action). Built-in key handlers
-run first, shortcuts stay inactive while a permission decision is pending, and
-conflicts surface as a bounded notice pointing at
-`harness extension shortcuts --rows`. Manager failure surfaces the
-`extension shortcuts unavailable; run harness doctor` notice.
+## Framed protocol and version negotiation
 
-## Persistent session host
+Frames use `harness.frame` (`frame/frame.blood`): 20-byte header + payload.
+
+| Field | Bytes | Value |
+|---|---|---|
+| Magic | 4 | `HNS1` |
+| Version | 1 | `1` |
+| Reserved | 3 | `0,0,0` |
+| Payload length | 8 | little-endian `u64`, <= 1 MiB extension payload |
+| CRC32C | 4 | little-endian `u32` over payload (accident detection, not authenticity) |
+| Payload | N | UTF-8 JSON object |
+
+Wire JSON shapes:
+
+- Request: `{version, id, capability, operation, payload}`. `hello` uses
+  `id: 0`, empty capability and empty payload; calls use `id > 0` and nonempty
+  capability/operation tokens. `payload` is a string <=1 MiB.
+- Response: `{version, id, ok, payload, error, protocol}`. Successful responses
+  have empty `error`; failures have empty `payload` and nonempty `error`
+  (<=4096 bytes). `protocol` defaults to 1 when absent for v1 compatibility.
+- Callback request (`sidecar -> host`): `{version: 2|3, kind: "callback", id,
+  capability, operation, payload}`; host answers with
+  `{version, kind: "callback_response", id, ok, payload, error}`.
+- Notification (`sidecar -> host`, fire-and-forget):
+  `{version: 2|3, kind: "notification", id, topic, payload}`.
+- Stream chunk (`sidecar -> host`): `{version: 2|3, kind: "stream", id, seq,
+  payload, final, error}`; `seq < 4096`.
+- Cancel (`host -> sidecar`): `{version: 2|3, kind: "cancel", id}`.
+
+Protocol versions are negotiated through the hello response `protocol` field
+while keeping the v1 hello envelope (`version: 1`, `id: 0`, `payload` is the
+JSON capability array). `API_VERSION = 1`, `PROTOCOL_V2 = 2`, `PROTOCOL_V3 = 3`.
+A v1 sidecar omits `protocol` (defaults to 1) and never receives v2/v3 control
+frames. A v2 sidecar advertises `protocol: 2`; a v3 sidecar advertises
+`protocol: 3` (and keeps response requests/responses in the negotiated version,
+so v3 responses use `version: 3, protocol: 3`). Host clients clamp the
+advertised protocol and reject mismatched response versions/ids. Handshake
+decoding accepts the v1 hello envelope while validating that `version` is 1 or
+equals the advertised `protocol`.
+
+Bounds and control limits: message/control payloads are capped (extension
+payload <=1 MiB, control payload <=64 KiB), callbacks per call <=64, stream
+chunks <=4096, notifications <=64. Sidecar callback/notification operations
+are bounded tokens; unknown kinds/oversized frames fail closed and abort the
+resident call.
+
+Blood helpers in `extension/`:
+
+- `harness.extension.serve` / `serve_main` serve protocol v1; `serve_v3`
+  advertises protocol 3 and normalizes responses to v3.
+- `harness.extension.Session.start_v3` performs the v3 hello; `Session.start`
+  performs v2. `next_message`, `ok`, `error`, `notify`, `call_host`, `action`,
+  `registry`, `register`, `unregister`, and the `ui_*` helpers expose framed
+  stateful handlers. `Session.start`/`start_v3` return `None` on malformed
+  framing, non-hello first frame, or write errors.
+- Capability operations: `tools` (`list`/`call`), `commands` (`list`/`call`),
+  `hooks` (event operations such as `input`, `before-tool`, `after-tool`,
+  `model-response`), `providers` (`models`/`auth`/`login`/`stream`), `mcp`
+  (`servers`), `ui` (`render`/`transform`), `runtime` (`tick`), and custom capability
+  tokens such as `echo`.
+- Tool results are bounded JSON: `{content: [{"type":"text","text":"..."} |
+  {"type":"image","data":"<base64>","mimeType":"..."}], structuredContent?:
+  object, isError?: bool}`. Model-facing names are `ext__<extension>__<tool>`
+  with sanitized identifiers and suffix disambiguation.
+
+`harness extension call ID CAPABILITY OPERATION PAYLOAD [--json]` prints the
+response payload (or the complete response JSON with `--json`). `--yes`
+authorizes network/web-search permissions; non-network plugins still run with
+a fixed scrubbed environment.
+
+## Protocol v3 callbacks: host context, actions, registry, and dynamic capabilities
+
+### Host context and UI calls
+
+Every resident call receives a bounded `ExtensionHostContext`:
+`cwd`, `workspace`, `sessionName`, `sessionFile`, `provider`, `model`,
+`thinking`, `hasUI`, `tools`, `extension`, `permission_mode`, and
+`project_trusted`. The host accepts v2/v3 callback capabilities `host`,
+`context`, `session`, `model`, and `tools` and answers read-only operations:
+ `context`/`getContext`/`get_context`, `session`/`getSessionState`/`getSession`/
+ `sessionState`, `model`/`getModel`, `tools`/`listTools`/`getTools`,
+ `cwd`/`getCwd`, and `flag` (payload `{name}` -> `{name, value}` as described
+ above). Unknown or unauthorized callback capabilities return a structured
+ callback error rather than terminating the resident sidecar.
+
+The extension identity (`extension`) is authoritative host state pinned from
+the installed call path (`extension_host_context_with_extension`); a sidecar
+cannot choose another extension's identity for callbacks. The persistent host
+daemon overrides the context with its own `state.extension` on every request.
+
+UI callbacks (`ui.select/confirm/input/editor` or structured render requests)
+are host mediated: extensions return bounded JSON dialogs/pickers/renderers and
+never receive terminal handles. RPC mode exposes `extension_ui_render`,
+`extension_ui_response`, and the reference-compatible request methods `select`,
+`confirm`, `input`, `editor`, `notify`, `setStatus`, `setWidget`, `setTitle`,
+and `set_editor_text`; TUI-only widgets/header/footer/renderers degrade outside
+interactive mode unless the client enables `set_extension_ui_interactive`.
+
+### Host action queue (protocol v3)
+
+A sidecar requests a host action through a callback with capability `action`
+and a whitelisted operation. The host validates the extension is installed,
+enabled, trusted, and that its manifest declares the exact `action`
+capability; payloads must be one JSON object <=64 KiB with bounded printable
+token fields (`session`, `name`, `provider`, `model`, `thinking`, `id`, `tool`,
+`entry`, `target`, `mode`, `label`, `command`, `path`, `cwd`).
+
+`settings.get` is a special read-only action callback that immediately returns
+the encoded host context (no queue entry). Every other operation is appended to
+a durable per-workspace queue and acknowledged with
+`{"status":"queued","id":N}`. The acknowledgement means the request was
+accepted for deferred host application, not that it has executed yet. Queue
+records are validated fail-closed:
+
+- Queue location: `$HARNESS_AGENT_DIR/extension-actions/<sha256(workspace)>.json`
+  when `HARNESS_AGENT_DIR` is an absolute path, else
+  `$XDG_STATE_HOME/harness/extension-actions/<sha256(workspace)>.json`, else
+  `$HOME/.local/state/harness/extension-actions/<sha256(workspace)>.json`.
+- File JSON: `{format_version: 1, next_id, actions: [...]}`; each record has
+  `{id, extension, workspace, operation, payload, created_ms}`. Files and
+  records are bounded (1 MiB file, 64 KiB payload, 256 queued actions), private
+  mode 0600, and guarded by an exclusive lock file. Invalid ids, tokens,
+  workspaces, operations, or payloads are dropped fail-closed; a malformed
+  queue file rejects enqueue and drains as empty. `next_id` stays monotonic
+  across drains, including recovery from partial/malformed state.
+- Drain: `harness.app.extension_action_drain(workspace)` returns the valid
+  queued requests in order and rewrites the queue empty while preserving
+  `next_id`. The RPC server drains at idle safe points (before/after commands
+  and after prompt/tool turns); TUI and SDK/headless hosts drain at their safe
+  points and apply the supported subset. Actions are workspace-keyed and are
+  only applied by a host/session for the same workspace.
+
+Whitelisted operations and reasonable payload keys:
+
+| Operation | Payload keys / behavior |
+|---|---|
+| `session.compact` | `instructions?` — compact the active session. |
+| `session.new`, `session.switch`, `session.fork` | `name`/`target`, `entry?`, `resume?`. |
+| `session.navigateTree` | Target/entry selection for the session tree. |
+| `session.rename` | `name` (or `session`) — rename the active session. |
+| `session.label` | `entry`/`id`, `label`. |
+| `session.appendEntry` | `type`, `data` — branch-scoped custom entry. |
+| `session.appendUsage` | Usage/cost record fields to append. |
+| `session.abort` | Abort active work. |
+| `session.reload` | Reload session/resources. |
+| `model.set` | `provider?`, `model` — select configured model. |
+| `thinking.set` | `level` or `thinking` — select thinking level. |
+| `tools.setActive` | `active: [...]`, `inactive: [...]` — set extension tool activation. |
+| `tools.execute` | `tool`, `arguments` — invoke a tool through host routing. |
+| `process.exec` | `command`, `timeout_ms?` — bounded host process execution. |
+
+ Unsupported operations, non-object payloads, or unauthorized extensions return
+ a callback error and leave the queue untouched. `session.appendEntry` appends
+ a branch-scoped custom entry (`type`/`kind`, `data` <=16 KiB); the TUI also
+ surfaces a visible `Status` row titled with the `customType`, and other
+ session surfaces record the entry through their append path.
+
+### Registry callbacks and dynamic capabilities
+
+A sidecar may publish capabilities out-of-band without staying resident by
+sending a `registry` callback (requires manifest `registry` capability and an
+enabled, trusted extension). Operations:
+
+- `register`: payload `{kind, name, definition}` where `definition` is a JSON
+  object. The host stores/replaces the entry keyed by
+  `(extension, workspace, kind, name)` and answers
+  `{"status":"registered","kind":...,"name":...}`.
+- `unregister`: payload `{kind, name}`; answers
+  `{"status":"unregistered",...}`. Removing a missing entry is an error.
+
+ Kinds are `tool`, `command`, `shortcut`, `provider`, `mcp`, `renderer`, `flag`,
+ and `pending_namespace`.
+Names are bounded printable tokens (1-128; `.`/`..` rejected; no whitespace or
+path control). Registry state lives under the same state root as the action
+queue at `extension-registry/<sha256(workspace)>.json` with
+`{format_version: 1, workspace, entries: [{extension, workspace, kind, name,
+payload, updated_ms}]}`, private mode 0600, max 256 entries/1 MiB, max 64 KiB
+per payload. Malformed/oversized state loads as empty and refuses mutations
+until repaired. Registry rows are consumed sidecar-free, so dynamic
+capabilities work even if the sidecar is not currently running.
+
+- **Dynamic tools:** payload accepts `{description, parameters, idempotent?,
+  annotations?: {readOnlyHint?, idempotentHint?}, defaultActive?}`. The default
+  is active; `defaultActive: false` keeps the tool out of model exposure until
+  activated. Activation overrides live in
+  `extension-registry/<sha256(workspace)>.tools.json` (`{format_version,
+  workspace, tools: [{extension, tool, active}]}`) and are managed by
+  `harness extension tools activate|deactivate|set-active EXT TOOL ...`.
+  `harness extension tools` lists only active registered/exposed tools;
+  `--all` lists every tool. Tool calls still route through `tools/call` on the
+  owning sidecar (`ext__<extension>__<tool>`); manifest `tools` or `registry`
+  capability is required for registry tools.
+- **Dynamic commands:** payload accepts `{description, argument_hint?,
+  completions?}` (optional `name` must match the entry name). Requires API v3,
+  enabled/trusted, and the `commands` capability. Reserved command names are
+  rejected; rows merge with manifest commands under the same deterministic
+  sort/dedupe/cap.
+- **Dynamic shortcuts:** payload accepts `{command}` or `{action}` (or
+  `{kind, target}`), with the entry name used as the chord unless `chord` is
+  present. Requires API v3 and the `commands` capability; chord validation,
+  reserved chords, and conflict reporting match manifest shortcuts. Command
+  targets must be declared in the manifest or registered dynamically by the
+  same extension.
+- **Dynamic providers:** payload is either a full provider document
+  (`{providers:{id:{baseUrl, api, models}}, models?}`) or a single provider
+  entry (`{baseUrl, api, models?}`) keyed by the entry name. Manifest
+  `providers` capability is required. Registry entries are merged after the
+  sidecar's `providers/models` document in `harness extension provider list`
+  and model catalog resolution; built-in providers remain native Blood code.
+  Registry provider metadata is sidecar-free and visible without pre-approval;
+  actual sidecar spawns and `provider auth/login/stream` remain approval-gated
+  (explicit `--yes` or Auto permission mode; switching to Ask/ReadOnly clears
+  the provider-stream approval flag). Network-permission MCP registry rows,
+  unlike provider metadata, are hidden unless approved because they can spawn
+  or connect to MCP servers.
+- **Dynamic MCP servers:** payload is an MCP declaration `{name?, transport?,
+  command?, args?, env?, url?, headers?, enabled?, timeout_ms?,
+  protocol_version?, exposure?}`; if `name` is present it must match the entry
+  name. Manifest `mcp` capability is required. Registry rows merge after the
+  sidecar's `mcp/servers` document and `mcp.register`/`mcp.unregister`
+  notifications; file-configured MCP servers still win by name, and
+  `harness extension mcp-rows` reports source attribution
+  (`extension:<id>`). `harness extension mcp-register`/`mcp-unregister` persists
+  explicit per-session overrides.
+- **Dynamic renderers:** the registry callback's `definition` must be a JSON
+  object `{target: "tool"|"message"|"entry"|"markdown"|"component",
+  capability?: "ui", operation?: "render"}` (markdown transformers register
+  with operation `transform`);
+  the entry `name` is supplied by the callback's top-level `name` field.
+  Bare string definitions such as `"tool"` or `"message"` are rejected.
+  Requires API v3, enabled/trusted, and the `ui` capability. Renderer rows
+  merge with manifest renderers, sort by target/name/extension, and the first
+  active row per target/name wins; `harness extension ui descriptors` renders
+  the rows deterministically.
+- **Dynamic flags:** payload must be a strict `{description, type, default}`
+  object as described under dynamic extension flags; malformed payloads are
+  rejected fail-closed. Rows are honored only for installed, enabled, trusted
+  API v3+ extensions declaring `registry`; flag rows are consumed by CLI
+  capture and the host `flag` read callback without spawning the sidecar.
+- **Pending Code Mode namespaces:** payload is exactly `{description}` with a
+  bounded non-empty description. The row advertises a namespace whose tools
+  are still connecting; `harness tool list --json` merges synthetic entries
+  `{name, description, parameters: "{}", exposure: "codemode", pending: true}`
+  for pending namespaces not shadowed by real tools/namespaces (including
+  `mcp__<ns>__`/`mcp.<ns>__` and `ext__<ns>__`/`ext.<ns>__` forms), and Code
+  Mode exposes connecting metadata with retryable call errors. Rows require
+  installed, enabled, trusted API v3+ extensions declaring `registry`. The
+  owning extension unregisters the row after its tools register (or on
+  failure).
+
+### Inter-extension events (API v3)
+
+Extensions declaring the `events` capability can exchange bounded JSON events
+through the host callback capability `events` (an enabled, trusted API v3
+extension with the exact declared capability is required):
+
+- `emit`: payload `{topic, data}` (one JSON object <=64 KiB; bounded printable
+  topic; `data` JSON <=16 KiB) appends one event and answers `{seq}` with the
+  workspace's monotonic sequence number.
+- `poll`: payload `{after}` (optional non-negative integer cursor) returns
+  `{events, cursor}` containing at most 64 events newer than `after` emitted by
+  other extensions; the caller's own events are excluded and `cursor` is the
+  highest sequence scanned so callers can advance past their own events
+  without skipping undelivered ones. Missing or malformed bus state returns an
+  empty batch at `after`.
+
+The durable workspace ring lives at
+`extension-events/<sha256(workspace)>.json` under the extension state root
+(mode 0600, exclusive lock, <=256 events, <=128 KiB file, newest kept when
+trimmed). Malformed or oversized state fails closed and is never replaced.
+Persistent host daemons include the next event batch in the `runtime`/`tick`
+payload (`{nowMs, intervalMs, events}`, with `nowMs` wall-clock milliseconds
+and `intervalMs` the tick interval in milliseconds) and advance a per-daemon
+cursor; an extension is tickable when it advertises `runtime` or `events`
+(`extension_tickable`). Older sidecars that ignore `events` remain compatible.
+
+## Hooks: events, mutation, and deny semantics
+
+Hooks are manifest declarations (`hooks: [{event, capability?, operation?}]`)
+or dynamic participation through a declared `hooks` capability when no static
+hook list is present (all canonical events are dispatched with the normalized
+hyphen operation). Up to 32 hooks per manifest/event dispatch bound; hook
+payloads default to 256 KiB, with message lifecycle events allowing 2 MiB +
+64 KiB, and each hook invocation has a bounded timeout (2 seconds default).
+Dispatch order is deterministic by extension id then capability, modifications
+chain in order, and a deny short-circuits immediately. Transport/protocol
+errors fail closed (deny) for deniable events and fail open (allow with
+recorded error) for observational events. The maximum applied modifications per
+event is bounded by `MAX_HOOKS_PER_EVENT` (32); exceeding it fails closed for
+deniable events.
+
+The 53 canonical events (`HOOK_EVENT_NAMES`):
+
+`session_start`, `session_end`, `session_shutdown`, `session_switch`,
+`session_before_switch`, `session_before_fork`, `session_info_changed`,
+`branch_switch`, `session_before_compact`, `session_compact`,
+`session_compact_failed`, `session_before_tree`, `session_tree`, `input`,
+`before_agent_start`, `agent_start`, `agent_end`, `agent_before_settle`,
+`agent_settled`, `turn_start`, `turn_end`, `context`, `context_with_system`,
+`message_start`, `message_update`, `message_end`, `model_request`,
+`model_response`, `model_select`, `thinking_level_select`,
+`before_provider_headers`, `before_provider_request`, `after_provider_response`,
+`provider_stream_event`, `compaction`, `tools`, `tool_call`,
+`tool_execution_start`, `tool_execution_update`, `tool_execution_end`,
+`before_tool_call`, `after_tool_call`, `tool_result`, `user_shell`,
+`user_bash`, `resources_discover`, `project_trust`, `mcp_servers_change`,
+`cache_warming_decision`, `ui_prompt_start`, `ui_prompt_end`, `config`, `reload`.
+
+Modifiable events (accept `modify`):
+
+`input`, `before_tool_call`, `tool_call`, `after_tool_call`, `tool_result`,
+`model_request`, `model_response`, `compaction`, `context`,
+`context_with_system`, `before_provider_request`, `before_provider_headers`,
+`model_select`, `thinking_level_select`, `message_update`, `tools`,
+`session_before_switch`, `session_before_fork`, `session_before_compact`,
+`session_before_tree`, `project_trust`, `cache_warming_decision`.
+
+Deniable events (accept `deny`; malformed decisions deny):
+
+`input`, `session_start`, `session_end`, `session_shutdown`,
+`session_before_switch`, `session_before_fork`, `session_before_compact`,
+`session_before_tree`, `project_trust`, `before_tool_call`, `tool_call`,
+`after_tool_call`, `model_request`, `model_response`, `compaction`,
+`user_shell`, `user_bash`.
+
+Decision JSON is `{action: "allow"|"deny"|"modify", ...}`:
+
+- `allow`: no change; empty payload/message.
+- `deny`: requires a printable `message` or `reason` of 1-512 bytes; returns
+  `decision: "deny"`, empty payload, and the reason as message. Deny on a
+  non-deniable event is ignored as allow. A failed/malformed decision fails
+  closed (deny) for deniable events and is treated as allow for observational
+  events.
+- `modify`: only valid for modifiable events. Canonical form
+  `{action: "modify", payload: "<full replacement payload JSON>"}` validates
+  the replacement payload against the event's payload schema. Direct
+  shorthand shapes are also accepted: `arguments` object for
+  `before_tool_call`/`tool_call`; `content`/`uncertain`/`isError` for
+  `after_tool_call`/`tool_result`; `delta`/`content` for `message_update`;
+  and event-specific adapters for model select/thinking level/provider
+  headers/cache warming. Modified payloads are validated and bounded before
+  being applied.
+
+Common payload shapes: `HookInput {text}`; tool pre-events
+`{workspace, tool, arguments, callId, idempotencyKey}`; tool post-events
+`{workspace, tool, arguments, result: {content, uncertain, isError}, callId,
+idempotencyKey}`; model request/context `{turn, model, message_count,
+system_prompt}`; model response `{turn, content}`; compaction `{reason,
+summary}`; session switch/fork/tree `{from, to}`; message lifecycle `{turn,
+index, role, content, delta, final}`; tools `{turn, names, capabilities}`;
+switch/trust/resource/MCP/config/reload/UI prompt events have bounded structs
+defined in `extension/hooks.blood`.
+
+The manager exposes `harness extension hooks [--rows|--json]` (declared
+bindings) and `harness extension hooks dispatch EVENT PAYLOAD [--yes] [--json]`
+for direct dispatch. Blood APIs: `run_extension_hooks(event, payload, approved)
+-> HookDispatch` and `extension_hook_decision(event, payload, approved) -> str`;
+the result struct carries `decision`, `payload`, `message`, `applied`,
+`denied_by`, `error`, and `elapsed_ns`.
+
+## Rich host-mediated UI
+
+Extensions return validated JSON component documents for kinds `dialog`,
+`picker`, `notification`, `widget`, `component`, `overlay`, `header`, `footer`,
+`editor`, and `renderer`. The host validates and lays them out; sidecars never
+write terminal bytes or escape sequences, and HarneSSS never hands extensions
+raw terminal handles or in-process TUI objects.
+
+Document schema (`deny_unknown_fields`):
+
+- `version: 1`; `kind` in the allowed list; `id` token <=64 chars; `title`
+  <=256 safe bytes; `text` <=8192 safe bytes; `action` <=64 safe bytes;
+  optional `focus` (must name a focusable node id); optional `theme` (<=16
+  unique tokens from `bg`, `fg`, `accent`, `muted`, `error`, `warning`,
+  `success`, `border`, `selection`); optional `bounds {width, height}` (1-4096
+  each); `children` (<=64).
+- `renderer` is required only for `kind: "renderer"` and otherwise rejected:
+  `{target: "tool"|"message"|"entry"|"markdown"|"component",
+  name: token <=64, capability?: "ui", operation?: "render"|"transform",
+  extension?: token <=64}`.
+- Node kinds: `text`, `box`, `row`, `column`, `list`, `list_item`, `input`,
+  `button`, `spacer`, `divider`, `table`, `table_row`, `cell`, `progress`,
+  `tabs`, `tab`, `section`, `badge`, `scroll`, and `canvas`.
+- `canvas` is a host-mediated arbitrary visual surface: `text` is newline
+  separated rows of printable UTF-8 (no ESC, CR, tab, C0/C1 controls, DEL, or
+  bidi overrides; <=8 KiB), with optional `max_width`, `percent` (<=100),
+  `style`, and `theme`. Canvas nodes cannot be focusable and cannot have
+  children. The host clips each row to the container/max_width/percent width
+  and the layout row bound and owns all terminal styling; raw escape
+  sequences never reach the output.
+- Node fields: `id` (unique token <=64, not equal to document id; required
+  when `focusable`), `text`/`value` <=8192 safe bytes, `label`/`placeholder`
+  <=256, `focusable`/`selected`/`disabled`/`wrap`/`expanded` booleans,
+  `theme` tokens, `style` in `bold`, `dim`, `underline`, `italic`, `reverse`,
+  `accent`, `success`, `warning`, `error`, `muted`, `fg`, `bg`, `border`,
+  `selection`, `align` in `left`/`right`/`center`, `max_width` <=4096,
+  `scroll` <=1024, `percent` <=100, `children` <=64.
+- Limits: total document <=65,536 bytes, <=256 nodes, depth <=12, <=64
+  children per container. Safe text rejects NUL/C0 (except newline/tab), DEL
+  and C1 controls, ESC, and bidi controls (`U+202A..U+202E`, `U+2066..U+2069`,
+  `U+200E`, `U+200F`). Styling is semantic; hosts map tokens through the
+  active theme palette.
+
+Layout/focus routing is deterministic: focus order is depth-first through
+`focusable` nodes with ids. `ui_route_key(document, focus, key)` handles
+`escape` -> `cancel`; `pageup`/`pagedown` -> `scroll` on the active/first
+scroll node by +/-10 clamped to 1024; `home`/`end` -> first/last focusable;
+`left`/`right` on a `tab` -> tab cycling; `up`/`down`/`tab`/`backtab`/arrows ->
+focus cycling with wrap; `enter` -> `select` on `list_item`, `submit` on other
+nodes (using the node `value`); printable characters/space on an `input` ->
+`input` action; unhandled keys report `handled: false`. `ui_layout` renders
+bounded frames (CLI `ui validate`/`render` use 80x24).
+
+CLI/API: `harness extension ui validate FILE|- [--json]` validates a document
+and prints either layout lines or the normalized JSON;
+`harness extension ui render EXTENSION KIND [--yes] [--json]` calls the
+sidecar's `ui/render` capability and prints the validated document/layout;
+`ui descriptors` lists manifest and dynamic renderer rows. Live TUI hosts route
+`ui.notify`, `ui.setStatus`, `ui.setWidget`, `ui.setHeader`, `ui.setFooter`,
+`ui.setTitle`, `ui.set_editor_text`/`setEditorText`, and `ui.pasteToEditor`
+notifications through the UI bridge, with pending dialogs answerable from the
+host.
+
+### Renderers, markdown transformers, entries, and components
+
+Renderer targets are `tool`, `message`, `entry`, `markdown`, and `component`.
+Manifest renderer descriptors and dynamic `renderer` registry rows merge
+sidecar-free. Static renderer documents are prefetched through `ui` `render`
+of kind `renderer` and applied to matching rows: `tool` matches tool rows by
+title, `message` matches row kind (`message`/`all` accepted), `entry` matches
+a row's title/first line (reserved name `all` matches any status/notice row),
+and `component` matches rows whose title equals the descriptor name and renders
+inline as a bounded block. `markdown` is served through transform callbacks
+rather than a static document replacement.
+
+Before drawing, the TUI `prepare_extension_ui_render` pass invokes dynamic
+`ui` callbacks only when entry or markdown renderers are active: `ui.render`
+for `entry` (payload includes `target`, `name`, `title`, `kind`, `text`,
+`workspace`, `extension`) and `ui.transform` for `markdown` (`target`, `name`,
+`text`, ...). Each call uses a 150 ms timeout, a <=64 KiB payload and response,
+and a bounded 16-entry/256 KiB cache cleared when renderer/registry state
+changes. Entry handlers return a UiDocument or `{text}` (wrapped into a
+document); markdown transformers return `{text}`; unknown names, invalid
+payloads, oversize responses, or timeout fall back to the original row.
+
+Static renderer prefetch (`ui.render` of kind `renderer`) sends optional
+`target` and `name` hints in the request payload so one extension can serve
+multiple static renderers; the host validates hints and requires the returned
+renderer descriptor to match requested target/name.
+
+Component and overlay documents use the same validation/layout rules and can
+be delivered through UI bridge callbacks/notifications (`ui.document`,
+`ui.render`, component/overlay) or loaded with `harness extension ui render`.
+`setWidget`/`setHeader`/`setFooter` accept a component document directly or
+under a `document` field as well as the older line-array fields; the host
+retitles/re-kinds the validated document to `widget`/`header`/`footer` and
+places it. The host loop bounds widget/header/footer/modal state to 8
+documents.
+
+## Persistent session hosts and daemon contexts
 
 The TUI starts one detached `extension-host` daemon per enabled, trusted
 extension at session start (`harness-manager extension-host start`) and stops
-them on exit or `/reload`. A daemon owns one verified sidecar resident for the
-entire session, so in-memory extension state survives across slash commands,
-hooks, tool calls, provider calls, and UI renders. Intermediate processes
-(manager delegation, tool subprocesses, hooks) find the session daemon by
-walking their process ancestry to the TUI pid and connecting to the per-pid
-Unix socket under the agent/state `ext/` directory; outside a TUI session the
-same calls transparently fall back to the request-scoped resident path.
+them on exit or `/reload`. Each daemon owns one verified sidecar resident for
+the entire session so in-memory extension state and callbacks survive across
+slash commands, hooks, tool calls, provider calls, and UI renders. Intermediate
+processes find the session daemon by walking process ancestry to the TUI pid
+and connecting to the per-pid Unix socket under the agent/state `ext/`
+directory; outside a TUI session calls fall back to the request-scoped resident
+path. Each daemon has its own process so long-running calls in one extension do
+not pause timers or calls in another, monitors the owning TUI pid, and aborts
+its sidecar if the parent session disappears.
 
-Each daemon also drives server-initiated background work. A sidecar that
-advertises the `runtime` capability in its hello response receives serialized
-`runtime` / `tick` requests (`{"nowMs":...,"intervalMs":...}`) while idle
-(default 100 ms). During a tick or ordinary call the sidecar can issue v2
-`callback` requests (including `ui` dialogs/confirm/input/editor and
-fire-and-forget UI updates) and `notification` frames. The daemon routes `ui.*`
-notifications to the TUI bridge (notify/status/widget/header/footer/title/
-editor updates) and returns captured `ui.*`/`mcp.*` notifications to callers.
-The TUI polls the bridge while idle whenever session hosts are active.
+A sidecar advertising `runtime` receives serialized `runtime`/`tick` requests
+(`{nowMs, intervalMs, events}`) while idle (default 100 ms; daemon bounds
+20-5000 ms), where `nowMs` is wall-clock milliseconds, `intervalMs` is the
+tick interval in milliseconds, and `events` is the next batch from the
+inter-extension bus.
+During a tick or ordinary call the sidecar can issue v2/v3 callbacks and
+notifications. The daemon forwards UI notifications to the TUI bridge and
+returns captured `ui.*`/`mcp.*` notifications to callers. Network-permission
+extensions are not prewarmed before explicit approval; their daemon starts the
+sidecar on the first approved request and begins ticks after that. Prewarming
+skips network-permission extensions and picks the first declared safe
+capability.
 
-Blood extensions can implement stateful persistent handlers with
-`harness.extension.Session` (`extension/session.blood`): `Session.start`
-performs the v2 hello, `next_message` exposes each request (including
-`runtime.tick`), `ok`/`error` reply, `notify` emits fire-and-forget updates,
-`call_host` waits for a callback response, and `ui_*` helpers build validated
-UI callback payloads. Existing stateless `serve_main` extensions continue to
-work unchanged and are kept resident for the session; they simply do not
-receive ticks unless they advertise `runtime` and handle it.
+The daemon pins authoritative context on every call: `state.extension` always
+overwrites any sidecar-supplied extension field, `hasUI` reflects the presence
+of a live bridge root, and workspace/cwd/session/model context comes from the
+host request context. `extension_host_context_from_payload` parses optional
+caller metadata for request-scoped calls, `extension_host_context_with_extension`
+pins identity for CLI/runtime callbacks, and `ExtensionHostContext` handles
+legacy payloads without new fields by defaulting them. Stateful Blood
+extensions use `Session.start_v3`/`Session.start` (`extension/session.blood`);
+stateless `serve_main`/`serve_v3` extensions remain supported.
 
-Network-permission extensions are not prewarmed before explicit approval; their
-daemon starts the sidecar on the first approved request and begins ticks after
-that. Each extension has its own daemon process, so a long-running call in one
-extension does not pause timers or calls in another. Session daemons monitor
-the owning TUI pid and shut down and abort their sidecars if the parent session
-disappears.
+## TypeScript SDK
 
-## Hooks, host context, and protocol v2
+`sdk/typescript/` (`@harness/extension-sdk`) is a dependency-free Node ESM SDK
+for sidecars (`node >= 18`). It implements HNS1 framing, schema validation
+helpers, protocol v3 hello negotiation, callbacks, notifications, streaming,
+and declarative/imperative extension definitions:
 
-Framed API v2 supports bidirectional host callbacks (`callback` /
-`callback_response`), fire-and-forget notifications, sequenced streaming
-responses, concurrent request IDs, cancellation frames, bounded message sizes,
-and restart isolation with a verified entry descriptor. Hook manifests accept
-53 canonical lifecycle/agent event names covering session, agent, turn,
-message, model, provider-header/request/response, tool, user-shell, input,
-compaction, resource-discovery, MCP, config, and reload events; modifiable
-hooks can transform input/tool/model payloads and denying hooks fail closed.
-Extensions also expose provider streams, MCP registrations, session-state
-hooks, and bounded JSON tool/message renderer components.
+- framing: `encodeFrame`, `decodeFrame`, `FrameDecoder`, `crc32c`, `FrameError`
+- extension definition: `defineExtension`, `createExtensionState`,
+  `createExtensionServer`, `serveExtension`, `asExtension`,
+  `normalizeEventName`
+- session: `ExtensionSession` (`writeFrame`, `writeMessage`, `notify`,
+  `callback`, `start`, `stop`)
+- context `(payload, ctx, meta)`: `ctx.cwd`, `ctx.workspace`,
+  `ctx.extensionId`, `ctx.getContext()`, `ctx.ui.*`, `ctx.action.*`
+  (`session.*`, `model.set`, `thinking.set`, `tools.*`, `process.exec`,
+  `settings.get`), and `ctx.registerTool/Command/Provider/McpServer/Renderer/
+  Shortcut` plus unregister helpers. `action` and `registry` callbacks require
+  the manifest to declare those capabilities.
+- capability dispatch: `tools` list/call, `commands` list/call, `hooks` with
+  normalized event names (`input`, `before-tool`, `after-tool`, `user-shell`,
+  `user-bash`, `model-response`, and arbitrary canonical events; `tool_call` /
+  `before_tool_call` map to `before-tool`, `user_bash` to `user-bash`, and
+  `user_shell` to `user-shell`), `providers` models,
+  `mcp` servers, `ui` render/transform, `runtime` tick (dispatching payload
+  `events` and polling `events`/`poll` with a cursor), and `events` emit/poll.
+  Tool results accept strings or envelopes; commands return strings or
+  `{action: "prompt"|"message", text}`.
 
-The host-context callback surface (`host`, `context`, `session`, `model`, and
-`tools` capabilities) answers bounded read-only operations: `context` /
-`getContext`, `session` / `getSessionState`, `model` / `getModel`, `tools` /
-`listTools`, and `cwd`. Payloads carry workspace, cwd, session name/file,
-provider/model/thinking, `hasUI`, and exposed tool names; unknown or
-unauthorized callback operations return a structured callback error rather
-than terminating the resident sidecar. Extension UI components are host
-mediated: extensions return bounded JSON dialogs/pickers/renderers and never
-receive terminal handles; RPC mode implements `select`, `confirm`, `input`,
-`editor`, `notify`, `setStatus`, `setWidget`, `setTitle`, and
-`set_editor_text` request methods with timeout defaults.
+Example:
 
-Remaining platform-dependent or design-sensitive work (runtime model-schema
-registration for extension tools, dynamic command/provider registration after
-launch, extension-initiated session replacement/compaction control from inside
-a TUI hook, and external platform runners) is tracked in `docs/parity.md`.
+```js
+import { defineExtension, serveExtension } from "@harness/extension-sdk";
+
+const ext = defineExtension({
+  extensionId: "demo-ext",
+  capabilities: ["tools", "commands", "hooks", "action", "registry"],
+  hooks: {
+    input: (payload) => payload?.text === "deny"
+      ? { action: "deny", reason: "denied by demo" }
+      : { action: "allow" },
+  },
+  tools: [{
+    name: "echo_text",
+    description: "Echo text through protocol v3",
+    parameters: { type: "object", properties: { text: { type: "string" } }, required: ["text"] },
+    async execute(args, ctx) {
+      const context = await ctx.getContext();
+      const queued = await ctx.action.session.rename({ name: "Renamed by demo" });
+      return { content: [{ type: "text", text: `echo:${args.text}@${context.extension}` }], structuredContent: { queued }, isError: false };
+    },
+  }],
+  commands: [{ name: "echo", description: "Echo", handler: (args) => ({ action: "prompt", text: args }) }],
+});
+
+serveExtension(ext);
+```
+
+The SDK self-test is `/usr/bin/node sdk/typescript/self-test.mjs`; the copyable
+starter is `templates/ts-plugin/`, and the end-to-end CLI integration suite is
+`tests/typescript_sdk_integration.py`. TypeScript declarations live in
+`sdk/typescript/index.d.ts`; the runtime is plain Node ESM, so no build step is
+required. Hosted CI lanes need Node.js at `/usr/bin/node` to run the TypeScript
+integration suite.
+
+The SDK also implements the extras: declarative/imperative flags
+(`registerFlag`/`getFlag`/`getAllFlags`, host callback fallback to local
+defaults), inter-extension events (`events.on`/`events.emit`, `ctx.events.emit`,
+`runtime` tick dispatch and poll cursor), typed renderers and transformers
+(`registerEntryRenderer`/`registerMessageRenderer`/`registerComponent`/
+`registerMarkdownTransformer`), host-mediated `ui.canvas`/`ui.component` and
+component documents for `setWidget`/`setHeader`/`setFooter`, and pending
+namespaces (`registerPendingNamespace`/`getPendingNamespaces`, declarative
+`pendingNamespaces`). The self-test covers these (228 checks) and the CLI
+integration suite has 37 checks.
+
+## Python SDK
+
+`sdk/python/` (`harness_ext`, standard library only, Python 3.8+) mirrors the
+TypeScript SDK for Python sidecars. It implements HNS1 framing, protocol v3
+hello negotiation, callbacks, notifications, streaming, and
+declarative/imperative extension definitions:
+
+- framing: `encode_frame`/`encodeFrame`, `decode_frame`/`decodeFrame`,
+  `FrameDecoder`, `crc32c`, `FrameError`
+- extension definition: `define_extension`, `create_extension_state`,
+  `create_extension_server`, `serve`, `serve_extension`/`serveExtension`,
+  `as_extension`, `normalize_event_name`/`normalizeEventName`
+- session: `ExtensionSession` (`write_frame`, `write_message`, `notify`,
+  `stream`, `callback`, `handshake`, `start`, `stop`)
+- context `(payload, ctx, meta)`: `ctx.cwd`, `ctx.workspace`,
+  `ctx.extensionId`, `ctx.getContext()`, `ctx.ui.*` (`select/confirm/input/
+  editor`, `notify/setStatus/setWidget/setHeader/setFooter/setTitle/
+  setEditorText/pasteToEditor`), `ctx.action.*` (`session.*`, `model.set`,
+  `thinking.set`, `tools.*`, `process.exec`, `settings.get`), and
+  `ctx.register_tool/command/provider/mcp_server/renderer/shortcut` plus
+  unregister helpers (camelCase aliases and `ctx.registry.register/unregister`).
+  `action` and `registry` callbacks require the manifest to declare those
+  capabilities.
+- capability dispatch: `tools` list/call, `commands` list/call, `hooks` with
+  normalized event names (`input`, `before-tool`, `after-tool`, `user-shell`,
+  `user-bash`, `model-response`, and all 53 canonical events; `tool_call` /
+  `before_tool_call` map to `before-tool`, `after_tool_call` to `after-tool`,
+  `user_bash` to `user-bash`, `user_shell` to `user-shell`), `providers`
+  models, `mcp` servers, `ui` render, `runtime` tick. Protocol messages stay
+  within the 1 MiB bound; oversized responses become structured errors.
+  Tool results accept strings or envelopes; commands return strings or
+  `{"action": "prompt"|"message", "text": ...}`.
+
+Example:
+
+```python
+#!/usr/bin/env python3
+import sys
+sys.path.insert(0, "/path/to/HarneSSS/sdk/python")
+from harness_ext import define_extension, serve
+
+ext = define_extension({
+    "extensionId": "demo-ext",
+    "capabilities": ["tools", "commands", "hooks", "action", "registry"],
+    "hooks": {
+        "input": lambda payload, ctx, meta=None: (
+            {"action": "deny", "reason": "denied by demo"}
+            if payload.get("text") == "deny"
+            else {"action": "allow"}
+        ),
+    },
+    "tools": [{
+        "name": "echo_text",
+        "description": "Echo text through protocol v3",
+        "parameters": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]},
+        "execute": lambda args, ctx, meta=None: {
+            "content": [{
+                "type": "text",
+                "text": "echo:" + args["text"] + "@" + ctx.get_context().get("extension", ""),
+            }],
+            "isError": False,
+        },
+    }],
+    "commands": [{
+        "name": "echo",
+        "description": "Echo",
+        "handler": lambda args, ctx, meta=None: {"action": "prompt", "text": args},
+    }],
+})
+
+serve(ext)
+```
+
+Handlers may be sync or async and accept `(payload, ctx, meta)` with shorter
+signatures tolerated. The self-test is `/usr/bin/python3 sdk/python/self-test.py`;
+the copyable starter is `templates/python-plugin/`, and the end-to-end CLI
+integration suite is `tests/python_sdk_integration.py`. Entries need a
+`#!/usr/bin/env python3` shebang and executable mode; the sidecar environment's
+`PATH=/usr/bin:/bin` resolves Python through `/usr/bin/python3`.
+
+The Python SDK mirrors the extras: `register_flag`/`get_flag`/`get_all_flags`
+(with camelCase aliases and declarative `flags`), `events.on`/`emit` plus
+`ctx.events.emit` and runtime tick polling, `register_entry_renderer`/
+`register_message_renderer`/`register_component`/
+`register_markdown_transformer`, `ctx.ui.canvas`/`ctx.ui.component` and
+component documents for `set_widget`/`set_header`/`set_footer`, and
+`register_pending_namespace`/`get_pending_namespaces` (declarative
+`pendingNamespaces`). The self-test covers these (241 checks) and the CLI
+integration suite has 37 checks.
+
+## Authoring CLI and development loop
+
+- `harness extension init [DIR] [--id ID] [--language ts|blood]` creates a
+  starter directory (refusing to overwrite a non-empty directory): `index.mjs`
+  (dependency-free executable Node ESM, mode 0755, runnable with plain Node
+  >=18, protocol v3 handshake) or `main.blood`,
+  `manifest.json` (API v3, capabilities `tools,commands,hooks,registry`, `echo`
+  command, `input` hook, real entry SHA-256), `README.md`, and `package.blood`
+  for Blood. Default id derives from the directory name; invalid ids fail
+  closed.
+- `harness extension manifest --entry ENTRY --id ID [--version 1.0.0]
+  [--api-version 3] [--capabilities CSV] [--permissions CSV] [--commands CSV]
+  [--hooks CSV] [--out FILE]` computes the entry SHA-256, uses the entry
+  basename as `entry_point`, adds `commands`/`hooks` capabilities automatically
+  when those CSVs are supplied, validates the manifest with the same strict
+  decoder used by install, prints canonical JSON, and optionally writes it
+  mode-0600.
+- `harness extension dev DIR [--once] [--iterations N] [--interval-ms 250]
+  [--seconds 30] [--json]` watches a package directory: it validates
+  `manifest.json`, hashes the entry, installs or updates when the effective
+  manifest hash changes (only the immutable same-version content-mismatch case
+  removes and restores the prior snapshot on failed replacement), and
+  reports actions as text or JSON. Defaults to 30 seconds at 250 ms intervals.
+- `harness extension discover [--json] [--rows]` lists installed lock entries
+  (`--rows` bounded read-only rows for the runtime `/plugins` consumer) and
+  workspace `.harness/extensions/*/manifest.json` project rows with install/
+  trust state. `install --project --trust-project` and workspace trust govern
+  project-scoped content.
+- `harness extension tools ...` lists active/all tools and persists activation
+  overrides; `hooks ...` lists/dispatches hooks; `provider ...` queries
+  models/auth/login/stream; `mcp-*` manages per-session server declarations;
+  `ui ...` validates/renders/descriptors; `command-call` invokes extension
+  commands with raw stdin arguments.
+- Template starters: `templates/blood-plugin/` (buildable
+  `harness.plugin_template.main`, API v3 manifest, `serve_v3`, commands/hooks),
+  `templates/ts-plugin/` (dependency-free Node ESM starter; the SDK package
+  itself remains available for custom `index.mjs` extensions), and
+  `templates/python-plugin/` (dependency-free Python 3 starter using
+  `sdk/python/harness_ext.py`; `extension init` scaffolds `ts` and `blood`, so
+  copy this starter for Python).
+
+## Verification and boundaries
+
+Focused tests for the extension platform:
+
+- `python3 tests/extension_v3_integration.py ./harness` — fixture manifest/
+  install, v3 hello/echo, action queue and RPC drain, dynamic registry rows,
+  tool activation, commands/shortcuts, hooks, providers, MCP, rich UI.
+- `python3 tests/typescript_sdk_integration.py ./harness` — Node SDK sidecar
+  generated manifest/install, tools/commands/hooks via CLI, v3 framing.
+- `python3 tests/python_sdk_integration.py ./harness` — Python SDK sidecar
+  generated manifest/install, tools/commands/hooks via CLI, v3 callbacks.
+- `python3 tests/extension_phase10_integration.py ./harness` — tools, hooks,
+  providers, MCP, UI.
+- `python3 tests/extension_commands_integration.py`, `tests/extension_shortcuts_integration.py`,
+  `tests/extension_persistent_integration.py`, `tests/extension_host_callbacks_integration.py`,
+  `tests/extension_integration.py`, `tests/extension_v2_integration.py`.
+- `blood test app/extensions_tests.blood`, `app/extension_registry_tests.blood`,
+  `app/extension_host_tests.blood`, `app/extension_ui_tests.blood`,
+  `app/extension_flags_tests.blood`, `app/extension_events_tests.blood`,
+  `app/ui/extension_extras_tests.blood`, `extension/hooks_tests.blood`,
+  `extension/protocol_tests.blood`, `sdk/ext/ext_tests.blood`.
+- `python3 tests/codemode_pending_integration.py ./harness-codemode` —
+  pending namespace catalog/prelude/routing and retryable errors.
+
+Network and web-search permissions still require explicit approval before
+spawning or streaming; project-origin plugins require trust. Remaining
+external platform-runner work is tracked in [docs/parity.md](parity.md) (CI and
+release workflows install Node.js for the TypeScript SDK suites), while the
+extension rows for protocol
+v3, host actions, dynamic registry, rich UI, TypeScript and Python SDKs, and authoring CLI
+are recorded there with their verification suites.
+
+Extensions never receive raw terminal handles or in-process TUI objects:
+component, overlay, canvas, widget, and renderer output is validated and
+laid out by the host, which clips rows and owns terminal styling.

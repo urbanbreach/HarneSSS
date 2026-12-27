@@ -1,0 +1,207 @@
+namespace harness.app.ui
+
+priv fn tui_hook_fixture_script(marker: str) -> str {
+    let marker_literal = std.json.encode<str>(marker.clone())
+    """
+#!/usr/bin/env python3
+import json
+import struct
+import sys
+
+MARKER = ${marker_literal}
+
+
+def crc32c(data):
+    crc = 0xFFFFFFFF
+    for byte in data:
+        crc ^= byte
+        for _ in range(8):
+            crc = (crc >> 1) ^ (0x82F63B78 if crc & 1 else 0)
+    return crc ^ 0xFFFFFFFF
+
+
+def read_exact(count):
+    chunks = []
+    remaining = count
+    while remaining:
+        chunk = sys.stdin.buffer.read(remaining)
+        if not chunk:
+            return None
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
+def send(obj):
+    payload = json.dumps(obj, separators=(",", ":")).encode()
+    frame = b"HNS1" + bytes([1, 0, 0, 0]) + struct.pack("<Q", len(payload)) + struct.pack("<I", crc32c(payload)) + payload
+    sys.stdout.buffer.write(frame)
+    sys.stdout.buffer.flush()
+
+
+def respond(rid, payload, ok=True, error=""):
+    send({"version": 2, "id": rid, "ok": ok, "payload": payload, "error": error, "protocol": 2})
+
+
+while True:
+    header = read_exact(20)
+    if header is None:
+        break
+    length = struct.unpack("<Q", header[8:16])[0]
+    payload = read_exact(length)
+    if payload is None:
+        break
+    message = json.loads(payload)
+    if message.get("kind", "request") != "request":
+        continue
+    rid = message.get("id", 0)
+    capability = message.get("capability", "")
+    operation = message.get("operation", "")
+    if operation == "hello":
+        send({"version": 1, "id": 0, "ok": True, "payload": json.dumps(["tools", "hooks", "registry"], separators=(",", ":")), "error": "", "protocol": 2})
+        continue
+    if capability == "hooks":
+        marker = open(MARKER, "a")
+        marker.write(operation + chr(10))
+        marker.close()
+        if operation == "session-before-fork":
+            respond(rid, json.dumps({"action": "modify", "to": "redirected"}))
+        else:
+            respond(rid, json.dumps({"action": "allow"}))
+    elif capability == "tools" and operation == "list":
+        tool = {"name": "sidecar_echo", "description": "Sidecar echo", "parameters": {"type": "object", "properties": {}}, "idempotent": True}
+        respond(rid, json.dumps([tool], separators=(",", ":")))
+    elif capability == "tools" and operation == "call":
+        respond(rid, json.dumps({"content": "sidecar:ok"}))
+    elif capability == "registry":
+        respond(rid, json.dumps({"status": "ok"}))
+    else:
+        respond(rid, "", False, "unsupported")
+"""
+}
+
+priv fn tui_fixture_exists(path: str) -> bool needs { std.sys.Fs } {
+    let out: Option<bool> = try { .Some(std.sys.Fs.exists(path)?) } catch { std.sys.IoError { .. } => .None }
+    out ?? false
+}
+
+priv fn tui_fixture_read(path: str) -> str needs { std.sys.Fs } {
+    let out: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    out ?? ""
+}
+
+priv fn tui_fixture_manifest(id: str, capabilities: Vec<str>, permissions: Vec<str>, digest: str) -> harness.app.ExtensionManifest {
+    harness.app.ExtensionManifest {
+        id: id.clone(),
+        version: "1.0.0",
+        api_version: 3u64,
+        entry_point: "plugin.py",
+        capabilities: capabilities.clone(),
+        permissions: permissions.clone(),
+        dependencies: [],
+        sha256: digest.clone(),
+        config_schema: std.json.Value.parse("{\"type\":\"object\",\"properties\":{}}") ?? .Null,
+    }
+}
+
+test "TUI hook approval follows permission mode and sidecar tools can be activated" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Clock.Live, terminal.TermWakeSys, terminal.TermWakeCtlSys, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-ui-hooks")?
+        defer temp.close()?
+        std.sys.Env.Test.set("HOME", temp.path().clone())
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", temp.path().clone())
+        std.sys.Env.Test.set("XDG_STATE_HOME", temp.path().clone())
+        let ws = std.path.join(temp.path().clone(), "workspace")
+        std.sys.Fs.make_dir_all(ws.clone())?
+        let current_session_dir = temp.join("harness/sessions/current")?
+        std.sys.Fs.make_dir_all(current_session_dir.clone())?
+        std.sys.Fs.write(std.path.join(current_session_dir, "session.log"), std.bytes.of_str("log-bytes"))?
+        std.sys.Fs.write(std.path.join(current_session_dir, "snapshot.bin"), std.bytes.of_str("snapshot-bytes"))?
+        let marker = std.path.join(temp.path().clone(), "hook-calls.log")
+        let script = tui_hook_fixture_script(marker.clone())
+        let script_bytes = std.bytes.of_str(script)
+        let digest = harness.tools.sha256_bytes(script_bytes.view_of())?
+
+        let hook_manifest = std.json.encode(tui_fixture_manifest("net-hook", ["hooks", "registry"], ["network"], digest.clone()))
+        let hook_lock = harness.app.install_extension_bytes(std.bytes.of_str(hook_manifest).view_of(), script_bytes.view_of(), false, false)?
+        assert hook_lock.extensions.len() == 1u64
+        let tool_manifest = std.json.encode(tui_fixture_manifest("sidecar-tools", ["tools"], [], digest.clone()))
+        let _ = harness.app.install_extension_bytes(std.bytes.of_str(tool_manifest).view_of(), script_bytes.view_of(), false, false)?
+
+        let s = ViewState.new()
+        s.workspace = ws.clone()
+        s.session_name = "current"
+        s.permission_mode = .Ask
+        let commands = std.sync.Channel.new<Command>(8u64)
+        let wch = terminal.WakeChannel.open()
+        assert wch.is_open()
+        let waker = wch.waker()
+        let denied = request_session_switch(mut s, "next_session", false, commands, waker)
+        assert denied is .Redraw && s.rows.len() > 0u64
+        let denial_text = s.rows[s.rows.len() - 1u64].text
+        assert denial_text.contains("session switch denied") && denial_text.contains("network permission denied")
+        assert !tui_fixture_exists(marker.clone())
+
+        s.permission_mode = .Auto
+        let allowed = request_session_switch(mut s, "next_session", false, commands, waker)
+        assert allowed is .Quit && s.session_switch && s.session_target == "next_session"
+        assert tui_fixture_exists(marker.clone())
+        let calls = tui_fixture_read(marker.clone())
+        assert calls.contains("session-before-switch")
+
+        s.session_switch = false
+        s.session_target = ""
+        s.permission_mode = .Ask
+        let ask_level = set_thinking_level(mut s, .High)
+        assert ask_level is .High
+        let after_ask = tui_fixture_read(marker.clone())
+        assert !after_ask.contains("thinking-level-select")
+        s.permission_mode = .Auto
+        let auto_level = set_thinking_level(mut s, .Low)
+        assert auto_level is .Low
+        let after_auto = tui_fixture_read(marker.clone())
+        assert after_auto.contains("thinking-level-select")
+
+        s.session_switch = false
+        s.session_target = ""
+        s.permission_mode = .Auto
+        let clone_action = builtin_submission(mut s, "clone", "cloned", commands, waker)
+        assert clone_action is .Quit && s.session_switch && s.session_target == "redirected"
+        assert session_has_log("redirected") && !session_name_exists("cloned")
+        std.sync.Channel.release<Command>(move commands)
+        terminal.WakeChannel.close(move wch)
+
+        let s2 = ViewState.new()
+        s2.workspace = ws.clone()
+        s2.permission_mode = .Ask
+        let commands2 = std.sync.Channel.new<Command>(8u64)
+        let wch2 = terminal.WakeChannel.open()
+        assert wch2.is_open()
+        let waker2 = wch2.waker()
+        let activate = apply_extension_host_action(mut s2, harness.app.ExtensionActionRequest {
+            id: 1u64,
+            extension: "sidecar-tools",
+            workspace: ws.clone(),
+            operation: "tools.setActive",
+            payload: "{\"active\":[\"sidecar_echo\"]}",
+            created_ms: 0u64,
+        }, commands2, waker2)
+        assert activate is .Redraw && !s2.notice.contains("not registry-backed")
+        assert harness.app.extension_tool_activation_override(ws.clone(), "sidecar-tools", "sidecar_echo") is .Some(true)
+        let deactivate = apply_extension_host_action(mut s2, harness.app.ExtensionActionRequest {
+            id: 2u64,
+            extension: "sidecar-tools",
+            workspace: ws.clone(),
+            operation: "tools.setActive",
+            payload: "{\"inactive\":[\"sidecar_echo\"]}",
+            created_ms: 0u64,
+        }, commands2, waker2)
+        assert deactivate is .Redraw && !s2.notice.contains("not registry-backed")
+        assert harness.app.extension_tool_activation_override(ws.clone(), "sidecar-tools", "sidecar_echo") is .Some(false)
+        std.sync.Channel.release<Command>(move commands2)
+        terminal.WakeChannel.close(move wch2)
+    }
+}

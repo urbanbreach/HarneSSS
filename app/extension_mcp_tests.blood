@@ -1,0 +1,144 @@
+namespace harness.app
+
+priv fn mcp_test_manifest(id: str, capabilities: Vec<str>) -> ExtensionManifest {
+    ExtensionManifest {
+        id: id.clone(),
+        version: "1.0.0",
+        api_version: 3u64,
+        entry_point: "bin/plugin",
+        capabilities: capabilities.clone(),
+        permissions: [],
+        dependencies: [],
+        sha256: std.text.repeat("0", 64u64),
+        config_schema: std.json.Value.parse("{\"type\":\"object\",\"properties\":{}}") ?? .Null,
+    }
+}
+
+test "MCP change payload is bounded deduplicated and rejects unsafe names" {
+    let payload = mcp_servers_change_payload(["alpha", "alpha", "", "bad\nname", "beta"])
+    let decoded: Option<harness.extension.HookMcpServers> = try { .Some(std.json.decode<harness.extension.HookMcpServers>(payload)?) } catch { std.json.Bad { .. } => .None }
+    let .Some(servers) = decoded else { assert false; return }
+    assert servers.servers.len() == 2u64 && servers.servers[0] == "alpha" && servers.servers[1] == "beta"
+
+    let many = Vec.new<str>()
+    for index in 0..(harness.extension.MAX_HOOK_LIST_ITEMS + 8u64) {
+        many.push("server_${index}")
+    }
+    let capped = mcp_servers_change_payload(many.view_of())
+    assert capped.len() <= harness.extension.MAX_HOOK_PAYLOAD_BYTES
+    let capped_decoded: Option<harness.extension.HookMcpServers> = try { .Some(std.json.decode<harness.extension.HookMcpServers>(capped)?) } catch { std.json.Bad { .. } => .None }
+    let .Some(rows) = capped_decoded else { assert false; return }
+    assert rows.servers.len() == harness.extension.MAX_HOOK_LIST_ITEMS
+}
+
+test "MCP session mutations preserve file logic and include dynamic registry names" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Clock.Live, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-extension-mcp")?
+        defer temp.close()?
+        std.sys.Env.Test.set("HARNESS_AGENT_DIR", temp.path().clone())
+        let ws = std.path.join(temp.path(), "workspace")
+        std.sys.Env.Test.set("HARNESS_WORKSPACE", ws.clone())
+
+        let lock = ExtensionLock {
+            format_version: EXTENSION_FORMAT_VERSION,
+            extensions: [
+                LockedExtension { manifest: mcp_test_manifest("demo", ["mcp"]), enabled: true, trusted: true },
+                LockedExtension { manifest: mcp_test_manifest("untrusted", ["mcp"]), enabled: true, trusted: false },
+            ],
+        }
+        let root = std.path.join(temp.path(), "extensions")
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Fs.write(std.path.join(root, "lock.json"), std.bytes.of_str(std.json.encode(lock)))?
+
+        std.sys.Fs.make_dir_all(std.path.join(ws.clone(), ".harness"))?
+        std.sys.Fs.write(std.path.join(std.path.join(ws.clone(), ".harness"), "mcp.json"), std.bytes.of_str("{\"servers\":[{\"name\":\"file_srv\",\"transport\":\"stdio\"}]}"))?
+
+        assert extension_registry_register("demo", ws.clone(), "mcp", "reg_server", "{\"transport\":\"stdio\",\"command\":\"/bin/echo\",\"timeout_ms\":5000}").0
+        assert extension_registry_register("untrusted", ws.clone(), "mcp", "hidden_server", "{\"transport\":\"stdio\",\"command\":\"/bin/echo\"}").0
+
+        let declaration = "{\"name\":\"session_srv\",\"transport\":\"stdio\",\"command\":\"/bin/echo\"}"
+        assert register_extension_mcp_server("s1", "demo", declaration)
+        let names = mcp_effective_server_names(ws.clone(), "s1")
+        assert names.len() == 3u64
+        assert names.contains("file_srv") && names.contains("session_srv") && names.contains("reg_server")
+        assert !names.contains("hidden_server")
+
+        assert unregister_extension_mcp_server("s1", "demo", "session_srv")
+        let after_remove = mcp_effective_server_names(ws.clone(), "s1")
+        assert after_remove.len() == 2u64 && after_remove.contains("file_srv") && after_remove.contains("reg_server")
+        assert !after_remove.contains("session_srv")
+        assert unregister_extension_mcp_server("s1", "demo", "missing_srv")
+        assert !register_extension_mcp_server("s1", "bad/name", declaration)
+
+        let (declared, declared_error) = extension_mcp_declarations_in("demo", ws.clone(), false)
+        assert declared_error is .None
+        let declared_names = Vec.new<str>()
+        for row in declared.view_of() { declared_names.push(row.name.clone()) }
+        assert declared_names.len() == 1u64 && declared_names[0] == "reg_server"
+
+        let refreshed = refresh_extension_mcp_session_in(ws.clone(), "s2", false)
+        let refreshed_names = Vec.new<str>()
+        for row in refreshed.view_of() { refreshed_names.push(row.name.clone()) }
+        assert refreshed_names.contains("reg_server")
+        let effective = mcp_effective_server_names(ws.clone(), "s2")
+        assert effective.contains("file_srv") && effective.contains("reg_server")
+    }
+}
+
+test "network MCP registry rows require approval across declarations and session refresh" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Clock.Live, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-extension-mcp-network")?
+        defer temp.close()?
+        std.sys.Env.Test.set("HARNESS_AGENT_DIR", temp.path().clone())
+        let ws = std.path.join(temp.path(), "workspace")
+        std.sys.Env.Test.set("HARNESS_WORKSPACE", ws.clone())
+
+        let plain = mcp_test_manifest("plain", ["mcp"])
+        let net = mcp_test_manifest("net", ["mcp"])
+        net.permissions = ["network"]
+        let lock = ExtensionLock {
+            format_version: EXTENSION_FORMAT_VERSION,
+            extensions: [
+                LockedExtension { manifest: plain, enabled: true, trusted: true },
+                LockedExtension { manifest: net, enabled: true, trusted: true },
+            ],
+        }
+        let root = std.path.join(temp.path(), "extensions")
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Fs.write(std.path.join(root, "lock.json"), std.bytes.of_str(std.json.encode(lock)))?
+
+        assert extension_registry_register("plain", ws.clone(), "mcp", "plain_server", "{\"transport\":\"stdio\",\"command\":\"/bin/echo\"}").0
+        assert extension_registry_register("net", ws.clone(), "mcp", "net_server", "{\"transport\":\"stdio\",\"command\":\"/bin/echo\"}").0
+
+        let (denied_rows, denied_error) = extension_mcp_declarations_in("net", ws.clone(), false)
+        assert denied_rows.is_empty() && denied_error is .Some(_)
+        let (approved_rows, approved_error) = extension_mcp_declarations_in("net", ws.clone(), true)
+        assert approved_error is .None && approved_rows.len() == 1u64 && approved_rows[0].name == "net_server"
+
+        let denied_refresh = refresh_extension_mcp_session_in(ws.clone(), "net-deny", false)
+        let denied_names = Vec.new<str>()
+        for row in denied_refresh.view_of() { denied_names.push(row.name.clone()) }
+        assert denied_names.contains("plain_server") && !denied_names.contains("net_server")
+
+        let approved_refresh = refresh_extension_mcp_session_in(ws.clone(), "net-approve", true)
+        let approved_names = Vec.new<str>()
+        for row in approved_refresh.view_of() { approved_names.push(row.name.clone()) }
+        assert approved_names.contains("plain_server") && approved_names.contains("net_server")
+
+        let cleared = refresh_extension_mcp_session_in(ws.clone(), "net-approve", false)
+        let cleared_names = Vec.new<str>()
+        for row in cleared.view_of() { cleared_names.push(row.name.clone()) }
+        assert cleared_names.contains("plain_server") && !cleared_names.contains("net_server")
+
+        let rows_denied = mcp_session_rows(ws.clone(), "net-approve", false, false)
+        for row in rows_denied.view_of() { assert row.name != "net_server" }
+
+        assert register_extension_mcp_server("net-direct", "net", "{\"name\":\"net_direct\",\"transport\":\"stdio\",\"command\":\"/bin/echo\"}")
+        let direct_denied = mcp_session_rows(ws.clone(), "net-direct", false, false)
+        for row in direct_denied.view_of() { assert row.name != "net_direct" }
+        let direct_allowed = mcp_session_rows(ws.clone(), "net-direct", true, false)
+        let saw_direct = false
+        for row in direct_allowed.view_of() { if row.name == "net_direct" { saw_direct = true } }
+        assert saw_direct
+    }
+}

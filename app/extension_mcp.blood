@@ -189,11 +189,157 @@ priv fn mcp_rows_from_cursor(extension: str, cursor: std.json.Cursor) -> Vec<Mcp
     out
 }
 
+priv fn mcp_registry_row(extension: str, name: str, payload: str) -> Option<McpSessionRow> {
+    if !valid_session_dir_name(name.clone()) { return .None }
+    let trimmed = payload.trim().clone()
+    if trimmed.is_empty() || trimmed.len() > harness.extension.MAX_MESSAGE_BYTES { return .None }
+    if !trimmed.starts_with("{") || !trimmed.ends_with("}") { return .None }
+    let direct = mcp_row_from_declaration(extension.clone(), trimmed.clone())
+    if direct is .Some(row) {
+        if row.name == name { return .Some(row) }
+        return .None
+    }
+    let value_opt = json_value_parse(trimmed.clone())
+    let .Some(value) = value_opt else { return .None }
+    if !value.is_object() { return .None }
+    if value.get_view("name") is .Some(_) { return .None }
+    let inner = trimmed[1u64..trimmed.len() - 1u64].trim().clone()
+    let wrapped = if inner.is_empty() {
+        "{\"name\":${std.json.encode<str>(name.clone())}}"
+    } else {
+        "{\"name\":${std.json.encode<str>(name.clone())},${inner}}"
+    }
+    let parsed = mcp_row_from_declaration(extension, wrapped)
+    let .Some(row) = parsed else { return .None }
+    if row.name != name { return .None }
+    .Some(row)
+}
+
+priv fn extension_network_requires_approval(extension: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if extension.is_empty() { return false }
+    let loaded = locked_extension_loaded(extension)
+    let .Some(locked) = loaded else { return false }
+    if !locked.enabled || !locked.trusted { return false }
+    manifest_has_permission(locked.manifest, "network")
+}
+
+priv fn mcp_session_row_network_allowed(row: McpSessionRow, approved: bool) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if approved || !row.source.starts_with("extension:") { return true }
+    let extension = row.source[10..].clone()
+    !extension_network_requires_approval(extension)
+}
+
+priv fn registry_mcp_rows_for(workspace: str, extension: str, approved: bool) -> Vec<McpSessionRow> needs { std.sys.Env, std.sys.Fs } {
+    let out = Vec.new<McpSessionRow>()
+    let loaded = locked_extension_loaded(extension.clone())
+    let .Some(locked) = loaded else { return out }
+    if !locked.enabled || !locked.trusted { return out }
+    if !manifest_declares_capability(locked.manifest, "mcp") { return out }
+    if !approved && manifest_has_permission(locked.manifest, "network") { return out }
+    let entries = extension_registry_load(workspace)
+    for registration in entries.view_of() {
+        if out.len() >= MAX_EXTENSION_MCP_SERVERS { break }
+        if registration.kind != "mcp" || registration.extension != extension { continue }
+        let parsed = mcp_registry_row(extension.clone(), registration.name.clone(), registration.payload.clone())
+        let .Some(row) = parsed else { continue }
+        let duplicate = for existing in out.view_of() {
+            if existing.name == row.name { break true }
+        } else {
+            false
+        }
+        if !duplicate { out.push(row) }
+    }
+    out
+}
+
+/// Bounded deduplicated `mcp_servers_change` payload from server names.
+pub fn mcp_servers_change_payload(servers: [str]) -> str {
+    let bounded = Vec.new<str>()
+    for name in servers {
+        if bounded.len() >= harness.extension.MAX_HOOK_LIST_ITEMS { break }
+        if !mcp_text_clean(name.clone(), harness.extension.MAX_HOOK_NAME_BYTES, false) { continue }
+        if !bounded.contains(name.clone()) { bounded.push(name.clone()) }
+    }
+    std.json.encode(harness.extension.HookMcpServers { servers: bounded })
+}
+
+/// Observational top-level emitter. Callers are limited to top-level MCP
+/// mutation/refresh entry points; internal declaration cores never emit, and
+/// hook sidecars cannot synchronously re-enter these functions, so recursion
+/// is structurally avoided without mutable process-global state.
+priv fn mcp_servers_change_emit(workspace: str, servers: [str], approved: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let payload = mcp_servers_change_payload(servers)
+    let _ = harness.app.run_extension_hooks_in(workspace, "mcp_servers_change", payload, approved)
+}
+
+/// Dynamic registry entries of kind `mcp` for enabled, trusted extensions that
+/// declare the `mcp` capability, validated through the same declaration parser.
+priv fn registry_mcp_names(workspace: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let names = Vec.new<str>()
+    let entries = extension_registry_load(workspace)
+    if entries.is_empty() { return names }
+    let loaded = load_lock_option()
+    let .Some(lock) = loaded else { return names }
+    for entry in lock.extensions.view_of() {
+        if !entry.enabled || !entry.trusted { continue }
+        if !manifest_declares_capability(entry.manifest, "mcp") { continue }
+        if manifest_has_permission(entry.manifest, "network") { continue }
+        for registration in entries.view_of() {
+            if registration.kind != "mcp" || registration.extension != entry.manifest.id { continue }
+            let parsed = mcp_registry_row(registration.extension.clone(), registration.name.clone(), registration.payload.clone())
+            if parsed is .Some(row) && !names.contains(row.name.clone()) { names.push(row.name) }
+        }
+    }
+    names
+}
+
+/// Resulting effective MCP server names for a workspace/session, including
+/// file config, session extension registrations, and dynamic registry entries.
+pub fn mcp_effective_server_names(workspace: str, session: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let names = Vec.new<str>()
+    for row in mcp_session_rows(workspace.clone(), session, false, false).view_of() {
+        if names.len() >= harness.extension.MAX_HOOK_LIST_ITEMS { break }
+        if !names.contains(row.name.clone()) { names.push(row.name.clone()) }
+    }
+    for name in registry_mcp_names(workspace).view_of() {
+        if names.len() >= harness.extension.MAX_HOOK_LIST_ITEMS { break }
+        if !names.contains(name.clone()) { names.push(name.clone()) }
+    }
+    names
+}
+
+priv fn mcp_session_change_emit(workspace: str, session: str, approved: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let names = mcp_effective_server_names(workspace.clone(), session)
+    mcp_servers_change_emit(workspace, names.view_of(), approved)
+}
+
 /// Query one extension's `mcp` capability. The `servers` response is an array
 /// (or `{"servers":[...]}`) of declarations; v2 notifications
 /// `mcp.register` / `mcp.unregister` dynamically update the returned set.
+/// Registry entries of kind mcp owned by the extension are merged in; when the
+/// sidecar is unavailable, registry-only declarations still succeed.
 pub fn extension_mcp_declarations(extension: str, approved: bool) -> (Vec<McpSessionRow>, Option<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
-    let host_context = extension_host_context_from_payload(std.sys.Env.var("PWD") ?? ".", "{}")
+    extension_mcp_declarations_in(extension, extension_current_workspace(), approved)
+}
+
+pub fn extension_mcp_declarations_in(extension: str, workspace: str, approved: bool) -> (Vec<McpSessionRow>, Option<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let (rows, error) = extension_mcp_declarations_in_core(extension, workspace, approved)
+    if error.is_none() {
+        let names = Vec.new<str>()
+        for row in rows.view_of() {
+            if names.len() >= harness.extension.MAX_HOOK_LIST_ITEMS { break }
+            if !names.contains(row.name.clone()) { names.push(row.name.clone()) }
+        }
+        mcp_servers_change_emit(workspace, names.view_of(), approved)
+    }
+    (rows, error)
+}
+
+priv fn extension_mcp_declarations_in_core(extension: str, workspace: str, approved: bool) -> (Vec<McpSessionRow>, Option<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    if !approved && extension_network_requires_approval(extension.clone()) {
+        return (Vec.new<McpSessionRow>(), .Some(NETWORK_PERMISSION_DENIED))
+    }
+    let host_context = extension_host_context_for_request(workspace.clone(), extension.clone(), "{}")
     let host_json = std.json.encode<ExtensionHostContext>(host_context)
     let response_opt: Option<harness.extension.Response> = .None
     let error_opt: Option<harness.extension.ClientError> = .None
@@ -205,6 +351,8 @@ pub fn extension_mcp_declarations(extension: str, approved: bool) -> (Vec<McpSes
     } else {
         let (resident_opt, open_error) = open_extension_resident_error(extension.clone(), "mcp", approved, "extension MCP resident failed to open")
         let .Some(resident) = resident_opt else {
+            let registry_rows = registry_mcp_rows_for(workspace.clone(), extension.clone(), approved)
+            if !registry_rows.is_empty() { return (registry_rows, .None) }
             return (Vec.new<McpSessionRow>(), open_error)
         }
         let outcome = Resident.call_capture_host(move resident, "mcp", "servers", "{}", 10_000_000_000u64, host_json)
@@ -216,6 +364,8 @@ pub fn extension_mcp_declarations(extension: str, approved: bool) -> (Vec<McpSes
     }
     let (reply_opt, reply_error) = extension_reply_result(response_opt, error_opt, "extension MCP returned no response")
     let .Some(reply) = reply_opt else {
+        let registry_rows = registry_mcp_rows_for(workspace.clone(), extension.clone(), approved)
+        if !registry_rows.is_empty() { return (registry_rows, .None) }
         return (Vec.new<McpSessionRow>(), reply_error)
     }
     let rows = Vec.new<McpSessionRow>()
@@ -233,6 +383,8 @@ pub fn extension_mcp_declarations(extension: str, approved: bool) -> (Vec<McpSes
         }
     }
     let .Some(initial_rows) = parsed_opt else {
+        let registry_rows = registry_mcp_rows_for(workspace.clone(), extension.clone(), approved)
+        if !registry_rows.is_empty() { return (registry_rows, .None) }
         return (Vec.new<McpSessionRow>(), .Some("extension MCP registration response is invalid"))
     }
     for row in initial_rows.view_of() { rows.push(row.clone()) }
@@ -261,6 +413,15 @@ pub fn extension_mcp_declarations(extension: str, approved: bool) -> (Vec<McpSes
                 rows = kept
             }
         }
+    }
+    for registration in registry_mcp_rows_for(workspace.clone(), extension.clone(), approved).view_of() {
+        if rows.len() >= MAX_EXTENSION_MCP_SERVERS { break }
+        let duplicate = for existing in rows.view_of() {
+            if existing.name == registration.name { break true }
+        } else {
+            false
+        }
+        if !duplicate { rows.push(registration.clone()) }
     }
     (rows, .None)
 }
@@ -319,6 +480,10 @@ priv fn save_mcp_session_entries(session: str, entries: Vec<McpSessionEntry>) ->
 /// dynamic register/unregister notifications. File-configured servers are not
 /// written here; precedence is applied when producing rows.
 pub fn refresh_extension_mcp_session(session: str, approved: bool) -> Vec<McpSessionRow> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    refresh_extension_mcp_session_in(extension_current_workspace(), session, approved)
+}
+
+pub fn refresh_extension_mcp_session_in(workspace: str, session: str, approved: bool) -> Vec<McpSessionRow> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
     let existing = load_mcp_session_entries(session.clone())
     let kept = Vec.new<McpSessionEntry>()
     for entry in existing.view_of() {
@@ -327,11 +492,16 @@ pub fn refresh_extension_mcp_session(session: str, approved: bool) -> Vec<McpSes
     }
     let fresh_entries = Vec.new<McpSessionEntry>()
     let loaded = load_lock_option()
-    let .Some(lock) = loaded else { save_mcp_session_entries(session, kept); return Vec.new<McpSessionRow>() }
+    let .Some(lock) = loaded else {
+        let _ = save_mcp_session_entries(session.clone(), kept)
+        mcp_session_change_emit(workspace, session, approved)
+        return Vec.new<McpSessionRow>()
+    }
     for entry in lock.extensions.view_of() {
         if !entry.enabled || !entry.trusted { continue }
         if !manifest_declares_capability(entry.manifest, "mcp") { continue }
-        let (rows, error) = extension_mcp_declarations(entry.manifest.id.clone(), approved)
+        if !approved && manifest_has_permission(entry.manifest, "network") { continue }
+        let (rows, error) = extension_mcp_declarations_in_core(entry.manifest.id.clone(), workspace.clone(), approved)
         if error is .None {
             for row in rows.view_of() {
                 if fresh_entries.len() >= MAX_EXTENSION_MCP_SERVERS { break }
@@ -348,7 +518,8 @@ pub fn refresh_extension_mcp_session(session: str, approved: bool) -> Vec<McpSes
     let all = Vec.new<McpSessionEntry>()
     for entry in kept.view_of() { all.push(entry.clone()) }
     for entry in fresh_entries.view_of() { all.push(entry.clone()) }
-    let _ = save_mcp_session_entries(session, all.clone())
+    let _ = save_mcp_session_entries(session.clone(), all.clone())
+    mcp_session_change_emit(workspace, session, approved)
     extension_rows_from_entries(all)
 }
 
@@ -389,22 +560,28 @@ priv fn filter_extension_mcp_entries(existing: Vec<McpSessionEntry>, extension: 
 }
 
 /// Register or replace one extension MCP declaration in the current session.
-pub fn register_extension_mcp_server(session: str, extension: str, declaration_json: str) -> bool needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+/// Emits observational `mcp_servers_change` after a successful save.
+pub fn register_extension_mcp_server(session: str, extension: str, declaration_json: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
     if !valid_session_dir_name(extension.clone()) { return false }
     let parsed = mcp_row_from_declaration(extension.clone(), declaration_json.clone())
     let .Some(row) = parsed else { return false }
     let (kept, _) = filter_extension_mcp_entries(load_mcp_session_entries(session.clone()), extension.clone(), row.name.clone())
     if kept.len() >= MAX_EXTENSION_MCP_SERVERS { return false }
     kept.push(McpSessionEntry { source: "extension:${extension}", declaration: declaration_json.clone() })
-    save_mcp_session_entries(session, kept)
+    let saved = save_mcp_session_entries(session.clone(), kept)
+    if saved { mcp_session_change_emit(extension_current_workspace(), session.clone(), false) }
+    saved
 }
 
 /// Unregister one server owned by an extension for the current session.
-pub fn unregister_extension_mcp_server(session: str, extension: str, server_name: str) -> bool needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+/// Emits observational `mcp_servers_change` after a successful removal.
+pub fn unregister_extension_mcp_server(session: str, extension: str, server_name: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
     if !valid_session_dir_name(extension.clone()) || !valid_session_dir_name(server_name.clone()) { return false }
     let (kept, removed) = filter_extension_mcp_entries(load_mcp_session_entries(session.clone()), extension.clone(), server_name.clone())
     if !removed { return true }
-    save_mcp_session_entries(session, kept)
+    let saved = save_mcp_session_entries(session.clone(), kept)
+    if saved { mcp_session_change_emit(extension_current_workspace(), session.clone(), false) }
+    saved
 }
 
 priv fn mcp_config_rows_from_bytes(bytes: [u8], source: str) -> Vec<McpSessionRow> {
@@ -445,7 +622,7 @@ priv fn read_mcp_config_rows(path: str, source: str) -> Vec<McpSessionRow> needs
 /// extension session registrations (file config always wins). Rows carry
 /// source attribution: file:user, file:project, extension:<id>.
 pub fn mcp_session_rows(workspace: str, session: str, approved: bool, refresh: bool) -> Vec<McpSessionRow> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
-    if refresh { let _ = refresh_extension_mcp_session(session.clone(), approved) }
+    if refresh { let _ = refresh_extension_mcp_session_in(workspace.clone(), session.clone(), approved) }
     let file_rows = Vec.new<McpSessionRow>()
     let root_opt: Option<str> = try harness_config_root()
     if root_opt is .Some(root) {
@@ -477,6 +654,7 @@ pub fn mcp_session_rows(workspace: str, session: str, approved: bool, refresh: b
         out.push(row.clone())
     }
     for row in extension_rows.view_of() {
+        if !mcp_session_row_network_allowed(row.clone(), approved) { continue }
         if names.contains(row.name.clone()) { continue }
         names.push(row.name.clone())
         out.push(row.clone())

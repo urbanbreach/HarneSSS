@@ -1,0 +1,839 @@
+namespace harness.app
+
+// Workspace-keyed dynamic extension registration. Every extension capability
+// surface (tools, commands, shortcuts, providers, MCP servers, renderers) can
+// be contributed out-of-band without a running sidecar. State lives under the
+// harness state root at extension-registry/<sha256(workspace)>.json and is
+// written atomically with private permissions. Malformed or oversized state
+// fails closed (loads as empty, mutations refuse to overwrite).
+
+pub const EXTENSION_REGISTRY_FORMAT_VERSION: u64 = 1u64
+pub const MAX_EXTENSION_REGISTRY_ENTRIES: u64 = 256u64
+pub const MAX_EXTENSION_REGISTRY_BYTES: u64 = 1_048_576u64
+pub const MAX_EXTENSION_REGISTRY_PAYLOAD_BYTES: u64 = 65_536u64
+pub const MAX_EXTENSION_TOOL_STATE_BYTES: u64 = 1_048_576u64
+pub const MAX_EXTENSION_TOOL_STATES: u64 = 256u64
+pub const MAX_EXTENSION_REGISTRY_WORKSPACES: u64 = 4096u64
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct ExtensionRegistration {
+    pub extension: str,
+    pub workspace: str,
+    pub kind: str,
+    pub name: str,
+    pub payload: str,
+    pub updated_ms: u64 = 0u64
+}
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct ExtensionRegistryFile {
+    pub format_version: u64,
+    pub workspace: str,
+    pub entries: Vec<ExtensionRegistration>
+}
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct ExtensionToolState {
+    pub extension: str,
+    pub tool: str,
+    pub active: bool
+}
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct ExtensionToolStateFile {
+    pub format_version: u64,
+    pub workspace: str,
+    pub tools: Vec<ExtensionToolState>
+}
+
+pub fn extension_registry_kind_valid(kind: str) -> bool {
+    str_list_contains(["tool", "command", "shortcut", "provider", "mcp", "renderer", "flag", "pending_namespace"], kind)
+}
+
+/// Registry entry names are stable opaque-ish identifiers (tool names, command
+/// names, chords, provider/server/renderer names). They are bounded printable
+/// ASCII without path traversal or whitespace.
+pub fn extension_registry_name_valid(name: str) -> bool {
+    if name.is_empty() || name.len() > 128u64 || name == "." || name == ".." { return false }
+    for scalar in name.chars() {
+        let valid = (scalar >= 'a' && scalar <= 'z') || (scalar >= 'A' && scalar <= 'Z')
+            || (scalar >= '0' && scalar <= '9')
+            || scalar == '.' || scalar == '_' || scalar == '-' || scalar == ':'
+            || scalar == '+' || scalar == '@'
+        if !valid { return false }
+    }
+    true
+}
+
+priv fn extension_registry_workspace_valid(workspace: str) -> bool {
+    if workspace.is_empty() || workspace.len() > 4096u64 { return false }
+    for scalar in workspace.chars() {
+        if scalar < 0x20u32 || scalar == 0x7fu32 { return false }
+    }
+    true
+}
+
+/// State root shared with extension-mcp: HARNESS_AGENT_DIR wins, then
+/// XDG_STATE_HOME/harness, then HOME/.local/state/harness.
+priv fn extension_registry_root() -> Option<str> needs { std.sys.Env } {
+    let state = match std.sys.Env.var("HARNESS_AGENT_DIR") {
+        .Some(path) if path.starts_with("/") && path.len() > 1u64 => std.path.join(path, "extension-registry"),
+        _ => match std.sys.Env.var("XDG_STATE_HOME") {
+            .Some(path) if path.starts_with("/") => std.path.join(path, "harness/extension-registry"),
+            _ => match std.sys.Env.var("HOME") {
+                .Some(path) if path.starts_with("/") => std.path.join(path, ".local/state/harness/extension-registry"),
+                _ => return .None,
+            },
+        },
+    }
+    .Some(state)
+}
+
+priv fn extension_registry_lock_at(root: str) -> Option<std.os.Fd> needs { std.sys.Fs, std.os.Libc } {
+    let made: Option<()> = try {
+        std.sys.Fs.make_dir_all(root.clone())?
+        .Some(())
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if made.is_none() { return .None }
+    let lock_path = std.path.join(root, "lock")
+    let opened: Option<std.os.Fd> = try {
+        .Some(std.sys.Fs.open(lock_path.clone(), std.sys.OpenHow.ReadWriteCreateNoFollow)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(fd) = opened else { return .None }
+    let locked: Option<()> = try {
+        harness.tools.fchmod_borrowed(fd.borrow(), 384u32)?
+        std.sys.Fs.lock(fd, std.os.FlockMode.Exclusive)?
+        .Some(())
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.os.Errno { .. } => .None,
+    }
+    if locked.is_none() {
+        harness.tools.close_fd_safe(move fd)
+        return .None
+    }
+    .Some(fd)
+}
+
+priv fn extension_registry_lock() -> Option<std.os.Fd> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let root = extension_registry_root() ?? return .None
+    extension_registry_lock_at(root)
+}
+
+priv fn extension_registry_file_present(path: str) -> Option<bool> needs { std.sys.Fs } {
+    let present: Option<bool> = try {
+        .Some(std.sys.Fs.exists(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    present
+}
+
+priv fn extension_registry_file_workspace(bytes: [u8]) -> Option<str> {
+    let text_opt = utf8_text(bytes)
+    let .Some(text) = text_opt else { return .None }
+    let .Some(value) = json_value_parse(text) else { return .None }
+    if !value.is_object() { return .None }
+    let field = value.get_view("workspace") ?? return .None
+    if !field.is_str() { return .None }
+    field.as_str()
+}
+
+pub fn extension_registry_path(workspace: str) -> Option<str> needs { std.sys.Env } {
+    if !extension_registry_workspace_valid(workspace.clone()) { return .None }
+    let root = extension_registry_root() ?? return .None
+    let digest = harness.crypto.sha256_hex(std.bytes.of_str(workspace).view_of())
+    .Some(std.path.join(root, "${digest}.json"))
+}
+
+pub fn extension_tool_state_path(workspace: str) -> Option<str> needs { std.sys.Env } {
+    if !extension_registry_workspace_valid(workspace.clone()) { return .None }
+    let root = extension_registry_root() ?? return .None
+    let digest = harness.crypto.sha256_hex(std.bytes.of_str(workspace).view_of())
+    .Some(std.path.join(root, "${digest}.tools.json"))
+}
+
+/// Best-effort default workspace for internal callers that do not receive one
+/// explicitly (the CLI and runtime export explicit workspace variants).
+pub fn extension_current_workspace() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("HARNESS_WORKSPACE") {
+        .Some(path) if !path.is_empty() => return path.clone(),
+        _ => (),
+    }
+    match std.sys.Env.var("PWD") {
+        .Some(path) if !path.is_empty() => return path.clone(),
+        _ => (),
+    }
+    "."
+}
+
+pub fn extension_registry_payload_valid(payload: str) -> bool {
+    if payload.is_empty() || payload.len() > MAX_EXTENSION_REGISTRY_PAYLOAD_BYTES { return false }
+    let trimmed = payload.trim().clone()
+    if trimmed.is_empty() { return false }
+    let bytes = std.bytes.of_str(trimmed)
+    let outcome: Option<bool> = try {
+        let root = std.json.Cursor.new(bytes)
+        .Some(root.kind()? == .Object && root.raw()?.len() == bytes.len())
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    outcome ?? false
+}
+
+@derive(Eq)
+pub struct ExtensionRegistryFlagSpec {
+    pub description: str,
+    pub kind: str,
+    pub default_bool: bool,
+    pub default_str: str
+}
+
+priv fn extension_registry_description_valid(description: str) -> bool {
+    if description.is_empty() || description.trim().is_empty() { return false }
+    harness.app.ui_safe_text(description, 4096u64)
+}
+
+/// Validate one flag registry payload (a JSON object with exactly
+/// description/type/default). Deterministic, strict, and fail-closed.
+pub fn extension_registry_flag_spec(payload: str) -> Option<ExtensionRegistryFlagSpec> {
+    if payload.is_empty() || payload.len() > MAX_EXTENSION_REGISTRY_PAYLOAD_BYTES { return .None }
+    let trimmed = payload.trim().clone()
+    if trimmed.is_empty() { return .None }
+    let outcome: Option<ExtensionRegistryFlagSpec> = try {
+        let root = json_object_cursor(std.bytes.of_str(trimmed.clone()), "flag payload must be one JSON object")?
+        harness.tools.strict_fields_unique(root, ["description", "type", "default"], "unknown flag field", "duplicate flag field")?
+        let description_opt = root.opt_str("description")?
+        let .Some(description) = description_opt else { fail std.sys.io(std.sys.IoKind.Invalid, "flag payload requires description") }
+        if !extension_registry_description_valid(description.clone()) {
+            fail std.sys.io(std.sys.IoKind.Invalid, "flag description is invalid")
+        }
+        let kind_opt = root.opt_str("type")?
+        let .Some(kind) = kind_opt else { fail std.sys.io(std.sys.IoKind.Invalid, "flag payload requires type") }
+        if kind != "boolean" && kind != "string" {
+            fail std.sys.io(std.sys.IoKind.Invalid, "flag type must be boolean or string")
+        }
+        let default_opt = root.opt_field("default")?
+        let .Some(default) = default_opt else { fail std.sys.io(std.sys.IoKind.Invalid, "flag payload requires default") }
+        let default_bool = false
+        let default_str = ""
+        if kind == "boolean" {
+            if default.kind()? != .Bool {
+                fail std.sys.io(std.sys.IoKind.Invalid, "boolean flag default must be a boolean")
+            }
+            default_bool = default.as_bool()?
+        } else {
+            if default.kind()? != .Str {
+                fail std.sys.io(std.sys.IoKind.Invalid, "string flag default must be a string")
+            }
+            let value = default.as_str()?
+            if !harness.app.ui_safe_text(value.clone(), 4096u64) {
+                fail std.sys.io(std.sys.IoKind.Invalid, "string flag default is invalid")
+            }
+            default_str = value.clone()
+        }
+        .Some(ExtensionRegistryFlagSpec {
+            description: description.clone(),
+            kind: kind.clone(),
+            default_bool,
+            default_str,
+        })
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.json.Bad { .. } => .None,
+    }
+    outcome
+}
+
+/// Validate one pending_namespace registry payload (a JSON object with exactly
+/// a bounded description). Deterministic and fail-closed.
+pub fn extension_registry_pending_description(payload: str) -> Option<str> {
+    if payload.is_empty() || payload.len() > MAX_EXTENSION_REGISTRY_PAYLOAD_BYTES { return .None }
+    let trimmed = payload.trim().clone()
+    if trimmed.is_empty() { return .None }
+    let outcome: Option<str> = try {
+        let root = json_object_cursor(std.bytes.of_str(trimmed.clone()), "pending namespace payload must be one JSON object")?
+        harness.tools.strict_fields_unique(root, ["description"], "unknown pending namespace field", "duplicate pending namespace field")?
+        let description_opt = root.opt_str("description")?
+        let .Some(description) = description_opt else { fail std.sys.io(std.sys.IoKind.Invalid, "pending namespace payload requires description") }
+        if !extension_registry_description_valid(description.clone()) {
+            fail std.sys.io(std.sys.IoKind.Invalid, "pending namespace description is invalid")
+        }
+        .Some(description.clone())
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.json.Bad { .. } => .None,
+    }
+    outcome
+}
+
+priv fn extension_registry_kind_payload_valid(kind: str, payload: str) -> bool {
+    if kind == "flag" { return extension_registry_flag_spec(payload).is_some() }
+    if kind == "pending_namespace" { return extension_registry_pending_description(payload).is_some() }
+    true
+}
+
+priv fn extension_registry_entry_valid(entry: ExtensionRegistration, workspace: str) -> bool {
+    if !valid_name(entry.extension.clone()) { return false }
+    if entry.workspace != workspace || !extension_registry_kind_valid(entry.kind.clone()) { return false }
+    if !extension_registry_name_valid(entry.name.clone()) { return false }
+    if !extension_registry_payload_valid(entry.payload.clone()) { return false }
+    extension_registry_kind_payload_valid(entry.kind.clone(), entry.payload.clone())
+}
+
+pub fn extension_registry_decode(bytes: [u8], workspace: str) -> Option<ExtensionRegistryFile> {
+    if bytes.len() == 0u64 || bytes.len() > MAX_EXTENSION_REGISTRY_BYTES { return .None }
+    let outcome: Option<ExtensionRegistryFile> = try {
+        let _ = json_object_cursor(bytes, "extension registry must be one JSON object")?
+        let text_opt = utf8_text(bytes)
+        let .Some(text) = text_opt else { return .None }
+        let file = std.json.decode<ExtensionRegistryFile>(text)?
+        if file.format_version != EXTENSION_REGISTRY_FORMAT_VERSION || file.workspace != workspace || file.entries.len() > MAX_EXTENSION_REGISTRY_ENTRIES {
+            return .None
+        }
+        for index in 0..file.entries.len() {
+            let entry = file.entries[index]
+            if !extension_registry_entry_valid(entry.clone(), workspace.clone()) { return .None }
+            for previous in 0..index {
+                let other = file.entries[previous]
+                if other.extension == entry.extension && other.kind == entry.kind && other.name == entry.name { return .None }
+            }
+        }
+        .Some(file)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.json.Bad { .. } => .None,
+    }
+    outcome
+}
+
+/// Missing state loads as an empty registry; malformed/oversized/badly
+/// permissioned state loads as empty (fail closed, never partially trusted).
+pub fn extension_registry_load(workspace: str) -> Vec<ExtensionRegistration> needs { std.sys.Env, std.sys.Fs } {
+    let path_opt = extension_registry_path(workspace.clone())
+    let .Some(path) = path_opt else { return Vec.new<ExtensionRegistration>() }
+    let bytes_opt = read_bounded_optional(path, MAX_EXTENSION_REGISTRY_BYTES)
+    let .Some(bytes) = bytes_opt else { return Vec.new<ExtensionRegistration>() }
+    let file_opt = extension_registry_decode(bytes.view_of(), workspace.clone())
+    let .Some(file) = file_opt else { return Vec.new<ExtensionRegistration>() }
+    file.entries
+}
+
+/// Alias kept for the shared Wave 2 registry contract.
+pub fn extension_registry_entries(workspace: str) -> Vec<ExtensionRegistration> needs { std.sys.Env, std.sys.Fs } {
+    extension_registry_load(workspace)
+}
+
+priv fn extension_registry_now_ms() -> u64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns <= 0i64 { return 0u64 }
+    (ns / 1_000_000i64).to_u64()
+}
+
+/// Strict read for mutations: a missing file is an empty registry, malformed
+/// state fails with an error so it is never silently discarded.
+priv fn extension_registry_read_for_update(path: str, workspace: str) -> Option<ExtensionRegistryFile> needs { std.sys.Fs } {
+    let bytes_opt: Option<std.bytes.Bytes> = try {
+        .Some(std.sys.Fs.read_regular_bounded_nofollow(path.clone(), MAX_EXTENSION_REGISTRY_BYTES)?)
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => return .Some(ExtensionRegistryFile {
+            format_version: EXTENSION_REGISTRY_FORMAT_VERSION,
+            workspace: workspace.clone(),
+            entries: Vec.new<ExtensionRegistration>(),
+        }),
+        std.sys.IoError { .. } => return .None,
+    }
+    let .Some(bytes) = bytes_opt else { return .None }
+    extension_registry_decode(bytes.view_of(), workspace)
+}
+
+priv fn extension_registry_write(path: str, file: ExtensionRegistryFile, workspace: str) -> (bool, str) needs { std.sys.Fs, std.os.Libc } {
+    let encoded = std.json.encode(file)
+    let bytes = std.text.into_bytes(encoded)
+    if extension_registry_decode(bytes.view_of(), workspace).is_none() {
+        return (false, "refusing to write an invalid extension registry")
+    }
+    let parent = std.path.parent(path.clone()) ?? "."
+    let saved: Option<()> = try {
+        std.sys.Fs.make_dir_all(parent)?
+        harness.tools.atomic_private_write(path.clone(), bytes.view_of(), 384u32, true)?
+        .Some(())
+    } catch {
+        std.sys.IoError { path: error_path, .. } => return (false, "extension registry write failed: ${error_path}"),
+    }
+    if saved.is_none() { return (false, "extension registry write failed") }
+    (true, "")
+}
+
+/// Register or replace one entry keyed by extension+workspace+kind+name.
+/// Returns (true, "") on success or (false, diagnostic) fail-closed.
+pub fn extension_registry_register(extension: str, workspace: str, kind: str, name: str, payload: str) -> (bool, str) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    if !valid_name(extension.clone()) { return (false, "invalid extension id") }
+    if !extension_registry_kind_valid(kind.clone()) { return (false, "unsupported extension registry kind") }
+    if !extension_registry_name_valid(name.clone()) { return (false, "invalid extension registry entry name") }
+    if !extension_registry_payload_valid(payload.clone()) { return (false, "extension registry payload must be a bounded JSON object") }
+    if !extension_registry_kind_payload_valid(kind.clone(), payload.clone()) {
+        if kind == "flag" { return (false, "invalid extension registry flag payload") }
+        if kind == "pending_namespace" { return (false, "invalid extension registry pending namespace payload") }
+        return (false, "invalid extension registry payload")
+    }
+    let path_opt = extension_registry_path(workspace.clone())
+    let .Some(path) = path_opt else { return (false, "extension registry path is unavailable") }
+    let lock_opt = extension_registry_lock()
+    let .Some(lock_fd) = lock_opt else { return (false, "extension registry lock is unavailable") }
+    defer harness.tools.close_fd_safe(move lock_fd)
+    let current_opt = extension_registry_read_for_update(path.clone(), workspace.clone())
+    let .Some(current) = current_opt else { return (false, "extension registry is malformed or unreadable") }
+    let now_ms = extension_registry_now_ms()
+    let entries = Vec.new<ExtensionRegistration>()
+    let replaced = false
+    for entry in current.entries.view_of() {
+        if entry.extension == extension && entry.kind == kind && entry.name == name {
+            entries.push(ExtensionRegistration {
+                extension: extension.clone(),
+                workspace: workspace.clone(),
+                kind: kind.clone(),
+                name: name.clone(),
+                payload: payload.clone(),
+                updated_ms: now_ms,
+            })
+            replaced = true
+        } else {
+            entries.push(entry.clone())
+        }
+    }
+    if !replaced {
+        if entries.len() >= MAX_EXTENSION_REGISTRY_ENTRIES { return (false, "extension registry is full") }
+        entries.push(ExtensionRegistration {
+            extension: extension.clone(),
+            workspace: workspace.clone(),
+            kind: kind.clone(),
+            name: name.clone(),
+            payload: payload.clone(),
+            updated_ms: now_ms,
+        })
+    }
+    extension_registry_write(path, ExtensionRegistryFile {
+        format_version: EXTENSION_REGISTRY_FORMAT_VERSION,
+        workspace: workspace.clone(),
+        entries,
+    }, workspace)
+}
+
+/// Remove one entry keyed by extension+workspace+kind+name.
+pub fn extension_registry_unregister(extension: str, workspace: str, kind: str, name: str) -> (bool, str) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let _ = extension_registry_now_ms()
+    if !valid_name(extension.clone()) { return (false, "invalid extension id") }
+    if !extension_registry_kind_valid(kind.clone()) { return (false, "unsupported extension registry kind") }
+    if !extension_registry_name_valid(name.clone()) { return (false, "invalid extension registry entry name") }
+    let path_opt = extension_registry_path(workspace.clone())
+    let .Some(path) = path_opt else { return (false, "extension registry path is unavailable") }
+    let lock_opt = extension_registry_lock()
+    let .Some(lock_fd) = lock_opt else { return (false, "extension registry lock is unavailable") }
+    defer harness.tools.close_fd_safe(move lock_fd)
+    let current_opt = extension_registry_read_for_update(path.clone(), workspace.clone())
+    let .Some(current) = current_opt else { return (false, "extension registry is malformed or unreadable") }
+    let entries = Vec.new<ExtensionRegistration>()
+    let removed = false
+    for entry in current.entries.view_of() {
+        if entry.extension == extension && entry.kind == kind && entry.name == name {
+            removed = true
+            continue
+        }
+        entries.push(entry.clone())
+    }
+    if !removed { return (false, "extension registry entry is not registered") }
+    extension_registry_write(path, ExtensionRegistryFile {
+        format_version: EXTENSION_REGISTRY_FORMAT_VERSION,
+        workspace: workspace.clone(),
+        entries,
+    }, workspace)
+}
+
+/// Remove every entry and tool activation override owned by one extension in
+/// this workspace. Missing state is a successful no-op.
+pub fn extension_registry_clear_extension(extension: str, workspace: str) -> (bool, str) needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    if !valid_name(extension.clone()) { return (false, "invalid extension id") }
+    let path_opt = extension_registry_path(workspace.clone())
+    let .Some(path) = path_opt else { return (false, "extension registry path is unavailable") }
+    let tools_path_opt = extension_tool_state_path(workspace.clone())
+    let .Some(tools_path) = tools_path_opt else { return (false, "extension tool state path is unavailable") }
+    let root_opt = extension_registry_root()
+    let .Some(root) = root_opt else { return (false, "extension registry path is unavailable") }
+    let root_present_opt = extension_registry_file_present(root.clone())
+    let .Some(root_present) = root_present_opt else { return (false, "extension registry is unreadable") }
+    if !root_present { return (true, "") }
+    let lock_opt = extension_registry_lock_at(root)
+    let .Some(lock_fd) = lock_opt else { return (false, "extension registry lock is unavailable") }
+    defer harness.tools.close_fd_safe(move lock_fd)
+    let reg_present_opt = extension_registry_file_present(path.clone())
+    let .Some(reg_present) = reg_present_opt else { return (false, "extension registry is unreadable") }
+    let tools_present_opt = extension_registry_file_present(tools_path.clone())
+    let .Some(tools_present) = tools_present_opt else { return (false, "extension tool state is unreadable") }
+    if !reg_present && !tools_present { return (true, "") }
+    if reg_present {
+        let current_opt = extension_registry_read_for_update(path.clone(), workspace.clone())
+        let .Some(current) = current_opt else { return (false, "extension registry is malformed or unreadable") }
+        let entries = Vec.new<ExtensionRegistration>()
+        for entry in current.entries.view_of() {
+            if entry.extension != extension { entries.push(entry.clone()) }
+        }
+        let (ok, message) = extension_registry_write(path, ExtensionRegistryFile {
+            format_version: EXTENSION_REGISTRY_FORMAT_VERSION,
+            workspace: workspace.clone(),
+            entries,
+        }, workspace.clone())
+        if !ok { return (false, message) }
+    }
+    if tools_present {
+        let tools_opt = extension_tool_state_read_for_update(tools_path.clone(), workspace.clone())
+        let .Some(current) = tools_opt else { return (false, "extension tool state is malformed or unreadable") }
+        let tools = Vec.new<ExtensionToolState>()
+        for item in current.tools.view_of() {
+            if item.extension != extension { tools.push(item.clone()) }
+        }
+        let (ok, message) = extension_tool_state_write(tools_path, ExtensionToolStateFile {
+            format_version: EXTENSION_REGISTRY_FORMAT_VERSION,
+            workspace: workspace.clone(),
+            tools,
+        }, workspace)
+        if !ok { return (false, message) }
+    }
+    (true, "")
+}
+
+/// Remove every registry entry and tool activation override owned by one
+/// extension across bounded workspace state files. Missing state is a no-op.
+pub fn extension_registry_clear_extension_all(extension: str) -> (bool, str) needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    if !valid_name(extension.clone()) { return (false, "invalid extension id") }
+    let root_opt = extension_registry_root()
+    let .Some(root) = root_opt else { return (false, "extension registry path is unavailable") }
+    let present_opt = extension_registry_file_present(root.clone())
+    let .Some(present) = present_opt else { return (false, "extension registry is unreadable") }
+    if !present { return (true, "") }
+    let lock_opt = extension_registry_lock_at(root.clone())
+    let .Some(lock_fd) = lock_opt else { return (false, "extension registry lock is unavailable") }
+    defer harness.tools.close_fd_safe(move lock_fd)
+    let listed_opt: Option<Vec<std.sys.DirEntry>> = try {
+        .Some(std.sys.Fs.list(root.clone())?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(listed) = listed_opt else { return (false, "extension registry listing failed") }
+    if listed.len() > MAX_EXTENSION_REGISTRY_WORKSPACES * 2u64 + 1u64 {
+        return (false, "extension registry has too many workspace files")
+    }
+    for entry in listed.view_of() {
+        if !(entry.kind is std.sys.FileKind.File) { continue }
+        let name = entry.name.clone()
+        if name == "lock" { continue }
+        let is_tool_state = name.ends_with(".tools.json")
+        let is_registry = !is_tool_state && name.ends_with(".json")
+        if !is_registry && !is_tool_state { continue }
+        let path = std.path.join(root.clone(), name)
+        if is_registry {
+            let bytes_opt = read_bounded_optional(path.clone(), MAX_EXTENSION_REGISTRY_BYTES)
+            let .Some(bytes) = bytes_opt else { continue }
+            let workspace_opt = extension_registry_file_workspace(bytes.view_of())
+            let .Some(workspace) = workspace_opt else { continue }
+            let file_opt = extension_registry_decode(bytes.view_of(), workspace.clone())
+            let .Some(file) = file_opt else { continue }
+            let kept = Vec.new<ExtensionRegistration>()
+            let changed = false
+            for item in file.entries.view_of() {
+                if item.extension == extension {
+                    changed = true
+                } else {
+                    kept.push(item.clone())
+                }
+            }
+            if !changed { continue }
+            let (ok, message) = extension_registry_write(path, ExtensionRegistryFile {
+                format_version: EXTENSION_REGISTRY_FORMAT_VERSION,
+                workspace: workspace.clone(),
+                entries: kept,
+            }, workspace)
+            if !ok { return (false, message) }
+        } else {
+            let bytes_opt = read_bounded_optional(path.clone(), MAX_EXTENSION_TOOL_STATE_BYTES)
+            let .Some(bytes) = bytes_opt else { continue }
+            let workspace_opt = extension_registry_file_workspace(bytes.view_of())
+            let .Some(workspace) = workspace_opt else { continue }
+            let file_opt = extension_registry_decode_tool_state(bytes.view_of(), workspace.clone())
+            let .Some(file) = file_opt else { continue }
+            let tools = Vec.new<ExtensionToolState>()
+            let changed = false
+            for item in file.tools.view_of() {
+                if item.extension == extension {
+                    changed = true
+                } else {
+                    tools.push(item.clone())
+                }
+            }
+            if !changed { continue }
+            let (ok, message) = extension_tool_state_write(path, ExtensionToolStateFile {
+                format_version: EXTENSION_REGISTRY_FORMAT_VERSION,
+                workspace: workspace.clone(),
+                tools,
+            }, workspace)
+            if !ok { return (false, message) }
+        }
+    }
+    (true, "")
+}
+
+/// Reset the workspace registry to an empty valid file.
+pub fn extension_registry_clear(workspace: str) -> (bool, str) needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let path_opt = extension_registry_path(workspace.clone())
+    let .Some(path) = path_opt else { return (false, "extension registry path is unavailable") }
+    let lock_opt = extension_registry_lock()
+    let .Some(lock_fd) = lock_opt else { return (false, "extension registry lock is unavailable") }
+    defer harness.tools.close_fd_safe(move lock_fd)
+    let file = ExtensionRegistryFile {
+        format_version: EXTENSION_REGISTRY_FORMAT_VERSION,
+        workspace: workspace.clone(),
+        entries: Vec.new<ExtensionRegistration>(),
+    }
+    extension_registry_write(path, file, workspace)
+}
+
+priv fn extension_registry_row_capability_active(lock: ExtensionLock, extension: str, capability: str) -> bool {
+    let locked_opt = locked_extension(lock, extension)
+    let .Some(locked) = locked_opt else { return false }
+    if !locked.enabled || !locked.trusted || locked.manifest.api_version < 3u64 { return false }
+    manifest_declares_capability(locked.manifest, capability)
+}
+
+/// Enabled, trusted API v3+ extensions that declared the `ui` capability and
+/// registered renderer descriptors. Returned rows carry the raw validated JSON
+/// object payload; UI consumers validate target/operation fields.
+pub fn extension_registry_renderer_rows(workspace: str) -> Vec<ExtensionRegistration> needs { std.sys.Env, std.sys.Fs } {
+    let out = Vec.new<ExtensionRegistration>()
+    let entries = extension_registry_load(workspace.clone())
+    let loaded = load_lock_option()
+    let .Some(lock) = loaded else { return out }
+    for entry in entries.view_of() {
+        if entry.kind != "renderer" { continue }
+        if !extension_registry_row_capability_active(lock.clone(), entry.extension.clone(), "ui") { continue }
+        if extension_registry_renderer_spec(entry.payload.clone()).is_none() { continue }
+        out.push(entry.clone())
+    }
+    out
+}
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct ExtensionRegistryRendererSpec {
+    pub target: str,
+    pub capability: str = "ui",
+    pub operation: str = "render",
+    pub name: str = ""
+}
+
+/// Validate one renderer registry payload (a JSON object with
+/// target/capability/operation and optional renderer name). Deterministic,
+/// fail-closed.
+pub fn extension_registry_renderer_spec(payload: str) -> Option<ExtensionRegistryRendererSpec> {
+    if payload.is_empty() || payload.len() > MAX_EXTENSION_REGISTRY_PAYLOAD_BYTES { return .None }
+    let trimmed = payload.trim().clone()
+    let outcome: Option<ExtensionRegistryRendererSpec> = try {
+        let bytes = std.bytes.of_str(trimmed)
+        let root = json_object_cursor(bytes, "renderer payload must be one object")?
+        harness.tools.strict_fields_unique(root, ["target", "capability", "operation", "name"], "unknown renderer field", "duplicate renderer field")?
+        let target_opt = root.opt_str("target")?
+        let .Some(target) = target_opt else { fail std.sys.io(std.sys.IoKind.Invalid, "renderer payload requires target") }
+        let target_ok = target == "tool" || target == "message" || target == "entry" || target == "markdown" || target == "component"
+        if !target_ok { fail std.sys.io(std.sys.IoKind.Invalid, "renderer target must be tool, message, entry, markdown, or component") }
+        let capability = (root.opt_str("capability")?) ?? "ui"
+        let operation = (root.opt_str("operation")?) ?? "render"
+        let name = (root.opt_str("name")?) ?? ""
+        if capability != "ui" { fail std.sys.io(std.sys.IoKind.Invalid, "renderer capability must be ui") }
+        if operation.is_empty() || operation.len() > 64u64 { fail std.sys.io(std.sys.IoKind.Invalid, "renderer operation is invalid") }
+        if !name.is_empty() && (name.len() > 64u64 || !harness.app.ui_renderer_token_valid(name.clone(), 64u64)) {
+            fail std.sys.io(std.sys.IoKind.Invalid, "renderer name is invalid")
+        }
+        .Some(ExtensionRegistryRendererSpec { target, capability, operation, name })
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.json.Bad { .. } => .None,
+    }
+    outcome
+}
+
+/// Registered flag rows in deterministic registry order. Stale rows are
+/// ignored unless the owning extension is enabled, trusted, API v3+, and
+/// declared the `registry` capability, matching renderer filtering.
+pub fn extension_registry_flag_rows(workspace: str) -> Vec<ExtensionRegistration> needs { std.sys.Env, std.sys.Fs } {
+    let out = Vec.new<ExtensionRegistration>()
+    let entries = extension_registry_load(workspace)
+    let loaded = load_lock_option()
+    let .Some(lock) = loaded else { return out }
+    for entry in entries.view_of() {
+        if entry.kind != "flag" { continue }
+        if !extension_registry_row_capability_active(lock.clone(), entry.extension.clone(), "registry") { continue }
+        if extension_registry_flag_spec(entry.payload.clone()).is_none() { continue }
+        out.push(entry.clone())
+    }
+    out
+}
+
+/// Registered pending namespace rows in deterministic registry order. Stale
+/// rows follow the same enabled/trusted/API v3/`registry` capability check as
+/// other registry contributions.
+pub fn extension_registry_pending_rows(workspace: str) -> Vec<ExtensionRegistration> needs { std.sys.Env, std.sys.Fs } {
+    let out = Vec.new<ExtensionRegistration>()
+    let entries = extension_registry_load(workspace)
+    let loaded = load_lock_option()
+    let .Some(lock) = loaded else { return out }
+    for entry in entries.view_of() {
+        if entry.kind != "pending_namespace" { continue }
+        if !extension_registry_row_capability_active(lock.clone(), entry.extension.clone(), "registry") { continue }
+        if extension_registry_pending_description(entry.payload.clone()).is_none() { continue }
+        out.push(entry.clone())
+    }
+    out
+}
+
+pub fn extension_registry_decode_tool_state(bytes: [u8], workspace: str) -> Option<ExtensionToolStateFile> {
+    if bytes.len() == 0u64 || bytes.len() > MAX_EXTENSION_TOOL_STATE_BYTES { return .None }
+    let outcome: Option<ExtensionToolStateFile> = try {
+        let _ = json_object_cursor(bytes, "extension tool state must be one JSON object")?
+        let text_opt = utf8_text(bytes)
+        let .Some(text) = text_opt else { return .None }
+        let file = std.json.decode<ExtensionToolStateFile>(text)?
+        if file.format_version != EXTENSION_REGISTRY_FORMAT_VERSION || file.workspace != workspace || file.tools.len() > MAX_EXTENSION_TOOL_STATES {
+            return .None
+        }
+        for index in 0..file.tools.len() {
+            let item = file.tools[index]
+            if !valid_name(item.extension.clone()) || !tool_name_valid(item.tool.clone()) { return .None }
+            for previous in 0..index {
+                let other = file.tools[previous]
+                if other.extension == item.extension && other.tool == item.tool { return .None }
+            }
+        }
+        .Some(file)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.json.Bad { .. } => .None,
+    }
+    outcome
+}
+
+priv fn extension_tool_state_read_for_update(path: str, workspace: str) -> Option<ExtensionToolStateFile> needs { std.sys.Fs } {
+    let bytes_opt: Option<std.bytes.Bytes> = try {
+        .Some(std.sys.Fs.read_regular_bounded_nofollow(path.clone(), MAX_EXTENSION_TOOL_STATE_BYTES)?)
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => return .Some(ExtensionToolStateFile {
+            format_version: EXTENSION_REGISTRY_FORMAT_VERSION,
+            workspace: workspace.clone(),
+            tools: Vec.new<ExtensionToolState>(),
+        }),
+        std.sys.IoError { .. } => return .None,
+    }
+    let .Some(bytes) = bytes_opt else { return .None }
+    extension_registry_decode_tool_state(bytes.view_of(), workspace)
+}
+
+/// Explicit activation override for a registry tool, if any. Missing or
+/// malformed state reads as no override (fail closed to descriptor default).
+pub fn extension_tool_activation_override(workspace: str, extension: str, name: str) -> Option<bool> needs { std.sys.Env, std.sys.Fs } {
+    let path_opt = extension_tool_state_path(workspace.clone())
+    let .Some(path) = path_opt else { return .None }
+    let bytes_opt = read_bounded_optional(path, MAX_EXTENSION_TOOL_STATE_BYTES)
+    let .Some(bytes) = bytes_opt else { return .None }
+    let file_opt = extension_registry_decode_tool_state(bytes.view_of(), workspace)
+    let .Some(file) = file_opt else { return .None }
+    for item in file.tools.view_of() {
+        if item.extension == extension && item.tool == name { return .Some(item.active) }
+    }
+    .None
+}
+
+priv fn registry_tool_default_active(payload: str) -> bool {
+    let value_opt = json_value_parse(payload.trim().clone())
+    let .Some(value) = value_opt else { return false }
+    if !value.is_object() { return false }
+    if value.get_view("defaultActive") is .Some(flag_view) {
+        let flag_opt = flag_view.as_bool()
+        let .Some(flag) = flag_opt else { return false }
+        return flag
+    }
+    true
+}
+
+/// Effective activation state for a registry tool: an explicit activation
+/// override wins; otherwise descriptor defaultActive (default true) applies.
+pub fn extension_tool_active_in(workspace: str, extension: str, name: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let override = extension_tool_activation_override(workspace.clone(), extension.clone(), name.clone())
+    if override is .Some(value) { return value }
+    let entries = extension_registry_load(workspace)
+    for entry in entries.view_of() {
+        if entry.kind == "tool" && entry.extension == extension && entry.name == name {
+            return registry_tool_default_active(entry.payload.clone())
+        }
+    }
+    true
+}
+
+pub fn extension_tool_active(extension: str, name: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    extension_tool_active_in(extension_current_workspace(), extension, name)
+}
+
+priv fn extension_tool_state_write(path: str, file: ExtensionToolStateFile, workspace: str) -> (bool, str) needs { std.sys.Fs, std.os.Libc } {
+    let encoded = std.json.encode(file)
+    let bytes = std.text.into_bytes(encoded)
+    if extension_registry_decode_tool_state(bytes.view_of(), workspace).is_none() {
+        return (false, "refusing to write invalid extension tool state")
+    }
+    let parent = std.path.parent(path.clone()) ?? "."
+    let saved: Option<()> = try {
+        std.sys.Fs.make_dir_all(parent)?
+        harness.tools.atomic_private_write(path.clone(), bytes.view_of(), 384u32, true)?
+        .Some(())
+    } catch {
+        std.sys.IoError { path: error_path, .. } => return (false, "extension tool state write failed: ${error_path}"),
+    }
+    if saved.is_none() { return (false, "extension tool state write failed") }
+    (true, "")
+}
+
+pub fn extension_tool_set_active(extension: str, workspace: str, name: str, active: bool) -> (bool, str) needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    if !valid_name(extension.clone()) { return (false, "invalid extension id") }
+    if !tool_name_valid(name.clone()) { return (false, "invalid extension tool name") }
+    let path_opt = extension_tool_state_path(workspace.clone())
+    let .Some(path) = path_opt else { return (false, "extension tool state path is unavailable") }
+    let lock_opt = extension_registry_lock()
+    let .Some(lock_fd) = lock_opt else { return (false, "extension registry lock is unavailable") }
+    defer harness.tools.close_fd_safe(move lock_fd)
+    let current_opt = extension_tool_state_read_for_update(path.clone(), workspace.clone())
+    let .Some(current) = current_opt else { return (false, "extension tool state is malformed or unreadable") }
+    let tools = Vec.new<ExtensionToolState>()
+    let replaced = false
+    for item in current.tools.view_of() {
+        if item.extension == extension && item.tool == name {
+            tools.push(ExtensionToolState { extension: extension.clone(), tool: name.clone(), active })
+            replaced = true
+        } else {
+            tools.push(item.clone())
+        }
+    }
+    if !replaced {
+        if tools.len() >= MAX_EXTENSION_TOOL_STATES { return (false, "extension tool state is full") }
+        tools.push(ExtensionToolState { extension: extension.clone(), tool: name.clone(), active })
+    }
+    let file = ExtensionToolStateFile {
+        format_version: EXTENSION_REGISTRY_FORMAT_VERSION,
+        workspace: workspace.clone(),
+        tools,
+    }
+    extension_tool_state_write(path, file, workspace)
+}

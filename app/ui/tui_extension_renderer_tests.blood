@@ -1,0 +1,267 @@
+namespace harness.app.ui
+
+priv fn tui_renderer_fixture_script(marker: str) -> str {
+    let marker_literal = std.json.encode<str>(marker.clone())
+    """
+#!/usr/bin/env python3
+import json
+import struct
+import sys
+import time
+
+MARKER = ${marker_literal}
+
+
+def crc32c(data):
+    crc = 0xFFFFFFFF
+    for byte in data:
+        crc ^= byte
+        for _ in range(8):
+            crc = (crc >> 1) ^ (0x82F63B78 if crc & 1 else 0)
+    return crc ^ 0xFFFFFFFF
+
+
+def read_exact(count):
+    chunks = []
+    remaining = count
+    while remaining:
+        chunk = sys.stdin.buffer.read(remaining)
+        if not chunk:
+            return None
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
+def send(obj):
+    payload = json.dumps(obj, separators=(",", ":")).encode()
+    frame = b"HNS1" + bytes([1, 0, 0, 0]) + struct.pack("<Q", len(payload)) + struct.pack("<I", crc32c(payload)) + payload
+    sys.stdout.buffer.write(frame)
+    sys.stdout.buffer.flush()
+
+
+def respond(rid, payload, ok=True, error=""):
+    send({"version": 3, "id": rid, "ok": ok, "payload": payload, "error": error, "protocol": 3})
+
+
+def log_call(operation):
+    with open(MARKER, "a") as marker:
+        marker.write(operation + chr(10))
+
+
+while True:
+    header = read_exact(20)
+    if header is None:
+        break
+    length = struct.unpack("<Q", header[8:16])[0]
+    payload = read_exact(length)
+    if payload is None:
+        break
+    message = json.loads(payload)
+    if message.get("kind", "request") != "request":
+        continue
+    rid = message.get("id", 0)
+    capability = message.get("capability", "")
+    operation = message.get("operation", "")
+    if operation == "hello":
+        send({"version": 1, "id": 0, "ok": True, "payload": json.dumps(["ui", "registry"], separators=(",", ":")), "error": "", "protocol": 3})
+        continue
+    if capability == "registry":
+        respond(rid, json.dumps({"status": "ok"}, separators=(",", ":")))
+        continue
+    if capability != "ui" or (operation != "transform" and operation != "render"):
+        respond(rid, "", False, "unsupported")
+        continue
+    log_call(operation)
+    try:
+        request_payload = json.loads(message.get("payload") or "{}")
+    except Exception:
+        request_payload = {}
+    text = request_payload.get("text", "") if isinstance(request_payload, dict) else ""
+    if operation == "render" and request_payload.get("kind") == "renderer":
+        target = request_payload.get("target", "")
+        name = request_payload.get("name", "")
+        response_name = "note" if name == "mismatch" else name
+        document = {
+            "version": 1,
+            "kind": "renderer",
+            "id": "rend-" + response_name,
+            "renderer": {"target": target, "name": response_name, "capability": "ui", "operation": "render", "extension": "live-ui"},
+            "children": [{"kind": "text", "text": "PREFETCH " + target + " " + response_name}],
+        }
+        respond(rid, json.dumps(document, separators=(",", ":")))
+        continue
+    if operation == "transform":
+        if text == "bad-md":
+            respond(rid, "not-json")
+            continue
+        respond(rid, json.dumps({"text": "**" + text + "**"}, separators=(",", ":")))
+        continue
+    if text == "bad-entry":
+        respond(rid, "not-json")
+        continue
+    if text == "timeout-entry":
+        time.sleep(5.0)
+        continue
+    document = {"version": 1, "kind": "notification", "id": "n1", "title": "Live render", "text": "ENTRY LIVE"}
+    respond(rid, json.dumps(document, separators=(",", ":")))
+"""
+}
+
+priv fn tui_renderer_marker_lines(path: str) -> u64 needs { std.sys.Fs } {
+    let text_opt: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    let .Some(text) = text_opt else { return 0u64 }
+    text.lines().len()
+}
+
+priv fn tui_renderer_manifest(id: str, capabilities: Vec<str>, digest: str) -> harness.app.ExtensionManifest {
+    harness.app.ExtensionManifest {
+        id: id.clone(),
+        version: "1.0.0",
+        api_version: 3u64,
+        entry_point: "plugin.py",
+        capabilities: capabilities.clone(),
+        permissions: [],
+        dependencies: [],
+        sha256: digest.clone(),
+        config_schema: std.json.Value.parse("{\"type\":\"object\",\"properties\":{}}") ?? .Null,
+    }
+}
+
+priv fn tui_renderer_line_text(line: StyledLine) -> str {
+    let out = ""
+    for span in line.spans.view_of() { out.push(span.text.clone()) }
+    out
+}
+
+priv fn tui_renderer_rendered_contains(s: ViewState, at: u64, needle: str) -> bool {
+    if at >= s.rendered.len() { return false }
+    for line in s.rendered[at].view_of() {
+        if tui_renderer_line_text(line.clone()).contains(needle) { return true }
+    }
+    false
+}
+
+test "live extension UI renderer callbacks populate cache and fall back safely" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Clock.Live, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-ui-renderer")?
+        defer temp.close()?
+        std.sys.Env.Test.set("HOME", temp.path().clone())
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", temp.path().clone())
+        std.sys.Env.Test.set("XDG_STATE_HOME", temp.path().clone())
+        let ws = temp.path().clone()
+        let marker = std.path.join(temp.path().clone(), "renderer-calls.log")
+        let script = tui_renderer_fixture_script(marker.clone())
+        let script_bytes = std.bytes.of_str(script)
+        let digest = harness.tools.sha256_bytes(script_bytes.view_of())?
+        let manifest = std.json.encode(tui_renderer_manifest("live-ui", ["ui", "registry"], digest.clone()))
+        let lock = harness.app.install_extension_bytes(std.bytes.of_str(manifest).view_of(), script_bytes.view_of(), false, false)?
+        assert lock.extensions.len() == 1u64
+
+        let view = ViewState.new()
+        view.workspace = ws
+        view.permission_mode = .Auto
+        resize(mut view, 60u16, 16u16)
+        view.viewport_rows = 20u16
+        view.extension_ui.renderers.push(ExtensionRendererRow {
+            extension: "live-ui",
+            target: "markdown",
+            name: "md",
+            capability: "ui",
+            operation: "transform",
+            active: true,
+            conflict: "",
+        })
+        view.extension_ui.renderers.push(ExtensionRendererRow {
+            extension: "live-ui",
+            target: "entry",
+            name: "note",
+            capability: "ui",
+            operation: "render",
+            active: true,
+            conflict: "",
+        })
+        push_row(mut view, .Assistant, "alpha")
+        push_row(mut view, .Status, "payload")
+        view.rows[1u64].title = "note"
+        ensure_rendered(mut view)
+        assert markdown_transformed(view.extension_ui, "alpha").is_none()
+        assert prepare_extension_ui_render(mut view)
+        assert markdown_transformed(view.extension_ui, "alpha") == .Some("**alpha**")
+        assert view.extension_ui.transform_cache.len() == 2u64
+        let entry_row = view.rows[1u64].clone()
+        assert entry_override_lines(view, entry_row) is .Some(_)
+        assert tui_renderer_marker_lines(marker.clone()) == 2u64
+        assert !prepare_extension_ui_render(mut view)
+        assert tui_renderer_marker_lines(marker.clone()) == 2u64
+        apply_extension_row_overrides(mut view)
+        assert tui_renderer_rendered_contains(view, 0u64, "alpha")
+        assert tui_renderer_rendered_contains(view, 1u64, "ENTRY LIVE")
+
+        push_row(mut view, .Assistant, "bad-md")
+        push_row(mut view, .Status, "bad-entry")
+        view.rows[3u64].title = "note"
+        ensure_rendered(mut view)
+        assert prepare_extension_ui_render(mut view)
+        assert tui_renderer_marker_lines(marker.clone()) == 4u64
+        assert markdown_transformed(view.extension_ui, "bad-md").is_none()
+        let bad_entry = view.rows[3u64].clone()
+        assert entry_override_lines(view, bad_entry).is_none()
+        assert !prepare_extension_ui_render(mut view)
+        assert tui_renderer_marker_lines(marker.clone()) == 4u64
+        apply_extension_row_overrides(mut view)
+        assert tui_renderer_rendered_contains(view, 2u64, "bad-md")
+        assert tui_renderer_rendered_contains(view, 3u64, "bad-entry")
+
+        push_row(mut view, .Status, "timeout-entry")
+        view.rows[4u64].title = "note"
+        ensure_rendered(mut view)
+        assert prepare_extension_ui_render(mut view)
+        assert tui_renderer_marker_lines(marker.clone()) == 5u64
+        let timed_out = view.rows[4u64].clone()
+        assert entry_override_lines(view, timed_out).is_none()
+        assert !prepare_extension_ui_render(mut view)
+        assert tui_renderer_marker_lines(marker.clone()) == 5u64
+        apply_extension_row_overrides(mut view)
+        assert tui_renderer_rendered_contains(view, 4u64, "timeout-entry")
+    }
+}
+
+test "extension UI renderer prefetch forwards target and name hints" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Clock.Live, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-ui-renderer-prefetch")?
+        defer temp.close()?
+        std.sys.Env.Test.set("HOME", temp.path().clone())
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", temp.path().clone())
+        std.sys.Env.Test.set("XDG_STATE_HOME", temp.path().clone())
+        let marker = std.path.join(temp.path().clone(), "renderer-prefetch-calls.log")
+        let script = tui_renderer_fixture_script(marker.clone())
+        let script_bytes = std.bytes.of_str(script)
+        let digest = harness.tools.sha256_bytes(script_bytes.view_of())?
+        let manifest = std.json.encode(tui_renderer_manifest("live-ui", ["ui", "registry"], digest.clone()))
+        let lock = harness.app.install_extension_bytes(std.bytes.of_str(manifest).view_of(), script_bytes.view_of(), false, false)?
+        assert lock.extensions.len() == 1u64
+
+        let entry = harness.app.render_extension_ui_hinted("live-ui", "renderer", "entry", "note", true)
+        let .Some(entry_doc) = entry.0 else { assert false; return }
+        assert entry_doc.kind == "renderer"
+        let .Some(entry_renderer) = entry_doc.renderer else { assert false; return }
+        assert entry_renderer.target == "entry" && entry_renderer.name == "note"
+
+        let card = harness.app.render_extension_ui_hinted("live-ui", "renderer", "message", "card", true)
+        let .Some(card_doc) = card.0 else { assert false; return }
+        let .Some(card_renderer) = card_doc.renderer else { assert false; return }
+        assert card_renderer.target == "message" && card_renderer.name == "card"
+
+        let mismatch = harness.app.render_extension_ui_hinted("live-ui", "renderer", "entry", "mismatch", true)
+        assert mismatch.0 is .None
+        assert tui_renderer_marker_lines(marker.clone()) == 3u64
+
+        let invalid_target = harness.app.render_extension_ui_hinted("live-ui", "renderer", "script", "note", true)
+        assert invalid_target.0 is .None
+        assert tui_renderer_marker_lines(marker.clone()) == 3u64
+    }
+}

@@ -1,0 +1,260 @@
+namespace harness.app
+
+/// Bounded per-workspace extension event bus. Extensions publish JSON events
+/// through the v3 `events` host callback and other extensions poll them; the
+/// persistent host also delivers each extension's pending events in its
+/// runtime tick payload. The bus is a durable bounded ring under the same
+/// state root as the extension action queue.
+pub const EXTENSION_EVENT_FORMAT_VERSION: u64 = 1u64
+pub const MAX_EXTENSION_EVENT_DATA_BYTES: u64 = 16_384u64
+pub const MAX_EXTENSION_EVENT_FILE_BYTES: u64 = 128u64 * 1024u64
+pub const MAX_EXTENSION_EVENTS: u64 = 256u64
+pub const MAX_EXTENSION_EVENT_POLL: u64 = 64u64
+
+@derive(std.Json, Eq)
+pub struct ExtensionEvent {
+    pub seq: u64
+    pub extension: str
+    pub topic: str
+    pub data: std.json.Value
+}
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+priv struct ExtensionEventFile {
+    pub format_version: u64
+    pub next_seq: u64
+    pub events: Vec<ExtensionEvent>
+}
+
+pub struct ExtensionEventBatch {
+    pub events: Vec<ExtensionEvent>
+    pub cursor: u64
+}
+
+priv enum ExtensionEventLoad {
+    Missing
+    Invalid
+    Valid(ExtensionEventFile)
+}
+
+priv fn extension_event_ident_valid(text: str) -> bool {
+    if text.is_empty() || text.len() > 128u64 { return false }
+    if text == "." || text == ".." { return false }
+    for scalar in text.chars() {
+        let valid = (scalar >= 'a' && scalar <= 'z') || (scalar >= 'A' && scalar <= 'Z')
+            || (scalar >= '0' && scalar <= '9') || scalar == '.' || scalar == '_' || scalar == '-'
+        if !valid { return false }
+    }
+    true
+}
+
+priv fn extension_events_dir() -> Option<str> needs { std.sys.Env } {
+    let root = match std.sys.Env.var("HARNESS_AGENT_DIR") {
+        .Some(path) if path.starts_with("/") && path.len() > 1u64 => path,
+        _ => match std.sys.Env.var("XDG_STATE_HOME") {
+            .Some(path) if path.starts_with("/") && path.len() > 1u64 => std.path.join(path, "harness"),
+            _ => match std.sys.Env.var("HOME") {
+                .Some(home) if home.starts_with("/") && home.len() > 1u64 => std.path.join(home, ".local/state/harness"),
+                _ => return .None,
+            },
+        },
+    }
+    .Some(std.path.join(root, "extension-events"))
+}
+
+pub fn extension_events_path(workspace: str) -> Option<str> needs { std.sys.Env } {
+    if workspace.is_empty() || workspace.len() > 4096u64 { return .None }
+    let dir = extension_events_dir() ?? return .None
+    let digest = harness.crypto.sha256_hex(std.bytes.of_str(workspace))
+    .Some(std.path.join(dir, "${digest}.json"))
+}
+
+priv fn extension_event_record_valid(record: ExtensionEvent) -> bool {
+    if record.seq == 0u64 { return false }
+    if !extension_event_ident_valid(record.extension.clone()) { return false }
+    if !harness.extension.event_topic_valid(record.topic.clone()) { return false }
+    let encoded_data = record.data.encode()
+    encoded_data.len() <= MAX_EXTENSION_EVENT_DATA_BYTES
+}
+
+priv fn extension_event_load(path: str) -> ExtensionEventLoad needs { std.sys.Fs } {
+    let bytes_opt: Option<std.bytes.Bytes> = try {
+        .Some(std.sys.Fs.read_regular_bounded_nofollow(path.clone(), MAX_EXTENSION_EVENT_FILE_BYTES)?)
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => return .Missing,
+        std.sys.IoError { .. } => return .Invalid,
+    }
+    let .Some(bytes) = bytes_opt else { return .Missing }
+    let text_opt: Option<str> = try std.text.from_utf8_slice(bytes.view_of())
+    let .Some(text) = text_opt else { return .Invalid }
+    let file_opt: Option<ExtensionEventFile> = try {
+        .Some(std.json.decode<ExtensionEventFile>(text)?)
+    } catch {
+        _ => .None,
+    }
+    let .Some(file) = file_opt else { return .Invalid }
+    if file.format_version != EXTENSION_EVENT_FORMAT_VERSION || file.events.len() > MAX_EXTENSION_EVENTS {
+        return .Invalid
+    }
+    .Valid(file)
+}
+
+priv fn extension_events_lock(dir: str) -> Option<std.os.Fd> needs { std.sys.Fs, std.os.Libc } {
+    let made: Option<()> = try {
+        std.sys.Fs.make_dir_all(dir.clone())?
+        .Some(())
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if made.is_none() { return .None }
+    let lock_path = std.path.join(dir, "lock")
+    let opened: Option<std.os.Fd> = try {
+        .Some(std.sys.Fs.open(lock_path.clone(), std.sys.OpenHow.ReadWriteCreateNoFollow)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(fd) = opened else { return .None }
+    let locked: Option<()> = try {
+        harness.tools.fchmod_borrowed(fd.borrow(), 384u32)?
+        std.sys.Fs.lock(fd, std.os.FlockMode.Exclusive)?
+        .Some(())
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.os.Errno { .. } => .None,
+    }
+    if locked.is_none() {
+        harness.tools.close_fd_safe(move fd)
+        return .None
+    }
+    .Some(fd)
+}
+
+priv fn extension_event_write(path: str, text: str) -> bool needs { std.sys.Fs, std.os.Libc } {
+    if text.len() > MAX_EXTENSION_EVENT_FILE_BYTES { return false }
+    let saved: Option<()> = try {
+        let dir = std.path.parent(path.clone()) ?? "."
+        std.sys.Fs.make_dir_all(dir)?
+        harness.tools.atomic_private_write(path.clone(), text, 384u32, false)?
+        .Some(())
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    saved.is_some()
+}
+
+priv fn extension_event_keep_newest(events: Vec<ExtensionEvent>, maximum: u64) -> Vec<ExtensionEvent> {
+    if events.len() <= maximum { return events.clone() }
+    let start = events.len() - maximum
+    let out = Vec.with_capacity<ExtensionEvent>(maximum)
+    for index in start..events.len() {
+        out.push(events[index].clone())
+    }
+    out
+}
+
+/// Append one event and return its monotonic workspace sequence number.
+/// Malformed or oversized bus state fails closed instead of being replaced.
+pub fn extension_event_emit(extension: str, workspace: str, topic: str, data: std.json.Value) -> Option<u64> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    if !extension_event_ident_valid(extension.clone()) { return .None }
+    if workspace.is_empty() || workspace.len() > 4096u64 { return .None }
+    if !harness.extension.event_topic_valid(topic.clone()) { return .None }
+    let encoded_data = data.encode()
+    if encoded_data.len() > MAX_EXTENSION_EVENT_DATA_BYTES { return .None }
+    let path = extension_events_path(workspace.clone()) ?? return .None
+    let dir = std.path.parent(path.clone()) ?? return .None
+    let lock_opt = extension_events_lock(dir)
+    let .Some(lock_fd) = lock_opt else { return .None }
+    defer harness.tools.close_fd_safe(move lock_fd)
+    let loaded = extension_event_load(path.clone())
+    let file = match move loaded {
+        .Missing => ExtensionEventFile { format_version: EXTENSION_EVENT_FORMAT_VERSION, next_seq: 1u64, events: Vec.new<ExtensionEvent>() },
+        .Invalid => return .None,
+        .Valid(value) => value,
+    }
+    let kept = Vec.new<ExtensionEvent>()
+    let max_seq = 0u64
+    for item in file.events.view_of() {
+        if extension_event_record_valid(item.clone()) {
+            if item.seq > max_seq { max_seq = item.seq }
+            kept.push(item.clone())
+        }
+    }
+    let seq = std.num.max<u64>(std.num.max<u64>(file.next_seq, max_seq + 1u64), 1u64)
+    kept.push(ExtensionEvent { seq, extension: extension.clone(), topic: topic.clone(), data: data.clone() })
+    let bounded = extension_event_keep_newest(kept, MAX_EXTENSION_EVENTS)
+    kept = bounded
+    let next_seq = seq + 1u64
+    let encoded = extension_event_encoded(kept, next_seq)
+    while encoded.len() > MAX_EXTENSION_EVENT_FILE_BYTES && kept.len() > 1u64 {
+        let trimmed = extension_event_keep_newest(kept.clone(), kept.len() - 1u64)
+        kept = trimmed
+        encoded = extension_event_encoded(kept, next_seq)
+    }
+    if encoded.len() > MAX_EXTENSION_EVENT_FILE_BYTES { return .None }
+    if !extension_event_write(path, encoded) { return .None }
+    .Some(seq)
+}
+
+priv fn extension_event_encoded(events: Vec<ExtensionEvent>, next_seq: u64) -> str {
+    let state = ExtensionEventFile { format_version: EXTENSION_EVENT_FORMAT_VERSION, next_seq, events: events.clone() }
+    std.json.encode<ExtensionEventFile>(state)
+}
+
+/// Poll up to 64 events newer than `after` emitted by other extensions.
+/// Missing or invalid bus files fail closed to an empty batch at `after`.
+/// The returned cursor is the highest sequence scanned so callers advance
+/// past their own events without skipping undelivered events.
+pub fn extension_events_poll(workspace: str, requester: str, after: u64) -> ExtensionEventBatch needs { std.sys.Env, std.sys.Fs } {
+    let empty = ExtensionEventBatch { events: Vec.new<ExtensionEvent>(), cursor: after }
+    if workspace.is_empty() || workspace.len() > 4096u64 { return empty }
+    let path = extension_events_path(workspace.clone()) ?? return empty
+    let loaded = extension_event_load(path)
+    let file = match move loaded {
+        .Missing => return empty,
+        .Invalid => return empty,
+        .Valid(value) => value,
+    }
+    let events = Vec.new<ExtensionEvent>()
+    let cursor = after
+    for item in file.events.view_of() {
+        if !extension_event_record_valid(item.clone()) { continue }
+        if item.seq > cursor { cursor = item.seq }
+        if item.seq > after && item.extension != requester {
+            events.push(item.clone())
+            if events.len() >= MAX_EXTENSION_EVENT_POLL { break }
+        }
+    }
+    ExtensionEventBatch { events, cursor }
+}
+
+pub fn extension_event_json(event: ExtensionEvent) -> str {
+    let data_text = event.data.encode()
+    "{\"seq\":${std.text.show(event.seq)},\"extension\":${std.json.encode<str>(event.extension)},\"topic\":${std.json.encode<str>(event.topic)},\"data\":${data_text}}"
+}
+
+pub fn extension_events_array_json(events: [ExtensionEvent]) -> str {
+    let out = "["
+    for index in 0..events.len() {
+        if index > 0u64 { out.push(",") }
+        let event = extension_event_json(events[index])
+        out.push(event)
+    }
+    out.push("]")
+    out
+}
+
+pub fn extension_events_poll_json(workspace: str, requester: str, after: u64) -> str needs { std.sys.Env, std.sys.Fs } {
+    let batch = extension_events_poll(workspace, requester, after)
+    let events = extension_events_array_json(batch.events.view_of())
+    "{\"events\":${events},\"cursor\":${std.text.show(batch.cursor)}}"
+}
+
+/// Build the backward-compatible runtime tick payload with the next bounded
+/// batch of events from other extensions and the advanced cursor.
+pub fn extension_events_tick_payload(workspace: str, extension: str, after: u64, now_ms: u64, interval_ms: u64) -> (str, u64) needs { std.sys.Env, std.sys.Fs } {
+    let batch = extension_events_poll(workspace, extension, after)
+    let events = extension_events_array_json(batch.events.view_of())
+    let payload = "{\"nowMs\":${std.text.show(now_ms)},\"intervalMs\":${std.text.show(interval_ms)},\"events\":${events}}"
+    (payload, batch.cursor)
+}

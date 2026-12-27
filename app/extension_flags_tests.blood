@@ -1,0 +1,349 @@
+namespace harness.app
+
+priv fn flags_test_bool_payload(description: str, default: bool) -> str {
+    let desc = std.json.encode<str>(description)
+    let fallback = if default { "true" } else { "false" }
+    "{\"description\":${desc},\"type\":\"boolean\",\"default\":${fallback}}"
+}
+
+priv fn flags_test_string_payload(description: str, default: str) -> str {
+    let desc = std.json.encode<str>(description)
+    let value = std.json.encode<str>(default)
+    "{\"description\":${desc},\"type\":\"string\",\"default\":${value}}"
+}
+
+priv fn flags_test_file_exists(path: str) -> Option<bool> needs { std.sys.Fs } {
+    let present: Option<bool> = try { .Some(std.sys.Fs.exists(path)?) } catch { std.sys.IoError { .. } => .None }
+    present
+}
+
+priv fn flags_test_manifest(id: str) -> ExtensionManifest {
+    ExtensionManifest {
+        id: id.clone(),
+        version: "1.0.0",
+        api_version: 3u64,
+        entry_point: "bin/plugin",
+        capabilities: ["registry"],
+        permissions: [],
+        dependencies: [],
+        sha256: std.text.repeat("0", 64u64),
+        config_schema: std.json.Value.parse("{\"type\":\"object\",\"properties\":{}}") ?? .Null,
+    }
+}
+
+priv fn flags_test_write_lock(ids: [str]) -> () needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let entries = Vec.new<LockedExtension>()
+    for id in ids {
+        entries.push(LockedExtension { manifest: flags_test_manifest(id.clone()), enabled: true, trusted: true })
+    }
+    let path = extension_lock_path()?
+    std.sys.Fs.make_dir_all(std.path.parent(path.clone()) ?? ".")?
+    std.sys.Fs.write(path, std.bytes.of_str(std.json.encode(ExtensionLock { format_version: EXTENSION_FORMAT_VERSION, extensions: entries })))?
+}
+
+test "extension flags capture qualified flags and bootstrap without registry" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Clock.Live, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-extension-flags-qualified")?
+        defer temp.close()?
+        std.sys.Env.Test.set("HARNESS_AGENT_DIR", temp.path().clone())
+        let ws = std.path.join(temp.path().clone(), "workspace")
+        let args = ["ask", "--ext.demo.verbose", "--ext.demo.mode=fast", "--ext.demo.off=false", "--ext.demo.quoted=true", "--model", "x", "--", "--ext.demo.late"]
+        let (clean, err_opt) = extension_flags_capture(ws.clone(), args)
+        assert err_opt is .None
+        assert clean.len() == 5u64
+        assert clean[0] == "ask" && clean[1] == "--model" && clean[2] == "x" && clean[3] == "--" && clean[4] == "--ext.demo.late"
+        assert extension_flag_value(ws.clone(), "demo", "verbose") == .Some("true")
+        assert extension_flag_value(ws.clone(), "demo", "mode") == .Some("\"fast\"")
+        assert extension_flag_value(ws.clone(), "demo", "off") == .Some("false")
+        assert extension_flag_value(ws.clone(), "demo", "quoted") == .Some("true")
+        assert extension_flag_value(ws.clone(), "demo", "late") == .None
+
+        let path_opt = extension_flags_path(ws.clone())
+        let .Some(path) = path_opt else { assert false; return }
+        let stat_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(path.clone())?) } catch { _ => .None }
+        let .Some(stat) = stat_opt else { assert false; return }
+        assert (stat.kind is std.sys.FileKind.File) && (stat.mode & 511u16) == 384u16
+        let text = try { std.sys.Fs.read_text(path.clone())? } catch { _ => "" }
+        assert text.contains("\"format_version\":1")
+        assert text.contains("\"workspace\":")
+        assert text.contains("\"bool\":true")
+        assert text.contains("\"str\":\"fast\"")
+
+        let (clean2, err2) = extension_flags_capture(ws.clone(), ["--ext.demo.verbose=false", "--ext.demo.empty="])
+        assert err2 is .None && clean2.is_empty()
+        assert extension_flag_value(ws.clone(), "demo", "verbose") == .Some("false")
+        assert extension_flag_value(ws.clone(), "demo", "empty") == .Some("\"\"")
+
+        let (clean3, err3) = extension_flags_capture(ws.clone(), ["ask", "hello"])
+        assert err3 is .None && clean3.len() == 2u64 && clean3[0] == "ask" && clean3[1] == "hello"
+        assert flags_test_file_exists(path.clone()) == .Some(false)
+        assert extension_flag_value(ws.clone(), "demo", "verbose") == .None
+    }
+}
+
+test "extension flags registered defaults, overrides, reset, and unqualified forms" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Clock.Live, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-extension-flags-registered")?
+        defer temp.close()?
+        std.sys.Env.Test.set("HARNESS_AGENT_DIR", temp.path().clone())
+        let ws = std.path.join(temp.path().clone(), "workspace")
+        flags_test_write_lock(["demo"])?
+        assert extension_registry_register("demo", ws.clone(), "flag", "loud", flags_test_bool_payload("Loud output", false)).0
+        assert extension_registry_register("demo", ws.clone(), "flag", "flavor", flags_test_string_payload("Flavor", "safe")).0
+
+        // Without a state file, registered defaults still resolve for management surfaces.
+        assert extension_flag_value(ws.clone(), "demo", "loud") == .Some("false")
+        assert extension_flag_value(ws.clone(), "demo", "flavor") == .Some("\"safe\"")
+
+        // Every capture resets registered flags to their defaults first.
+        let (clean, err) = extension_flags_capture(ws.clone(), ["ask"])
+        assert err is .None && clean.len() == 1u64 && clean[0] == "ask"
+        assert extension_flag_value(ws.clone(), "demo", "loud") == .Some("false")
+        assert extension_flag_value(ws.clone(), "demo", "flavor") == .Some("\"safe\"")
+
+        let args = ["ask", "--loud", "--flavor", "fast", "tail"]
+        let (clean2, err2) = extension_flags_capture(ws.clone(), args)
+        assert err2 is .None && clean2.len() == 2u64 && clean2[0] == "ask" && clean2[1] == "tail"
+        assert extension_flag_value(ws.clone(), "demo", "loud") == .Some("true")
+        assert extension_flag_value(ws.clone(), "demo", "flavor") == .Some("\"fast\"")
+
+        let (clean3, err3) = extension_flags_capture(ws.clone(), ["--no-loud"])
+        assert err3 is .None && clean3.is_empty()
+        assert extension_flag_value(ws.clone(), "demo", "loud") == .Some("false")
+        assert extension_flag_value(ws.clone(), "demo", "flavor") == .Some("\"safe\"")
+
+        let (clean4, err4) = extension_flags_capture(ws.clone(), ["--flavor=slow", "--loud=true"])
+        assert err4 is .None && clean4.is_empty()
+        assert extension_flag_value(ws.clone(), "demo", "loud") == .Some("true")
+        assert extension_flag_value(ws.clone(), "demo", "flavor") == .Some("\"slow\"")
+
+        // Qualified flags may target registered rows and override defaults too.
+        let (clean5, err5) = extension_flags_capture(ws.clone(), ["--ext.demo.flavor=strict", "--ext.demo.loud=false"])
+        assert err5 is .None && clean5.is_empty()
+        assert extension_flag_value(ws.clone(), "demo", "loud") == .Some("false")
+        assert extension_flag_value(ws.clone(), "demo", "flavor") == .Some("\"strict\"")
+
+        // Failure returns the original argv and does not write state.
+        let (clean6, err6) = extension_flags_capture(ws.clone(), ["--flavor", "--loud"])
+        assert err6 is .Some(_) && clean6.len() == 2u64 && clean6[0] == "--flavor" && clean6[1] == "--loud"
+        assert extension_flag_value(ws.clone(), "demo", "flavor") == .Some("\"strict\"")
+
+        let (clean7, err7) = extension_flags_capture(ws.clone(), ["--loud=maybe"])
+        assert err7 is .Some(_) && clean7.len() == 1u64 && clean7[0] == "--loud=maybe"
+        assert extension_flag_value(ws.clone(), "demo", "loud") == .Some("false")
+
+        let (clean8, err8) = extension_flags_capture(ws.clone(), ["--no-flavor"])
+        assert err8 is .Some(_) && clean8.len() == 1u64 && clean8[0] == "--no-flavor"
+        assert extension_flag_value(ws.clone(), "demo", "flavor") == .Some("\"strict\"")
+
+        let (clean9, err9) = extension_flags_capture(ws.clone(), ["--flavor"])
+        assert err9 is .Some(_) && clean9.len() == 1u64 && clean9[0] == "--flavor"
+    }
+}
+
+test "extension flags reject ambiguous unqualified names and invalid values" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Clock.Live, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-extension-flags-ambiguous")?
+        defer temp.close()?
+        std.sys.Env.Test.set("HARNESS_AGENT_DIR", temp.path().clone())
+        let ws = std.path.join(temp.path().clone(), "workspace")
+        flags_test_write_lock(["demo", "other"])?
+        assert extension_registry_register("demo", ws.clone(), "flag", "loud", flags_test_bool_payload("Demo loud", false)).0
+        assert extension_registry_register("other", ws.clone(), "flag", "loud", flags_test_bool_payload("Other loud", true)).0
+
+        let (clean, err) = extension_flags_capture(ws.clone(), ["--loud"])
+        assert err is .Some(_) && clean.len() == 1u64 && clean[0] == "--loud"
+        let (clean_no, err_no) = extension_flags_capture(ws.clone(), ["--no-loud"])
+        assert err_no is .Some(_) && clean_no.len() == 1u64 && clean_no[0] == "--no-loud"
+
+        // Qualified forms disambiguate and still apply defaults for the rest.
+        let (qualified, err_q) = extension_flags_capture(ws.clone(), ["--ext.demo.loud"])
+        assert err_q is .None && qualified.is_empty()
+        assert extension_flag_value(ws.clone(), "demo", "loud") == .Some("true")
+        assert extension_flag_value(ws.clone(), "other", "loud") == .Some("true")
+
+        // Invalid qualified values reject; malformed flag forms are left untouched.
+        let (bad, err_bad) = extension_flags_capture(ws.clone(), ["--ext.demo.flag=a\nb"])
+        assert err_bad is .Some(_) && bad.len() == 1u64 && bad[0] == "--ext.demo.flag=a\nb"
+        let malformed = ["--ext.", "--ext.BAD.flag", "--ext.demo.", "keep"]
+        let (unchanged, err_m) = extension_flags_capture(ws.clone(), malformed)
+        assert err_m is .None && unchanged.len() == 4u64
+        assert unchanged[0] == "--ext." && unchanged[1] == "--ext.BAD.flag" && unchanged[2] == "--ext.demo." && unchanged[3] == "keep"
+
+        let oversized_bytes = std.bytes.Bytes.new()
+        let counter = 0u64
+        while counter < 4097u64 {
+            oversized_bytes.push_byte('x')
+            counter += 1u64
+        }
+        let oversized = oversized_bytes.to_str() ?? ""
+        let oversized_arg = "--ext.demo.flag=${oversized}"
+        let (bad_long, err_long) = extension_flags_capture(ws.clone(), [oversized_arg.clone()])
+        assert err_long is .Some(_) && bad_long.len() == 1u64 && bad_long[0] == oversized_arg
+
+        assert !extension_flags_has_flag_args(["ask", "hello"])
+        assert extension_flags_has_flag_args(["ask", "--verbose"])
+        assert !extension_flags_has_flag_args(["--", "--verbose"])
+    }
+}
+
+test "extension flags state decodes strictly and cleans stale files" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Clock.Live, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-extension-flags-state")?
+        defer temp.close()?
+        std.sys.Env.Test.set("HARNESS_AGENT_DIR", temp.path().clone())
+        let ws = std.path.join(temp.path().clone(), "workspace")
+        flags_test_write_lock(["demo"])?
+        let path_opt = extension_flags_path(ws.clone())
+        let .Some(path) = path_opt else { assert false; return }
+        let parent = std.path.parent(path.clone()) ?? "."
+        std.sys.Fs.make_dir_all(parent)?
+
+        try { std.sys.write_text(path.clone(), "not json")? } catch { _ => () }
+        assert extension_flag_value(ws.clone(), "demo", "flag") == .None
+
+        let unknown_field = "{\"format_version\":1,\"workspace\":${std.json.encode<str>(ws.clone())},\"values\":[{\"extension\":\"demo\",\"name\":\"flag\",\"kind\":\"boolean\",\"bool\":true,\"str\":\"\",\"extra\":1}]}"
+        try { std.sys.write_text(path.clone(), unknown_field)? } catch { _ => () }
+        assert extension_flag_value(ws.clone(), "demo", "flag") == .None
+
+        let wrong_workspace = "{\"format_version\":1,\"workspace\":\"/wrong\",\"values\":[{\"extension\":\"demo\",\"name\":\"flag\",\"kind\":\"boolean\",\"bool\":true,\"str\":\"\"}]}"
+        try { std.sys.write_text(path.clone(), wrong_workspace)? } catch { _ => () }
+        assert extension_flag_value(ws.clone(), "demo", "flag") == .None
+
+        let duplicate = "{\"format_version\":1,\"workspace\":${std.json.encode<str>(ws.clone())},\"values\":[{\"extension\":\"demo\",\"name\":\"flag\",\"kind\":\"boolean\",\"bool\":true,\"str\":\"\"},{\"extension\":\"demo\",\"name\":\"flag\",\"kind\":\"boolean\",\"bool\":false,\"str\":\"\"}]}"
+        try { std.sys.write_text(path.clone(), duplicate)? } catch { _ => () }
+        assert extension_flag_value(ws.clone(), "demo", "flag") == .None
+
+        let oversized_bytes = std.bytes.Bytes.new()
+        let counter = 0u64
+        while counter < 65_537u64 {
+            oversized_bytes.push_byte('x')
+            counter += 1u64
+        }
+        let oversized = oversized_bytes.to_str() ?? ""
+        try { std.sys.write_text(path.clone(), oversized.clone())? } catch { _ => () }
+        assert extension_flag_value(ws.clone(), "demo", "flag") == .None
+
+        // A flag-free capture with no registry and no recognized flags removes stale state.
+        let (clean, err) = extension_flags_capture(ws.clone(), ["ask"])
+        assert err is .None && clean.len() == 1u64 && clean[0] == "ask"
+        assert flags_test_file_exists(path.clone()) == .Some(false)
+
+        // Malformed state is overwritten atomically when qualified flags are parsed.
+        try { std.sys.write_text(path.clone(), "not json")? } catch { _ => () }
+        let (clean2, err2) = extension_flags_capture(ws.clone(), ["--ext.demo.flag=true"])
+        assert err2 is .None && clean2.is_empty()
+        assert extension_flag_value(ws.clone(), "demo", "flag") == .Some("true")
+        let stat_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(path.clone())?) } catch { _ => .None }
+        let .Some(stat) = stat_opt else { assert false; return }
+        assert (stat.kind is std.sys.FileKind.File) && (stat.mode & 511u16) == 384u16
+
+        // Registered defaults resolve when state is absent, but malformed state
+        // fails closed instead of silently falling back; state overrides win.
+        let ws2 = std.path.join(temp.path().clone(), "workspace-two")
+        assert extension_registry_register("demo", ws2.clone(), "flag", "flag", flags_test_bool_payload("Flag", true)).0
+        assert extension_flag_value(ws2.clone(), "demo", "flag") == .Some("true")
+        let path2_opt = extension_flags_path(ws2.clone())
+        let .Some(path2) = path2_opt else { assert false; return }
+        std.sys.Fs.make_dir_all(std.path.parent(path2.clone()) ?? ".")?
+        try { std.sys.write_text(path2.clone(), "not json")? } catch { _ => () }
+        assert extension_flag_value(ws2.clone(), "demo", "flag") == .None
+        let (clean3, err3) = extension_flags_capture(ws2.clone(), ["--ext.demo.flag=false"])
+        assert err3 is .None && clean3.is_empty()
+        assert extension_flag_value(ws2.clone(), "demo", "flag") == .Some("false")
+    }
+}
+
+test "extension flags never consume reserved unqualified built-in options" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Clock.Live, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-extension-flags-reserved")?
+        defer temp.close()?
+        std.sys.Env.Test.set("HARNESS_AGENT_DIR", temp.path().clone())
+        let ws = std.path.join(temp.path().clone(), "workspace")
+        flags_test_write_lock(["demo"])?
+        assert extension_registry_register("demo", ws.clone(), "flag", "verbose", flags_test_bool_payload("Verbose", false)).0
+        assert extension_registry_register("demo", ws.clone(), "flag", "yes", flags_test_bool_payload("Yes", false)).0
+        assert extension_registry_register("demo", ws.clone(), "flag", "model", flags_test_string_payload("Model", "safe")).0
+        assert extension_registry_register("demo", ws.clone(), "flag", "flavor", flags_test_string_payload("Flavor", "safe")).0
+
+        let args = ["ask", "--verbose", "--yes", "--model", "x", "--flavor", "fast"]
+        let (clean, err) = extension_flags_capture(ws.clone(), args)
+        assert err is .None && clean.len() == 5u64
+        assert clean[0] == "ask" && clean[1] == "--verbose" && clean[2] == "--yes" && clean[3] == "--model" && clean[4] == "x"
+        assert extension_flag_value(ws.clone(), "demo", "verbose") == .Some("false")
+        assert extension_flag_value(ws.clone(), "demo", "yes") == .Some("false")
+        assert extension_flag_value(ws.clone(), "demo", "model") == .Some("\"safe\"")
+        assert extension_flag_value(ws.clone(), "demo", "flavor") == .Some("\"fast\"")
+
+        let (clean_no, err_no) = extension_flags_capture(ws.clone(), ["--no-verbose", "--verbose=true"])
+        assert err_no is .None && clean_no.len() == 2u64 && clean_no[0] == "--no-verbose" && clean_no[1] == "--verbose=true"
+        assert extension_flag_value(ws.clone(), "demo", "verbose") == .Some("false")
+
+        // Qualified spellings still target reserved names.
+        let (clean_q, err_q) = extension_flags_capture(ws.clone(), ["--ext.demo.verbose", "--ext.demo.yes=true", "--ext.demo.model=hello"])
+        assert err_q is .None && clean_q.is_empty()
+        assert extension_flag_value(ws.clone(), "demo", "verbose") == .Some("true")
+        assert extension_flag_value(ws.clone(), "demo", "yes") == .Some("true")
+        assert extension_flag_value(ws.clone(), "demo", "model") == .Some("\"hello\"")
+
+        // Built-in option values are preserved verbatim and never parsed as extension flags.
+        let value_args = ["ask", "--system-prompt", "--flavor", "hi", "--tools", "--verbose", "--ext.demo.flavor=fast"]
+        let (clean_value, err_value) = extension_flags_capture(ws.clone(), value_args)
+        assert err_value is .None && clean_value.len() == 6u64
+        assert clean_value[0] == "ask" && clean_value[1] == "--system-prompt" && clean_value[2] == "--flavor"
+        assert clean_value[3] == "hi" && clean_value[4] == "--tools" && clean_value[5] == "--verbose"
+        assert extension_flag_value(ws.clone(), "demo", "flavor") == .Some("\"fast\"")
+
+        let ext_value_args = ["ask", "--system-prompt", "--ext.demo.flavor=fast"]
+        let (clean_ext_value, err_ext_value) = extension_flags_capture(ws.clone(), ext_value_args)
+        assert err_ext_value is .None && clean_ext_value.len() == 3u64
+        assert clean_ext_value[2] == "--ext.demo.flavor=fast"
+        assert extension_flag_value(ws.clone(), "demo", "flavor") == .Some("\"safe\"")
+    }
+}
+
+test "qualified extension overrides must match registered flag kinds" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Clock.Live, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-extension-flags-kinds")?
+        defer temp.close()?
+        std.sys.Env.Test.set("HARNESS_AGENT_DIR", temp.path().clone())
+        let ws = std.path.join(temp.path().clone(), "workspace")
+        flags_test_write_lock(["demo"])?
+        assert extension_registry_register("demo", ws.clone(), "flag", "verbose", flags_test_bool_payload("Verbose", false)).0
+        assert extension_registry_register("demo", ws.clone(), "flag", "flavor", flags_test_string_payload("Flavor", "safe")).0
+        let path_opt = extension_flags_path(ws.clone())
+        let .Some(path) = path_opt else { assert false; return }
+
+        // A string value for a registered boolean rejects before persisting state.
+        let (bad_bool, err_bool) = extension_flags_capture(ws.clone(), ["--ext.demo.verbose=hello"])
+        assert err_bool is .Some(_) && bad_bool.len() == 1u64 && bad_bool[0] == "--ext.demo.verbose=hello"
+        assert flags_test_file_exists(path.clone()) == .Some(false)
+
+        let (ok, err_ok) = extension_flags_capture(ws.clone(), ["--ext.demo.flavor=strict"])
+        assert err_ok is .None && ok.is_empty()
+        assert extension_flag_value(ws.clone(), "demo", "flavor") == .Some("\"strict\"")
+
+        // A bare boolean form for a registered string rejects and keeps prior state.
+        let (bad_str, err_str) = extension_flags_capture(ws.clone(), ["--ext.demo.flavor"])
+        assert err_str is .Some(_) && bad_str.len() == 1u64 && bad_str[0] == "--ext.demo.flavor"
+        assert extension_flag_value(ws.clone(), "demo", "flavor") == .Some("\"strict\"")
+        assert extension_flag_value(ws.clone(), "demo", "verbose") == .Some("false")
+
+        let (bad_bool2, err_bool2) = extension_flags_capture(ws.clone(), ["--ext.demo.verbose=hello"])
+        assert err_bool2 is .Some(_) && bad_bool2.len() == 1u64 && bad_bool2[0] == "--ext.demo.verbose=hello"
+        assert extension_flag_value(ws.clone(), "demo", "flavor") == .Some("\"strict\"")
+
+        let (good, err_good) = extension_flags_capture(ws.clone(), ["--ext.demo.verbose=true", "--ext.demo.flavor=fast"])
+        assert err_good is .None && good.is_empty()
+        assert extension_flag_value(ws.clone(), "demo", "verbose") == .Some("true")
+        assert extension_flag_value(ws.clone(), "demo", "flavor") == .Some("\"fast\"")
+
+        // Unregistered qualified flags keep their metadata-independent inferred kind.
+        let (inferred, err_inferred) = extension_flags_capture(ws.clone(), ["--ext.other.flag", "--ext.other.label=hello"])
+        assert err_inferred is .None && inferred.is_empty()
+        assert extension_flag_value(ws.clone(), "other", "flag") == .Some("true")
+        assert extension_flag_value(ws.clone(), "other", "label") == .Some("\"hello\"")
+        assert extension_flag_value(ws.clone(), "demo", "verbose") == .Some("false")
+        assert extension_flag_value(ws.clone(), "demo", "flavor") == .Some("\"safe\"")
+    }
+}

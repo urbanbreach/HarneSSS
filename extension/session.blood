@@ -10,6 +10,7 @@ namespace harness.extension
 pub struct Session {
     priv input: std.bytes.Bytes
     priv next_callback_id: u64
+    priv protocol: u64
 }
 
 priv fn session_read_message(mut input: std.bytes.Bytes) -> Option<WireMessage> needs { std.sys.Stdio } {
@@ -48,11 +49,7 @@ priv fn session_write_message(move message: WireMessage) -> bool needs { std.sys
     sent.is_some()
 }
 
-/// Perform the v2 hello handshake advertising `capabilities`. Include
-/// `"runtime"` in `capabilities` to receive host `tick` requests while idle.
-/// Returns `.None` on malformed framing, a non-hello first message, or a write
-/// error.
-pub fn Session.start(capabilities: [str]) -> Option<Session> needs { std.sys.Stdio } {
+priv fn session_start_with_protocol(capabilities: [str], protocol: u64) -> Option<Session> needs { std.sys.Stdio } {
     let input = std.bytes.Bytes.new()
     let first = session_read_message(mut input) ?? return .None
     let request = match move first {
@@ -60,7 +57,15 @@ pub fn Session.start(capabilities: [str]) -> Option<Session> needs { std.sys.Std
         _ => return .None,
     }
     if request.operation != "hello" || request.id != 0u64 { return .None }
-    let response_opt: Option<Response> = try { .Some(hello_response_v2(capabilities)?) } catch { std.sys.IoError { .. } => .None }
+    let response_opt: Option<Response> = try {
+        if protocol == PROTOCOL_V3 {
+            .Some(hello_response_v3(capabilities)?)
+        } else {
+            .Some(hello_response_v2(capabilities)?)
+        }
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
     let .Some(response) = response_opt else { return .None }
     let encoded: Option<Vec<u8>> = try { .Some(encode_response(response)?) } catch { std.sys.IoError { .. } => .None }
     let .Some(payload) = encoded else { return .None }
@@ -73,7 +78,24 @@ pub fn Session.start(capabilities: [str]) -> Option<Session> needs { std.sys.Std
         std.sys.IoError { .. } => .None,
     }
     if sent.is_none() { return .None }
-    .Some(Session { input, next_callback_id: 1u64 })
+    .Some(Session { input, next_callback_id: 1u64, protocol })
+}
+
+/// Perform the v2 hello handshake advertising `capabilities`. Include
+/// `"runtime"` in `capabilities` to receive host `tick` requests while idle.
+/// Returns `.None` on malformed framing, a non-hello first message, or a write
+/// error.
+pub fn Session.start(capabilities: [str]) -> Option<Session> needs { std.sys.Stdio } {
+    session_start_with_protocol(capabilities, PROTOCOL_V2)
+}
+
+/// Perform the v3 hello handshake advertising `capabilities` and protocol 3.
+pub fn Session.start_v3(capabilities: [str]) -> Option<Session> needs { std.sys.Stdio } {
+    session_start_with_protocol(capabilities, PROTOCOL_V3)
+}
+
+pub fn Session.protocol(session: Session) -> u64 {
+    session.protocol
 }
 
 /// Block until the next complete frame arrives or stdin closes.
@@ -82,21 +104,31 @@ pub fn Session.next_message(mut session: Session) -> Option<WireMessage> needs {
 }
 
 pub fn Session.respond(mut session: Session, move response: Response) -> bool needs { std.sys.Stdio } {
-    session_write_message(.Response(move response))
+    let version = session.protocol
+    let normalized = Response { version, id: response.id, ok: response.ok, payload: response.payload.clone(), error: response.error.clone(), protocol: version }
+    session_write_message(.Response(normalized))
 }
 
 pub fn Session.ok(mut session: Session, id: u64, move payload: str) -> bool needs { std.sys.Stdio } {
-    session_write_message(.Response(ok_response_v2(id, move payload)))
+    if session.protocol == PROTOCOL_V3 {
+        session_write_message(.Response(ok_response_v3(id, move payload)))
+    } else {
+        session_write_message(.Response(ok_response_v2(id, move payload)))
+    }
 }
 
 pub fn Session.error(mut session: Session, id: u64, move message: str) -> bool needs { std.sys.Stdio } {
-    session_write_message(.Response(error_response_v2(id, move message)))
+    if session.protocol == PROTOCOL_V3 {
+        session_write_message(.Response(error_response_v3(id, move message)))
+    } else {
+        session_write_message(.Response(error_response_v2(id, move message)))
+    }
 }
 
 pub fn Session.notify(mut session: Session, topic: str, payload: str) -> bool needs { std.sys.Stdio } {
     session.next_callback_id += 1u64
     let id = session.next_callback_id
-    let note = Notification { version: PROTOCOL_V2, kind: "notification", id, topic: topic.clone(), payload: payload.clone() }
+    let note = Notification { version: session.protocol, kind: "notification", id, topic: topic.clone(), payload: payload.clone() }
     session_write_message(.Notification(note))
 }
 
@@ -105,7 +137,7 @@ pub fn Session.notify(mut session: Session, topic: str, payload: str) -> bool ne
 pub fn Session.call_host(mut session: Session, capability: str, operation: str, payload: str) -> Option<CallbackResponse> needs { std.sys.Stdio } {
     session.next_callback_id += 1u64
     let id = session.next_callback_id
-    let request = CallbackRequest { version: PROTOCOL_V2, kind: "callback", id, capability: capability.clone(), operation: operation.clone(), payload: payload.clone() }
+    let request = CallbackRequest { version: session.protocol, kind: "callback", id, capability: capability.clone(), operation: operation.clone(), payload: payload.clone() }
     if !session_write_message(.Callback(request)) { return .None }
     loop {
         let message = session_read_message(mut session.input) ?? return .None
@@ -184,4 +216,53 @@ pub fn Session.ui_input(mut session: Session, title: str, placeholder: str) -> O
 pub fn Session.ui_editor(mut session: Session, title: str, prefill: str) -> Option<CallbackResponse> needs { std.sys.Stdio } {
     let payload = "{\"title\":${std.json.encode<str>(title)},\"prefill\":${std.json.encode<str>(prefill)}}"
     session.call_host("ui", "editor", payload)
+}
+
+priv fn session_token_valid(text: str, maximum: u64) -> bool {
+    if text.is_empty() || text.len() > maximum || text == "." || text == ".." { return false }
+    if text.starts_with("/") || text.ends_with("/") || text.contains("//") { return false }
+    for scalar in text.chars() {
+        let valid = (scalar >= 'a' && scalar <= 'z') || (scalar >= 'A' && scalar <= 'Z')
+            || (scalar >= '0' && scalar <= '9')
+            || scalar == '.' || scalar == '_' || scalar == '-' || scalar == ':' || scalar == '+' || scalar == '@' || scalar == '/'
+        if !valid { return false }
+    }
+    true
+}
+
+priv fn session_json_object(text: str) -> Option<str> {
+    if text.is_empty() || text.len() > MAX_CONTROL_BYTES { return .None }
+    let parsed: Option<std.json.Value> = try std.json.Value.parse(text)
+    let .Some(value) = parsed else { return .None }
+    if !value.is_object() { return .None }
+    .Some(value.encode())
+}
+
+/// Send one v3 host `action` callback and wait for its response.
+pub fn Session.action(mut session: Session, operation: str, payload: str) -> Option<CallbackResponse> needs { std.sys.Stdio } {
+    if !session_token_valid(operation.clone(), MAX_TOKEN_BYTES) { return .None }
+    let normalized = session_json_object(payload) ?? return .None
+    session.call_host("action", operation, normalized)
+}
+
+/// Send one v3 host `registry` callback and wait for its response.
+pub fn Session.registry(mut session: Session, operation: str, payload: str) -> Option<CallbackResponse> needs { std.sys.Stdio } {
+    if !session_token_valid(operation.clone(), MAX_TOKEN_BYTES) { return .None }
+    let normalized = session_json_object(payload) ?? return .None
+    session.call_host("registry", operation, normalized)
+}
+
+/// Register a dynamic registry definition through the v3 host callback.
+pub fn Session.register(mut session: Session, kind: str, name: str, definition_json: str) -> Option<CallbackResponse> needs { std.sys.Stdio } {
+    if !session_token_valid(kind.clone(), MAX_TOKEN_BYTES) || !session_token_valid(name.clone(), MAX_TOKEN_BYTES) { return .None }
+    let definition = session_json_object(definition_json) ?? return .None
+    let payload = "{\"kind\":${std.json.encode<str>(kind)},\"name\":${std.json.encode<str>(name)},\"definition\":${definition}}"
+    session.call_host("registry", "register", payload)
+}
+
+/// Unregister a dynamic registry entry through the v3 host callback.
+pub fn Session.unregister(mut session: Session, kind: str, name: str) -> Option<CallbackResponse> needs { std.sys.Stdio } {
+    if !session_token_valid(kind.clone(), MAX_TOKEN_BYTES) || !session_token_valid(name.clone(), MAX_TOKEN_BYTES) { return .None }
+    let payload = "{\"kind\":${std.json.encode<str>(kind)},\"name\":${std.json.encode<str>(name)}}"
+    session.call_host("registry", "unregister", payload)
 }

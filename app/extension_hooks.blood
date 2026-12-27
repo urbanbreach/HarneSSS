@@ -108,30 +108,98 @@ priv fn hook_fail_closed(event: str, move message: str) -> harness.extension.Hoo
     harness.extension.HookDecision { action: "allow", payload: "", message: "" }
 }
 
-/// Run all hooks for one event in deterministic extension order. Modifications
+/// Strictly extract an optional payload-provided tool-name list for host
+/// context. Parsing is bounded by the event payload limit, item count, and
+/// name length; malformed or oversized input yields an empty list.
+priv fn hook_payload_tools(payload: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    if payload.is_empty() || payload.len() > harness.extension.MAX_HOOK_PAYLOAD_BYTES { return out }
+    let extracted: Option<Vec<str>> = try {
+        let root = std.json.Cursor.new(std.bytes.of_str(payload))
+        if root.kind()? != .Object { fail std.sys.io(std.sys.IoKind.Invalid, "hook payload is not an object") }
+        let names = Vec.new<str>()
+        let tools_field = root.get_field("tools")?
+        let source: Option<std.json.Cursor> = if tools_field is .Some(_) { tools_field } else { root.get_field("names")? }
+        if source is .Some(cursor) {
+            if cursor.kind()? == .Array {
+                let iter = cursor
+                loop {
+                    let next = iter.next_elem()?
+                    let .Some(item) = next else { break }
+                    if names.len() >= harness.extension.MAX_HOOK_LIST_ITEMS { break }
+                    if item.kind()? != .Str { continue }
+                    let name = item.as_str()?
+                    if name.is_empty() || name.len() > harness.extension.MAX_HOOK_NAME_BYTES { continue }
+                    if name.contains("\0") || name.contains("\n") || name.contains("\r") { continue }
+                    if !names.contains(name.clone()) { names.push(name.clone()) }
+                }
+            }
+        }
+        .Some(names)
+    } catch {
+        _ => .None,
+    }
+    let values = extracted ?? Vec.new<str>()
+    for value in values.view_of() { out.push(value.clone()) }
+    out
+}
+
+/// Build the host context for one hook binding using the current workspace as
+/// the authoritative workspace. The binding's extension identity and the
+/// workspace/cwd pair are pinned over payload-provided values so callbacks
+/// cannot spoof another extension or workspace. The optional tool list is read
+/// bounded.
+pub fn extension_hook_host_context(payload: str, extension: str) -> ExtensionHostContext needs { std.sys.Env } {
+    extension_hook_host_context_in(extension_current_workspace(), payload, extension)
+}
+
+/// Build the host context for one hook binding with an explicit authoritative
+/// workspace. Payload session/model/thinking/tool metadata is preserved while
+/// workspace, cwd, and extension identity are pinned.
+pub fn extension_hook_host_context_in(workspace: str, payload: str, extension: str) -> ExtensionHostContext {
+    let derived = extension_host_context_from_payload(workspace.clone(), payload)
+    let tools = hook_payload_tools(payload)
+    if !tools.is_empty() { derived.tools = tools }
+    derived.workspace = workspace.clone()
+    derived.cwd = workspace.clone()
+    extension_host_context_with_extension(derived, extension)
+}
+
+/// Run all hooks for one event in deterministic extension order, pinning
+/// host-context workspace/cwd to the explicit workspace. Modifications
 /// chain in order; a deny short-circuits. Transport/protocol errors fail closed
 /// for deniable pre-events and fail open (with `error` recorded) for
 /// observational events. Every resident is aborted before returning.
-pub fn dispatch_extension_hooks(event: str, payload: str, approved: bool, timeout_ns: u64) -> HookDispatch needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+pub fn dispatch_extension_hooks_in(workspace: str, event: str, payload: str, approved: bool, timeout_ns: u64) -> HookDispatch needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
     let started = std.perf.now_ns()
     if !harness.extension.hook_event_valid(event) {
         let elapsed = hook_elapsed_since(started)
         return HookDispatch { decision: "deny", payload: "", message: "unknown extension hook event", applied: 0u64, denied_by: "", error: "unknown extension hook event", elapsed_ns: elapsed }
     }
-    if timeout_ns == 0u64 || payload.len() > harness.extension.MAX_HOOK_PAYLOAD_BYTES {
+    if timeout_ns == 0u64 || payload.len() > harness.extension.hook_payload_limit(event.clone()) {
         let elapsed = hook_elapsed_since(started)
         return HookDispatch { decision: if harness.extension.hook_event_deniable(event) { "deny" } else { "allow" }, payload: payload.clone(), message: "invalid extension hook timeout or payload", applied: 0u64, denied_by: "", error: "invalid extension hook timeout or payload", elapsed_ns: elapsed }
     }
     let bindings = hook_bindings_for(event)
     let current_payload = payload.clone()
     let applied = 0u64
+    let last_error = ""
     for binding in bindings.view_of() {
+        let elapsed_before = hook_elapsed_since(started)
+        if elapsed_before >= timeout_ns {
+            let message = "extension hook timeout exceeded"
+            let decision = hook_fail_closed(event, message.clone())
+            let elapsed = hook_elapsed_since(started)
+            let action = decision.action.clone()
+            return HookDispatch { decision: decision.action, payload: if action == "allow" { current_payload } else { "" }, message: decision.message, applied, denied_by: binding.extension.clone(), error: message, elapsed_ns: elapsed }
+        }
+        let remaining_ns = timeout_ns - elapsed_before
         let invocation = current_payload.clone()
-        let host_context = extension_host_context_from_payload(std.sys.Env.var("PWD") ?? ".", invocation.clone())
+        let host_context = extension_hook_host_context_in(workspace.clone(), invocation.clone(), binding.extension.clone())
         let host_json = std.json.encode<ExtensionHostContext>(host_context)
         let response_opt: Option<harness.extension.Response> = .None
         let error_opt: Option<harness.extension.ClientError> = .None
-        if extension_host_call(binding.extension.clone(), binding.capability.clone(), binding.operation.clone(), invocation.clone(), timeout_ns, approved, host_json.clone()) is .Some(result) {
+        if extension_host_call(binding.extension.clone(), binding.capability.clone(), binding.operation.clone(), invocation.clone(), remaining_ns, approved, host_json.clone()) is .Some(result) {
             response_opt = result.response
             error_opt = result.error
         } else {
@@ -143,19 +211,32 @@ pub fn dispatch_extension_hooks(event: str, payload: str, approved: bool, timeou
                 let action = decision.action.clone()
                 return HookDispatch { decision: decision.action, payload: if action == "allow" { current_payload } else { "" }, message: decision.message, applied, denied_by: binding.extension.clone(), error: message, elapsed_ns: elapsed }
             }
-            let outcome = Resident.call_host(move resident, binding.capability.clone(), binding.operation.clone(), invocation, timeout_ns, host_json)
+            let outcome = Resident.call_host(move resident, binding.capability.clone(), binding.operation.clone(), invocation, remaining_ns, host_json)
             let ResidentOutcome { resident, response, error } = move outcome
             Resident.abort(move resident)
             response_opt = response
             error_opt = error
         }
+        let hook_error = ""
         let decision = match move error_opt {
-            .Some(failure) => hook_fail_closed(event, failure.message),
+            .Some(failure) => {
+                hook_error = failure.message.clone()
+                hook_fail_closed(event, failure.message)
+            },
             .None => match move response_opt {
-                .Some(reply) => if reply.ok { harness.extension.parse_hook_decision_with_payload(event, current_payload.clone(), reply.payload) } else { hook_fail_closed(event, reply.error) },
-                .None => hook_fail_closed(event, "extension hook returned no response"),
+                .Some(reply) => if reply.ok {
+                    harness.extension.parse_hook_decision_with_payload(event, current_payload.clone(), reply.payload)
+                } else {
+                    hook_error = reply.error.clone()
+                    hook_fail_closed(event, reply.error)
+                },
+                .None => {
+                    hook_error = "extension hook returned no response"
+                    hook_fail_closed(event, "extension hook returned no response")
+                },
             },
         }
+        if !harness.extension.hook_event_deniable(event) && !hook_error.is_empty() { last_error = hook_error.clone() }
         if decision.action == "deny" {
             let elapsed = hook_elapsed_since(started)
             return HookDispatch { decision: "deny", payload: "", message: decision.message, applied, denied_by: binding.extension.clone(), error: "", elapsed_ns: elapsed }
@@ -172,17 +253,29 @@ pub fn dispatch_extension_hooks(event: str, payload: str, approved: bool, timeou
     }
     let elapsed = hook_elapsed_since(started)
     let final_decision = if applied > 0u64 { "modify" } else { "allow" }
-    HookDispatch { decision: final_decision, payload: current_payload, message: "", applied, denied_by: "", error: "", elapsed_ns: elapsed }
+    HookDispatch { decision: final_decision, payload: current_payload, message: "", applied, denied_by: "", error: last_error, elapsed_ns: elapsed }
+}
+
+pub fn dispatch_extension_hooks(event: str, payload: str, approved: bool, timeout_ns: u64) -> HookDispatch needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    dispatch_extension_hooks_in(extension_current_workspace(), event, payload, approved, timeout_ns)
+}
+
+pub fn run_extension_hooks_in(workspace: str, event: str, payload: str, approved: bool) -> HookDispatch needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    dispatch_extension_hooks_in(workspace, event, payload, approved, EXTENSION_HOOK_TIMEOUT_NS)
 }
 
 pub fn run_extension_hooks(event: str, payload: str, approved: bool) -> HookDispatch needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
-    dispatch_extension_hooks(event, payload, approved, EXTENSION_HOOK_TIMEOUT_NS)
+    run_extension_hooks_in(extension_current_workspace(), event, payload, approved)
 }
 
 /// Agent-loop adapter: returns one HookDecision JSON object for
 /// `Agent.next_with_hooks`. Dispatch is bounded and fail-closed for deniable
 /// pre-events; network-permission hooks require the caller's approval flag.
-pub fn extension_hook_decision(event: str, payload: str, approved: bool) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
-    let outcome = dispatch_extension_hooks(event, payload, approved, EXTENSION_HOOK_TIMEOUT_NS)
+pub fn extension_hook_decision_in(workspace: str, event: str, payload: str, approved: bool) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let outcome = dispatch_extension_hooks_in(workspace, event, payload, approved, EXTENSION_HOOK_TIMEOUT_NS)
     std.json.encode(harness.extension.HookDecision { action: outcome.decision, payload: outcome.payload, message: outcome.message })
+}
+
+pub fn extension_hook_decision(event: str, payload: str, approved: bool) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    extension_hook_decision_in(extension_current_workspace(), event, payload, approved)
 }

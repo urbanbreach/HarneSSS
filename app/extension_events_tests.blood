@@ -1,0 +1,156 @@
+namespace harness.app
+
+priv fn event_test_value(raw: str) -> std.json.Value {
+    std.json.Value.parse(raw) ?? .Null
+}
+
+test "extension event bus emit and poll excludes requester and advances cursor" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-events")?
+        defer temp.close()?
+        std.sys.Env.Test.set("HARNESS_AGENT_DIR", temp.path().clone())
+        defer std.sys.Env.Test.unset("HARNESS_AGENT_DIR")
+        let workspace = "/tmp/event-ws"
+        let path = extension_events_path(workspace) ?? { assert false; return }
+        let digest = harness.crypto.sha256_hex(std.bytes.of_str(workspace))
+        assert path == std.path.join(temp.path(), "extension-events/${digest}.json")
+
+        let missing = extension_events_poll(workspace, "alpha", 7u64)
+        assert missing.events.len() == 0u64 && missing.cursor == 7u64
+
+        let first = extension_event_emit("alpha", workspace, "build.done", event_test_value("{\"ok\":true}")) ?? 0u64
+        let second = extension_event_emit("beta", workspace, "build.fail", event_test_value("[1,2]")) ?? 0u64
+        let third = extension_event_emit("alpha", workspace, "build.again", event_test_value("\"x\"")) ?? 0u64
+        assert first == 1u64 && second == 2u64 && third == 3u64
+
+        let beta_batch = extension_events_poll(workspace, "beta", 0u64)
+        assert beta_batch.events.len() == 2u64 && beta_batch.events[0].seq == 1u64 && beta_batch.events[0].extension == "alpha"
+        assert beta_batch.events[0].topic == "build.done" && beta_batch.events[0].data.encode() == "{\"ok\":true}"
+        assert beta_batch.events[1].seq == 3u64 && beta_batch.events[1].topic == "build.again" && beta_batch.events[1].data.encode() == "\"x\""
+        assert beta_batch.cursor == 3u64
+        let alpha_batch = extension_events_poll(workspace, "alpha", 0u64)
+        assert alpha_batch.events.len() == 1u64 && alpha_batch.events[0].seq == 2u64 && alpha_batch.events[0].extension == "beta"
+        assert alpha_batch.cursor == 3u64
+        let after_batch = extension_events_poll(workspace, "alpha", 2u64)
+        assert after_batch.events.len() == 0u64 && after_batch.cursor == 3u64
+        let poll_json = extension_events_poll_json(workspace, "alpha", 0u64)
+        assert poll_json == "{\"events\":[{\"seq\":2,\"extension\":\"beta\",\"topic\":\"build.fail\",\"data\":[1,2]}],\"cursor\":3}"
+    }
+}
+
+test "extension event bus validates topic data identity and bounds" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-events-bounds")?
+        defer temp.close()?
+        std.sys.Env.Test.set("HARNESS_AGENT_DIR", temp.path().clone())
+        defer std.sys.Env.Test.unset("HARNESS_AGENT_DIR")
+        let workspace = "/tmp/event-bounds-ws"
+        let null_value = event_test_value("null")
+        assert extension_event_emit("bad/ext", workspace, "topic", null_value.clone()).is_none()
+        assert extension_event_emit("alpha", "", "topic", null_value.clone()).is_none()
+        assert extension_event_emit("alpha", workspace, "", null_value.clone()).is_none()
+        assert extension_event_emit("alpha", workspace, "bad topic", null_value.clone()).is_none()
+        assert extension_event_emit("alpha", workspace, std.text.repeat("x", 129u64), null_value.clone()).is_none()
+
+        let ok_data = event_test_value("\"${std.text.repeat("x", 16_382u64)}\"")
+        let accepted = extension_event_emit("alpha", workspace, "A.b_c:d-e", ok_data)
+        match accepted {
+            .Some(seq) => assert seq == 1u64,
+            .None => assert false,
+        }
+        let too_big = event_test_value("\"${std.text.repeat("x", 16_383u64)}\"")
+        assert extension_event_emit("alpha", workspace, "too.big", too_big).is_none()
+
+        let path = extension_events_path(workspace) ?? { assert false; return }
+        assert harness.tools.atomic_private_write_quiet(path.clone(), "not-json", 384u32, false, true)
+        let malformed = extension_events_poll(workspace, "beta", 5u64)
+        assert malformed.events.len() == 0u64 && malformed.cursor == 5u64
+        assert extension_event_emit("alpha", workspace, "after.bad", null_value.clone()).is_none()
+
+        let oversized_text = std.text.repeat("x", 131_073u64)
+        assert harness.tools.atomic_private_write_quiet(path, oversized_text, 384u32, false, true)
+        let oversized = extension_events_poll(workspace, "beta", 9u64)
+        assert oversized.events.len() == 0u64 && oversized.cursor == 9u64
+    }
+}
+
+test "extension event bus poll cap ring retention and file size bound" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-events-ring")?
+        defer temp.close()?
+        std.sys.Env.Test.set("HARNESS_AGENT_DIR", temp.path().clone())
+        defer std.sys.Env.Test.unset("HARNESS_AGENT_DIR")
+
+        let poll_workspace = "/tmp/event-poll-ws"
+        for _ in 0..70u64 {
+            let seq = extension_event_emit("beta", poll_workspace, "tick", event_test_value("1")) ?? 0u64
+            assert seq > 0u64
+        }
+        let capped = extension_events_poll(poll_workspace, "alpha", 0u64)
+        assert capped.events.len() == 64u64 && capped.events[0].seq == 1u64 && capped.events[63].seq == 64u64
+        assert capped.cursor == 64u64
+        let rest = extension_events_poll(poll_workspace, "alpha", capped.cursor)
+        assert rest.events.len() == 6u64 && rest.events[0].seq == 65u64 && rest.events[5].seq == 70u64
+        assert rest.cursor == 70u64
+
+        let ring_workspace = "/tmp/event-ring-ws"
+        let last_seq = 0u64
+        for index in 0..260u64 {
+            let seq = extension_event_emit("beta", ring_workspace, "ring", event_test_value(std.text.show(index + 1u64))) ?? 0u64
+            last_seq = seq
+        }
+        assert last_seq == 260u64
+        let first_kept = extension_events_poll(ring_workspace, "other", 0u64)
+        assert first_kept.events.len() == 64u64 && first_kept.events[0].seq == 5u64
+        let newest = extension_events_poll(ring_workspace, "other", 259u64)
+        assert newest.events.len() == 1u64 && newest.events[0].seq == 260u64
+
+        let size_workspace = "/tmp/event-size-ws"
+        let payload = event_test_value("\"${std.text.repeat("x", 4096u64)}\"")
+        let final_seq = 0u64
+        for _ in 0..40u64 {
+            final_seq = extension_event_emit("beta", size_workspace, "big", payload.clone()) ?? 0u64
+        }
+        assert final_seq == 40u64
+        let size_path = extension_events_path(size_workspace) ?? { assert false; return }
+        let raw = std.sys.Fs.read_text(size_path)?
+        assert raw.len() <= MAX_EXTENSION_EVENT_FILE_BYTES
+        let newest_big = extension_events_poll(size_workspace, "other", 39u64)
+        assert newest_big.events.len() == 1u64 && newest_big.events[0].seq == 40u64
+        let all_big = extension_events_poll(size_workspace, "other", 0u64)
+        assert all_big.events.len() > 0u64 && all_big.events[0].seq > 5u64
+    }
+}
+
+test "extension event tick payload keeps runtime shape and advances cursor" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-events-tick")?
+        defer temp.close()?
+        std.sys.Env.Test.set("HARNESS_AGENT_DIR", temp.path().clone())
+        defer std.sys.Env.Test.unset("HARNESS_AGENT_DIR")
+        let workspace = "/tmp/event-tick-ws"
+        let own = extension_event_emit("alpha", workspace, "own.event", event_test_value("true")) ?? 0u64
+        let other = extension_event_emit("beta", workspace, "peer.event", event_test_value("{\"n\":2}")) ?? 0u64
+        assert own == 1u64 && other == 2u64
+        let (payload, cursor) = extension_events_tick_payload(workspace, "alpha", 0u64, 1234u64, 100u64)
+        let expected = "{\"nowMs\":1234,\"intervalMs\":100,\"events\":[{\"seq\":2,\"extension\":\"beta\",\"topic\":\"peer.event\",\"data\":{\"n\":2}}]}"
+        assert payload == expected && cursor == 2u64
+        let (empty_payload, next_cursor) = extension_events_tick_payload(workspace, "alpha", cursor, 1300u64, 100u64)
+        assert empty_payload == "{\"nowMs\":1300,\"intervalMs\":100,\"events\":[]}" && next_cursor == 2u64
+    }
+}
+
+test "extension event path honors XDG state root fallback" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.os.Libc } {
+        std.sys.Env.Test.unset("HARNESS_AGENT_DIR")
+        let temp = std.r#test.TempDir.with_prefix("harness-events-xdg")?
+        defer temp.close()?
+        std.sys.Env.Test.set("XDG_STATE_HOME", temp.path().clone())
+        defer std.sys.Env.Test.unset("XDG_STATE_HOME")
+        let workspace = "/tmp/event-xdg-ws"
+        let path = extension_events_path(workspace) ?? { assert false; return }
+        assert path.starts_with(std.path.join(temp.path(), "harness/extension-events/"))
+        assert path.ends_with(".json")
+        assert extension_events_path("").is_none()
+    }
+}

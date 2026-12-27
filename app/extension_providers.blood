@@ -217,26 +217,104 @@ priv fn provider_doc_inner(extension: str, payload: str) -> ExtensionProviderReg
     registry
 }
 
-priv fn load_provider_registry(extension: str, approved: bool) -> ExtensionProviderRegistry needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+priv fn load_provider_registry(workspace: str, extension: str, approved: bool) -> ExtensionProviderRegistry needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
     let empty = ExtensionProviderRegistry { providers: Vec.new<ExtensionProviderRow>(), models: Vec.new<ExtensionModelRow>() }
-    let reply_opt = extension_try_call(extension.clone(), "providers", approved, "models", "{}", 30_000_000_000u64)
+    let reply_opt = extension_try_call_in(workspace, extension.clone(), "providers", approved, "models", "{}", 30_000_000_000u64)
     let .Some(reply) = reply_opt else { return empty }
     let parsed: Option<ExtensionProviderRegistry> = try provider_doc_inner(extension, reply.payload.clone())
     parsed ?? empty
 }
 
+/// Parse one registry provider payload. Accepts either a full provider document
+/// (`providers`/`models`, matching the sidecar providers/models document) or a
+/// single provider entry keyed by the registry entry name (`baseUrl`/`api`/
+/// `models`). Invalid payloads fail closed.
+priv fn provider_registry_from_entry(extension: str, name: str, payload: str) -> Option<ExtensionProviderRegistry> {
+    if payload.len() > MAX_EXTENSION_REGISTRY_PAYLOAD_BYTES { return .None }
+    let trimmed = payload.trim().clone()
+    if trimmed.is_empty() { return .None }
+    let direct: Option<ExtensionProviderRegistry> = try {
+        .Some(provider_doc_inner(extension.clone(), trimmed.clone())?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.json.Bad { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    if direct is .Some(registry) { return .Some(registry) }
+    if !provider_ident_valid(name.clone()) { return .None }
+    if !trimmed.starts_with("{") || !trimmed.ends_with("}") { return .None }
+    let wrapped = "{\"providers\":{${std.json.encode<str>(name)}:${trimmed}}}"
+    let fallback: Option<ExtensionProviderRegistry> = try {
+        .Some(provider_doc_inner(extension.clone(), wrapped)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.json.Bad { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    fallback
+}
+
+priv fn provider_registry_entry_document(extension: str, name: str, payload: str) -> Option<str> {
+    if payload.len() > MAX_EXTENSION_REGISTRY_PAYLOAD_BYTES { return .None }
+    let trimmed = payload.trim().clone()
+    if trimmed.is_empty() { return .None }
+    let parsed = provider_registry_from_entry(extension.clone(), name.clone(), trimmed.clone())
+    if parsed.is_none() { return .None }
+    let value_opt = json_value_parse(trimmed.clone())
+    let .Some(value) = value_opt else { return .None }
+    if !value.is_object() { return .None }
+    let has_providers = value.get_view("providers").is_some()
+    let has_base = value.get_view("baseUrl").is_some() || value.get_view("api").is_some()
+    if has_providers || (!has_base && value.get_view("models").is_some()) {
+        return .Some(trimmed)
+    }
+    if !provider_ident_valid(name.clone()) { return .None }
+    .Some("{\"providers\":{${std.json.encode<str>(name)}:${trimmed}}}")
+}
+
+/// Normalized provider-document JSON pairs (extension id, document) from the
+/// workspace registry for enabled, trusted extensions declaring providers.
+/// Network-permission extensions stay hidden unless explicitly approved.
+/// Sidecar-free so model catalog resolution can merge dynamic providers.
+pub fn extension_registry_provider_docs(workspace: str, approved: bool) -> Vec<(str, str)> needs { std.sys.Env, std.sys.Fs } {
+    let out = Vec.new<(str, str)>()
+    let loaded = load_lock_option()
+    let .Some(lock) = loaded else { return out }
+    let registrations = extension_registry_load(workspace)
+    for entry in lock.extensions.view_of() {
+        if !entry.enabled || !entry.trusted { continue }
+        if !manifest_declares_capability(entry.manifest, "providers") { continue }
+        let _ = approved
+        let id = entry.manifest.id.clone()
+        for registration in registrations.view_of() {
+            if registration.kind != "provider" || registration.extension != id { continue }
+            let doc = provider_registry_entry_document(id.clone(), registration.name.clone(), registration.payload.clone())
+            let .Some(payload) = doc else { continue }
+            out.push((id.clone(), payload))
+        }
+    }
+    out
+}
+
+pub fn extension_provider_registry(approved: bool) -> ExtensionProviderRegistry needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    extension_provider_registry_in(extension_current_workspace(), approved)
+}
+
 /// Provider/model registrations across enabled, trusted extensions. Built-in
 /// providers remain native Blood implementations and are not part of this
-/// extension merge.
-pub fn extension_provider_registry(approved: bool) -> ExtensionProviderRegistry needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+/// extension merge. Registry entries of kind provider are merged after each
+/// extension's sidecar document, so dynamic providers work without sidecars.
+pub fn extension_provider_registry_in(workspace: str, approved: bool) -> ExtensionProviderRegistry needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
     let providers = Vec.new<ExtensionProviderRow>()
     let models = Vec.new<ExtensionModelRow>()
     let loaded = load_lock_option()
     let .Some(lock) = loaded else { return ExtensionProviderRegistry { providers, models } }
+    let registrations = extension_registry_load(workspace)
     for entry in lock.extensions.view_of() {
         if !entry.enabled || !entry.trusted { continue }
         if !manifest_declares_capability(entry.manifest, "providers") { continue }
-        let registry = load_provider_registry(entry.manifest.id.clone(), approved)
+        let id = entry.manifest.id.clone()
+        let registry = load_provider_registry(workspace.clone(), id.clone(), approved)
         for row in registry.providers.view_of() {
             let duplicate = for existing in providers.view_of() {
                 if existing.id == row.id { break true }
@@ -248,6 +326,22 @@ pub fn extension_provider_registry(approved: bool) -> ExtensionProviderRegistry 
         for model in registry.models.view_of() {
             models.push(model.clone())
         }
+        for registration in registrations.view_of() {
+            if registration.kind != "provider" || registration.extension != id { continue }
+            let parsed = provider_registry_from_entry(id.clone(), registration.name.clone(), registration.payload.clone())
+            let .Some(dynamic) = parsed else { continue }
+            for row in dynamic.providers.view_of() {
+                let duplicate = for existing in providers.view_of() {
+                    if existing.id == row.id { break true }
+                } else {
+                    false
+                }
+                if !duplicate { providers.push(row.clone()) }
+            }
+            for model in dynamic.models.view_of() {
+                models.push(model.clone())
+            }
+        }
     }
     ExtensionProviderRegistry { providers, models }
 }
@@ -255,7 +349,11 @@ pub fn extension_provider_registry(approved: bool) -> ExtensionProviderRegistry 
 /// Resolve a registered extension provider config directly from the live
 /// extension registry (without requiring a prior discovery cache write).
 pub fn extension_provider_config(provider: str, approved: bool) -> Option<harness.app.CustomProvider> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
-    let registry = extension_provider_registry(approved)
+    extension_provider_config_in(provider, extension_current_workspace(), approved)
+}
+
+pub fn extension_provider_config_in(provider: str, workspace: str, approved: bool) -> Option<harness.app.CustomProvider> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let registry = extension_provider_registry_in(workspace, approved)
     for row in registry.providers.view_of() {
         if row.id == provider {
             return .Some(harness.app.CustomProvider {
@@ -275,21 +373,21 @@ pub fn encode_provider_rows(rows: Vec<ExtensionProviderRow>, models: Vec<Extensi
     encode_json_pair_field("providers", std.json.encode(rows), "models", std.json.encode(models))
 }
 
-priv fn provider_extension_call(extension: str, operation: str, payload: str, timeout_ns: u64, approved: bool, no_response: str) -> (Option<harness.extension.Response>, Option<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
-    let host_context = extension_host_context_from_payload(std.sys.Env.var("PWD") ?? ".", payload.clone())
+priv fn provider_extension_call(workspace: str, extension: str, operation: str, payload: str, timeout_ns: u64, approved: bool, no_response: str) -> (Option<harness.extension.Response>, Option<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let host_context = extension_host_context_for_request(workspace.clone(), extension.clone(), payload.clone())
     let host_json = std.json.encode<ExtensionHostContext>(host_context)
     if extension_host_call(extension.clone(), "providers", operation.clone(), payload.clone(), timeout_ns, approved, host_json) is .Some(result) {
         return extension_reply_result(result.response, result.error, no_response.clone())
     }
     let (resident_opt, open_error) = open_extension_resident_error(extension, "providers", approved, "extension provider resident failed to open")
     let .Some(resident) = resident_opt else { return (.None, open_error) }
-    extension_resident_call(move resident, "providers", operation.clone(), payload.clone(), timeout_ns, no_response.clone())
+    extension_resident_call_in(workspace, move resident, "providers", operation.clone(), payload.clone(), timeout_ns, no_response.clone())
 }
 
-pub fn extension_provider_auth(extension: str, provider: str, approved: bool) -> (Option<ExtensionProviderAuth>, Option<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+pub fn extension_provider_auth_in(workspace: str, extension: str, provider: str, approved: bool) -> (Option<ExtensionProviderAuth>, Option<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
     if !provider_ident_valid(provider.clone()) { return (.None, .Some("invalid extension provider id")) }
     let payload = "{\"provider\":${std.json.encode<str>(provider.clone())}}"
-    let (reply_opt, reply_error) = provider_extension_call(extension.clone(), "auth", payload, 10_000_000_000u64, approved, "extension provider auth returned no response")
+    let (reply_opt, reply_error) = provider_extension_call(workspace, extension.clone(), "auth", payload, 10_000_000_000u64, approved, "extension provider auth returned no response")
     let .Some(reply) = reply_opt else { return (.None, reply_error) }
     let decoded: Option<ProviderAuthResponse> = decode_json_trimmed<ProviderAuthResponse>(reply.payload.clone())
     let .Some(auth) = decoded else { return (.None, .Some("extension provider auth descriptor is invalid")) }
@@ -326,7 +424,11 @@ pub fn extension_provider_auth(extension: str, provider: str, approved: bool) ->
 /// Run an extension-defined auth/login flow. Network-equivalent: an explicit
 /// approval is required before spawning the sidecar. Credential headers are
 /// stored through the private provider header store and never echoed.
-pub fn extension_provider_login(extension: str, provider: str, method: str, credentials_json: str, approved: bool) -> (Option<ExtensionProviderLogin>, Option<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+pub fn extension_provider_auth(extension: str, provider: str, approved: bool) -> (Option<ExtensionProviderAuth>, Option<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    extension_provider_auth_in(extension_current_workspace(), extension, provider, approved)
+}
+
+pub fn extension_provider_login_in(workspace: str, extension: str, provider: str, method: str, credentials_json: str, approved: bool) -> (Option<ExtensionProviderLogin>, Option<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
     if !approved { return (.None, .Some(PROVIDER_LOGIN_NEEDS_APPROVAL.clone())) }
     if !provider_ident_valid(provider.clone()) { return (.None, .Some("invalid extension provider id")) }
     if !provider_auth_method_valid(method.clone()) { return (.None, .Some("unsupported extension provider auth method")) }
@@ -336,7 +438,7 @@ pub fn extension_provider_login(extension: str, provider: str, method: str, cred
     let .Some(credentials_value) = json_value_parse(credentials_json) else { return (.None, .Some("extension provider credentials are not valid JSON")) }
     if !credentials_value.is_object() { return (.None, .Some("extension provider credentials must be an object")) }
     let payload = "{\"provider\":${std.json.encode<str>(provider.clone())},\"method\":${std.json.encode<str>(method.clone())},\"credentials\":${credentials_json}}"
-    let (reply_opt, reply_error) = provider_extension_call(extension.clone(), "login", payload, 30_000_000_000u64, approved, "extension provider login returned no response")
+    let (reply_opt, reply_error) = provider_extension_call(workspace, extension.clone(), "login", payload, 30_000_000_000u64, approved, "extension provider login returned no response")
     let .Some(reply) = reply_opt else { return (.None, reply_error) }
     let decoded: Option<ProviderLoginResponse> = decode_json_trimmed<ProviderLoginResponse>(reply.payload.clone())
     let .Some(login) = decoded else { return (.None, .Some("extension provider login result is invalid")) }
@@ -381,7 +483,11 @@ pub fn extension_provider_login(extension: str, provider: str, method: str, cred
 /// Run an extension streaming provider handler over the v2 streaming frames.
 /// The request object is passed as provider/model/request JSON; chunks are
 /// accumulated with the shared bounded streaming client.
-pub fn extension_provider_stream(extension: str, provider: str, model: str, request_json: str, approved: bool) -> (Option<ExtensionProviderStream>, Option<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+pub fn extension_provider_login(extension: str, provider: str, method: str, credentials_json: str, approved: bool) -> (Option<ExtensionProviderLogin>, Option<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    extension_provider_login_in(extension_current_workspace(), extension, provider, method, credentials_json, approved)
+}
+
+pub fn extension_provider_stream_in(workspace: str, extension: str, provider: str, model: str, request_json: str, approved: bool) -> (Option<ExtensionProviderStream>, Option<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
     if !approved { return (.None, .Some("extension provider stream requires explicit approval; pass --yes")) }
     if !provider_ident_valid(provider.clone()) || !provider_token_valid(model.clone(), 128u64) {
         return (.None, .Some("invalid extension provider stream request"))
@@ -392,7 +498,7 @@ pub fn extension_provider_stream(extension: str, provider: str, model: str, requ
     let .Some(request_value) = json_value_parse(request_json) else { return (.None, .Some("extension provider stream request is not valid JSON")) }
     if !request_value.is_object() { return (.None, .Some("extension provider stream request must be an object")) }
     let payload = "{\"provider\":${std.json.encode<str>(provider.clone())},\"model\":${std.json.encode<str>(model.clone())},\"request\":${request_json}}"
-    let host_context = extension_host_context_from_payload(std.sys.Env.var("PWD") ?? ".", payload.clone())
+    let host_context = extension_host_context_for_request(workspace, extension.clone(), payload.clone())
     let host_json = std.json.encode<ExtensionHostContext>(host_context)
     let streamed = ""
     let chunks = 0u64
@@ -425,4 +531,8 @@ pub fn extension_provider_stream(extension: str, provider: str, model: str, requ
         return (.None, .Some("extension provider stream payload contains unsafe control characters"))
     }
     (.Some(ExtensionProviderStream { extension: extension.clone(), provider: provider.clone(), model: model.clone(), payload: streamed, chunks }), .None)
+}
+
+pub fn extension_provider_stream(extension: str, provider: str, model: str, request_json: str, approved: bool) -> (Option<ExtensionProviderStream>, Option<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    extension_provider_stream_in(extension_current_workspace(), extension, provider, model, request_json, approved)
 }

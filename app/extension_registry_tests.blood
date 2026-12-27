@@ -1,0 +1,762 @@
+namespace harness.app
+
+priv fn registry_test_manifest(id: str, api_version: u64, capabilities: Vec<str>) -> ExtensionManifest {
+    ExtensionManifest {
+        id: id.clone(),
+        version: "1.0.0",
+        api_version,
+        entry_point: "bin/plugin",
+        capabilities: capabilities.clone(),
+        permissions: [],
+        dependencies: [],
+        sha256: std.text.repeat("0", 64u64),
+        config_schema: std.json.Value.parse("{\"type\":\"object\",\"properties\":{}}") ?? .Null,
+    }
+}
+
+priv fn registry_test_write_lock(lock: ExtensionLock) -> () needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let path = extension_lock_path()?
+    std.sys.Fs.make_dir_all(std.path.parent(path.clone()) ?? ".")?
+    std.sys.Fs.write(path, std.bytes.of_str(std.json.encode(lock)))?
+}
+
+test "extension registry persists workspace-keyed entries atomically and validates strictly" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Clock.Live, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-extension-registry")?
+        defer temp.close()?
+        std.sys.Env.Test.set("HARNESS_AGENT_DIR", temp.path().clone())
+        let ws = std.path.join(temp.path().clone(), "workspace one")
+        let ws2 = std.path.join(temp.path().clone(), "workspace two")
+        let path_opt = extension_registry_path(ws.clone())
+        let .Some(path) = path_opt else { assert false; return }
+        let root = std.path.join(temp.path().clone(), "extension-registry")
+        assert path.starts_with(root.clone()) && path.ends_with(".json")
+        assert extension_registry_path(ws2.clone()) != .Some(path.clone())
+
+        let (ok, err) = extension_registry_register("demo", ws.clone(), "tool", "echo", "{\"description\":\"Echo\"}")
+        assert ok && err.is_empty()
+        let loaded = extension_registry_load(ws.clone())
+        assert loaded.len() == 1u64
+        assert loaded[0].extension == "demo" && loaded[0].workspace == ws && loaded[0].kind == "tool" && loaded[0].name == "echo"
+        assert loaded[0].payload == "{\"description\":\"Echo\"}" && loaded[0].updated_ms > 0u64
+        let stat_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(path.clone())?) } catch { _ => .None }
+        let .Some(stat) = stat_opt else { assert false; return }
+        assert (stat.kind is std.sys.FileKind.File) && (stat.mode & 511u16) == 384u16
+        let lock_path = std.path.join(root.clone(), "lock")
+        let lock_stat_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(lock_path.clone())?) } catch { _ => .None }
+        let .Some(lock_stat) = lock_stat_opt else { assert false; return }
+        assert (lock_stat.kind is std.sys.FileKind.File) && (lock_stat.mode & 511u16) == 384u16
+
+        let (replaced, _) = extension_registry_register("demo", ws.clone(), "tool", "echo", "{\"description\":\"Echo v2\"}")
+        assert replaced
+        let updated = extension_registry_load(ws.clone())
+        assert updated.len() == 1u64 && updated[0].payload == "{\"description\":\"Echo v2\"}"
+
+        assert extension_registry_register("demo", ws2.clone(), "command", "cmd", "{}").0
+        assert extension_registry_load(ws.clone()).len() == 1u64
+        assert extension_registry_load(ws2.clone()).len() == 1u64
+
+        assert !extension_registry_register("../bad", ws.clone(), "tool", "x", "{}").0
+        assert !extension_registry_register("demo", ws.clone(), "bogus", "x", "{}").0
+        assert !extension_registry_register("demo", ws.clone(), "tool", "", "{}").0
+        assert !extension_registry_register("demo", ws.clone(), "tool", "../x", "{}").0
+        assert !extension_registry_register("demo", ws.clone(), "tool", "bad name", "{}").0
+        assert !extension_registry_register("demo", ws.clone(), "tool", "x", "[]").0
+        assert !extension_registry_register("demo", ws.clone(), "tool", "x", "not json").0
+
+        assert !extension_registry_unregister("demo", ws.clone(), "tool", "missing").0
+        assert extension_registry_unregister("demo", ws.clone(), "tool", "echo").0
+        assert extension_registry_load(ws.clone()).is_empty()
+        assert extension_registry_unregister("demo", ws2.clone(), "command", "cmd").0
+        assert extension_registry_load(ws2.clone()).is_empty()
+
+        assert extension_registry_register("demo", ws.clone(), "tool", "echo", "{}").0
+        std.sys.Fs.write(path.clone(), std.bytes.of_str("{broken"))?
+        assert extension_registry_load(ws.clone()).is_empty()
+        assert !extension_registry_register("demo", ws.clone(), "tool", "echo", "{}").0
+        assert extension_registry_clear(ws.clone()).0
+        assert extension_registry_load(ws.clone()).is_empty()
+        assert extension_registry_register("demo", ws.clone(), "tool", "echo", "{}").0
+        assert extension_registry_load(ws.clone()).len() == 1u64
+
+        let wrong_workspace = "{\"format_version\":1,\"workspace\":${std.json.encode<str>(ws2.clone())},\"entries\":[]}"
+        std.sys.Fs.write(path.clone(), std.bytes.of_str(wrong_workspace))?
+        assert extension_registry_load(ws.clone()).is_empty()
+        let unknown_field = "{\"format_version\":1,\"workspace\":${std.json.encode<str>(ws.clone())},\"entries\":[{\"extension\":\"demo\",\"workspace\":${std.json.encode<str>(ws.clone())},\"kind\":\"tool\",\"name\":\"echo\",\"payload\":\"{}\",\"extra\":1}]}"
+        std.sys.Fs.write(path.clone(), std.bytes.of_str(unknown_field))?
+        assert extension_registry_load(ws.clone()).is_empty()
+    }
+}
+
+test "extension registry enforces entry and payload bounds" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Clock.Live, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-extension-registry-bounds")?
+        defer temp.close()?
+        std.sys.Env.Test.set("HARNESS_AGENT_DIR", temp.path().clone())
+        let ws = std.path.join(temp.path().clone(), "workspace")
+        let oversized = "{\"x\":\"${std.text.repeat("a", 65_536u64)}\"}"
+        assert !extension_registry_register("demo", ws.clone(), "tool", "big", oversized).0
+        for index in 0..256u64 {
+            let name = "tool-${std.text.show(index)}"
+            assert extension_registry_register("demo", ws.clone(), "tool", name, "{}").0
+        }
+        assert extension_registry_load(ws.clone()).len() == 256u64
+        assert !extension_registry_register("demo", ws.clone(), "tool", "overflow", "{}").0
+        assert extension_registry_register("demo", ws.clone(), "tool", "tool-0", "{\"description\":\"replaced\"}").0
+        assert extension_registry_load(ws.clone()).len() == 256u64
+    }
+}
+
+test "extension registry tools merge, activations, collisions, and capability metadata" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Clock.Live, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-extension-registry-tools")?
+        defer temp.close()?
+        std.sys.Env.Test.set("HARNESS_AGENT_DIR", temp.path().clone())
+        std.sys.Env.Test.set("PWD", temp.path().clone())
+        let ws = std.path.join(temp.path().clone(), "workspace")
+        std.sys.Env.Test.set("PWD", ws.clone())
+        let demo = registry_test_manifest("demo", 3u64, ["registry"])
+        let nocap = registry_test_manifest("nocap", 3u64, ["echo"])
+        let untrusted = registry_test_manifest("untrusted", 3u64, ["registry"])
+        let lock = ExtensionLock {
+            format_version: EXTENSION_FORMAT_VERSION,
+            extensions: [
+                LockedExtension { manifest: demo, enabled: true, trusted: true },
+                LockedExtension { manifest: nocap, enabled: true, trusted: true },
+                LockedExtension { manifest: untrusted, enabled: true, trusted: false },
+            ],
+        }
+        registry_test_write_lock(lock.clone())?
+        assert extension_registry_register("demo", ws.clone(), "tool", "echo", "{\"description\":\"Echo\",\"parameters\":{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}}},\"idempotent\":true}").0
+        let tools = list_extension_tools_in(ws.clone())
+        assert tools.len() == 1u64
+        assert tools[0].extension == "demo" && tools[0].name == "echo" && tools[0].exposed_name == "ext__demo__echo"
+        assert tools[0].idempotent && tools[0].source == "registry" && tools[0].active
+        assert extension_tool_active("demo", "echo")
+
+        assert extension_registry_register("demo", ws.clone(), "tool", "quiet", "{\"description\":\"Quiet\",\"defaultActive\":false}").0
+        assert list_extension_tools_in(ws.clone()).len() == 1u64
+        let all = list_extension_tools_all_in(ws.clone())
+        assert all.len() == 2u64
+        let quiet = extension_tool_spec_lookup(all.view_of(), "ext__demo__quiet")
+        assert quiet is .Some(spec) && !spec.active
+        assert extension_tool_set_active("demo", ws.clone(), "quiet", true).0
+        assert extension_tool_active("demo", "quiet")
+        assert list_extension_tools_in(ws.clone()).len() == 2u64
+        assert extension_tool_set_active("demo", ws.clone(), "quiet", false).0
+        assert !extension_tool_active("demo", "quiet")
+        assert list_extension_tools_in(ws.clone()).len() == 1u64
+        assert extension_tool_set_active("demo", ws.clone(), "quiet", true).0
+
+        assert extension_registry_register("demo", ws.clone(), "tool", "a.b", "{\"description\":\"Dot\"}").0
+        assert extension_registry_register("demo", ws.clone(), "tool", "a_b", "{\"description\":\"Underscore\"}").0
+        let collided = list_extension_tools_in(ws.clone())
+        assert collided.len() == 4u64
+        let first = extension_tool_spec_lookup(collided.view_of(), "ext__demo__a_b")
+        let second = extension_tool_spec_lookup(collided.view_of(), "ext__demo__a_b_2")
+        assert first is .Some(one) && second is .Some(two) && one.name == "a.b" && two.name == "a_b"
+
+        assert extension_registry_register("demo", ws.clone(), "tool", "bad1", "{\"description\":123}").0
+        assert extension_registry_register("demo", ws.clone(), "tool", "bad2", "{\"parameters\":{\"type\":\"string\"}}").0
+        assert extension_registry_register("demo", ws.clone(), "tool", "bad3", "{\"unknown\":1}").0
+        assert extension_registry_register("nocap", ws.clone(), "tool", "hidden", "{}").0
+        assert extension_registry_register("untrusted", ws.clone(), "tool", "hidden", "{}").0
+        assert list_extension_tools_in(ws.clone()).len() == 4u64
+        assert extension_tool_set_active("demo", ws.clone(), "quiet", false).0
+
+        let caps = harness.tools.Capabilities.disabled()
+        refresh_extension_capabilities(mut caps, ws.clone())
+        assert caps.extension_tools.len() == 3u64
+        let echo_cap = harness.tools.extension_tool_find(caps, "ext__demo__echo")
+        assert echo_cap is .Some(cap) && cap.extension == "demo" && cap.original_name == "echo" && cap.idempotent && cap.source == "registry" && cap.active
+        assert caps.enabled("ext__demo__echo")
+        let schemas = harness.tools.schemas_for(caps.clone())
+        let found_schema = false
+        for schema in schemas.view_of() {
+            if schema.name == "ext__demo__echo" { found_schema = true }
+            assert schema.name != "ext__demo__quiet"
+        }
+        assert found_schema
+        assert !list_extension_tools().is_empty()
+
+        let qualified = extension_tool_spec_lookup(list_extension_tools_in(ws.clone()).view_of(), "ext__demo__a_b_2")
+        assert qualified is .Some(value) && value.name == "a_b"
+    }
+}
+
+test "extension registry commands and shortcuts merge deterministically" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Clock.Live, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-extension-registry-commands")?
+        defer temp.close()?
+        std.sys.Env.Test.set("HARNESS_AGENT_DIR", temp.path().clone())
+        let ws = std.path.join(temp.path().clone(), "workspace")
+        let demo = registry_test_manifest("demo", 3u64, ["commands", "registry"])
+        demo.commands = [ExtensionCommandSpec { name: "echo" }]
+        let other = registry_test_manifest("other", 3u64, ["commands", "registry"])
+        other.commands = [ExtensionCommandSpec { name: "echo" }]
+        let old = registry_test_manifest("old", 2u64, ["commands", "registry"])
+        let off = registry_test_manifest("off", 3u64, ["commands", "registry"])
+        let lock = ExtensionLock {
+            format_version: EXTENSION_FORMAT_VERSION,
+            extensions: [
+                LockedExtension { manifest: demo, enabled: true, trusted: true },
+                LockedExtension { manifest: other, enabled: true, trusted: true },
+                LockedExtension { manifest: old, enabled: true, trusted: true },
+                LockedExtension { manifest: off, enabled: true, trusted: false },
+            ],
+        }
+        assert extension_registry_register("demo", ws.clone(), "command", "dyn", "{\"description\":\"Dynamic\",\"argument_hint\":\"[text]\",\"completions\":[\"alpha\"]}").0
+        assert extension_registry_register("demo", ws.clone(), "command", "help", "{}").0
+        assert extension_registry_register("demo", ws.clone(), "command", "badcmd", "{\"completions\":\"x\"}").0
+        assert extension_registry_register("old", ws.clone(), "command", "legacy", "{}").0
+        assert extension_registry_register("off", ws.clone(), "command", "blocked", "{}").0
+        assert extension_registry_register("demo", ws.clone(), "shortcut", "alt+e", "{\"command\":\"echo\"}").0
+        assert extension_registry_register("demo", ws.clone(), "shortcut", "alt+d", "{\"command\":\"dyn\"}").0
+        assert extension_registry_register("demo", ws.clone(), "shortcut", "alt+r", "{\"kind\":\"action\",\"target\":\"reload\"}").0
+        assert extension_registry_register("demo", ws.clone(), "shortcut", "ctrl+o", "{\"action\":\"reload\"}").0
+        assert extension_registry_register("demo", ws.clone(), "shortcut", "alt+o", "{\"command\":\"missing\"}").0
+        assert extension_registry_register("other", ws.clone(), "shortcut", "alt+e", "{\"command\":\"echo\"}").0
+        assert extension_registry_register("other", ws.clone(), "shortcut", "alt+m", "{\"command\":\"echo\"}").0
+
+        let commands = extension_command_rows_in(lock.clone(), ws.clone())
+        assert commands.len() == 2u64
+        assert commands[0].name == "dyn" && commands[0].extension == "demo" && commands[0].description == "Dynamic"
+        assert commands[0].completions == ["alpha"]
+        assert commands[1].name == "echo" && commands[1].extension == "demo"
+
+        let shortcuts = extension_shortcut_rows_in(lock.clone(), ws.clone())
+        let alt_e_count = 0u64
+        let alt_dok = false
+        let alt_rok = false
+        let alt_mok = false
+        for row in shortcuts.view_of() {
+            assert row.chord != "ctrl+o" && row.chord != "alt+o"
+            if row.chord == "alt+e" {
+                alt_e_count += 1u64
+                if row.extension == "demo" {
+                    assert row.active && row.conflict.is_empty() && row.kind == "command" && row.target == "echo"
+                } else {
+                    assert !row.active && row.conflict == "conflicts with demo" && row.extension == "other"
+                }
+            } else if row.chord == "alt+d" {
+                assert row.extension == "demo" && row.active && row.kind == "command" && row.target == "dyn"
+                alt_dok = true
+            } else if row.chord == "alt+r" {
+                assert row.extension == "demo" && row.active && row.kind == "action" && row.target == "reload"
+                alt_rok = true
+            } else if row.chord == "alt+m" {
+                assert row.extension == "other" && row.active && row.target == "echo"
+                alt_mok = true
+            }
+        }
+        assert alt_e_count == 2u64 && alt_dok && alt_rok && alt_mok
+        let encoded = encode_extension_manifest_rows(commands.clone(), shortcuts.clone())
+        assert decode_extension_manifest_rows(std.bytes.of_str(encoded).view_of()) is .Some
+        assert extension_command_rows(lock.clone()).len() == 1u64 && extension_command_rows(lock).len() == 1u64
+    }
+}
+
+test "extension registry providers, MCP servers, and renderers merge fail closed" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Clock.Live, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-extension-registry-kinds")?
+        defer temp.close()?
+        std.sys.Env.Test.set("HARNESS_AGENT_DIR", temp.path().clone())
+        let ws = std.path.join(temp.path().clone(), "workspace")
+        let demo = registry_test_manifest("demo", 3u64, ["providers", "mcp", "ui", "registry"])
+        let old = registry_test_manifest("old", 2u64, ["ui"])
+        let lock = ExtensionLock {
+            format_version: EXTENSION_FORMAT_VERSION,
+            extensions: [
+                LockedExtension { manifest: demo, enabled: true, trusted: true },
+                LockedExtension { manifest: old, enabled: true, trusted: true },
+            ],
+        }
+        registry_test_write_lock(lock.clone())?
+
+        let full_provider = "{\"providers\":{\"extprov\":{\"baseUrl\":\"http://127.0.0.1:9191/v1\",\"api\":\"openai-completions\",\"models\":[{\"id\":\"ext-chat\",\"name\":\"Ext Chat\",\"contextWindow\":8192,\"maxTokens\":1024}]}}}"
+        assert extension_registry_register("demo", ws.clone(), "provider", "extprov", full_provider).0
+        let single_provider = "{\"baseUrl\":\"http://127.0.0.1:9192/v1\",\"api\":\"openai-completions\",\"models\":[{\"id\":\"single-model\"}]}"
+        assert extension_registry_register("demo", ws.clone(), "provider", "singleprov", single_provider).0
+        assert extension_registry_register("demo", ws.clone(), "provider", "badprov", "{\"providers\":{\"bad\":{\"baseUrl\":\"ftp://bad\",\"api\":\"x\"}}}").0
+        let registry = extension_provider_registry_in(ws.clone(), false)
+        assert registry.providers.len() == 2u64 && registry.models.len() == 2u64
+        let provider_ids = Vec.new<str>()
+        for row in registry.providers.view_of() { provider_ids.push(row.id.clone()) }
+        assert provider_ids.contains("extprov") && provider_ids.contains("singleprov") && !provider_ids.contains("bad")
+        std.sys.Env.Test.set("HARNESS_WORKSPACE", ws.clone())
+        let custom_opt: Option<CustomProvider> = custom_provider_config("extprov") catch { _ => .None }
+        assert custom_opt is .Some(custom) && custom.source == "extension:demo" && custom.base_url == "http://127.0.0.1:9191/v1"
+        let all = all_models() catch { _ => Vec.new<ModelEntry>() }
+        let found_registry_model = false
+        for model in all.view_of() {
+            if model.provider == "extprov" && model.id == "ext-chat" && model.model_type == "chat" { found_registry_model = true }
+        }
+        assert found_registry_model
+
+        assert extension_registry_register("demo", ws.clone(), "mcp", "reg_server", "{\"transport\":\"stdio\",\"command\":\"/bin/echo\",\"args\":[\"mcp\"],\"timeout_ms\":5000}").0
+        assert extension_registry_register("demo", ws.clone(), "mcp", "reg_http", "{\"name\":\"reg_http\",\"transport\":\"http\",\"url\":\"http://127.0.0.1:9193/mcp\"}").0
+        assert extension_registry_register("demo", ws.clone(), "mcp", "reg_bad", "{\"name\":\"other\",\"transport\":\"http\",\"url\":\"http://127.0.0.1:9194/mcp\"}").0
+        let (mcp_rows, mcp_error) = extension_mcp_declarations_in("demo", ws.clone(), false)
+        assert mcp_error is .None
+        assert mcp_rows.len() == 2u64
+        let mcp_names = Vec.new<str>()
+        for row in mcp_rows.view_of() { mcp_names.push(row.name.clone()) }
+        assert mcp_names.contains("reg_server") && mcp_names.contains("reg_http") && !mcp_names.contains("reg_bad")
+
+        assert extension_registry_register("demo", ws.clone(), "renderer", "echo_text", "{\"target\":\"tool\"}").0
+        assert extension_registry_register("demo", ws.clone(), "renderer", "echo_entry", "{\"target\":\"entry\",\"name\":\"echo_entry\",\"capability\":\"ui\",\"operation\":\"transform\"}").0
+        assert extension_registry_register("old", ws.clone(), "renderer", "old_rend", "{\"target\":\"tool\"}").0
+        let renderers = extension_registry_renderer_rows(ws.clone())
+        assert renderers.len() == 2u64
+        let has_tool_renderer = false
+        let has_entry_renderer = false
+        for row in renderers.view_of() {
+            if row.name == "echo_text" && row.extension == "demo" { has_tool_renderer = true }
+            if row.name == "echo_entry" && row.extension == "demo" { has_entry_renderer = true }
+        }
+        assert has_tool_renderer && has_entry_renderer
+        let spec = extension_registry_renderer_spec("{\"target\":\"message\",\"capability\":\"ui\",\"operation\":\"render\"}")
+        assert spec is .Some(value) && value.target == "message"
+        let entry_spec = extension_registry_renderer_spec("{\"target\":\"entry\"}")
+        assert entry_spec is .Some(value) && value.target == "entry"
+        let markdown_spec = extension_registry_renderer_spec("{\"target\":\"markdown\"}")
+        assert markdown_spec is .Some(value) && value.target == "markdown"
+        let component_spec = extension_registry_renderer_spec("{\"target\":\"component\",\"name\":\"card\",\"capability\":\"ui\",\"operation\":\"transform\"}")
+        assert component_spec is .Some(value) && value.target == "component" && value.name == "card" && value.operation == "transform"
+        assert extension_registry_renderer_spec("{\"target\":\"bad\"}") is .None
+        assert extension_registry_renderer_spec("{\"target\":\"widget\"}") is .None
+        assert extension_registry_renderer_spec("{\"target\":\"tool\",\"unknown\":1}") is .None
+        assert extension_registry_renderer_spec("\"tool\"") is .None
+        assert extension_registry_renderer_spec("\"message\"") is .None
+    }
+}
+
+test "registry provider metadata is sidecar-free while sidecar approval stays gated" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Clock.Live, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-extension-registry-network")?
+        defer temp.close()?
+        std.sys.Env.Test.set("HARNESS_AGENT_DIR", temp.path().clone())
+        let ws = std.path.join(temp.path().clone(), "workspace")
+        let net = registry_test_manifest("net-ext", 3u64, ["providers", "registry"])
+        net.permissions = ["network"]
+        let lock = ExtensionLock {
+            format_version: EXTENSION_FORMAT_VERSION,
+            extensions: [
+                LockedExtension { manifest: net, enabled: true, trusted: true },
+            ],
+        }
+        registry_test_write_lock(lock.clone())?
+        let provider = "{\"providers\":{\"netprov\":{\"baseUrl\":\"http://127.0.0.1:9291/v1\",\"api\":\"openai-completions\",\"models\":[{\"id\":\"net-model\"}]}}}"
+        assert extension_registry_register("net-ext", ws.clone(), "provider", "netprov", provider).0
+        let docs_without = extension_provider_registry_in(ws.clone(), false)
+        assert docs_without.providers.len() == 1u64 && docs_without.providers[0].id == "netprov"
+        assert docs_without.models.len() == 1u64 && docs_without.models[0].id == "net-model"
+        let approved = extension_provider_registry_in(ws.clone(), true)
+        assert approved.providers.len() == 1u64 && approved.providers[0].id == "netprov"
+        assert approved.models.len() == 1u64 && approved.models[0].id == "net-model"
+        assert extension_registry_provider_docs(ws.clone(), false).len() == 1u64
+        let docs = extension_registry_provider_docs(ws.clone(), true)
+        assert docs.len() == 1u64 && docs[0].0 == "net-ext"
+        let config_unapproved = extension_provider_config_in("netprov", ws.clone(), false)
+        assert config_unapproved is .Some(custom) && custom.base_url == "http://127.0.0.1:9291/v1"
+        let config = extension_provider_config_in("netprov", ws.clone(), true)
+        assert config is .Some(custom) && custom.base_url == "http://127.0.0.1:9291/v1"
+    }
+}
+
+test "registry cleanup removes extension entries and tool overrides across workspaces" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Clock.Live, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-extension-registry-cleanup")?
+        defer temp.close()?
+        std.sys.Env.Test.set("HARNESS_AGENT_DIR", temp.path().clone())
+        let ws1 = std.path.join(temp.path().clone(), "workspace one")
+        let ws2 = std.path.join(temp.path().clone(), "workspace two")
+        assert extension_registry_register("demo", ws1.clone(), "tool", "echo", "{}").0
+        assert extension_registry_register("other", ws1.clone(), "tool", "keep", "{}").0
+        assert extension_registry_register("demo", ws2.clone(), "provider", "stale", "{\"baseUrl\":\"http://127.0.0.1:9292/v1\",\"api\":\"openai-completions\"}").0
+        assert extension_registry_register("other", ws2.clone(), "command", "keepcmd", "{}").0
+        assert extension_tool_set_active("demo", ws1.clone(), "echo", false).0
+        assert extension_tool_set_active("other", ws1.clone(), "keep", false).0
+        assert extension_tool_set_active("demo", ws2.clone(), "echo", false).0
+
+        assert extension_registry_clear_extension("demo", ws1.clone()).0
+        let after_one = extension_registry_load(ws1.clone())
+        assert after_one.len() == 1u64 && after_one[0].extension == "other"
+        assert extension_tool_activation_override(ws1.clone(), "demo", "echo") is .None
+        assert extension_tool_activation_override(ws1.clone(), "other", "keep") is .Some(false)
+        assert extension_registry_load(ws2.clone()).len() == 2u64
+
+        assert extension_registry_clear_extension_all("demo").0
+        assert extension_registry_load(ws1.clone()).len() == 1u64
+        let after_all = extension_registry_load(ws2.clone())
+        assert after_all.len() == 1u64 && after_all[0].extension == "other" && after_all[0].name == "keepcmd"
+        assert extension_tool_activation_override(ws2.clone(), "demo", "echo") is .None
+        assert extension_tool_activation_override(ws1.clone(), "other", "keep") is .Some(false)
+        assert !extension_registry_clear_extension_all("../bad").0
+
+        std.sys.Env.Test.set("HARNESS_AGENT_DIR", std.path.join(temp.path().clone(), "missing-root"))
+        assert extension_registry_clear_extension_all("demo").0
+    }
+}
+
+test "extension CLI init, manifest, dev, rows, and project discovery" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.FsSys, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-extension-cli-authoring")?
+        defer temp.close()?
+        std.sys.Env.Test.set("HARNESS_AGENT_DIR", temp.path().clone())
+        std.sys.Env.Test.set("HOME", temp.path().clone())
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", temp.path().clone())
+        std.sys.Env.Test.set("XDG_STATE_HOME", temp.path().clone())
+        let ws = std.path.join(temp.path().clone(), "workspace")
+        std.sys.Env.Test.set("HARNESS_WORKSPACE", ws.clone())
+
+        let dir = std.path.join(temp.path().clone(), "my-plugin")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let init_code = extension_main(["extension", "init", dir.clone(), "--id", "demo-ext", "--language", "ts"])
+        assert init_code == 0u8
+        assert captured_stdout().contains("initialized demo-ext")
+        let manifest_path = std.path.join(dir.clone(), "manifest.json")
+        let entry_path = std.path.join(dir.clone(), "index.mjs")
+        let manifest_opt = read_bounded_optional(manifest_path.clone(), MAX_MANIFEST_BYTES)
+        let .Some(manifest_bytes) = manifest_opt else { assert false; return }
+        let manifest = decode_manifest(manifest_bytes.view_of())?
+        assert manifest.id == "demo-ext" && manifest.api_version == 3u64 && manifest.entry_point == "index.mjs"
+        assert manifest.commands.len() == 1u64 && manifest.hooks.len() == 1u64
+        let entry_opt = read_bounded_optional(entry_path.clone(), MAX_ENTRY_BYTES)
+        let .Some(entry_bytes) = entry_opt else { assert false; return }
+        assert harness.tools.sha256_bytes(entry_bytes.view_of())? == manifest.sha256
+        let entry_text = std.text.from_utf8_slice(entry_bytes.view_of())?
+        assert entry_text.starts_with("#!/usr/bin/env node") && !entry_text.contains("import ") && entry_text.contains("PROTOCOL_V3 = 3") && entry_text.contains("echo")
+        let stat_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(entry_path.clone())?) } catch { _ => .None }
+        let .Some(stat) = stat_opt else { assert false; return }
+        assert (stat.mode & 511u16) == 493u16
+        let again = extension_main(["extension", "init", dir.clone()])
+        assert again != 0u8
+
+        let blood_dir = std.path.join(temp.path().clone(), "blood-plugin")
+        let blood_code = extension_main(["extension", "init", blood_dir.clone(), "--language", "blood"])
+        assert blood_code == 0u8
+        assert std.sys.Fs.exists(std.path.join(blood_dir.clone(), "main.blood"))?
+        assert std.sys.Fs.exists(std.path.join(blood_dir.clone(), "package.blood"))?
+
+        let manifest_cli_entry = std.path.join(temp.path().clone(), "plugin-entry")
+        std.sys.Fs.write(manifest_cli_entry.clone(), std.bytes.of_str("#!/bin/sh\necho hi\n"))?
+        std.sys.Stdio.Capture.clear_stdout()
+        let manifest_code = extension_main(["extension", "manifest", "--entry", manifest_cli_entry.clone(), "--id", "man-ext", "--version", "2.0.0", "--api-version", "3", "--capabilities", "tools,commands", "--permissions", "fs.read"])
+        assert manifest_code == 0u8
+        let emitted = std.bytes.of_str(captured_stdout().trim().clone())
+        let generated = decode_manifest(emitted.view_of())?
+        assert generated.id == "man-ext" && generated.version == "2.0.0" && generated.api_version == 3u64
+        assert generated.entry_point == "plugin-entry" && generated.capabilities == ["tools", "commands"] && generated.permissions == ["fs.read"]
+        assert generated.sha256 == harness.tools.sha256_bytes(std.bytes.of_str("#!/bin/sh\necho hi\n").view_of())?
+        let out_manifest = std.path.join(temp.path().clone(), "generated-manifest.json")
+        let out_code = extension_main(["extension", "manifest", "--entry", manifest_cli_entry.clone(), "--id", "man-ext", "--out", out_manifest.clone()])
+        assert out_code == 0u8 && std.sys.Fs.exists(out_manifest)?
+
+        std.sys.Stdio.Capture.clear_stdout()
+        let dev_code = extension_main(["extension", "dev", dir.clone(), "--once"])
+        assert dev_code == 0u8 && captured_stdout().contains("installed demo-ext@1.0.0")
+        let locked_opt = locked_extension_loaded("demo-ext")
+        assert locked_opt is .Some(locked) && locked.manifest.sha256 == manifest.sha256
+        let appended = "${entry_text}\n// changed\n"
+        std.sys.Fs.write(entry_path.clone(), std.bytes.of_str(appended))?
+        std.sys.Stdio.Capture.clear_stdout()
+        let dev_update = extension_main(["extension", "dev", dir.clone(), "--once"])
+        assert dev_update == 0u8 && captured_stdout().contains("updated demo-ext@1.0.0")
+        let new_sha = harness.tools.sha256_bytes(std.bytes.of_str(appended).view_of())?
+        let updated_lock = locked_extension_loaded("demo-ext")
+        assert updated_lock is .Some(value) && value.manifest.sha256 == new_sha
+
+        let lock = load_lock()?
+        assert extension_registry_register("demo-ext", ws.clone(), "command", "dyn", "{\"description\":\"Dynamic\"}").0
+        assert extension_registry_register("demo-ext", ws.clone(), "shortcut", "alt+e", "{\"command\":\"echo\"}").0
+        std.sys.Stdio.Capture.clear_stdout()
+        let rows_code = extension_main(["extension", "commands", "--rows", "--workspace", ws.clone()])
+        assert rows_code == 0u8
+        let rows_bytes = std.bytes.of_str(captured_stdout())
+        let decoded_rows = decode_extension_manifest_rows(rows_bytes.view_of())
+        let .Some(bundle) = decoded_rows else { assert false; return }
+        let found_dyn = false
+        for row in bundle.commands.view_of() { if row.name == "dyn" { found_dyn = true } }
+        let found_shortcut = false
+        for row in bundle.shortcuts.view_of() { if row.chord == "alt+e" && row.extension == "demo-ext" { found_shortcut = true } }
+        assert found_dyn && found_shortcut
+
+        assert extension_registry_register("demo-ext", ws.clone(), "tool", "registered", "{\"description\":\"Registered\"}").0
+        std.sys.Stdio.Capture.clear_stdout()
+        let deactivate_code = extension_main(["extension", "tools", "deactivate", "demo-ext", "registered", "--workspace", ws.clone()])
+        assert deactivate_code == 0u8
+        std.sys.Stdio.Capture.clear_stdout()
+        let list_hidden_code = extension_main(["extension", "tools", "--json", "--workspace", ws.clone()])
+        assert list_hidden_code == 0u8 && !captured_stdout().contains("ext__demo-ext__registered")
+        std.sys.Stdio.Capture.clear_stdout()
+        let activate_code = extension_main(["extension", "tools", "activate", "demo-ext", "registered", "--workspace", ws.clone()])
+        assert activate_code == 0u8
+        std.sys.Stdio.Capture.clear_stdout()
+        let list_shown_code = extension_main(["extension", "tools", "--json", "--workspace", ws.clone()])
+        assert list_shown_code == 0u8 && captured_stdout().contains("ext__demo-ext__registered")
+
+        let project_root = std.path.join(ws.clone(), ".harness/extensions/local")
+        std.sys.Fs.make_dir_all(project_root.clone())?
+        let project_manifest = registry_test_manifest("proj-ext", 3u64, [])
+        std.sys.Fs.write(std.path.join(project_root.clone(), "manifest.json"), std.bytes.of_str(std.json.encode(project_manifest)))?
+        std.sys.Stdio.Capture.clear_stdout()
+        let discover_code = extension_main(["extension", "discover", "--json", "--workspace", ws.clone()])
+        assert discover_code == 0u8
+        let discovered = captured_stdout()
+        assert discovered.contains("\"project\"") && discovered.contains("proj-ext") && discovered.contains("\"installed\":false")
+    }
+}
+
+test "extension registry flag and pending namespace payloads validate strictly" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Clock.Live, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-extension-registry-flags")?
+        defer temp.close()?
+        std.sys.Env.Test.set("HARNESS_AGENT_DIR", temp.path().clone())
+        let ws = std.path.join(temp.path().clone(), "workspace")
+        let ws2 = std.path.join(temp.path().clone(), "workspace two")
+        let demo = registry_test_manifest("demo", 3u64, ["registry"])
+        registry_test_write_lock(ExtensionLock {
+            format_version: EXTENSION_FORMAT_VERSION,
+            extensions: [
+                LockedExtension { manifest: demo, enabled: true, trusted: true },
+            ],
+        })?
+
+        let bool_spec = extension_registry_flag_spec("{\"description\":\"Verbose logging\",\"type\":\"boolean\",\"default\":false}")
+        assert bool_spec is .Some(spec) && spec.description == "Verbose logging" && spec.kind == "boolean" && !spec.default_bool && spec.default_str.is_empty()
+        let true_spec = extension_registry_flag_spec("{\"description\":\"Enable\",\"type\":\"boolean\",\"default\":true}")
+        assert true_spec is .Some(spec) && spec.kind == "boolean" && spec.default_bool
+        let string_spec = extension_registry_flag_spec("{\"description\":\"Profile\",\"type\":\"string\",\"default\":\"dev\"}")
+        assert string_spec is .Some(spec) && spec.kind == "string" && !spec.default_bool && spec.default_str == "dev"
+        let empty_default_spec = extension_registry_flag_spec("{\"description\":\"Suffix\",\"type\":\"string\",\"default\":\"\"}")
+        assert empty_default_spec is .Some(spec) && spec.kind == "string" && spec.default_str.is_empty()
+
+        let long_text = std.text.repeat("a", 4097u64)
+        let oversized_description = "{\"description\":\"${long_text.clone()}\",\"type\":\"boolean\",\"default\":true}"
+        let oversized_default = "{\"description\":\"Profile\",\"type\":\"string\",\"default\":\"${long_text.clone()}\"}"
+        assert extension_registry_flag_spec("{}") is .None
+        assert extension_registry_flag_spec("[]") is .None
+        assert extension_registry_flag_spec("\"flag\"") is .None
+        assert extension_registry_flag_spec("{\"type\":\"boolean\",\"default\":true}") is .None
+        assert extension_registry_flag_spec("{\"description\":\"\",\"type\":\"boolean\",\"default\":true}") is .None
+        assert extension_registry_flag_spec("{\"description\":\"   \",\"type\":\"boolean\",\"default\":true}") is .None
+        assert extension_registry_flag_spec("{\"description\":123,\"type\":\"boolean\",\"default\":true}") is .None
+        assert extension_registry_flag_spec(oversized_description) is .None
+        assert extension_registry_flag_spec("{\"description\":\"x\",\"default\":true}") is .None
+        assert extension_registry_flag_spec("{\"description\":\"x\",\"type\":\"number\",\"default\":1}") is .None
+        assert extension_registry_flag_spec("{\"description\":\"x\",\"type\":\"boolean\"}") is .None
+        assert extension_registry_flag_spec("{\"description\":\"x\",\"type\":\"boolean\",\"default\":null}") is .None
+        assert extension_registry_flag_spec("{\"description\":\"x\",\"type\":\"boolean\",\"default\":\"true\"}") is .None
+        assert extension_registry_flag_spec("{\"description\":\"x\",\"type\":\"boolean\",\"default\":1}") is .None
+        assert extension_registry_flag_spec("{\"description\":\"x\",\"type\":\"string\",\"default\":true}") is .None
+        assert extension_registry_flag_spec("{\"description\":\"x\",\"type\":\"string\",\"default\":1}") is .None
+        assert extension_registry_flag_spec(oversized_default) is .None
+        assert extension_registry_flag_spec("{\"description\":\"x\",\"type\":\"boolean\",\"default\":true,\"extra\":1}") is .None
+        assert extension_registry_flag_spec("{\"description\":\"x\",\"type\":\"boolean\",\"default\":true,\"description\":\"y\"}") is .None
+
+        assert extension_registry_register("demo", ws.clone(), "flag", "verbose", "{\"description\":\"Verbose\",\"type\":\"boolean\",\"default\":true}").0
+        assert extension_registry_register("demo", ws.clone(), "flag", "profile", "{\"description\":\"Profile\",\"type\":\"string\",\"default\":\"dev\"}").0
+        assert !extension_registry_register("demo", ws.clone(), "flag", "badtype", "{\"description\":\"Bad\",\"type\":\"number\",\"default\":1}").0
+        assert !extension_registry_register("demo", ws.clone(), "flag", "badbool", "{\"description\":\"Bad\",\"type\":\"boolean\",\"default\":\"yes\"}").0
+        assert !extension_registry_register("demo", ws.clone(), "flag", "badstr", "{\"description\":\"Bad\",\"type\":\"string\",\"default\":true}").0
+        assert !extension_registry_register("demo", ws.clone(), "flag", "nodesc", "{\"type\":\"boolean\",\"default\":true}").0
+        assert !extension_registry_register("demo", ws.clone(), "flag", "extradesc", "{\"description\":\"x\",\"type\":\"boolean\",\"default\":true,\"extra\":1}").0
+        assert extension_registry_register("demo", ws.clone(), "tool", "echo", "{}").0
+        let flags = extension_registry_flag_rows(ws.clone())
+        assert flags.len() == 2u64 && flags[0].name == "verbose" && flags[1].name == "profile"
+        let profile_spec = extension_registry_flag_spec(flags[1].payload.clone())
+        assert profile_spec is .Some(spec) && spec.description == "Profile" && spec.kind == "string" && spec.default_str == "dev" && !spec.default_bool
+
+        let pending_desc = extension_registry_pending_description("{\"description\":\"Lab tools\"}")
+        assert pending_desc is .Some(description) && description == "Lab tools"
+        assert extension_registry_pending_description("{}") is .None
+        assert extension_registry_pending_description("[]") is .None
+        assert extension_registry_pending_description("{\"description\":\"\"}") is .None
+        assert extension_registry_pending_description("{\"description\":\"   \"}") is .None
+        assert extension_registry_pending_description("{\"description\":1}") is .None
+        assert extension_registry_pending_description("{\"description\":\"x\",\"extra\":1}") is .None
+        assert extension_registry_pending_description("{\"description\":\"x\",\"description\":\"y\"}") is .None
+        let oversized_pending = "{\"description\":\"${long_text.clone()}\"}"
+        assert extension_registry_pending_description(oversized_pending) is .None
+
+        assert extension_registry_register("demo", ws.clone(), "pending_namespace", "lab", "{\"description\":\"Lab tools\"}").0
+        assert extension_registry_register("demo", ws.clone(), "pending_namespace", "sim", "{\"description\":\"Simulation\"}").0
+        assert !extension_registry_register("demo", ws.clone(), "pending_namespace", "bad name", "{\"description\":\"x\"}").0
+        assert !extension_registry_register("demo", ws.clone(), "pending_namespace", "baddesc", "{\"description\":1}").0
+        assert !extension_registry_register("demo", ws.clone(), "pending_namespace", "extra", "{\"description\":\"x\",\"extra\":true}").0
+        let pending = extension_registry_pending_rows(ws.clone())
+        assert pending.len() == 2u64 && pending[0].name == "lab" && pending[1].name == "sim"
+        assert extension_registry_pending_rows(ws2.clone()).is_empty()
+
+        let path2_opt = extension_registry_path(ws2.clone())
+        let .Some(path2) = path2_opt else { assert false; return }
+        std.sys.Fs.make_dir_all(std.path.parent(path2.clone()) ?? ".")?
+        let invalid_flag_file = ExtensionRegistryFile {
+            format_version: EXTENSION_REGISTRY_FORMAT_VERSION,
+            workspace: ws2.clone(),
+            entries: [
+                ExtensionRegistration {
+                    extension: "demo",
+                    workspace: ws2.clone(),
+                    kind: "flag",
+                    name: "bad",
+                    payload: "{\"description\":\"x\",\"type\":\"boolean\",\"default\":\"no\"}",
+                    updated_ms: 1u64,
+                },
+            ],
+        }
+        std.sys.Fs.write(path2.clone(), std.bytes.of_str(std.json.encode(invalid_flag_file)))?
+        assert extension_registry_load(ws2.clone()).is_empty()
+        assert !extension_registry_register("demo", ws2.clone(), "flag", "ok", "{\"description\":\"x\",\"type\":\"boolean\",\"default\":true}").0
+        let invalid_pending_file = ExtensionRegistryFile {
+            format_version: EXTENSION_REGISTRY_FORMAT_VERSION,
+            workspace: ws2.clone(),
+            entries: [
+                ExtensionRegistration {
+                    extension: "demo",
+                    workspace: ws2.clone(),
+                    kind: "pending_namespace",
+                    name: "lab",
+                    payload: "{\"description\":1}",
+                    updated_ms: 1u64,
+                },
+            ],
+        }
+        std.sys.Fs.write(path2, std.bytes.of_str(std.json.encode(invalid_pending_file)))?
+        assert extension_registry_load(ws2.clone()).is_empty()
+    }
+}
+
+test "tool list catalog merges pending namespaces and skips existing namespaces" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Clock.Live, std.sys.FsSys, std.sys.Stdio.Capture, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-tool-list-pending")?
+        defer temp.close()?
+        std.sys.Env.Test.set("HARNESS_AGENT_DIR", temp.path().clone())
+        std.sys.Env.Test.set("XDG_STATE_HOME", "relative-disabled")
+        let ws = std.path.join(temp.path().clone(), "workspace")
+        let demo = registry_test_manifest("demo", 3u64, ["registry", "tools"])
+        registry_test_write_lock(ExtensionLock {
+            format_version: EXTENSION_FORMAT_VERSION,
+            extensions: [
+                LockedExtension { manifest: demo, enabled: true, trusted: true },
+            ],
+        })?
+        assert extension_registry_register("demo", ws.clone(), "pending_namespace", "lab", "{\"description\":\"Lab tools\"}").0
+        assert extension_registry_register("demo", ws.clone(), "pending_namespace", "used", "{\"description\":\"Used metadata\"}").0
+        assert extension_registry_register("demo", ws.clone(), "pending_namespace", "pref", "{\"description\":\"Prefixed\"}").0
+        assert extension_registry_register("demo", ws.clone(), "pending_namespace", "dot", "{\"description\":\"Dotted\"}").0
+        assert extension_registry_register("demo", ws.clone(), "pending_namespace", "demo", "{\"description\":\"Extension namespace\"}").0
+        assert extension_registry_register("demo", ws.clone(), "tool", "thing", "{\"namespace\":\"used\",\"description\":\"Thing\"}").0
+        assert extension_registry_register("demo", ws.clone(), "tool", "ext__pref__thing", "{\"description\":\"Pref thing\"}").0
+        assert extension_registry_register("demo", ws.clone(), "tool", "ext.dot__thing", "{\"description\":\"Dot thing\"}").0
+        assert extension_registry_register("demo", ws.clone(), "tool", "plain", "{\"description\":\"Plain\"}").0
+        std.sys.Stdio.Capture.clear_stdout()
+        let code = tool_main(["list", "--workspace", ws.clone(), "--json"])
+        assert code == 0u8
+        let out = captured_stdout()
+        assert out.contains("{\"name\":\"lab\",\"description\":\"Lab tools\",\"parameters\":\"{}\",\"exposure\":\"codemode\",\"pending\":true}")
+        assert !out.contains("\"name\":\"used\"")
+        assert !out.contains("\"name\":\"pref\"")
+        assert !out.contains("\"name\":\"dot\"")
+        assert !out.contains("\"name\":\"demo\"")
+    }
+}
+
+test "registry flag and pending rows require enabled trusted API v3 registry capability" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Clock.Live, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-extension-registry-row-gates")?
+        defer temp.close()?
+        std.sys.Env.Test.set("HARNESS_AGENT_DIR", temp.path().clone())
+        let ws = std.path.join(temp.path().clone(), "workspace")
+        let good = registry_test_manifest("good", 3u64, ["registry"])
+        let older = registry_test_manifest("older", 2u64, ["registry"])
+        let nocap = registry_test_manifest("nocap", 3u64, ["ui"])
+        let off = registry_test_manifest("off", 3u64, ["registry"])
+        let untrusted = registry_test_manifest("untrusted", 3u64, ["registry"])
+        registry_test_write_lock(ExtensionLock {
+            format_version: EXTENSION_FORMAT_VERSION,
+            extensions: [
+                LockedExtension { manifest: good, enabled: true, trusted: true },
+                LockedExtension { manifest: older, enabled: true, trusted: true },
+                LockedExtension { manifest: nocap, enabled: true, trusted: true },
+                LockedExtension { manifest: off, enabled: false, trusted: true },
+                LockedExtension { manifest: untrusted, enabled: true, trusted: false },
+            ],
+        })?
+        for id in ["good", "older", "nocap", "off", "untrusted"] {
+            let extension_id = id.clone()
+            let flag_name = "flag_${id}"
+            let pending_name = "pending_${id}"
+            assert extension_registry_register(extension_id.clone(), ws.clone(), "flag", flag_name, "{\"description\":\"Flag\",\"type\":\"boolean\",\"default\":true}").0
+            assert extension_registry_register(extension_id, ws.clone(), "pending_namespace", pending_name, "{\"description\":\"Pending\"}").0
+        }
+        let flags = extension_registry_flag_rows(ws.clone())
+        assert flags.len() == 1u64 && flags[0].extension == "good"
+        let pending = extension_registry_pending_rows(ws.clone())
+        assert pending.len() == 1u64 && pending[0].extension == "good"
+
+        let good2 = registry_test_manifest("good", 3u64, ["registry"])
+        let older2 = registry_test_manifest("older", 2u64, ["registry"])
+        let nocap2 = registry_test_manifest("nocap", 3u64, ["ui"])
+        let off2 = registry_test_manifest("off", 3u64, ["registry"])
+        let untrusted2 = registry_test_manifest("untrusted", 3u64, ["registry"])
+        registry_test_write_lock(ExtensionLock {
+            format_version: EXTENSION_FORMAT_VERSION,
+            extensions: [
+                LockedExtension { manifest: good2, enabled: true, trusted: true },
+                LockedExtension { manifest: older2, enabled: true, trusted: true },
+                LockedExtension { manifest: nocap2, enabled: true, trusted: true },
+                LockedExtension { manifest: off2, enabled: true, trusted: true },
+                LockedExtension { manifest: untrusted2, enabled: true, trusted: true },
+            ],
+        })?
+        let flags_enabled = extension_registry_flag_rows(ws.clone())
+        assert flags_enabled.len() == 3u64
+        let has_good = false
+        let has_off = false
+        let has_untrusted = false
+        for row in flags_enabled.view_of() {
+            if row.extension == "good" { has_good = true }
+            if row.extension == "off" { has_off = true }
+            if row.extension == "untrusted" { has_untrusted = true }
+            assert row.extension != "older" && row.extension != "nocap"
+        }
+        assert has_good && has_off && has_untrusted
+        let pending_enabled = extension_registry_pending_rows(ws.clone())
+        assert pending_enabled.len() == 3u64
+        for row in pending_enabled.view_of() {
+            assert row.extension != "older" && row.extension != "nocap"
+        }
+    }
+}
+
+test "tool catalog pending namespaces are shadowed by MCP schemas" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Clock.Live, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-tool-list-mcp-shadow")?
+        defer temp.close()?
+        std.sys.Env.Test.set("HARNESS_AGENT_DIR", temp.path().clone())
+        let ws = std.path.join(temp.path().clone(), "workspace")
+        let demo = registry_test_manifest("demo", 3u64, ["registry"])
+        registry_test_write_lock(ExtensionLock {
+            format_version: EXTENSION_FORMAT_VERSION,
+            extensions: [
+                LockedExtension { manifest: demo, enabled: true, trusted: true },
+            ],
+        })?
+        assert extension_registry_register("demo", ws.clone(), "pending_namespace", "srv", "{\"description\":\"Server tools\"}").0
+        assert extension_registry_register("demo", ws.clone(), "pending_namespace", "dotted", "{\"description\":\"Dotted tools\"}").0
+        assert extension_registry_register("demo", ws.clone(), "pending_namespace", "lab", "{\"description\":\"Lab tools\"}").0
+        let mcp_double = harness.tools.ToolSchema { name: "mcp__srv__echo", description: "Echo", parameters: "{}" }
+        assert tool_catalog_namespace_present("srv", [mcp_double.clone()], [], [])
+        assert !tool_catalog_namespace_present("other", [mcp_double.clone()], [], [])
+        let mcp_dotted = harness.tools.ToolSchema { name: "mcp.dotted__echo", description: "Echo", parameters: "{}" }
+        assert tool_catalog_namespace_present("dotted", [mcp_dotted.clone()], [], [])
+        let schemas = [mcp_double, mcp_dotted]
+        let out = tool_catalog_json_for(ws.clone(), schemas, [])
+        assert !out.contains("\"name\":\"srv\"")
+        assert !out.contains("\"name\":\"dotted\"")
+        assert out.contains("{\"name\":\"lab\",\"description\":\"Lab tools\",\"parameters\":\"{}\",\"exposure\":\"codemode\",\"pending\":true}")
+    }
+}

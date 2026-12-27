@@ -1,0 +1,281 @@
+namespace harness.app
+
+/// Bounded per-workspace queue of extension-initiated host actions. A sidecar
+/// only requests an action through a host callback; the queue is the durable
+/// handoff consumed by the host/session layer.
+pub const EXTENSION_ACTION_FORMAT_VERSION: u64 = 1u64
+pub const MAX_EXTENSION_ACTION_BYTES: u64 = 1024u64 * 1024u64
+pub const MAX_EXTENSION_ACTION_PAYLOAD_BYTES: u64 = 65_536u64
+pub const MAX_EXTENSION_ACTION_QUEUE: u64 = 256u64
+
+@derive(std.Json, Eq)
+pub struct ExtensionActionRequest {
+    pub id: u64
+    pub extension: str
+    pub workspace: str
+    pub operation: str
+    pub payload: str
+    pub created_ms: u64 = 0u64
+}
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+priv struct ExtensionActionFile {
+    pub format_version: u64
+    pub next_id: u64
+    pub actions: Vec<ExtensionActionRequest>
+}
+
+priv enum ExtensionActionLoad {
+    Missing
+    Invalid
+    Valid(ExtensionActionFile)
+}
+
+pub fn extension_action_operation_valid(operation: str) -> bool {
+    str_list_contains([
+        "session.compact",
+        "session.new",
+        "session.switch",
+        "session.fork",
+        "session.navigateTree",
+        "session.rename",
+        "session.label",
+        "session.appendEntry",
+        "session.appendUsage",
+        "session.abort",
+        "session.reload",
+        "model.set",
+        "thinking.set",
+        "tools.setActive",
+        "tools.execute",
+        "process.exec",
+    ], operation)
+}
+
+priv fn extension_action_token_valid(text: str) -> bool {
+    if text.is_empty() || text.len() > 128u64 { return false }
+    for scalar in text.chars() {
+        let valid = (scalar >= 'a' && scalar <= 'z') || (scalar >= 'A' && scalar <= 'Z')
+            || (scalar >= '0' && scalar <= '9') || scalar == '.' || scalar == '_' || scalar == '-'
+        if !valid { return false }
+    }
+    true
+}
+
+priv fn extension_actions_dir() -> Option<str> needs { std.sys.Env } {
+    let root = match std.sys.Env.var("HARNESS_AGENT_DIR") {
+        .Some(path) if path.starts_with("/") && path.len() > 1u64 => path,
+        _ => match std.sys.Env.var("XDG_STATE_HOME") {
+            .Some(path) if path.starts_with("/") && path.len() > 1u64 => std.path.join(path, "harness"),
+            _ => match std.sys.Env.var("HOME") {
+                .Some(home) if home.starts_with("/") && home.len() > 1u64 => std.path.join(home, ".local/state/harness"),
+                _ => return .None,
+            },
+        },
+    }
+    .Some(std.path.join(root, "extension-actions"))
+}
+
+pub fn extension_action_path(workspace: str) -> Option<str> needs { std.sys.Env } {
+    if workspace.is_empty() || workspace.len() > 4096u64 { return .None }
+    let dir = extension_actions_dir() ?? return .None
+    let digest = harness.crypto.sha256_hex(std.bytes.of_str(workspace))
+    .Some(std.path.join(dir, "${digest}.json"))
+}
+
+priv fn extension_action_payload_valid(payload: str) -> bool {
+    if payload.is_empty() || payload.len() > MAX_EXTENSION_ACTION_PAYLOAD_BYTES { return false }
+    let shape_ok: Option<()> = try {
+        let bytes = std.bytes.of_str(payload)
+        let _ = json_object_cursor(bytes, "action payload must be one JSON object")?
+        .Some(())
+    } catch {
+        _ => .None,
+    }
+    shape_ok.is_some()
+}
+
+priv fn extension_action_record_valid(record: ExtensionActionRequest, workspace: str) -> bool {
+    if record.id == 0u64 { return false }
+    if !extension_action_token_valid(record.extension.clone()) { return false }
+    if record.workspace != workspace { return false }
+    if !extension_action_operation_valid(record.operation.clone()) { return false }
+    if !extension_action_payload_valid(record.payload.clone()) { return false }
+    true
+}
+
+priv fn extension_action_load(path: str) -> ExtensionActionLoad needs { std.sys.Fs } {
+    let bytes_opt: Option<std.bytes.Bytes> = try {
+        .Some(std.sys.Fs.read_regular_bounded_nofollow(path.clone(), MAX_EXTENSION_ACTION_BYTES)?)
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => return .Missing,
+        std.sys.IoError { .. } => return .Invalid,
+    }
+    let .Some(bytes) = bytes_opt else { return .Missing }
+    let text_opt: Option<str> = try std.text.from_utf8_slice(bytes.view_of())
+    let .Some(text) = text_opt else { return .Invalid }
+    let file_opt: Option<ExtensionActionFile> = try {
+        .Some(std.json.decode<ExtensionActionFile>(text)?)
+    } catch {
+        _ => .None,
+    }
+    let .Some(file) = file_opt else { return .Invalid }
+    if file.format_version != EXTENSION_ACTION_FORMAT_VERSION || file.actions.len() > MAX_EXTENSION_ACTION_QUEUE {
+        return .Invalid
+    }
+    .Valid(file)
+}
+
+priv fn extension_actions_lock(dir: str) -> Option<std.os.Fd> needs { std.sys.Fs, std.os.Libc } {
+    let made: Option<()> = try {
+        std.sys.Fs.make_dir_all(dir.clone())?
+        .Some(())
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if made.is_none() { return .None }
+    let lock_path = std.path.join(dir, "lock")
+    let opened: Option<std.os.Fd> = try {
+        .Some(std.sys.Fs.open(lock_path.clone(), std.sys.OpenHow.ReadWriteCreateNoFollow)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(fd) = opened else { return .None }
+    let locked: Option<()> = try {
+        harness.tools.fchmod_borrowed(fd.borrow(), 384u32)?
+        std.sys.Fs.lock(fd, std.os.FlockMode.Exclusive)?
+        .Some(())
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.os.Errno { .. } => .None,
+    }
+    if locked.is_none() {
+        harness.tools.close_fd_safe(move fd)
+        return .None
+    }
+    .Some(fd)
+}
+
+priv fn extension_action_write(path: str, text: str) -> bool needs { std.sys.Fs, std.os.Libc } {
+    if text.len() > MAX_EXTENSION_ACTION_BYTES { return false }
+    let saved: Option<()> = try {
+        let dir = std.path.parent(path.clone()) ?? "."
+        std.sys.Fs.make_dir_all(dir)?
+        harness.tools.atomic_private_write(path.clone(), text, 384u32, false)?
+        .Some(())
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    saved.is_some()
+}
+
+/// Enqueue one host action and return its monotonic id. Malformed state or
+/// invalid records fail closed instead of trusting them.
+pub fn extension_action_enqueue(extension: str, workspace: str, operation: str, payload: str) -> Option<u64> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    if !extension_action_token_valid(extension.clone()) { return .None }
+    if workspace.is_empty() || workspace.len() > 4096u64 { return .None }
+    if !extension_action_operation_valid(operation.clone()) { return .None }
+    if !extension_action_payload_valid(payload.clone()) { return .None }
+    let path = extension_action_path(workspace.clone()) ?? return .None
+    let dir = std.path.parent(path.clone()) ?? return .None
+    let lock_opt = extension_actions_lock(dir)
+    let .Some(lock_fd) = lock_opt else { return .None }
+    defer harness.tools.close_fd_safe(move lock_fd)
+    let loaded = extension_action_load(path.clone())
+    let file = match move loaded {
+        .Missing => ExtensionActionFile { format_version: EXTENSION_ACTION_FORMAT_VERSION, next_id: 1u64, actions: Vec.new<ExtensionActionRequest>() },
+        .Invalid => return .None,
+        .Valid(value) => value,
+    }
+    let kept = Vec.new<ExtensionActionRequest>()
+    let max_id = 0u64
+    for item in file.actions.view_of() {
+        if extension_action_record_valid(item.clone(), workspace.clone()) {
+            if item.id > max_id { max_id = item.id }
+            kept.push(item.clone())
+        }
+    }
+    if kept.len() >= MAX_EXTENSION_ACTION_QUEUE { return .None }
+    let next_id = std.num.max<u64>(std.num.max<u64>(file.next_id, max_id + 1u64), 1u64)
+    let now_ms = std.sys.Clock.now() / 1_000_000u64
+    let request = ExtensionActionRequest {
+        id: next_id,
+        extension: extension.clone(),
+        workspace: workspace.clone(),
+        operation: operation.clone(),
+        payload: payload.clone(),
+        created_ms: now_ms,
+    }
+    kept.push(request)
+    let state = ExtensionActionFile { format_version: EXTENSION_ACTION_FORMAT_VERSION, next_id: next_id + 1u64, actions: kept }
+    let encoded = std.json.encode<ExtensionActionFile>(state)
+    if !extension_action_write(path, encoded) { return .None }
+    .Some(next_id)
+}
+
+/// Drain and empty the workspace queue. Malformed files and records are
+/// ignored fail-closed; ids in `next_id` stay monotonic across drains.
+/// Remove every queued `session.abort` action for the workspace under the
+/// queue lock, preserving monotonic ids. Malformed state fails closed (false).
+pub fn extension_action_take_abort(workspace: str) -> bool needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    if workspace.is_empty() || workspace.len() > 4096u64 { return false }
+    let path = extension_action_path(workspace.clone()) ?? return false
+    let dir = std.path.parent(path.clone()) ?? return false
+    let lock_opt = extension_actions_lock(dir)
+    let .Some(lock_fd) = lock_opt else { return false }
+    defer harness.tools.close_fd_safe(move lock_fd)
+    let loaded = extension_action_load(path.clone())
+    let file = match move loaded {
+        .Missing => return false,
+        .Invalid => return false,
+        .Valid(value) => value,
+    }
+    let kept = Vec.new<ExtensionActionRequest>()
+    let removed = false
+    let max_id = 0u64
+    for item in file.actions.view_of() {
+        if !extension_action_record_valid(item.clone(), workspace.clone()) { continue }
+        if item.id > max_id { max_id = item.id }
+        if item.operation == "session.abort" {
+            removed = true
+            continue
+        }
+        kept.push(item.clone())
+    }
+    if !removed { return false }
+    let next_id = std.num.max<u64>(std.num.max<u64>(file.next_id, max_id + 1u64), 1u64)
+    let state = ExtensionActionFile { format_version: EXTENSION_ACTION_FORMAT_VERSION, next_id, actions: kept }
+    let encoded = std.json.encode<ExtensionActionFile>(state)
+    if !extension_action_write(path, encoded) { return false }
+    true
+}
+
+pub fn extension_action_drain(workspace: str) -> Vec<ExtensionActionRequest> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let out = Vec.new<ExtensionActionRequest>()
+    if workspace.is_empty() || workspace.len() > 4096u64 { return out }
+    let path = extension_action_path(workspace.clone()) ?? return out
+    let dir = std.path.parent(path.clone()) ?? return out
+    let lock_opt = extension_actions_lock(dir)
+    let .Some(lock_fd) = lock_opt else { return out }
+    defer harness.tools.close_fd_safe(move lock_fd)
+    let loaded = extension_action_load(path.clone())
+    match move loaded {
+        .Missing => out,
+        .Invalid => out,
+        .Valid(file) => {
+            let max_id = 0u64
+            for item in file.actions.view_of() {
+                if extension_action_record_valid(item.clone(), workspace.clone()) {
+                    if item.id > max_id { max_id = item.id }
+                    out.push(item.clone())
+                }
+            }
+            let next_id = std.num.max<u64>(file.next_id, max_id + 1u64)
+            let state = ExtensionActionFile { format_version: EXTENSION_ACTION_FORMAT_VERSION, next_id, actions: Vec.new<ExtensionActionRequest>() }
+            let encoded = std.json.encode<ExtensionActionFile>(state)
+            let _ = extension_action_write(path, encoded)
+            out
+        },
+    }
+}

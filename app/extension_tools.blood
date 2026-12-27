@@ -14,6 +14,9 @@ pub struct ExtensionToolSpec {
     pub description: str
     pub parameters: str
     pub idempotent: bool
+    pub source: str = "sidecar"
+    pub active: bool = true
+    pub namespace_name: str = ""
 }
 
 @derive(std.Json, Eq)
@@ -34,6 +37,15 @@ priv fn tool_sanitize_ident(raw: str, max_len: u64) -> str {
     let text = bytes.to_str() ?? "tool"
     if text.is_empty() { return "tool" }
     if text.len() > max_len { text[0..max_len].clone() } else { text }
+}
+
+priv fn tool_exposed_name_for(extension: str, name: str) -> str {
+    "ext__${tool_sanitize_ident(extension.clone(), 32u64)}__${tool_sanitize_ident(name.clone(), 48u64)}"
+}
+
+priv fn tool_namespace_metadata_valid(ns: str) -> bool {
+    if ns.is_empty() { return true }
+    harness.app.extension_registry_name_valid(ns)
 }
 
 priv fn tool_allow_fields(cursor: std.json.Cursor, allowed: [str]) fails { std.json.Bad, std.sys.IoError } {
@@ -66,7 +78,7 @@ priv fn parse_tool_descriptors(extension: str, payload: str) -> Vec<ExtensionToo
             let .Some(item) = next else { break }
             if out.len() >= MAX_EXTENSION_TOOLS { fail std.sys.io(std.sys.IoKind.Invalid, "extension tool limit exceeded") }
             if item.kind()? != .Object { fail std.sys.io(std.sys.IoKind.Invalid, "tool descriptor must be an object") }
-            tool_allow_fields(item, ["name", "description", "parameters", "idempotent", "annotations"])?
+            tool_allow_fields(item, ["name", "description", "parameters", "idempotent", "annotations", "namespace"])?
             let name_opt = item.opt_str("name")?
             let .Some(name) = name_opt else { fail std.sys.io(std.sys.IoKind.Invalid, "tool descriptor requires name") }
             if name.is_empty() || name.len() > 128u64 || !tool_name_valid(name.clone()) {
@@ -94,10 +106,14 @@ priv fn parse_tool_descriptors(extension: str, payload: str) -> Vec<ExtensionToo
                 let idem = (annotations.opt_bool("idempotentHint")?) ?? false
                 if read_only || idem { mut_idempotent = true }
             }
+            let tool_ns = (item.opt_str("namespace")?) ?? ""
+            if !tool_namespace_metadata_valid(tool_ns.clone()) {
+                fail std.sys.io(std.sys.IoKind.Invalid, "invalid extension tool namespace")
+            }
             for existing in out.view_of() {
                 if existing.name == name { fail std.sys.io(std.sys.IoKind.Invalid, "duplicate extension tool name") }
             }
-            let exposed = "ext__${tool_sanitize_ident(extension.clone(), 32u64)}__${tool_sanitize_ident(name.clone(), 48u64)}"
+            let exposed = tool_exposed_name_for(extension.clone(), name.clone())
             out.push(ExtensionToolSpec {
                 extension: extension.clone(),
                 name: name.clone(),
@@ -105,6 +121,9 @@ priv fn parse_tool_descriptors(extension: str, payload: str) -> Vec<ExtensionToo
                 description: description.clone(),
                 parameters: parameters.clone(),
                 idempotent: mut_idempotent,
+                source: "sidecar",
+                active: true,
+                namespace_name: tool_ns.clone(),
             })
         }
         out
@@ -123,50 +142,163 @@ priv fn tool_name_valid(name: str) -> bool {
     count > 0u64
 }
 
-priv fn load_extension_tool_list(extension: str) -> Vec<ExtensionToolSpec> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
-    let reply_opt = extension_try_call(extension.clone(), "tools", false, "list", "{}", 10_000_000_000u64)
+priv fn load_extension_tool_list(workspace: str, extension: str) -> Vec<ExtensionToolSpec> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let reply_opt = extension_try_call_in(workspace, extension.clone(), "tools", false, "list", "{}", 10_000_000_000u64)
     let .Some(reply) = reply_opt else { return Vec.new<ExtensionToolSpec>() }
     parse_tool_descriptors(extension, reply.payload.clone())
 }
 
-/// Enumerate model-callable tools from enabled, trusted API v2 extensions in
-/// deterministic lock order, assigning unique namespaced exposed names.
-pub fn list_extension_tools() -> Vec<ExtensionToolSpec> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
-    let out = Vec.new<ExtensionToolSpec>()
-    let loaded = load_lock_option()
-    let .Some(lock) = loaded else { return out }
-    for entry in lock.extensions.view_of() {
-        if out.len() >= MAX_EXTENSION_TOOLS { break }
-        if !entry.enabled || !entry.trusted || entry.manifest.api_version != 2u64 { continue }
-        if !manifest_declares_capability(entry.manifest, "tools") { continue }
-        let tools = load_extension_tool_list(entry.manifest.id.clone())
-        for tool in tools.view_of() {
-            if out.len() >= MAX_EXTENSION_TOOLS { break }
-            let mut_spec = tool.clone()
-            let mut_exposed = tool.exposed_name.clone()
-            let used = for existing in out.view_of() {
-                if existing.exposed_name == mut_exposed { break true }
+/// Parse one registered tool descriptor. The descriptor name comes from the
+/// registry entry name; payload fields are description, parameters, optional
+/// idempotent/annotations, and defaultActive (default true). Invalid
+/// descriptors fail closed (None).
+priv fn parse_registry_tool_descriptor(extension: str, name: str, payload: str) -> Option<ExtensionToolSpec> {
+    if name.is_empty() || name.len() > 128u64 || !tool_name_valid(name.clone()) { return .None }
+    if payload.len() > harness.extension.MAX_MESSAGE_BYTES { return .None }
+    let trimmed = payload.trim().clone()
+    if trimmed.is_empty() || trimmed.len() > MAX_TOOL_SCHEMA_BYTES + 4096u64 { return .None }
+    let outcome: Option<ExtensionToolSpec> = try {
+        let root = json_object_cursor(std.bytes.of_str(trimmed), "registry tool descriptor must be one JSON object")?
+        tool_allow_fields(root, ["description", "parameters", "idempotent", "annotations", "defaultActive", "namespace"])?
+        let description = (root.opt_str("description")?) ?? ""
+        if !harness.app.ui_safe_text(description.clone(), 4096u64) {
+            fail std.sys.io(std.sys.IoKind.Invalid, "invalid extension tool description")
+        }
+        let parameters = match root.opt_field("parameters")? {
+            .Some(field) => {
+                if field.kind()? != .Object { fail std.sys.io(std.sys.IoKind.Invalid, "tool parameters must be an object") }
+                let raw_opt = json_cursor_raw_text(field)
+                let .Some(raw) = raw_opt else { fail std.sys.io(std.sys.IoKind.Invalid, "tool parameters are invalid") }
+                raw
+            },
+            .None => "{}",
+        }
+        if !tool_parameters_valid(parameters.clone()) { fail std.sys.io(std.sys.IoKind.Invalid, "invalid extension tool schema") }
+        let mut_idempotent = (root.opt_bool("idempotent")?) ?? false
+        if root.opt_field("annotations")? is .Some(annotations) {
+            if annotations.kind()? != .Object { fail std.sys.io(std.sys.IoKind.Invalid, "tool annotations must be an object") }
+            tool_allow_fields(annotations, ["readOnlyHint", "idempotentHint"])?
+            let read_only = (annotations.opt_bool("readOnlyHint")?) ?? false
+            let idem = (annotations.opt_bool("idempotentHint")?) ?? false
+            if read_only || idem { mut_idempotent = true }
+        }
+        let default_active = (root.opt_bool("defaultActive")?) ?? true
+        let tool_ns = (root.opt_str("namespace")?) ?? ""
+        if !tool_namespace_metadata_valid(tool_ns.clone()) {
+            fail std.sys.io(std.sys.IoKind.Invalid, "invalid extension tool namespace")
+        }
+        let exposed = tool_exposed_name_for(extension.clone(), name.clone())
+        .Some(ExtensionToolSpec {
+            extension: extension.clone(),
+            name: name.clone(),
+            exposed_name: exposed,
+            description: description.clone(),
+            parameters: parameters.clone(),
+            idempotent: mut_idempotent,
+            source: "registry",
+            active: default_active,
+            namespace_name: tool_ns.clone(),
+        })
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.json.Bad { .. } => .None,
+    }
+    outcome
+}
+
+priv fn append_extension_tool(mut out: Vec<ExtensionToolSpec>, spec: ExtensionToolSpec, skip_same_identity: bool) {
+    if out.len() >= MAX_EXTENSION_TOOLS { return }
+    if skip_same_identity {
+        let same_identity = for existing in out.view_of() {
+            if existing.extension == spec.extension && existing.name == spec.name { break true }
+        } else {
+            false
+        }
+        if same_identity { return }
+    }
+    let mut_spec = spec.clone()
+    let mut_exposed = spec.exposed_name.clone()
+    let used = for existing in out.view_of() {
+        if existing.exposed_name == mut_exposed { break true }
+    } else {
+        false
+    }
+    if used {
+        let mut_suffix = 2u64
+        loop {
+            let candidate = "${spec.exposed_name}_${mut_suffix}"
+            let taken = for existing in out.view_of() {
+                if existing.exposed_name == candidate { break true }
             } else {
                 false
             }
-            if used {
-                let mut_suffix = 2u64
-                loop {
-                    let candidate = "${tool.exposed_name}_${mut_suffix}"
-                    let taken = for existing in out.view_of() {
-                        if existing.exposed_name == candidate { break true }
-                    } else {
-                        false
-                    }
-                    if !taken { mut_exposed = candidate; break }
-                    mut_suffix += 1u64
-                }
+            if !taken { mut_exposed = candidate; break }
+            mut_suffix += 1u64
+        }
+    }
+    mut_spec.exposed_name = mut_exposed
+    out.push(mut_spec)
+}
+
+/// All tools including inactive registry entries (used for direct routing and
+/// activation auditing). Model exposure uses list_extension_tools_in instead.
+pub fn list_extension_tools_all_in(workspace: str) -> Vec<ExtensionToolSpec> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let out = Vec.new<ExtensionToolSpec>()
+    let loaded = load_lock_option()
+    let .Some(lock) = loaded else { return out }
+    let registrations = extension_registry_load(workspace.clone())
+    for entry in lock.extensions.view_of() {
+        if out.len() >= MAX_EXTENSION_TOOLS { break }
+        if !entry.enabled || !entry.trusted { continue }
+        let id = entry.manifest.id.clone()
+        let has_tools = manifest_declares_capability(entry.manifest, "tools")
+        let has_registry = manifest_declares_capability(entry.manifest, "registry")
+        if entry.manifest.api_version >= 2u64 && has_tools {
+            let tools = load_extension_tool_list(workspace.clone(), id.clone())
+            for tool in tools.view_of() {
+                if out.len() >= MAX_EXTENSION_TOOLS { break }
+                let mut_tool = tool.clone()
+                let override = extension_tool_activation_override(workspace.clone(), id.clone(), tool.name.clone())
+                if override is .Some(value) { mut_tool.active = value }
+                append_extension_tool(mut out, mut_tool, false)
             }
-            mut_spec.exposed_name = mut_exposed
-            out.push(mut_spec)
+        }
+        if has_tools || has_registry {
+            for registration in registrations.view_of() {
+                if out.len() >= MAX_EXTENSION_TOOLS { break }
+                if registration.kind != "tool" || registration.extension != id { continue }
+                let parsed = parse_registry_tool_descriptor(id.clone(), registration.name.clone(), registration.payload.clone())
+                let .Some(mut_spec) = parsed else { continue }
+                let override = extension_tool_activation_override(workspace.clone(), id.clone(), registration.name.clone())
+                if override is .Some(value) { mut_spec.active = value }
+                append_extension_tool(mut out, mut_spec, true)
+            }
         }
     }
     out
+}
+
+pub fn list_extension_tools_all() -> Vec<ExtensionToolSpec> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    list_extension_tools_all_in(extension_current_workspace())
+}
+
+/// Enumerate model-callable tools from enabled, trusted extensions in
+/// deterministic lock order. Sidecar tools/list descriptors remain supported
+/// for API v2+ extensions and are merged with registry entries of kind tool
+/// owned by enabled+trusted extensions declaring `registry` or `tools`.
+/// Inactive registry tools (defaultActive:false without an explicit activation)
+/// are omitted from model exposure.
+pub fn list_extension_tools_in(workspace: str) -> Vec<ExtensionToolSpec> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let all = list_extension_tools_all_in(workspace)
+    let out = Vec.new<ExtensionToolSpec>()
+    for tool in all.view_of() {
+        if tool.active { out.push(tool.clone()) }
+    }
+    out
+}
+
+pub fn list_extension_tools() -> Vec<ExtensionToolSpec> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    list_extension_tools_in(extension_current_workspace())
 }
 
 pub fn extension_tool_spec_lookup(tools: [ExtensionToolSpec], exposed: str) -> Option<ExtensionToolSpec> {
@@ -174,6 +306,45 @@ pub fn extension_tool_spec_lookup(tools: [ExtensionToolSpec], exposed: str) -> O
         if tool.exposed_name == exposed { return .Some(tool.clone()) }
     }
     .None
+}
+
+priv fn tool_namespace_prefix_matches(tool_name: str, ns: str) -> bool {
+    if ns.is_empty() || tool_name.is_empty() { return false }
+    tool_name.starts_with("ext__${ns}__") || tool_name.starts_with("ext.${ns}__")
+}
+
+/// Namespace metadata from a raw tool registry payload, if present and valid.
+pub fn extension_tool_payload_namespace(payload: str) -> str {
+    let trimmed = payload.trim().clone()
+    if trimmed.is_empty() || trimmed.len() > MAX_TOOL_SCHEMA_BYTES + 4096u64 { return "" }
+    let value_opt = json_value_parse(trimmed)
+    let .Some(value) = value_opt else { return "" }
+    if !value.is_object() { return "" }
+    let field_opt = value.get_view("namespace")
+    let .Some(field) = field_opt else { return "" }
+    let text_opt = field.as_str()
+    let .Some(text) = text_opt else { return "" }
+    if !tool_namespace_metadata_valid(text.clone()) { return "" }
+    text.clone()
+}
+
+/// Whether one resolved tool belongs to a pending namespace, either through
+/// explicit namespace metadata or an `ext__<ns>__` / `ext.<ns>__` name prefix.
+pub fn extension_tool_namespace_matches(tool: ExtensionToolSpec, ns: str) -> bool {
+    if ns.is_empty() { return false }
+    if !tool.namespace_name.is_empty() && tool.namespace_name == ns { return true }
+    tool_namespace_prefix_matches(tool.name.clone(), ns.clone())
+        || tool_namespace_prefix_matches(tool.exposed_name.clone(), ns.clone())
+}
+
+/// Whether a raw registry tool entry belongs to a pending namespace.
+pub fn extension_registry_tool_namespace_matches(extension: str, name: str, payload: str, ns: str) -> bool {
+    if ns.is_empty() { return false }
+    let metadata = extension_tool_payload_namespace(payload)
+    if !metadata.is_empty() && metadata == ns { return true }
+    if tool_namespace_prefix_matches(name.clone(), ns.clone()) { return true }
+    let exposed = tool_exposed_name_for(extension, name)
+    tool_namespace_prefix_matches(exposed, ns)
 }
 
 pub fn extension_tool_catalog_json(tools: [ExtensionToolSpec]) -> str {
@@ -302,13 +473,14 @@ priv fn tool_arguments_valid(arguments_json: str) -> bool {
 }
 
 /// Call one extension tool through the shared extension permission/resident
-/// path. Returns either a structured/text/image result or a bounded error.
-pub fn call_extension_tool(extension: str, tool_name: str, arguments_json: str, approved: bool) -> (Option<ExtensionToolResult>, Option<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+/// path using an explicit authoritative workspace. Returns either a
+/// structured/text/image result or a bounded error.
+pub fn call_extension_tool_in(workspace: str, extension: str, tool_name: str, arguments_json: str, approved: bool) -> (Option<ExtensionToolResult>, Option<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
     if !tool_name_valid(tool_name.clone()) || !tool_arguments_valid(arguments_json.clone()) {
         return (.None, .Some("invalid extension tool call"))
     }
     let payload = "{\"name\":${std.json.encode<str>(tool_name.clone())},\"arguments\":${arguments_json}}"
-    let host_context = extension_host_context_from_payload(std.sys.Env.var("PWD") ?? ".", payload.clone())
+    let host_context = extension_host_context_for_request(workspace.clone(), extension.clone(), payload.clone())
     let host_json = std.json.encode<ExtensionHostContext>(host_context)
     let reply_opt: Option<harness.extension.Response> = .None
     let reply_error: Option<str> = .None
@@ -319,7 +491,7 @@ pub fn call_extension_tool(extension: str, tool_name: str, arguments_json: str, 
     } else {
         let (resident_opt, open_error) = open_extension_resident_error(extension.clone(), "tools", approved, "extension tool resident failed to open")
         let .Some(resident) = resident_opt else { return (.None, open_error) }
-        let (normalized, failure) = extension_resident_call(move resident, "tools", "call", payload, 60_000_000_000u64, "extension tool returned no response")
+        let (normalized, failure) = extension_resident_call_in(workspace, move resident, "tools", "call", payload, 60_000_000_000u64, "extension tool returned no response")
         reply_opt = normalized
         reply_error = failure
     }
@@ -329,9 +501,20 @@ pub fn call_extension_tool(extension: str, tool_name: str, arguments_json: str, 
     (.Some(result), .None)
 }
 
-pub fn call_extension_tool_exposed(exposed: str, arguments_json: str, approved: bool) -> (Option<ExtensionToolResult>, Option<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
-    let tools = list_extension_tools()
+pub fn call_extension_tool(extension: str, tool_name: str, arguments_json: str, approved: bool) -> (Option<ExtensionToolResult>, Option<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    call_extension_tool_in(extension_current_workspace(), extension, tool_name, arguments_json, approved)
+}
+
+/// Resolve registered tools (active or not) and sidecar descriptors, then route
+/// to the extension's tools/call capability. Registry tools therefore work even
+/// when the sidecar cannot answer tools/list.
+pub fn call_extension_tool_exposed_in(workspace: str, exposed: str, arguments_json: str, approved: bool) -> (Option<ExtensionToolResult>, Option<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let tools = list_extension_tools_all_in(workspace.clone())
     let found = extension_tool_spec_lookup(tools.view_of(), exposed.clone())
     let .Some(tool) = found else { return (.None, .Some("extension tool is not installed or enabled")) }
-    call_extension_tool(tool.extension, tool.name, arguments_json, approved)
+    call_extension_tool_in(workspace, tool.extension, tool.name, arguments_json, approved)
+}
+
+pub fn call_extension_tool_exposed(exposed: str, arguments_json: str, approved: bool) -> (Option<ExtensionToolResult>, Option<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    call_extension_tool_exposed_in(extension_current_workspace(), exposed, arguments_json, approved)
 }

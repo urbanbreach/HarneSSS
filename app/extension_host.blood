@@ -14,6 +14,9 @@ pub struct ExtensionHostContext {
     pub thinking: str = ""
     pub hasUI: bool = false
     pub tools: Vec<str> = []
+    pub extension: str = ""
+    pub permission_mode: str = ""
+    pub project_trusted: bool = false
 }
 
 priv fn host_opt_str(cursor: std.json.Cursor, key: str) -> str {
@@ -27,6 +30,19 @@ priv fn host_opt_str(cursor: std.json.Cursor, key: str) -> str {
         _ => .None,
     }
     value ?? ""
+}
+
+priv fn host_opt_bool(cursor: std.json.Cursor, key: str) -> Option<bool> {
+    let value: Option<bool> = try {
+        let field: Option<std.json.Cursor> = cursor.get_field(key)?
+        match field {
+            .Some(value) => if value.kind()? is .Bool { Option.Some(value.as_bool()?) } else { Option.None },
+            .None => Option.None,
+        }
+    } catch {
+        _ => .None,
+    }
+    value
 }
 
 pub fn extension_host_context_from_payload(fallback_workspace: str, payload: str) -> ExtensionHostContext {
@@ -54,6 +70,11 @@ pub fn extension_host_context_from_payload(fallback_workspace: str, payload: str
         let provider = host_opt_str(root, "provider")
         let model = host_opt_str(root, "model")
         let thinking = host_opt_str(root, "thinking")
+        let extension = host_opt_str(root, "extension")
+        let extension_id = host_opt_str(root, "extensionId")
+        let permission_mode = host_opt_str(root, "permission_mode")
+        let permission_mode_camel = host_opt_str(root, "permissionMode")
+        let project_trusted = host_opt_bool(root, "project_trusted") ?? host_opt_bool(root, "projectTrusted") ?? false
         .Some(ExtensionHostContext {
             cwd: if cwd.is_empty() { if workspace.is_empty() { fallback_workspace.clone() } else { workspace.clone() } } else { cwd },
             workspace: if workspace.is_empty() { fallback_workspace.clone() } else { workspace },
@@ -64,6 +85,9 @@ pub fn extension_host_context_from_payload(fallback_workspace: str, payload: str
             thinking,
             hasUI: false,
             tools: Vec.new<str>(),
+            extension: if extension.is_empty() { extension_id } else { extension },
+            permission_mode: if permission_mode.is_empty() { permission_mode_camel } else { permission_mode },
+            project_trusted,
         })
     } catch {
         _ => .None,
@@ -71,26 +95,320 @@ pub fn extension_host_context_from_payload(fallback_workspace: str, payload: str
     parsed ?? ctx
 }
 
+/// Copy a host context while pinning the authoritative extension identity.
+/// All other caller-provided values are preserved.
+pub fn extension_host_context_with_extension(context: ExtensionHostContext, extension: str) -> ExtensionHostContext {
+    ExtensionHostContext {
+        cwd: context.cwd.clone(),
+        workspace: context.workspace.clone(),
+        sessionName: context.sessionName.clone(),
+        sessionFile: context.sessionFile.clone(),
+        provider: context.provider.clone(),
+        model: context.model.clone(),
+        thinking: context.thinking.clone(),
+        hasUI: context.hasUI,
+        tools: context.tools.clone(),
+        extension: extension.clone(),
+        permission_mode: context.permission_mode.clone(),
+        project_trusted: context.project_trusted,
+    }
+}
+
+/// Copy a host context while pinning the authoritative workspace. `cwd` is
+/// forced to `workspace` when it is empty, relative, ambient/PWD-derived, or
+/// outside the workspace subtree.
+pub fn extension_host_context_with_workspace(context: ExtensionHostContext, workspace: str) -> ExtensionHostContext needs { std.sys.Env } {
+    let pwd = std.sys.Env.var("PWD") ?? ""
+    let ambient = extension_current_workspace()
+    let cwd = context.cwd.clone()
+    let prefix = if workspace.ends_with("/") { workspace.clone() } else { "${workspace}/" }
+    let inside_workspace = cwd == workspace || cwd.starts_with(prefix)
+    let keep_cwd = !cwd.is_empty() && cwd.starts_with("/") && cwd != pwd && cwd != ambient && inside_workspace
+    ExtensionHostContext {
+        cwd: if keep_cwd { cwd } else { workspace.clone() },
+        workspace: workspace.clone(),
+        sessionName: context.sessionName.clone(),
+        sessionFile: context.sessionFile.clone(),
+        provider: context.provider.clone(),
+        model: context.model.clone(),
+        thinking: context.thinking.clone(),
+        hasUI: context.hasUI,
+        tools: context.tools.clone(),
+        extension: context.extension.clone(),
+        permission_mode: context.permission_mode.clone(),
+        project_trusted: context.project_trusted,
+    }
+}
+
+/// Pin both the authoritative workspace and extension identity on one context.
+pub fn extension_host_context_pinned(context: ExtensionHostContext, workspace: str, extension: str) -> ExtensionHostContext needs { std.sys.Env } {
+    let pinned = extension_host_context_with_workspace(context, workspace)
+    extension_host_context_with_extension(pinned, extension)
+}
+
+/// Build a request-scoped host context from an untrusted payload while pinning
+/// the authoritative workspace and extension identity.
+pub fn extension_host_context_for_request(workspace: str, extension: str, payload: str) -> ExtensionHostContext needs { std.sys.Env } {
+    let derived = extension_host_context_from_payload(workspace.clone(), payload)
+    extension_host_context_pinned(derived, workspace, extension)
+}
+
 priv fn host_callback_ok(request: harness.extension.CallbackRequest, move payload: str) -> harness.extension.CallbackResponse {
-    harness.extension.CallbackResponse { version: harness.extension.PROTOCOL_V2, kind: "callback_response", id: request.id, ok: true, payload, error: "" }
+    harness.extension.CallbackResponse { version: request.version, kind: "callback_response", id: request.id, ok: true, payload, error: "" }
 }
 
 priv fn host_callback_error(request: harness.extension.CallbackRequest, move message: str) -> harness.extension.CallbackResponse {
-    harness.extension.CallbackResponse { version: harness.extension.PROTOCOL_V2, kind: "callback_response", id: request.id, ok: false, payload: "", error: message }
+    harness.extension.CallbackResponse { version: request.version, kind: "callback_response", id: request.id, ok: false, payload: "", error: message }
 }
 
-pub fn extension_host_callback_json(context_json: str, request: harness.extension.CallbackRequest) -> harness.extension.CallbackResponse {
+pub fn extension_host_callback_json(context_json: str, request: harness.extension.CallbackRequest) -> harness.extension.CallbackResponse needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc } {
     let decoded: Option<ExtensionHostContext> = try {
         .Some(std.json.decode<ExtensionHostContext>(context_json)?)
     } catch {
         _ => .None,
     }
-    let ctx = decoded ?? ExtensionHostContext { cwd: ".", workspace: ".", sessionName: "", sessionFile: "", provider: "", model: "", thinking: "", hasUI: false, tools: Vec.new<str>() }
+    let fallback = extension_current_workspace()
+    let ctx = decoded ?? ExtensionHostContext { cwd: fallback.clone(), workspace: fallback, sessionName: "", sessionFile: "", provider: "", model: "", thinking: "", hasUI: false, tools: Vec.new<str>() }
     extension_host_callback(ctx, request)
 }
 
-pub fn extension_host_callback(ctx: ExtensionHostContext, request: harness.extension.CallbackRequest) -> harness.extension.CallbackResponse {
-    if request.version != harness.extension.PROTOCOL_V2 || request.id == 0u64 || request.capability.is_empty() || request.operation.is_empty() {
+/// Strict bounded JSON object payload. Returns an owned value for the exact
+/// payload or None when the payload is not one JSON object.
+priv fn host_json_object(payload: str, maximum: u64) -> Option<std.json.Value> {
+    if payload.is_empty() || payload.len() > maximum { return .None }
+    let shape_ok: Option<()> = try {
+        let bytes = std.bytes.of_str(payload)
+        let _ = json_object_cursor(bytes, "payload must be one JSON object")?
+        .Some(())
+    } catch {
+        _ => .None,
+    }
+    if shape_ok.is_none() { return .None }
+    let parsed: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(payload)?)
+    } catch {
+        _ => .None,
+    }
+    let .Some(value) = parsed else { return .None }
+    if !value.is_object() { return .None }
+    .Some(value)
+}
+
+priv fn host_value_opt_str(root: std.json.Value, key: str) -> str {
+    let field = root.get_view(key) ?? return ""
+    if !field.is_str() { return "" }
+    field.as_str() ?? ""
+}
+
+priv fn host_text_printable(text: str, maximum: u64) -> bool {
+    if text.is_empty() || text.len() > maximum { return false }
+    for scalar in text.chars() {
+        if scalar < 0x20u32 || scalar == 0x7fu32 { return false }
+    }
+    true
+}
+
+priv fn host_token_field_valid(root: std.json.Value, key: str) -> bool {
+    let field = root.get_view(key) ?? return true
+    if !field.is_str() { return true }
+    let text = field.as_str() ?? return false
+    host_text_printable(text.clone(), 256u64)
+}
+
+priv fn host_action_payload_valid(payload: str) -> bool {
+    let root = host_json_object(payload, harness.extension.MAX_CONTROL_BYTES) ?? return false
+    for key in ["session", "name", "provider", "model", "thinking", "id", "tool", "entry", "target", "mode", "label", "command", "path", "cwd"] {
+        if !host_token_field_valid(root.clone(), key) { return false }
+    }
+    true
+}
+
+/// Only enabled and trusted installed extensions that declare the exact action
+/// or registry capability token in their manifest may use these callbacks.
+priv fn host_capability_callback_denied(extension: str, capability: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if !host_text_printable(extension.clone(), 128u64) { return .Some("extension callback capability requires an extension identity") }
+    let loaded = load_lock_option() ?? return .Some("extension lock is unavailable")
+    let .Some(locked) = locked_extension(loaded, extension) else { return .Some("extension is not installed") }
+    if !locked.enabled || !locked.trusted { return .Some("extension is disabled or untrusted") }
+    let manifest = locked.manifest
+    if !manifest_declares_capability(manifest, capability) { return .Some("extension capability is not declared") }
+    if manifest.api_version < 3u64 { return .Some("extension callback capability requires API version 3") }
+    .None
+}
+
+priv fn host_events_callback(ctx: ExtensionHostContext, request: harness.extension.CallbackRequest) -> harness.extension.CallbackResponse needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    if request.operation == "emit" {
+        let root = host_json_object(request.payload.clone(), harness.extension.MAX_CONTROL_BYTES) ?? {
+            return host_callback_error(request, "extension event payload must be one JSON object within 64 KiB")
+        }
+        let topic_opt: Option<str> = match root.get_view("topic") {
+            .Some(field) => field.as_str(),
+            .None => .None,
+        }
+        let .Some(topic) = topic_opt else {
+            return host_callback_error(request, "extension event topic must be a string")
+        }
+        if !harness.extension.event_topic_valid(topic.clone()) {
+            return host_callback_error(request, "invalid extension event topic")
+        }
+        let data_opt: Option<std.json.Value> = try {
+            .Some(root.get("data")?)
+        } catch {
+            _ => .None,
+        }
+        let .Some(data) = data_opt else {
+            return host_callback_error(request, "extension event data is required")
+        }
+        let encoded_data = data.encode()
+        if encoded_data.len() > MAX_EXTENSION_EVENT_DATA_BYTES {
+            return host_callback_error(request, "extension event data exceeds 16 KiB")
+        }
+        let emitted = extension_event_emit(ctx.extension.clone(), ctx.workspace.clone(), topic.clone(), data)
+        let .Some(seq) = emitted else {
+            return host_callback_error(request, "extension event bus rejected the event")
+        }
+        return host_callback_ok(request, "{\"seq\":${std.text.show(seq)}}")
+    }
+    if request.operation == "poll" {
+        let after = 0u64
+        if !request.payload.trim().is_empty() {
+            let root = host_json_object(request.payload.clone(), harness.extension.MAX_CONTROL_BYTES) ?? {
+                return host_callback_error(request, "extension event poll payload must be one JSON object within 64 KiB")
+            }
+            match root.get_view("after") {
+                .Some(field) => {
+                    let parsed = field.as_u64() ?? {
+                        return host_callback_error(request, "extension event poll cursor must be a non-negative integer")
+                    }
+                    after = parsed
+                },
+                .None => (),
+            }
+        }
+        let payload = extension_events_poll_json(ctx.workspace.clone(), ctx.extension.clone(), after)
+        return host_callback_ok(request, payload)
+    }
+    host_callback_error(request, "unsupported extension event operation")
+}
+
+priv fn host_flag_name_valid(text: str) -> bool {
+    if text.is_empty() || text.len() > 128u64 { return false }
+    if text == "." || text == ".." { return false }
+    for scalar in text.chars() {
+        let valid = (scalar >= 'a' && scalar <= 'z') || (scalar >= 'A' && scalar <= 'Z')
+            || (scalar >= '0' && scalar <= '9')
+            || scalar == '.' || scalar == '_' || scalar == '-' || scalar == ':'
+            || scalar == '+' || scalar == '@'
+        if !valid { return false }
+    }
+    true
+}
+
+priv fn host_flag_registered_default(workspace: str, extension: str, name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let rows = extension_registry_flag_rows(workspace)
+    for row in rows.view_of() {
+        if row.extension != extension || row.name != name { continue }
+        let spec_opt = extension_registry_flag_spec(row.payload.clone())
+        let .Some(spec) = spec_opt else { continue }
+        if spec.kind == "boolean" { return .Some(if spec.default_bool { "true" } else { "false" }) }
+        return .Some(std.json.encode<str>(spec.default_str.clone()))
+    }
+    .None
+}
+
+priv fn host_flag_callback(ctx: ExtensionHostContext, request: harness.extension.CallbackRequest) -> harness.extension.CallbackResponse needs { std.sys.Env, std.sys.Fs } {
+    let root = host_json_object(request.payload.clone(), harness.extension.MAX_CONTROL_BYTES) ?? {
+        return host_callback_error(request, "extension flag payload must be one JSON object within 64 KiB")
+    }
+    let name_opt: Option<str> = match root.get_view("name") {
+        .Some(field) => field.as_str(),
+        .None => .None,
+    }
+    let .Some(name) = name_opt else {
+        return host_callback_error(request, "extension flag name must be a string")
+    }
+    if !host_flag_name_valid(name.clone()) {
+        return host_callback_error(request, "invalid extension flag name")
+    }
+    let value_opt = extension_flag_value(ctx.workspace.clone(), ctx.extension.clone(), name.clone())
+    let resolved = match value_opt {
+        .Some(raw) => raw,
+        .None => host_flag_registered_default(ctx.workspace.clone(), ctx.extension.clone(), name.clone()) ?? {
+            return host_callback_error(request, "extension flag is not set")
+        },
+    }
+    let parsed_opt: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(resolved)?)
+    } catch {
+        _ => .None,
+    }
+    let .Some(value) = parsed_opt else {
+        return host_callback_error(request, "extension flag value is invalid")
+    }
+    let encoded = value.encode()
+    host_callback_ok(request, "{\"name\":${std.json.encode<str>(name)},\"value\":${encoded}}")
+}
+
+priv fn host_action_callback(ctx: ExtensionHostContext, request: harness.extension.CallbackRequest) -> harness.extension.CallbackResponse needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    if request.operation == "settings.get" {
+        if !host_action_payload_valid(request.payload.clone()) {
+            return host_callback_error(request, "extension action payload must be one JSON object within 64 KiB")
+        }
+        return host_callback_ok(request, std.json.encode<ExtensionHostContext>(ctx))
+    }
+    if !extension_action_operation_valid(request.operation.clone()) {
+        return host_callback_error(request, "unsupported extension action operation")
+    }
+    if !host_action_payload_valid(request.payload.clone()) {
+        return host_callback_error(request, "extension action payload must be one JSON object within 64 KiB")
+    }
+    let queued = extension_action_enqueue(ctx.extension.clone(), ctx.workspace.clone(), request.operation.clone(), request.payload.clone())
+    let .Some(id) = queued else {
+        return host_callback_error(request, "extension action queue rejected the request")
+    }
+    host_callback_ok(request, "{\"status\":\"queued\",\"id\":${std.text.show(id)}}")
+}
+
+priv fn host_required_object_field(root: std.json.Value, key: str) -> Option<str> {
+    let field = root.get_view(key) ?? return .None
+    if !field.is_object() { return .None }
+    .Some(field.encode())
+}
+
+priv fn host_registry_callback(ctx: ExtensionHostContext, request: harness.extension.CallbackRequest) -> harness.extension.CallbackResponse needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    if request.operation != "register" && request.operation != "unregister" {
+        return host_callback_error(request, "unsupported extension registry operation")
+    }
+    let root = host_json_object(request.payload.clone(), harness.extension.MAX_CONTROL_BYTES) ?? {
+        return host_callback_error(request, "extension registry payload must be one JSON object within 64 KiB")
+    }
+    let kind = host_value_opt_str(root.clone(), "kind")
+    let name = host_value_opt_str(root.clone(), "name")
+    if !extension_registry_kind_valid(kind.clone()) {
+        return host_callback_error(request, "unsupported extension registry kind")
+    }
+    if !extension_registry_name_valid(name.clone()) {
+        return host_callback_error(request, "invalid extension registry name")
+    }
+    if request.operation == "register" {
+        let definition_json = host_required_object_field(root, "definition") ?? {
+            return host_callback_error(request, "extension registry definition must be a JSON object")
+        }
+        let (ok, message) = extension_registry_register(ctx.extension.clone(), ctx.workspace.clone(), kind.clone(), name.clone(), definition_json)
+        if !ok {
+            return host_callback_error(request, if message.is_empty() { "extension registry registration failed" } else { message })
+        }
+        return host_callback_ok(request, "{\"status\":\"registered\",\"kind\":${std.json.encode<str>(kind)},\"name\":${std.json.encode<str>(name)}}")
+    }
+    let (ok, message) = extension_registry_unregister(ctx.extension.clone(), ctx.workspace.clone(), kind.clone(), name.clone())
+    if !ok {
+        return host_callback_error(request, if message.is_empty() { "extension registry unregistration failed" } else { message })
+    }
+    host_callback_ok(request, "{\"status\":\"unregistered\",\"kind\":${std.json.encode<str>(kind)},\"name\":${std.json.encode<str>(name)}}")
+}
+
+pub fn extension_host_callback(ctx: ExtensionHostContext, request: harness.extension.CallbackRequest) -> harness.extension.CallbackResponse needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    if (request.version != harness.extension.PROTOCOL_V2 && request.version != harness.extension.PROTOCOL_V3) || request.id == 0u64 || request.capability.is_empty() || request.operation.is_empty() {
         return host_callback_error(request, "invalid host callback request")
     }
     if request.payload.len() > 65_536u64 {
@@ -98,6 +416,24 @@ pub fn extension_host_callback(ctx: ExtensionHostContext, request: harness.exten
     }
     let capability = request.capability.clone()
     let operation = request.operation.clone()
+    if capability == "action" {
+        if host_capability_callback_denied(ctx.extension.clone(), capability.clone()) is .Some(message) {
+            return host_callback_error(request, message)
+        }
+        return host_action_callback(ctx, request)
+    }
+    if capability == "registry" {
+        if host_capability_callback_denied(ctx.extension.clone(), capability.clone()) is .Some(message) {
+            return host_callback_error(request, message)
+        }
+        return host_registry_callback(ctx, request)
+    }
+    if capability == "events" {
+        if host_capability_callback_denied(ctx.extension.clone(), capability.clone()) is .Some(message) {
+            return host_callback_error(request, message)
+        }
+        return host_events_callback(ctx, request)
+    }
     if capability != "host" && capability != "context" && capability != "session" && capability != "model" && capability != "tools" {
         return host_callback_error(request, "host callback capability is not allowed")
     }
@@ -123,6 +459,9 @@ pub fn extension_host_callback(ctx: ExtensionHostContext, request: harness.exten
     }
     if operation == "cwd" || operation == "getCwd" {
         return host_callback_ok(request, "{\"cwd\":${std.json.encode<str>(ctx.cwd)}}")
+    }
+    if operation == "flag" && (capability == "host" || capability == "context") {
+        return host_flag_callback(ctx, request)
     }
     let _ = capability
     host_callback_error(request, "unsupported host callback operation")

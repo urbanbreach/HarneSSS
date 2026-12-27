@@ -57,6 +57,7 @@ priv struct CatalogTool {
     pub parameters: str
     pub space: str
     pub idempotent: bool
+    pub pending: bool
 }
 
 priv fn valid_catalog_name(name: str) -> bool {
@@ -73,6 +74,70 @@ priv fn idempotent_tool_name(name: str) -> bool {
         || name == "bjson" || name == "bpick" || name == "bdiff" || name == "tool_search"
 }
 
+priv fn valid_pending_namespace(name: str) -> bool {
+    if name.is_empty() || name.len() > 128u64 || name == "." || name == ".." { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8)
+            || b == 46u8 || b == 95u8 || b == 45u8 || b == 58u8 || b == 43u8 || b == 64u8
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn valid_pending_description(description: str) -> bool {
+    if description.trim().is_empty() || description.len() > 4096u64 { return false }
+    for scalar in description.chars() {
+        if scalar == '\n' || scalar == '\t' { continue }
+        if scalar < 0x20u32 || scalar == 0x7fu32 { return false }
+        if scalar >= 0x80u32 && scalar <= 0x9fu32 { return false }
+        if scalar >= 0x202au32 && scalar <= 0x202eu32 { return false }
+        if scalar >= 0x2066u32 && scalar <= 0x2069u32 { return false }
+        if scalar == 0x200eu32 || scalar == 0x200fu32 { return false }
+    }
+    true
+}
+
+priv fn namespace_shadows_pending(real_space: str, real_name: str, pending_name: str) -> bool {
+    if real_space == pending_name || real_space == "ext.${pending_name}" || real_space == "mcp.${pending_name}" { return true }
+    if real_space == "tools" && (real_name == pending_name || real_name.starts_with("${pending_name}.")) { return true }
+    false
+}
+
+priv fn pending_namespace_message(name: str) -> str {
+    "pending namespace ${name} is connecting; retry after extension tools register"
+}
+
+priv fn pending_name_for_tool_name(names: [str], tool_name: str) -> Option<str> {
+    for name in names {
+        let ns = name.clone()
+        if tool_name == ns || tool_name.starts_with("${ns}.") { return .Some(ns) }
+        let is_ext = tool_name.starts_with("ext__")
+        let is_mcp = tool_name.starts_with("mcp__")
+        if is_ext || is_mcp {
+            let prefix = if is_ext { "ext__" } else { "mcp__" }
+            let rest = tool_name[prefix.len()..]
+            let sep: Option<u64> = try rest.find("__")
+            match sep {
+                .Some(at) if at > 0u64 => {
+                    let id = rest[0..at].clone()
+                    if id == ns || (is_ext && "ext.${id}" == ns) || (is_mcp && "mcp.${id}" == ns) { return .Some(ns) }
+                },
+                _ => (),
+            }
+        }
+    }
+    .None
+}
+
+priv fn pending_namespace_for_tool(catalog: [CatalogTool], tool_name: str) -> Option<str> {
+    let names = Vec.new<str>()
+    for tool in catalog {
+        if tool.pending { names.push(tool.space.clone()) }
+    }
+    pending_name_for_tool_name(names.view_of(), tool_name)
+}
+
 priv fn tool_namespace(name: str) -> str {
     if name.starts_with("mcp__") {
         let rest = name[5..]
@@ -84,6 +149,14 @@ priv fn tool_namespace(name: str) -> str {
     }
     if name.starts_with("ext__") {
         let rest = name[5..]
+        let sep: Option<u64> = try rest.find("__")
+        match sep {
+            .Some(at) if at > 0u64 => return "ext.${rest[0..at]}",
+            _ => (),
+        }
+    }
+    if name.starts_with("ext.") {
+        let rest = name[4..]
         let sep: Option<u64> = try rest.find("__")
         match sep {
             .Some(at) if at > 0u64 => return "ext.${rest[0..at]}",
@@ -120,20 +193,59 @@ priv fn parse_catalog_inner(text: str) -> Vec<CatalogTool> fails { CatalogError,
         if item.kind()? != .Object { fail CatalogError { detail: "tool catalog entry must be an object" } }
         let name_opt = item.opt_str("name")?
         let .Some(name) = name_opt else { fail CatalogError { detail: "tool catalog entry lacks a name" } }
-        if !valid_catalog_name(name) { fail CatalogError { detail: "tool catalog name is invalid" } }
-        let description = (item.opt_str("description")?) ?? ""
-        let parameters = match item.opt_field("parameters")? {
-            .Some(field) => std.text.from_utf8_slice(field.raw()?)?,
-            .None => "{}",
+        let pending = false
+        match item.opt_field("pending")? {
+            .Some(field) => {
+                if field.kind()? != .Bool { fail CatalogError { detail: "tool catalog pending must be a boolean" } }
+                pending = field.as_bool()?
+            },
+            .None => (),
         }
-        if parameters.len() > 64_000u64 { fail CatalogError { detail: "tool schema is oversized" } }
-        let space = tool_namespace(name)
+        if pending {
+            if !valid_pending_namespace(name) { fail CatalogError { detail: "pending namespace name is invalid" } }
+        } else if !valid_catalog_name(name) {
+            fail CatalogError { detail: "tool catalog name is invalid" }
+        }
+        let description = (item.opt_str("description")?) ?? ""
+        if pending && !valid_pending_description(description) {
+            fail CatalogError { detail: "pending namespace description is invalid" }
+        }
+        let parameters = "{}"
+        if !pending {
+            parameters = match item.opt_field("parameters")? {
+                .Some(field) => std.text.from_utf8_slice(field.raw()?)?,
+                .None => "{}",
+            }
+            if parameters.len() > 64_000u64 { fail CatalogError { detail: "tool schema is oversized" } }
+        }
+        let space = if pending { name.clone() } else { tool_namespace(name) }
         let explicit_idem = (item.opt_bool("idempotent")?) ?? false
-        let idempotent = explicit_idem || idempotent_tool_name(name.clone()) || description.contains("annotation hint: readOnly")
-        out.push(CatalogTool { name: name.clone(), description: description.clone(), parameters: parameters.clone(), space, idempotent })
+        let idempotent = !pending && (explicit_idem || idempotent_tool_name(name) || description.contains("annotation hint: readOnly"))
+        out.push(CatalogTool { name: name.clone(), description: description.clone(), parameters: parameters.clone(), space, idempotent, pending })
         if out.len() > 1024u64 { fail CatalogError { detail: "tool catalog limit exceeded" } }
     }
-    out
+    let filtered = Vec.new<CatalogTool>()
+    for index in 0..out.len() {
+        let tool = out[index]
+        if tool.pending {
+            let shadowed = false
+            for real in out.view_of() {
+                if !real.pending && namespace_shadows_pending(real.space, real.name, tool.space) {
+                    shadowed = true
+                }
+            }
+            if !shadowed {
+                let duplicate = false
+                for kept in filtered.view_of() {
+                    if kept.pending && kept.space == tool.space { duplicate = true }
+                }
+                if !duplicate { filtered.push(tool.clone()) }
+            }
+        } else {
+            filtered.push(tool.clone())
+        }
+    }
+    filtered
 }
 
 priv fn parse_catalog(text: str) -> Option<Vec<CatalogTool>> {
@@ -212,6 +324,12 @@ priv fn tool_ps(tool: CatalogTool, include_parameters: bool) -> ps.Value {
     }
     keys.push("idempotent")
     values.push(ps.Value.Bool { value: tool.idempotent })
+    keys.push("pending")
+    values.push(ps.Value.Bool { value: tool.pending })
+    if tool.pending {
+        keys.push("status")
+        values.push(ps.str("connecting"))
+    }
     ps.Value.Object { keys, values }
 }
 
@@ -246,7 +364,11 @@ priv fn search_catalog(catalog: [CatalogTool], query: str, limit: u64) -> ps.Val
     let items = Vec.new<ps.Value>()
     for tool in catalog {
         if items.len() >= limit { break }
-        let haystack = ascii_lower("${tool.name} ${tool.space} ${tool.description}")
+        let haystack = if tool.pending {
+            ascii_lower("${tool.name} ${tool.space} ${tool.description} pending connecting namespace")
+        } else {
+            ascii_lower("${tool.name} ${tool.space} ${tool.description}")
+        }
         let matched = true
         for token in tokens.view_of() {
             if !haystack.contains(token) { matched = false }
@@ -258,7 +380,10 @@ priv fn search_catalog(catalog: [CatalogTool], query: str, limit: u64) -> ps.Val
 
 priv fn describe_tool_ps(catalog: [CatalogTool], name: str) -> ps.Value {
     for tool in catalog {
-        if tool.name == name { return tool_ps(tool, true) }
+        if !tool.pending && tool.name == name { return tool_ps(tool, true) }
+    }
+    for tool in catalog {
+        if tool.pending && tool.name == name { return tool_ps(tool, true) }
     }
     ps.Value.Null
 }
@@ -266,16 +391,44 @@ priv fn describe_tool_ps(catalog: [CatalogTool], name: str) -> ps.Value {
 priv fn describe_namespace_ps(catalog: [CatalogTool], group: str) -> ps.Value {
     let tools = Vec.new<ps.Value>()
     for tool in catalog {
-        if tool.space == group { tools.push(tool_ps(tool, false)) }
+        if !tool.pending && tool.space == group { tools.push(tool_ps(tool, false)) }
     }
-    if tools.is_empty() { return ps.Value.Null }
-    let keys = Vec.new<str>()
-    let values = Vec.new<ps.Value>()
-    keys.push("name")
-    values.push(ps.str(group))
-    keys.push("tools")
-    values.push(ps.Value.Array { items: tools })
-    ps.Value.Object { keys, values }
+    if tools.is_empty() && !group.contains(".") {
+        for tool in catalog {
+            if !tool.pending && (tool.space == "ext.${group}" || tool.space == "mcp.${group}") {
+                tools.push(tool_ps(tool, false))
+            }
+        }
+    }
+    if !tools.is_empty() {
+        let keys = Vec.new<str>()
+        let values = Vec.new<ps.Value>()
+        keys.push("name")
+        values.push(ps.str(group))
+        keys.push("tools")
+        values.push(ps.Value.Array { items: tools })
+        keys.push("pending")
+        values.push(ps.Value.Bool { value: false })
+        return ps.Value.Object { keys, values }
+    }
+    for tool in catalog {
+        if tool.pending && tool.space == group {
+            let keys = Vec.new<str>()
+            let values = Vec.new<ps.Value>()
+            keys.push("name")
+            values.push(ps.str(group))
+            keys.push("description")
+            values.push(ps.str(tool.description))
+            keys.push("pending")
+            values.push(ps.Value.Bool { value: true })
+            keys.push("status")
+            values.push(ps.str("connecting"))
+            keys.push("tools")
+            values.push(ps.Value.Array { items: Vec.new<ps.Value>() })
+            return ps.Value.Object { keys, values }
+        }
+    }
+    ps.Value.Null
 }
 
 priv fn env_secret_values() -> Vec<str> needs { std.sys.Env } {
@@ -954,6 +1107,8 @@ priv fn host_main() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.
         secrets: secrets.clone(),
         run_deadline_ns,
         parent_prefix: parent_prefix.clone(),
+        pending_namespaces: Vec.new<str>(),
+        catalog_loaded: false,
     }
     let outcome = script_failure("InternalFailure", "code mode did not run")
     let resume_side: Option<SideFile> = .None
@@ -978,17 +1133,19 @@ priv fn host_main() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.
         }
         resume_side = .Some(side.clone())
         let catalog = fetch_catalog(runtime.clone(), workspace.clone()) ?? Vec.new<CatalogTool>()
+        let run_ctx = host_context_with_catalog(clone_host_context(ctx.clone()), catalog.view_of())
         let limits = make_limits(timeout_ms, max_steps, max_value_depth, 2u64 * 1024u64 * 1024u64)
-        outcome = resume_script(clone_host_context(ctx.clone()), side_path.clone(), side.clone(), limits, catalog.view_of())
+        outcome = resume_script(clone_host_context(run_ctx), side_path.clone(), side.clone(), limits, catalog.view_of())
     } else {
         let catalog = if script_needs_catalog(script_code.clone()) { fetch_catalog(runtime.clone(), workspace.clone()) ?? Vec.new<CatalogTool>() } else { Vec.new<CatalogTool>() }
-        let prelude = build_prelude(clone_host_context(ctx.clone()), script_code.clone(), catalog.view_of())
+        let run_ctx = host_context_with_catalog(clone_host_context(ctx.clone()), catalog.view_of())
+        let prelude = build_prelude(clone_host_context(run_ctx.clone()), script_code.clone(), catalog.view_of())
         let plines = count_newlines(prelude.clone())
         session_prelude_lines = plines
         let full_source = if prelude.is_empty() { script_code.clone() } else { "${prelude}${script_code}" }
         let bindings_json = if script_code.contains("ALL_TOOLS") { all_tools_bindings_json(catalog.view_of()) } else { "{\"globalThis\":{}}" }
         let limits = make_limits(timeout_ms, max_steps, max_value_depth, 1024u64 * 1024u64 + prelude.len())
-        outcome = run_initial_script(clone_host_context(ctx.clone()), full_source, limits, bindings_json, catalog.view_of(), plines.to_u32(), !session_name.is_empty(), session_name.clone(), side_path.clone(), script_code.clone())
+        outcome = run_initial_script(clone_host_context(run_ctx), full_source, limits, bindings_json, catalog.view_of(), plines.to_u32(), !session_name.is_empty(), session_name.clone(), side_path.clone(), script_code.clone())
     }
     remove_file_quiet(counter_path)
     if outcome.state == "suspended" {

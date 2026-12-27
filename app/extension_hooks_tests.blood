@@ -1,0 +1,131 @@
+namespace harness.app
+
+priv fn hooks_test_manifest(id: str, capabilities: Vec<str>, hooks: Vec<ExtensionHookSpec>) -> ExtensionManifest {
+    ExtensionManifest {
+        id: id.clone(),
+        version: "1.0.0",
+        api_version: 3u64,
+        entry_point: "bin/plugin",
+        capabilities: capabilities.clone(),
+        permissions: [],
+        dependencies: [],
+        sha256: std.text.repeat("0", 64u64),
+        config_schema: std.json.Value.parse("{\"type\":\"object\",\"properties\":{}}") ?? .Null,
+        hooks: hooks.clone(),
+    }
+}
+
+test "hook binding host context pins extension and bounds payload metadata" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HARNESS_WORKSPACE", "/fallback/ws")
+        let payload = "{\"workspace\":\"/tmp/ws\",\"cwd\":\"/tmp/ws/sub\",\"extension\":\"spoofed\",\"tools\":[\"read_file\",\"shell\",\"read_file\"]}"
+        let ctx = extension_hook_host_context(payload.clone(), "real-ext")
+        assert ctx.extension == "real-ext"
+        assert ctx.workspace == "/fallback/ws" && ctx.cwd == "/fallback/ws"
+        assert ctx.tools.len() == 2u64 && ctx.tools[0] == "read_file" && ctx.tools[1] == "shell"
+
+        let pinned = extension_hook_host_context_in("/authoritative/ws", payload.clone(), "real-ext")
+        assert pinned.extension == "real-ext"
+        assert pinned.workspace == "/authoritative/ws" && pinned.cwd == "/authoritative/ws"
+        assert pinned.tools.len() == 2u64 && pinned.tools[0] == "read_file" && pinned.tools[1] == "shell"
+
+        let named = extension_hook_host_context("{\"names\":[\"grep\",3,\"grep\",\"\"]}", "real-ext")
+        assert named.tools.len() == 1u64 && named.tools[0] == "grep"
+
+        let fallback = extension_hook_host_context("{}", "real-ext")
+        assert fallback.workspace == "/fallback/ws" && fallback.cwd == "/fallback/ws" && fallback.extension == "real-ext"
+        let explicit = extension_hook_host_context_in("/given/ws", "{\"workspace\":\"/tmp/ws\",\"cwd\":\"/tmp/ws/sub\",\"model\":\"m\",\"thinking\":\"high\",\"sessionName\":\"s\"}", "real-ext")
+        assert explicit.extension == "real-ext" && explicit.workspace == "/given/ws" && explicit.cwd == "/given/ws"
+        assert explicit.model == "m" && explicit.thinking == "high" && explicit.sessionName == "s"
+        let malformed = extension_hook_host_context("[1,2,3]", "real-ext")
+        assert malformed.workspace == "/fallback/ws" && malformed.tools.is_empty() && malformed.extension == "real-ext"
+
+        let long_name = std.text.repeat("a", harness.extension.MAX_HOOK_NAME_BYTES + 1u64)
+        let long_payload = "{\"tools\":[\"${long_name}\",\"ok\"]}"
+        let filtered = extension_hook_host_context(long_payload, "real-ext")
+        assert filtered.tools.len() == 1u64 && filtered.tools[0] == "ok"
+
+        let many = "{\"tools\":["
+        for index in 0..(harness.extension.MAX_HOOK_LIST_ITEMS + 8u64) {
+            if index > 0u64 { many.push(",") }
+            many.push("\"tool_${index}\"")
+        }
+        many.push("]}")
+        let capped = extension_hook_host_context(many, "real-ext")
+        assert capped.tools.len() == harness.extension.MAX_HOOK_LIST_ITEMS
+        assert capped.extension == "real-ext"
+    }
+}
+
+test "hook bindings order deterministically by extension and capability" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Clock.Live, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-hook-bindings")?
+        defer temp.close()?
+        std.sys.Env.Test.set("HARNESS_AGENT_DIR", temp.path().clone())
+        let lock = ExtensionLock {
+            format_version: EXTENSION_FORMAT_VERSION,
+            extensions: [
+                LockedExtension { manifest: hooks_test_manifest("zeta", ["hooks"], []), enabled: true, trusted: true },
+                LockedExtension { manifest: hooks_test_manifest("alpha", ["hooks"], [ExtensionHookSpec { event: "input", capability: "hooks", operation: "before-input" }]), enabled: true, trusted: true },
+                LockedExtension { manifest: hooks_test_manifest("off", ["hooks"], []), enabled: true, trusted: false },
+                LockedExtension { manifest: hooks_test_manifest("disabled", ["hooks"], []), enabled: false, trusted: true },
+            ],
+        }
+        let root = std.path.join(temp.path(), "extensions")
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Fs.write(std.path.join(root, "lock.json"), std.bytes.of_str(std.json.encode(lock)))?
+
+        let bindings = hook_bindings_for("input")
+        assert bindings.len() == 2u64
+        assert bindings[0].extension == "alpha" && bindings[0].capability == "hooks" && bindings[0].operation == "before-input"
+        assert bindings[1].extension == "zeta" && bindings[1].capability == "hooks" && bindings[1].operation == "input"
+        assert hook_bindings_for("not_an_event").is_empty()
+        let rows = hook_rows()
+        assert rows.len() == 2u64
+        assert rows[0].extension == "alpha" && rows[1].extension == "zeta"
+    }
+}
+
+test "hook dispatch rejects invalid timeout and keeps observational events fail-open" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Clock.Live, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-hook-dispatch")?
+        defer temp.close()?
+        std.sys.Env.Test.set("HARNESS_AGENT_DIR", temp.path().clone())
+
+        let observational = dispatch_extension_hooks("resources_discover", "{\"workspace\":\"/w\",\"resources\":[]}", false, 0u64)
+        assert observational.decision == "allow" && observational.error.contains("invalid extension hook timeout")
+        let deniable = dispatch_extension_hooks("input", "{\"text\":\"x\"}", false, 0u64)
+        assert deniable.decision == "deny" && deniable.error.contains("invalid extension hook timeout")
+        let unknown = dispatch_extension_hooks("not_an_event", "{}", false, 1_000_000u64)
+        assert unknown.decision == "deny" && unknown.error.contains("unknown extension hook event")
+        let valid = dispatch_extension_hooks("resources_discover", "{}", false, 1_000_000u64)
+        assert valid.decision == "allow" && valid.error.is_empty() && valid.applied == 0u64
+    }
+}
+
+test "hook dispatch fails open for observational events and closed for deniable pre-events" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Clock.Live, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-hook-failure")?
+        defer temp.close()?
+        std.sys.Env.Test.set("HARNESS_AGENT_DIR", temp.path().clone())
+        let lock = ExtensionLock {
+            format_version: EXTENSION_FORMAT_VERSION,
+            extensions: [
+                LockedExtension { manifest: hooks_test_manifest("broken", ["hooks"], []), enabled: true, trusted: true },
+            ],
+        }
+        let root = std.path.join(temp.path(), "extensions")
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Fs.write(std.path.join(root, "lock.json"), std.bytes.of_str(std.json.encode(lock)))?
+
+        let payload = "{\"workspace\":\"/w\",\"resources\":[]}"
+        let observational = dispatch_extension_hooks("resources_discover", payload, false, 1_000_000_000u64)
+        assert observational.decision == "allow" && observational.payload == payload
+        assert observational.error.contains("extension entry is missing or unreadable")
+        assert observational.denied_by == "broken" && observational.applied == 0u64
+
+        let deniable = dispatch_extension_hooks("input", "{\"text\":\"x\"}", false, 1_000_000_000u64)
+        assert deniable.decision == "deny" && deniable.error.contains("extension entry is missing or unreadable")
+        assert deniable.denied_by == "broken" && deniable.message == deniable.error
+    }
+}

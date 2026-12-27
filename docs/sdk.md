@@ -231,27 +231,247 @@ The original helpers remain available over the public core/app API:
 `run_prompt` remains a single-shot helper over `Agent.next_with_hooks` for
 hosts that only need one prompt with an explicit approval policy.
 
-## Extension authoring helpers
+## Extension authoring helpers (Blood)
 
 `sdk/ext/` (`harness.sdk.ext`, depending only on `harness.frame` and
 `harness.extension`) builds and validates the sidecar protocol shapes used by
 Blood plugins so authors do not repeat framing or descriptor rules; the main
 `harness.sdk` package adds `extension_manifest_json` plus the agent/app helpers:
 
-- framing: `extension_request_frame`, `extension_response_frame`,
-  `decode_extension_request_frame`, `decode_extension_response_frame`
+- framing: `extension_request_frame`, `extension_request_v3_frame`,
+  `extension_response_frame`, `extension_response_v3_frame`,
+  `extension_callback_request_frame`, `extension_callback_request_v3_frame`,
+  `extension_callback_response_frame`, and matching decoders
 - manifest: `extension_manifest_json` (returns canonical validated JSON)
 - tools: `tool_descriptor`, `tools_list_payload`, `tool_call_payload`,
   `tool_result_text`
-- commands/UI: `command_descriptor`, `ui_component_descriptor`
+- commands/UI: `command_descriptor`, `command_descriptor_with_completions`,
+  `command_call_payload`, `command_prompt_result`, `command_message_result`,
+  `ui_component_descriptor`
+- v3 callbacks: `action_operation_allowed`, `action_payload_descriptor`,
+  `action_queued_response`, `action_callback_frame`,
+  `registry_kind_allowed`, `registry_name_valid`,
+  `registry_register_descriptor`, `registry_register_callback_frame`,
+  `registry_unregister_descriptor`, `registry_unregister_callback_frame`
 - conformance test harness: `ExtensionFixtureCase`, `conformance_fixtures`,
   `conformance_request_frame`, `conformance_matches`
 
-The copyable starter is `templates/blood-plugin/` (buildable
-`harness.plugin_template.main`, manifest skeleton, and README). Conformance
-fixture data is recorded in `evidence/phase10/sdk-conformance.json`. The
-template's manifest SHA-256 is a placeholder until you build the entry binary;
-replace it with the exact lowercase hex SHA-256 before installing.
+The protocol itself (`extension/protocol.blood`, `extension/serve.blood`,
+`extension/session.blood`) exposes `serve_v3` and `Session.start_v3` for
+explicit protocol-3 sidecars, plus `Session.action`/`Session.registry`/
+`Session.register`/`Session.unregister` and `Session.call_host` (for
+`context`/`host` `flag`, `events` `emit`/`poll`, and `ui`
+`render`/`transform` callbacks) for v3 host callbacks. `registry_kind_allowed`
+accepts `flag` and `pending_namespace` alongside tools/commands/shortcuts/
+providers/MCP/renderers. `serve_main` and `Session.start` remain
+v1/v2-compatible. The authoring CLI
+(`harness extension init`, `manifest`, `dev`) scaffolds and validates API
+version 3 packages; see [plugin-authoring.md](plugin-authoring.md) and
+[extensions.md](extensions.md) for the full v3 wire contract, action whitelist,
+dynamic registry kinds, hook semantics, and rich UI schema.
+
+Copyable starters:
+
+- `templates/blood-plugin/` — buildable `harness.plugin_template.main`
+  (`serve_v3`, tools/commands/hooks, manifest skeleton, README).
+- `templates/ts-plugin/` — Node ESM starter using the TypeScript SDK.
+- `templates/python-plugin/` — Python 3 starter using the Python SDK.
+
+Conformance fixture data is recorded in `evidence/phase10/sdk-conformance.json`.
+Starter manifests carry a placeholder SHA-256 until you build the entry binary;
+regenerate it with `harness extension manifest --entry ... --id ...`
+(or replace it with the exact lowercase hex SHA-256) before installing.
+
+## TypeScript / Node extension SDK
+
+`sdk/typescript/` (`@harness/extension-sdk`, dependency-free Node ESM,
+`node >= 18`) is the sidecar SDK for non-Blood languages. It implements the
+HNS1 framed transport (CRC32C header encode/decode and incremental
+`FrameDecoder`), protocol v3 hello negotiation, callback/notification/stream
+handling, and a declarative or imperative extension model:
+
+```js
+import { defineExtension, serveExtension } from "@harness/extension-sdk";
+
+const extension = defineExtension({
+  extensionId: "demo-ext",
+  capabilities: ["tools", "commands", "hooks", "action", "registry"],
+  hooks: {
+    input: (payload) => payload?.text === "deny"
+      ? { action: "deny", reason: "denied by demo" }
+      : { action: "allow" },
+  },
+  tools: [{
+    name: "echo_text",
+    description: "Echo text through protocol v3",
+    parameters: { type: "object", properties: { text: { type: "string" } }, required: ["text"] },
+    async execute(args, ctx) {
+      const info = await ctx.getContext();
+      const queued = await ctx.action.session.compact({ session: "demo" });
+      return {
+        content: [{ type: "text", text: `echo:${args.text}@${info.workspace}` }],
+        structuredContent: { queued },
+        isError: false,
+      };
+    },
+  }],
+  commands: [{
+    name: "echo",
+    description: "Echo arguments",
+    argument_hint: "[text]",
+    handler: (args) => ({ action: "prompt", text: `echo:${args}` }),
+  }],
+});
+
+serveExtension(extension);
+```
+
+Handler context (`ctx`) provides `getContext()`, host-mediated `ui.select/
+confirm/input/editor` and fire-and-forget `ui.notify/setStatus/setWidget/
+setHeader/setFooter/setTitle/setEditorText`, `action.*` wrappers for all
+whitelisted host actions plus `action.settings.get()`, and
+`registerTool/Command/Shortcut/Provider/McpServer/Renderer` / unregister
+helpers. Hooks are normalized from snake_case to protocol operations
+(`before_tool_call` -> `before-tool`). Manifest declarations must include
+`action` and/or `registry` for those callbacks to be authorized.
+
+Exports include `encodeFrame`, `decodeFrame`, `FrameDecoder`, `crc32c`,
+`FrameError`, `defineExtension`, `createExtensionState`,
+`createExtensionServer`, `serveExtension`, `ExtensionSession`,
+`normalizeEventName`, `ACTION_OPERATIONS`, and `REGISTRY_KINDS`; TypeScript
+declarations are in `sdk/typescript/index.d.ts`. The SDK self-test is
+`/usr/bin/node sdk/typescript/self-test.mjs`, the end-to-end CLI suite is
+`tests/typescript_sdk_integration.py`, and `templates/ts-plugin/` is the
+copyable starter.
+
+Extras APIs (same wire contract as the Python SDK; see
+`sdk/typescript/README.md`):
+
+- **Flags:** declarative `flags` (array or map) or
+  `ext.registerFlag(name, {description, type: "boolean"|"string", default})`;
+  `await ext.getFlag(name)` calls host `context`/`flag` and falls back to the
+  local default on error/absence; `await ext.getAllFlags()` returns every
+  flag's effective value. Registration queues a `registry` `flag` entry
+  (host requires enabled/trusted API v3+ with declared `registry`); host-side
+  reserved built-ins and registered-type override checks apply.
+- **Events:** `ext.events.on(topic, handler)` / `ext.events.emit(topic, data)`
+  (and `ctx.events.emit`); handlers run locally first with
+  `(data, ctx, {topic})`. During `runtime` `tick` the SDK dispatches payload
+  `events`, polls host `events`/`poll` with the stored cursor, advances the
+  cursor, and dispatches returned events before tick handlers. Event handlers
+  auto-add `events` and `runtime` capabilities.
+- **Renderers/transforms/components:** `ext.registerEntryRenderer(name, fn)`,
+  `registerMessageRenderer`, `registerComponent`,
+  `registerMarkdownTransformer(fn, {name?})`; `ctx.ui.component(doc)` and
+  `ctx.ui.canvas(rows, options)`; component docs passed directly or as
+  `{document}` to `ctx.ui.setWidget`/`setHeader`/`setFooter` (host re-kinds
+  and places them); `ctx.ui.document(doc)` for component/overlay docs;
+  static renderer prefetch sends `target`/`name` hints.
+- **Pending namespaces:**
+  `await ctx.registerPendingNamespace({name, description}, ready, options?)`
+  (or `ext.registerPendingNamespace`) returns `{name, description, status:
+  "settled"|"rejected", registered, error}`; it registers `pending_namespace`,
+  awaits `ready` (or resolved value), registers returned tools via
+  `registry`/`tool`, and unregisters the pending row afterwards (including
+  rejections). `ext.getPendingNamespaces()` returns local status; declarative
+  `pendingNamespaces` flushes at the first host request. Host shadowing includes
+  `mcp__<ns>__`/`mcp.<ns>__` and `ext__<ns>__`/`ext.<ns>__`; rows require an
+  enabled/trusted API v3+ extension declaring `registry`.
+
+## Python extension SDK
+
+`sdk/python/` (`harness_ext`, standard library only, Python 3.8+) mirrors the
+TypeScript SDK capability set: HNS1 framing (`encode_frame`, `decode_frame`,
+`FrameDecoder`, `crc32c`, `FrameError`), protocol v3 hello negotiation,
+`ExtensionSession` with callback request/response, notifications and streams,
+and declarative or imperative extension definition through
+`define_extension(spec_or_setup)` / `serve(api)`:
+
+```python
+#!/usr/bin/env python3
+import sys
+sys.path.insert(0, "/path/to/HarneSSS/sdk/python")
+from harness_ext import define_extension, serve
+
+extension = define_extension({
+    "extensionId": "demo-ext",
+    "capabilities": ["tools", "commands", "hooks", "action", "registry"],
+    "hooks": {
+        "tool_call": lambda payload, ctx, meta=None: {
+            "action": "deny", "reason": "denied by demo",
+        } if payload.get("arguments", {}).get("text") == "deny" else {"action": "allow"},
+    },
+    "tools": [{
+        "name": "echo_text",
+        "description": "Echo text through protocol v3",
+        "parameters": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]},
+        "execute": lambda args, ctx, meta=None: {
+            "content": [{
+                "type": "text",
+                "text": f"echo:{args['text']}@{ctx.get_context()['workspace']}",
+            }],
+            "isError": False,
+        },
+    }],
+    "commands": [{
+        "name": "echo",
+        "description": "Echo arguments",
+        "argument_hint": "[text]",
+        "handler": lambda args, ctx, meta=None: {"action": "prompt", "text": f"echo:{args}"},
+    }],
+})
+
+serve(extension)
+```
+
+Handlers receive `(payload, ctx, meta)` (shorter signatures are accepted; async
+handlers are resolved too). Context helpers provide `ctx.getContext()`, host
+`ctx.ui.select/confirm/input/editor` callbacks, fire-and-forget
+`ctx.ui.notify/setStatus/setWidget/setHeader/setFooter/setTitle/setEditorText`,
+`ctx.action.*` queued callbacks for the whitelisted host actions plus
+`ctx.action.settings.get()`, and `ctx.registerTool/Command/Shortcut/Provider/
+McpServer/Renderer` / unregister helpers (snake_case and camelCase aliases).
+Hooks match the same wire operations as the TypeScript SDK
+(`before_tool_call`/`tool_call` -> `before-tool`, `after_tool_call` ->
+`after-tool`, `user_shell` -> `user-shell`, `user_bash` -> `user-bash`, other
+canonical events replace `_` with `-`), and manifests must declare `action`
+and/or `registry` for those callbacks to be authorized. Sidecars need an
+executable entry with a `#!/usr/bin/env python3` shebang; the host's scrubbed
+`PATH=/usr/bin:/bin` resolves `/usr/bin/python3`.
+
+The Python SDK self-test is `/usr/bin/python3 sdk/python/self-test.py`, the
+end-to-end CLI suite is `python3 tests/python_sdk_integration.py ./harness`,
+and `templates/python-plugin/` is the copyable starter (`harness extension init`
+itself scaffolds `ts` and `blood`).
+
+Extras APIs (snake_case with camelCase aliases; see
+`sdk/python/README.md`):
+
+- **Flags:** declarative `flags` or
+  `ext.register_flag(name, {"description", "type", "default"})`;
+  `ext.get_flag(name)`/`getFlag` calls host `context`/`flag` with local
+  default fallback; `ext.get_all_flags()` returns effective values.
+- **Events:** `ext.events.on(topic, handler)` / `ext.events.emit(topic, data)`
+  and `ctx.events.emit`; local handlers run first with `(data, ctx,
+  {"topic"})`. Runtime ticks dispatch payload `events`, poll
+  `events`/`poll` with the stored cursor, and dispatch returned events before
+  tick handlers; event handlers auto-add `events` and `runtime` capabilities.
+- **Renderers/transforms/components:** `register_entry_renderer`,
+  `register_message_renderer`, `register_component`,
+  `register_markdown_transformer(fn, {"name": ...})`; `ctx.ui.canvas(rows,
+  options)` and `ctx.ui.component(doc)`; component docs passed directly or as
+  `{"document": ...}` to `ctx.ui.set_widget`/`set_header`/`set_footer` (host
+  re-kinds and places them); `ctx.ui.document(doc)` for component/overlay docs;
+  static renderer prefetch sends `target`/`name` hints.
+- **Pending namespaces:** `ctx.register_pending_namespace(namespace, ready,
+  options)` returns `{"name", "description", "status": "settled"|"rejected",
+  "registered", "error"}`, registers `pending_namespace`, resolves `ready`
+  (callable/value/awaitable/Future), registers returned tools, and unregisters
+  the pending row afterwards (rejections recorded without raising);
+  `get_pending_namespaces()` returns local status; declarative
+  `pendingNamespaces` flushes at the first host request. Host shadowing includes
+  `mcp__<ns>__`/`mcp.<ns>__` and `ext__<ns>__`/`ext.<ns>__`; rows require an
+  enabled/trusted API v3+ extension declaring `registry`.
 
 ## Example binary
 
@@ -268,9 +488,13 @@ PWD="$PWD" /path/to/harness-sdk-demo inspect
 
 ## Boundaries
 
-- The SDK links the runtime/agent library in process; it is not a stable ABI
-  for non-Blood languages. Use ACP v1 (`harness acp`) or RPC mode
-  (`harness rpc`) across language/process boundaries.
+- The Blood SDK links the runtime/agent library in process; it is not a stable
+  ABI for non-Blood languages. Cross-language sidecars use the framed extension
+  protocol (v3) with the TypeScript/Node SDK, while hosts use ACP v1
+  (`harness acp`) or RPC mode (`harness rpc`) across process boundaries.
+- Extension UI is host mediated: extensions return bounded JSON documents
+  (including `canvas`/component/overlay) and never receive terminal handles or
+  in-process TUI objects; the host clips rows and owns terminal styling.
 - Tools still pass through `parse_action_for` and `start_action_for`
   (`approved` argument); the host owns approval policy and secrets redaction
   (`SessionStore` applies redaction when recording/flushing).

@@ -54,8 +54,35 @@ or absent, the schema is absent and calls fail closed without spawning the
 helper. Measured latency/RSS and absent-component checks are recorded in
 `evidence/phase13/component-budget.md`.
 
+## Pending extension namespaces
+
+An extension can register a registry entry of kind `pending_namespace` with
+payload `{description}` while its tools are still connecting; rows are honored
+only for installed, enabled, trusted API v3+ extensions declaring `registry`.
+The `harness tool list` catalog merges a synthetic descriptor
+`{name, description, parameters: "{}", exposure: "codemode", pending: true}`
+for each pending namespace unless a real tool or namespace shadows it (real
+tools and MCP/extension namespaces always win, including `mcp__<ns>__` /
+`mcp.<ns>__` and `ext__<ns>__` / `ext.<ns>__` forms).
+
+Code Mode surfaces pending namespaces as connecting: `searchTools` returns
+them with `pending: true`/`status: "connecting"`, `describeNamespace` returns
+`{name, description, pending: true, status: "connecting", tools: []}`, and
+`describeTool` reports `parameters: {}`/`idempotent: false`. Pending rows are
+excluded from `ALL_TOOLS`. The script prelude exposes a callable stub
+`tools.<namespace>` (with `.namespace`, `.pending = true`, `.status =
+"connecting"`) unless shadowed by a real namespace; invoking the stub, `tool`,
+or `toolResult` for a pending namespace returns the retryable error
+`pending namespace <name> is connecting; retry after extension tools
+register` without touching the tool runtime. Durable
+`toolAsync`/`toolResultAsync` calls suspend and resume into the same retryable
+`HostFailure`. Pending catalogs are strictly validated (name/description
+bounds); invalid rows fall back to an empty catalog.
+
 ## Current boundaries
 
-Extension/MCP namespace catalogs, model classifier/image APIs,
-extension-provided host functions, durable suspension/resumption, and
-extension hooks remain parity work tracked in `docs/parity.md`.
+Extension/MCP namespace catalogs and pending extension namespaces are
+implemented and covered by `tests/codemode_integration.py` and
+`tests/codemode_pending_integration.py`; Code Mode remains an optional
+separate helper absent from the core launcher/runtime startup path. Remaining
+external platform/release publication work is tracked in `docs/parity.md`.

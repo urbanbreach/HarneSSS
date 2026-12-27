@@ -11,6 +11,10 @@ pub const EXTENSION_UI_MAX_DOCUMENTS: u64 = 8u64
 pub const EXTENSION_UI_DESCRIPTOR_BYTES: u64 = 65_536u64
 pub const EXTENSION_UI_RENDER_BYTES: u64 = 32_768u64
 pub const EXTENSION_UI_TIMEOUT_NS: u64 = 2_000_000_000u64
+pub const EXTENSION_UI_CALLBACK_TIMEOUT_NS: u64 = 150_000_000u64
+pub const EXTENSION_UI_CALLBACK_MAX_BYTES: u64 = 65_536u64
+pub const EXTENSION_UI_CACHE_MAX_ENTRIES: u64 = 16u64
+pub const EXTENSION_UI_CACHE_MAX_BYTES: u64 = 262_144u64
 
 pub struct ExtensionRendererRow {
     pub extension: str
@@ -20,6 +24,14 @@ pub struct ExtensionRendererRow {
     pub operation: str
     pub active: bool
     pub conflict: str
+}
+
+/// One queued session.appendEntry action awaiting its correlated worker
+/// completion notice.
+pub struct PendingSessionEntry {
+    pub action_id: u64
+    pub kind: str
+    pub data: str
 }
 
 pub struct ExtensionUiState {
@@ -34,6 +46,25 @@ pub struct ExtensionUiState {
     pub last_route_action: str = "",
     pub last_route_id: str = "",
     pub last_route_value: str = "",
+    /// Bounded LRU-ish cache of extension entry renders and markdown
+    /// transforms keyed by extension/name/input text.
+    pub transform_cache: Vec<(str, str)> = [],
+    /// Pending session.appendEntry actions awaiting the worker's correlated
+    /// completion event.
+    pub pending_entries: Vec<PendingSessionEntry> = [],
+}
+
+priv struct ExtUiCallRenderer {
+    extension: str
+    name: str
+    capability: str
+    operation: str
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ExtUiTextReply {
+    pub text: str
 }
 
 pub fn ExtensionUiState.new() -> ExtensionUiState {
@@ -112,6 +143,10 @@ priv fn ext_ui_safe_short(text: str, maximum: u64) -> bool {
     harness.app.ui_safe_text(text, maximum)
 }
 
+priv fn ext_ui_renderer_target_allowed(target: str) -> bool {
+    target == "tool" || target == "message" || target == "entry" || target == "markdown" || target == "component"
+}
+
 /// Decode the manager's bounded `{"renderers":[...]}` descriptor payload.
 pub fn decode_extension_renderers(text: str) -> Option<Vec<ExtensionRendererRow>> {
     let .Some(owned) = harness.tools.single_json_object(text, EXTENSION_UI_DESCRIPTOR_BYTES) else { return .None }
@@ -163,7 +198,7 @@ pub fn decode_extension_renderers(text: str) -> Option<Vec<ExtensionRendererRow>
                 else { return .None }
             }
             if !ext_ui_token(extension.clone(), 64u64) || !ext_ui_token(name.clone(), 64u64) { return .None }
-            if target != "tool" && target != "message" { return .None }
+            if !ext_ui_renderer_target_allowed(target.clone()) { return .None }
             if !ext_ui_token(capability.clone(), 64u64) || !ext_ui_token(operation.clone(), 64u64) { return .None }
             if !ext_ui_safe_short(conflict.clone(), 128u64) { return .None }
             out.push(ExtensionRendererRow { extension, target, name, capability, operation, active, conflict })
@@ -193,25 +228,58 @@ pub fn parse_component_document(text: str, expected_kind: str) -> (Option<harnes
 }
 
 pub fn load_component_document(workspace: str, extension: str, kind: str) -> (Option<harness.app.UiDocument>, Option<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
+    load_component_document_hinted(workspace, extension, kind, "", "")
+}
+
+pub fn load_component_document_hinted(workspace: str, extension: str, kind: str, target: str, name: str) -> (Option<harness.app.UiDocument>, Option<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
     if !ext_ui_token(extension.clone(), 64u64) { return (.None, .Some("invalid extension id")) }
     if !harness.app.ui_kind_allowed(kind.clone()) { return (.None, .Some("invalid extension UI kind")) }
+    if !target.is_empty() && (!ext_ui_renderer_target_allowed(target.clone()) || !ext_ui_token(target.clone(), 16u64)) {
+        return (.None, .Some("invalid extension UI renderer target hint"))
+    }
+    if !name.is_empty() && !ext_ui_token(name.clone(), 64u64) {
+        return (.None, .Some("invalid extension UI renderer name hint"))
+    }
     let args = Vec.new<str>()
     args.push("extension")
     args.push("ui")
     args.push("render")
     args.push(extension.clone())
     args.push(kind.clone())
+    if !target.is_empty() {
+        args.push("--target")
+        args.push(target.clone())
+    }
+    if !name.is_empty() {
+        args.push("--name")
+        args.push(name.clone())
+    }
     args.push("--json")
     let .Some(stdout) = harness.app.run_manager_timeout(args.view_of(), EXTENSION_UI_RENDER_BYTES, EXTENSION_UI_TIMEOUT_NS, workspace) else {
         return (.None, .Some("extension UI render unavailable; run harness doctor"))
     }
     let text_opt: Option<str> = try std.text.from_utf8(stdout)
     let .Some(text) = text_opt else { return (.None, .Some("extension UI returned malformed output")) }
-    parse_component_document(text, kind)
+    let parsed = parse_component_document(text, kind.clone())
+    let .Some(document) = parsed.0 else { return (.None, parsed.1) }
+    if kind == "renderer" {
+        let .Some(descriptor) = document.renderer.clone() else {
+            return (.None, .Some("extension UI renderer document requires a renderer descriptor"))
+        }
+        if !target.is_empty() && descriptor.target != target {
+            return (.None, .Some("extension UI renderer target does not match request"))
+        }
+        if !name.is_empty() && descriptor.name != name {
+            return (.None, .Some("extension UI renderer name does not match request"))
+        }
+    }
+    (.Some(document), .None)
 }
 
 /// Load active renderer descriptors and prefetch their component documents for
-/// transcript renderer replacement. Manager failures degrade to a notice.
+/// transcript renderer replacement. Descriptors merge manifest declarations
+/// with dynamic workspace registry entries so both paths share one workspace
+/// keyed view; failures degrade to a notice.
 pub fn refresh_extension_ui(workspace: str) -> (ExtensionUiState, Option<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
     let state = ExtensionUiState.new()
     let args = Vec.new<str>()
@@ -219,18 +287,50 @@ pub fn refresh_extension_ui(workspace: str) -> (ExtensionUiState, Option<str>) n
     args.push("ui")
     args.push("descriptors")
     args.push("--json")
-    let .Some(stdout) = harness.app.run_manager_timeout(args.view_of(), EXTENSION_UI_DESCRIPTOR_BYTES, EXTENSION_UI_TIMEOUT_NS, workspace.clone()) else {
-        return (state, .Some("extension UI descriptors unavailable; run harness doctor"))
+    let manager_rows: Option<Vec<ExtensionRendererRow>> = match harness.app.run_manager_timeout(args.view_of(), EXTENSION_UI_DESCRIPTOR_BYTES, EXTENSION_UI_TIMEOUT_NS, workspace.clone()) {
+        .Some(stdout) => {
+            let text_opt: Option<str> = try std.text.from_utf8(stdout)
+            match text_opt {
+                .Some(text) => decode_extension_renderers(text),
+                .None => .None,
+            }
+        },
+        .None => .None,
     }
-    let text_opt: Option<str> = try std.text.from_utf8(stdout)
-    let .Some(text) = text_opt else { return (state, .Some("extension UI descriptors malformed")) }
-    let rows_opt = decode_extension_renderers(text)
-    let .Some(rows) = rows_opt else { return (state, .Some("extension UI descriptors malformed")) }
+    let rows = Vec.new<ExtensionRendererRow>()
+    if manager_rows is .Some(decoded) {
+        for raw in decoded.view_of() {
+            if !ext_ui_token(raw.extension.clone(), 64u64) || !ext_ui_token(raw.name.clone(), 64u64) { continue }
+            if !ext_ui_renderer_target_allowed(raw.target.clone()) { continue }
+            if !ext_ui_token(raw.capability.clone(), 64u64) || !ext_ui_token(raw.operation.clone(), 64u64) { continue }
+            if !ext_ui_safe_short(raw.conflict.clone(), 128u64) { continue }
+            rows.push(raw.clone())
+        }
+    } else {
+        let .Some(lock) = harness.app.load_lock_option() else {
+            return (state, .Some("extension UI descriptors unavailable; run harness doctor"))
+        }
+        for raw in harness.app.ui_renderer_rows_with_registry(lock, workspace.clone()).view_of() {
+            if !ext_ui_token(raw.extension.clone(), 64u64) || !ext_ui_token(raw.name.clone(), 64u64) { continue }
+            if !ext_ui_renderer_target_allowed(raw.target.clone()) { continue }
+            if !ext_ui_token(raw.capability.clone(), 64u64) || !ext_ui_token(raw.operation.clone(), 64u64) { continue }
+            if !ext_ui_safe_short(raw.conflict.clone(), 128u64) { continue }
+            rows.push(ExtensionRendererRow {
+                extension: raw.extension.clone(),
+                target: raw.target.clone(),
+                name: raw.name.clone(),
+                capability: raw.capability.clone(),
+                operation: raw.operation.clone(),
+                active: raw.active,
+                conflict: raw.conflict.clone(),
+            })
+        }
+    }
     state.renderers = rows
     for row in state.renderers.view_of() {
         if !row.active || row.conflict.len() > 0u64 { continue }
         if state.renderer_docs.len() >= EXTENSION_UI_MAX_DOCUMENTS { break }
-        let (doc_opt, error_opt) = load_component_document(workspace.clone(), row.extension.clone(), "renderer")
+        let (doc_opt, error_opt) = load_component_document_hinted(workspace.clone(), row.extension.clone(), "renderer", row.target.clone(), row.name.clone())
         let .Some(doc) = doc_opt else {
             let _ = error_opt
             continue
@@ -243,6 +343,399 @@ pub fn refresh_extension_ui(workspace: str) -> (ExtensionUiState, Option<str>) n
     (state, .None)
 }
 
+priv fn ext_ui_cache_get(cache: [(str, str)], key: str) -> Option<str> {
+    for entry in cache {
+        if entry.0 == key { return .Some(entry.1.clone()) }
+    }
+    .None
+}
+
+priv fn ext_ui_cache_contains(cache: [(str, str)], key: str) -> bool {
+    for entry in cache {
+        if entry.0 == key { return true }
+    }
+    false
+}
+
+priv fn ext_ui_cache_bytes(cache: [(str, str)]) -> u64 {
+    let total = 0u64
+    for entry in cache { total += entry.0.len() + entry.1.len() }
+    total
+}
+
+priv fn ext_ui_cache_put(mut cache: Vec<(str, str)>, key: str, value: str) {
+    let added = key.len() + value.len()
+    if added > EXTENSION_UI_CACHE_MAX_BYTES { return }
+    let kept = Vec.new<(str, str)>()
+    for entry in cache.view_of() {
+        if entry.0 != key { kept.push((entry.0.clone(), entry.1.clone())) }
+    }
+    cache.clear()
+    for entry in kept.view_of() { cache.push((entry.0.clone(), entry.1.clone())) }
+    let guard = 0u64
+    while !cache.is_empty() && (cache.len() >= EXTENSION_UI_CACHE_MAX_ENTRIES || ext_ui_cache_bytes(cache.view_of()) + added > EXTENSION_UI_CACHE_MAX_BYTES) {
+        let trimmed = Vec.new<(str, str)>()
+        for i in 1..cache.len() { trimmed.push((cache[i].0.clone(), cache[i].1.clone())) }
+        cache.clear()
+        for entry in trimmed.view_of() { cache.push((entry.0.clone(), entry.1.clone())) }
+        guard += 1u64
+        if guard > EXTENSION_UI_CACHE_MAX_ENTRIES + 2u64 {
+            cache.clear()
+            break
+        }
+    }
+    cache.push((key.clone(), value.clone()))
+}
+
+/// Invoke one host-mediated `ui` extension operation with a bounded payload,
+/// timeout, and response size. Failures degrade to None so callers keep the
+/// original transcript rendering.
+priv fn ext_ui_invoke(workspace: str, extension: str, capability: str, operation: str, payload: str, approved: bool) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    if !ext_ui_token(extension.clone(), 64u64) || !ext_ui_token(capability.clone(), 64u64) || !ext_ui_token(operation.clone(), 64u64) { return .None }
+    if payload.len() > 131_072u64 { return .None }
+    let (resident, response, error) = harness.app.call_extension_with_permission_in(workspace, extension, capability, operation, payload, EXTENSION_UI_CALLBACK_TIMEOUT_NS, approved)
+    match move resident {
+        .Some(res) => harness.app.Resident.abort(move res),
+        .None => (),
+    }
+    if error is .Some(_) { return .None }
+    let .Some(reply) = response else { return .None }
+    if !reply.ok || reply.payload.len() > EXTENSION_UI_CALLBACK_MAX_BYTES { return .None }
+    .Some(reply.payload.clone())
+}
+
+priv fn ext_ui_call_renderers(ui: ExtensionUiState, target: str) -> Vec<ExtUiCallRenderer> {
+    let out = Vec.new<ExtUiCallRenderer>()
+    for row in ui.renderers.view_of() {
+        if !row.active || !row.conflict.is_empty() || row.target != target { continue }
+        out.push(ExtUiCallRenderer {
+            extension: row.extension.clone(),
+            name: row.name.clone(),
+            capability: row.capability.clone(),
+            operation: row.operation.clone(),
+        })
+    }
+    for doc in ui.renderer_docs.view_of() {
+        let .Some(descriptor) = doc.renderer.clone() else { continue }
+        if descriptor.target != target || descriptor.extension.is_empty() { continue }
+        let duplicate = false
+        for existing in out.view_of() {
+            if existing.extension == descriptor.extension && existing.name == descriptor.name {
+                duplicate = true
+                break
+            }
+        }
+        if duplicate { continue }
+        out.push(ExtUiCallRenderer {
+            extension: descriptor.extension.clone(),
+            name: descriptor.name.clone(),
+            capability: if descriptor.capability.is_empty() { "ui" } else { descriptor.capability.clone() },
+            operation: descriptor.operation.clone(),
+        })
+    }
+    out
+}
+
+priv fn ext_ui_has_target(ui: ExtensionUiState, target: str) -> bool {
+    for row in ui.renderers.view_of() {
+        if row.active && row.conflict.is_empty() && row.target == target { return true }
+    }
+    for doc in ui.renderer_docs.view_of() {
+        let .Some(descriptor) = doc.renderer.clone() else { continue }
+        if descriptor.target == target && !descriptor.extension.is_empty() { return true }
+    }
+    false
+}
+
+priv fn ext_ui_row_kind_name(kind: RowKind) -> str {
+    match kind {
+        .User => "user",
+        .Assistant => "assistant",
+        .Tool => "tool",
+        .Error => "error",
+        .Status => "status",
+        .Thinking => "thinking",
+    }
+}
+
+priv fn ext_ui_first_line(text: str) -> str {
+    let cut: Option<u64> = try { .Some(text.find("\n")?) } catch { std.NotFound { .. } => .None }
+    match cut {
+        .Some(at) => text[0..at].clone(),
+        .None => text.clone(),
+    }
+}
+
+/// Entry renderer matching: explicit names match the row title or its first
+/// line; the reserved name `all` matches any status/notice row.
+priv fn ext_ui_entry_row_matches(row: Row, name: str) -> bool {
+    if row.title == name { return true }
+    if ext_ui_first_line(row.text.clone()) == name { return true }
+    name == "all" && row.kind is .Status
+}
+
+priv fn ext_ui_entry_renderer_for(ui: ExtensionUiState, row: Row) -> Option<ExtUiCallRenderer> {
+    let renderers = ext_ui_call_renderers(ui, "entry")
+    if renderers.is_empty() { return .None }
+    let fallback: Option<ExtUiCallRenderer> = .None
+    for renderer in renderers.view_of() {
+        if row.title == renderer.name || ext_ui_first_line(row.text.clone()) == renderer.name {
+            return .Some(renderer.clone())
+        }
+        if renderer.name == "all" && row.kind is .Status && fallback.is_none() {
+            fallback = .Some(renderer.clone())
+        }
+    }
+    fallback
+}
+
+priv fn ext_ui_markdown_key(renderer: ExtUiCallRenderer, text: str) -> str {
+    "markdown\n${renderer.extension}\n${renderer.name}\n${text}"
+}
+
+priv fn ext_ui_entry_key(renderer: ExtUiCallRenderer, row: Row) -> str {
+    "entry\n${renderer.extension}\n${renderer.name}\n${ext_ui_row_kind_name(row.kind)}\n${row.title}\n${row.text}"
+}
+
+priv fn ext_ui_parse_text_reply(payload: str) -> Option<str> {
+    if payload.len() > EXTENSION_UI_CALLBACK_MAX_BYTES { return .None }
+    let decoded: Option<ExtUiTextReply> = harness.app.decode_json_trimmed<ExtUiTextReply>(payload.clone())
+    let .Some(reply) = decoded else { return .None }
+    if reply.text.len() > EXTENSION_UI_CALLBACK_MAX_BYTES || !harness.app.ui_safe_text(reply.text.clone(), EXTENSION_UI_CALLBACK_MAX_BYTES) { return .None }
+    .Some(reply.text)
+}
+
+priv fn ext_ui_parse_document_reply(payload: str) -> Option<harness.app.UiDocument> {
+    if payload.len() > EXTENSION_UI_CALLBACK_MAX_BYTES { return .None }
+    let direct = harness.app.parse_ui_document(payload.clone())
+    if direct is .Some(doc) { return .Some(doc) }
+    let inner: Option<str> = harness.app.decode_json_trimmed<str>(payload.clone())
+    if inner is .Some(text) { return harness.app.parse_ui_document(text) }
+    .None
+}
+
+priv fn ext_ui_entry_payload_valid(payload: str) -> bool {
+    if ext_ui_parse_document_reply(payload.clone()) is .Some(_) { return true }
+    ext_ui_parse_text_reply(payload).is_some()
+}
+
+priv fn ext_ui_entry_text_lines(s: ViewState, text: str) -> Vec<StyledLine> {
+    let out = Vec.new<StyledLine>()
+    let clean = sanitize_rendered_text(text)
+    if clean.is_empty() {
+        out.push(StyledLine { spans: Vec.new<StyledSpan>(), background: tui.Color.default(), blank: true })
+    } else {
+        for line in clean.lines() {
+            let wrapped = wrap_plain_line(line.clone(), s.width, s.palette.text, tui.Color.default(), 0u16, 0u16)
+            for item in wrapped { out.push(item.clone()) }
+        }
+    }
+    out.push(StyledLine { spans: Vec.new<StyledSpan>(), background: tui.Color.default(), blank: true })
+    out
+}
+
+/// Parse one entry renderer response: either a validated UiDocument (rendered
+/// through the shared layout path) or `{"text":"..."}` wrapped as plain lines.
+pub fn entry_response_lines(s: ViewState, payload: str) -> Option<Vec<StyledLine>> {
+    let doc_opt = ext_ui_parse_document_reply(payload.clone())
+    if doc_opt is .Some(doc) {
+        let height = match doc.bounds.clone() {
+            .Some(bounds) => bounds.height,
+            .None => 24u64,
+        }
+        let frame = harness.app.ui_layout(doc.clone(), s.width.to_u64(), height)
+        return .Some(ui_frame_lines(s.palette, frame, s.width))
+    }
+    let text_opt = ext_ui_parse_text_reply(payload)
+    if text_opt is .Some(text) { return .Some(ext_ui_entry_text_lines(s, text)) }
+    .None
+}
+
+/// Pure lookup of the cached markdown transform chain for one assistant row.
+/// `prepare_extension_ui_render` fills the cache before the draw pass; drawing
+/// itself never spawns a sidecar and remains effect-free for headless/RPC and
+/// tests without markdown renderers.
+pub fn markdown_transformed(ui: ExtensionUiState, text: str) -> Option<str> {
+    let renderers = ext_ui_call_renderers(ui, "markdown")
+    if renderers.is_empty() { return .None }
+    let current = text.clone()
+    let changed = false
+    for renderer in renderers.view_of() {
+        let key = ext_ui_markdown_key(renderer.clone(), current.clone())
+        let cached = ext_ui_cache_get(ui.transform_cache.view_of(), key)
+        let .Some(next) = cached else { return .None }
+        if next != current { changed = true }
+        current = next
+    }
+    if changed && current != text { .Some(current) } else { .None }
+}
+
+priv fn ext_ui_clamp_pad(cols: u16, pad: u16) -> u16 {
+    if cols <= 1u16 { return 0u16 }
+    let max_pad = (cols - 1u16) / 2u16
+    if pad > max_pad { max_pad } else { pad }
+}
+
+priv fn ext_ui_markdown_lines(s: ViewState, text: str) -> Vec<StyledLine> {
+    let cols = s.width
+    let pad = ext_ui_clamp_pad(cols, s.view.output_pad.to_u16())
+    let clean = sanitize_rendered_text(text).trim()
+    let out = Vec.new<StyledLine>()
+    if clean.is_empty() {
+        out.push(StyledLine { spans: Vec.new<StyledSpan>(), background: tui.Color.default(), blank: true })
+    } else {
+        let colors = markdown_colors_for(s.palette)
+        let rendered = if pad == 0u16 {
+            render_markdown(clean, cols, colors, false)
+        } else {
+            render_markdown_with(clean, cols, colors, false, tui.Color.default(), tui.Color.default(), pad, 0u16)
+        }
+        for line in rendered { out.push(line.clone()) }
+    }
+    out.push(StyledLine { spans: Vec.new<StyledSpan>(), background: tui.Color.default(), blank: true })
+    out
+}
+
+priv fn ext_ui_bounded_height(height: u64) -> i64 {
+    if height == 0u64 { 1i64 } else if height > 65_535u64 { 65_535i64 } else { height.to_i64() }
+}
+
+priv fn ext_ui_prepare_markdown(mut s: ViewState, at: u64) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let renderers = ext_ui_call_renderers(s.extension_ui, "markdown")
+    if renderers.is_empty() { return false }
+    let original = s.rows[at].text.clone()
+    if original.len() > EXTENSION_UI_CALLBACK_MAX_BYTES { return false }
+    let workspace = s.workspace.clone()
+    let approved = s.permission_mode is .Auto
+    let current = original.clone()
+    let inserted = false
+    for renderer in renderers.view_of() {
+        if current.len() > EXTENSION_UI_CALLBACK_MAX_BYTES { break }
+        let key = ext_ui_markdown_key(renderer.clone(), current.clone())
+        let existing = ext_ui_cache_get(s.extension_ui.transform_cache.view_of(), key.clone())
+        if existing is .Some(value) {
+            current = value
+            continue
+        }
+        let payload = "{\"target\":\"markdown\",\"name\":${std.json.encode<str>(renderer.name.clone())},\"text\":${std.json.encode<str>(current.clone())},\"workspace\":${std.json.encode<str>(workspace.clone())},\"extension\":${std.json.encode<str>(renderer.extension.clone())}}"
+        let reply_opt = ext_ui_invoke(workspace.clone(), renderer.extension.clone(), renderer.capability.clone(), "transform", payload, approved)
+        let next_opt: Option<str> = match move reply_opt {
+            .Some(reply) => ext_ui_parse_text_reply(reply),
+            .None => .None,
+        }
+        let next = next_opt ?? current.clone()
+        ext_ui_cache_put(mut s.extension_ui.transform_cache, key, next.clone())
+        current = next
+        inserted = true
+    }
+    inserted
+}
+
+priv fn ext_ui_prepare_entry(mut s: ViewState, row: Row, renderer: ExtUiCallRenderer) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let key = ext_ui_entry_key(renderer.clone(), row.clone())
+    if ext_ui_cache_contains(s.extension_ui.transform_cache.view_of(), key.clone()) { return false }
+    let workspace = s.workspace.clone()
+    let approved = s.permission_mode is .Auto
+    // `name` is the registered entry renderer customType (matched by the SDK
+    // protocol); `title` carries the row title, which may differ when the
+    // renderer matched the row's first line instead.
+    let payload = "{\"target\":\"entry\",\"name\":${std.json.encode<str>(renderer.name.clone())},\"title\":${std.json.encode<str>(row.title.clone())},\"kind\":${std.json.encode<str>(ext_ui_row_kind_name(row.kind))},\"text\":${std.json.encode<str>(row.text.clone())},\"workspace\":${std.json.encode<str>(workspace.clone())},\"extension\":${std.json.encode<str>(renderer.extension.clone())}}"
+    let reply_opt = ext_ui_invoke(workspace, renderer.extension.clone(), renderer.capability.clone(), "render", payload, approved)
+    let stored = match move reply_opt {
+        .Some(reply) => if ext_ui_entry_payload_valid(reply.clone()) { reply } else { "" },
+        .None => "",
+    }
+    ext_ui_cache_put(mut s.extension_ui.transform_cache, key, stored)
+    true
+}
+
+/// Invoke dynamic entry/markdown extension callbacks for visible rows before
+/// the draw pass. Returns true when new cache entries were written (so the
+/// host loop can schedule one redraw). No-ops with zero allocation when no
+/// entry or markdown renderer is registered.
+pub fn prepare_extension_ui_render(mut s: ViewState) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let md_active = ext_ui_has_target(s.extension_ui, "markdown")
+    let entry_active = ext_ui_has_target(s.extension_ui, "entry")
+    if !md_active && !entry_active { return false }
+    let total = s.rows.len()
+    if total == 0u64 { return false }
+    let viewport = if s.viewport_rows > 0u16 { s.viewport_rows.to_i64() } else { body_height(if s.height > 0u16 { s.height } else { 24u16 }).to_i64() }
+    let visible = s.list.visible_range(viewport, 2u64)
+    let laid_out = s.rendered.len() == total && s.list.len() == total
+    let start0 = if laid_out && visible.first < total { visible.first } else if total > 8u64 { total - 8u64 } else { 0u64 }
+    let end0 = if laid_out && visible.end <= total && visible.end > visible.first { visible.end } else { total }
+    let changed = false
+    for i in start0..end0 {
+        let row = s.rows[i].clone()
+        if md_active && row.kind is .Assistant {
+            if s.streaming && i + 1u64 == total { continue }
+            if ext_ui_prepare_markdown(mut s, i) { changed = true }
+        } else if entry_active && row.kind is .Status {
+            let renderer_opt = ext_ui_entry_renderer_for(s.extension_ui, row.clone())
+            if renderer_opt is .Some(renderer) {
+                if ext_ui_prepare_entry(mut s, row, renderer) { changed = true }
+            }
+        }
+    }
+    changed
+}
+
+pub fn entry_override_lines(s: ViewState, row: Row) -> Option<Vec<StyledLine>> {
+    if s.extension_ui.renderers.is_empty() && s.extension_ui.renderer_docs.is_empty() { return .None }
+    let renderer_opt = ext_ui_entry_renderer_for(s.extension_ui, row.clone())
+    let .Some(renderer) = renderer_opt else { return .None }
+    let key = ext_ui_entry_key(renderer, row)
+    let cached = ext_ui_cache_get(s.extension_ui.transform_cache.view_of(), key)
+    let .Some(payload) = cached else { return .None }
+    if payload.is_empty() { return .None }
+    entry_response_lines(s, payload)
+}
+
+/// Apply cached extension row overrides to the already-laid-out styled cache.
+/// Static renderer docs are handled by `renderer_lines`; this pass applies
+/// dynamic entry responses and markdown transforms (which change row height)
+/// before the transcript is measured and drawn.
+pub fn apply_extension_row_overrides(mut s: ViewState) {
+    if s.width == 0u16 { return }
+    if s.extension_ui.renderers.is_empty() && s.extension_ui.renderer_docs.is_empty() { return }
+    let md_active = ext_ui_has_target(s.extension_ui, "markdown")
+    let entry_active = ext_ui_has_target(s.extension_ui, "entry")
+    if !md_active && !entry_active { return }
+    if s.rendered.len() != s.rows.len() || s.list.len() != s.rows.len() { return }
+    for i in 0..s.rows.len() {
+        let row = s.rows[i].clone()
+        if md_active && row.kind is .Assistant {
+            let transformed_opt = markdown_transformed(s.extension_ui, row.text.clone())
+            if transformed_opt is .Some(transformed) {
+                let lines = ext_ui_markdown_lines(s, transformed)
+                let height = ext_ui_bounded_height(lines.len())
+                s.rendered[i] = lines
+                let _ = s.list.set_height(i, height)
+            }
+        } else if entry_active && row.kind is .Status {
+            let override_opt = entry_override_lines(s, row)
+            if override_opt is .Some(lines) {
+                let height = ext_ui_bounded_height(lines.len())
+                s.rendered[i] = lines
+                let _ = s.list.set_height(i, height)
+            }
+        }
+    }
+}
+
+/// Refresh only renderer descriptors while preserving live modal, widget, and
+/// bridge state. Used by /reload, action drain, shortcuts, and tool activation.
+pub fn refresh_extension_ui_state(mut s: ViewState) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
+    let (fresh, error_opt) = refresh_extension_ui(s.workspace.clone())
+    s.extension_ui.renderers = fresh.renderers
+    s.extension_ui.renderer_docs = fresh.renderer_docs
+    // Renderer descriptors changed: cached entry renders and markdown
+    // transforms belong to the previous registry view.
+    s.extension_ui.transform_cache.clear()
+    s.rendered_width = 0u16
+    error_opt
+}
+
 pub fn palette_for_theme_token(p: Palette, token: str) -> tui.Color {
     if token == "accent" { return p.accent }
     if token == "muted" { return p.muted }
@@ -251,42 +744,70 @@ pub fn palette_for_theme_token(p: Palette, token: str) -> tui.Color {
     if token == "success" { return p.success }
     if token == "border" { return p.border }
     if token == "selection" { return p.accent }
+    if token == "bg" { return p.text }
     p.text
 }
 
 pub fn style_for_ui_line(p: Palette, line: harness.app.UiLine) -> tui.Style {
-    let fg = palette_for_theme_token(p, line.theme.clone())
-    let fg = if line.focus { p.accent } else { fg }
-    let bg = if line.selected { p.selected_bg } else { tui.Color.default() }
-    tui.Style { foreground: fg, background: bg, bold: line.focus, reverse: line.selected }
+    let token = line.theme.clone()
+    let style = line.style.clone()
+    let fg = palette_for_theme_token(p, token.clone())
+    let bg = tui.Color.default()
+    if token == "bg" {
+        bg = p.selected_bg
+        fg = p.text
+    } else if token == "selection" {
+        bg = p.selected_bg
+        fg = p.accent
+    }
+    if style == "accent" || style == "success" || style == "warning" || style == "error" || style == "muted" || style == "fg" || style == "border" {
+        fg = palette_for_theme_token(p, style.clone())
+    } else if style == "bg" {
+        bg = p.selected_bg
+    } else if style == "selection" {
+        bg = p.selected_bg
+    }
+    if line.focus { fg = p.accent }
+    if line.selected { bg = p.selected_bg }
+    tui.Style {
+        foreground: fg,
+        background: bg,
+        bold: line.focus || style == "bold" || style == "accent",
+        dim: style == "dim" || token == "muted",
+        italic: style == "italic",
+        underline: style == "underline",
+        reverse: line.selected || style == "reverse",
+    }
 }
 
-/// Custom tool/message renderer replacement lines for one transcript row.
+/// Custom renderer replacement lines for one transcript row. Static renderer
+/// documents cover:
+/// - `tool`: tool rows whose title matches the descriptor name.
+/// - `message`: rows whose kind matches the descriptor name (or `message`/`all`).
+/// - `entry`: rows whose title or first line matches the descriptor name, or
+///   any status/notice row for the reserved name `all`.
+/// - `component`: rows whose `title` equals the descriptor name; the matching
+///   component document renders inline as a bounded block in the transcript.
+/// - `markdown`: not handled here; assistant rows go through the cached
+///   markdown transform callback instead.
 pub fn renderer_lines(s: ViewState, row: Row) -> Option<Vec<StyledLine>> {
     if s.extension_ui.renderer_docs.is_empty() { return .None }
     let title = if !row.title.is_empty() {
         row.title.clone()
     } else {
-        let cut: Option<u64> = try { .Some(row.text.find("\n")?) } catch { std.NotFound { .. } => .None }
-        match cut {
-            .Some(at) => row.text[0..at].clone(),
-            .None => row.text.clone(),
-        }
+        ext_ui_first_line(row.text.clone())
     }
-    let kind_name = match row.kind {
-        .User => "user",
-        .Assistant => "assistant",
-        .Tool => "tool",
-        .Error => "error",
-        .Status => "status",
-        .Thinking => "thinking",
-    }
+    let kind_name = ext_ui_row_kind_name(row.kind)
     for doc in s.extension_ui.renderer_docs.view_of() {
         let .Some(descriptor) = doc.renderer.clone() else { continue }
         let matched = if descriptor.target == "tool" {
             row.kind is .Tool && descriptor.name == title
         } else if descriptor.target == "message" {
             descriptor.name == kind_name || descriptor.name == "message" || descriptor.name == "all"
+        } else if descriptor.target == "entry" {
+            ext_ui_entry_row_matches(row.clone(), descriptor.name.clone())
+        } else if descriptor.target == "component" {
+            row.title == descriptor.name
         } else {
             false
         }
@@ -305,8 +826,12 @@ pub fn ui_frame_lines(p: Palette, frame: harness.app.UiFrame, cols: u16) -> Vec<
     let out = Vec.new<StyledLine>()
     for line in frame.lines.view_of() {
         let style = style_for_ui_line(p, line.clone())
-        let attrs = ui.tokens.ATTR_BOLD
-        if line.selected { attrs = attrs | ui.tokens.ATTR_REVERSE }
+        let attrs: u16 = 0u16
+        if style.bold { attrs = attrs | ui.tokens.ATTR_BOLD }
+        if style.dim { attrs = attrs | ui.tokens.ATTR_DIM }
+        if style.italic { attrs = attrs | ui.tokens.ATTR_ITALIC }
+        if style.underline { attrs = attrs | ui.tokens.ATTR_UNDERLINE }
+        if style.reverse { attrs = attrs | ui.tokens.ATTR_REVERSE }
         let wrapped = wrap_plain_line(line.text.clone(), cols, style.foreground, style.background, attrs, 0u16)
         for styled in wrapped.view_of() { out.push(styled.clone()) }
     }
@@ -318,15 +843,95 @@ priv fn key_name_from_event(code: u32, mods: u8) -> Option<str> {
     let ctrl = (mods & terminal.MOD_CTRL) != 0u8
     if ctrl && (code == 'c' || code == 3u32) { return .Some("escape") }
     if (mods & terminal.MOD_CTRL) != 0u8 || (mods & terminal.MOD_ALT) != 0u8 { return .None }
+    if code == terminal.KEY_TAB {
+        if (mods & terminal.MOD_SHIFT) != 0u8 { return .Some("backtab") }
+        return .Some("tab")
+    }
     if code == terminal.KEY_UP { return .Some("up") }
     if code == terminal.KEY_DOWN { return .Some("down") }
-    if code == terminal.KEY_TAB { return .Some("tab") }
+    if code == terminal.KEY_LEFT { return .Some("left") }
+    if code == terminal.KEY_RIGHT { return .Some("right") }
+    if code == terminal.KEY_HOME { return .Some("home") }
+    if code == terminal.KEY_END { return .Some("end") }
+    if code == terminal.KEY_PAGE_UP { return .Some("pageup") }
+    if code == terminal.KEY_PAGE_DOWN { return .Some("pagedown") }
     if code == terminal.KEY_ENTER { return .Some("enter") }
     if code == terminal.KEY_ESCAPE { return .Some("escape") }
     if code == terminal.KEY_BACKSPACE { return .Some("backspace") }
     if code == ' ' { return .Some("space") }
     if code >= 33u32 && code <= 126u32 { return .Some(std.text.from_scalar(code)) }
     .None
+}
+
+priv fn set_scroll_node(mut node: harness.app.UiNode, id: str, offset: u64) -> bool {
+    if node.kind == "scroll" && (node.id == id || id.is_empty()) {
+        node.scroll = offset
+        return true
+    }
+    for i in 0..node.children.len() {
+        let child = node.children[i].clone()
+        let updated = child
+        if set_scroll_node(mut updated, id.clone(), offset) {
+            node.children[i] = updated
+            return true
+        }
+    }
+    false
+}
+
+pub fn apply_ui_scroll(mut document: harness.app.UiDocument, id: str, offset: u64) {
+    for i in 0..document.children.len() {
+        let child = document.children[i].clone()
+        let updated = child
+        if set_scroll_node(mut updated, id.clone(), offset) {
+            document.children[i] = updated
+            return
+        }
+    }
+}
+
+priv fn activate_tab_node(mut node: harness.app.UiNode, id: str) -> bool {
+    if node.kind == "tabs" {
+        let found = false
+        for child in node.children.view_of() {
+            if child.kind == "tab" && child.id == id {
+                found = true
+                break
+            }
+        }
+        if found {
+            for i in 0..node.children.len() {
+                if node.children[i].kind == "tab" {
+                    let child = node.children[i].clone()
+                    let active = child.id == id
+                    child.expanded = active
+                    child.selected = active
+                    node.children[i] = child
+                }
+            }
+            return true
+        }
+    }
+    for i in 0..node.children.len() {
+        let child = node.children[i].clone()
+        let updated = child
+        if activate_tab_node(mut updated, id.clone()) {
+            node.children[i] = updated
+            return true
+        }
+    }
+    false
+}
+
+pub fn apply_ui_tab(mut document: harness.app.UiDocument, id: str) {
+    for i in 0..document.children.len() {
+        let child = document.children[i].clone()
+        let updated = child
+        if activate_tab_node(mut updated, id.clone()) {
+            document.children[i] = updated
+            return
+        }
+    }
 }
 
 priv fn append_node_input(mut node: harness.app.UiNode, id: str, value: str) -> bool {
@@ -392,7 +997,7 @@ pub fn apply_ui_backspace(mut document: harness.app.UiDocument, id: str) {
 /// Route one key to the top-most modal extension dialog or picker. Returns
 /// Some(handled) when the document consumed the key. Escape/cancel and
 /// submit/select close the modal and record a bounded action notice.
-pub fn route_extension_modal_key(mut s: ViewState, code: u32, mods: u8, kind: u8) -> Option<bool> {
+pub fn route_extension_modal_key(mut s: ViewState, code: u32, mods: u8, kind: u8) -> Option<bool> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
     if kind == terminal.KEY_RELEASE { return .None }
     let idx_opt = s.extension_ui.active_modal_index()
     let .Some(idx) = idx_opt else { return .None }
@@ -400,7 +1005,9 @@ pub fn route_extension_modal_key(mut s: ViewState, code: u32, mods: u8, kind: u8
         .Some(value) => value,
         .None => "",
     }
-    let routed_key = if s.keybindings.bound_chord(.SelectCancel, chord.clone()) || code == 3u32 {
+    let routed_key = if code == terminal.KEY_TAB && (mods & terminal.MOD_SHIFT) != 0u8 {
+        "backtab"
+    } else if s.keybindings.bound_chord(.SelectCancel, chord.clone()) || code == 3u32 {
         "escape"
     } else if s.keybindings.bound_chord(.SelectConfirm, chord.clone()) {
         "enter"
@@ -431,10 +1038,21 @@ pub fn route_extension_modal_key(mut s: ViewState, code: u32, mods: u8, kind: u8
     let route = harness.app.ui_route_key(doc.clone(), s.extension_ui.focus.clone(), key)
     if !route.handled { return .Some(true) }
     s.extension_ui.focus = route.focus.clone()
-    let updated = doc
+    let updated = doc.clone()
     updated.focus = route.focus.clone()
     if route.action == "input" {
         apply_ui_input(mut updated, route.id.clone(), route.value.clone())
+        s.extension_ui.documents[idx] = updated
+        return .Some(true)
+    }
+    if route.action == "scroll" {
+        let offset = std.num.parse_u64(route.value.clone()) ?? 0u64
+        apply_ui_scroll(mut updated, route.id.clone(), offset)
+        s.extension_ui.documents[idx] = updated
+        return .Some(true)
+    }
+    if route.action == "tab" {
+        apply_ui_tab(mut updated, route.id.clone())
         s.extension_ui.documents[idx] = updated
         return .Some(true)
     }
@@ -449,6 +1067,10 @@ pub fn route_extension_modal_key(mut s: ViewState, code: u32, mods: u8, kind: u8
         s.extension_ui.last_route_id = route.id.clone()
         s.extension_ui.last_route_value = route.value.clone()
         s.notice = sanitize_rendered_text(summary)
+        let prompt_context = if doc.title.is_empty() { doc.id.clone() } else { doc.title.clone() }
+        let result_text = if route.value.is_empty() { route.action.clone() } else { "${route.action}:${route.value}" }
+        let end_payload = std.json.encode(harness.extension.HookUiPrompt { prompt: prompt_context, kind: doc.kind.clone(), result: result_text })
+        let _ = harness.app.run_extension_hooks_in(s.workspace.clone(), "ui_prompt_end", end_payload, s.permission_mode is .Auto)
         s.extension_ui.remove_index(idx)
         s.extension_ui.focus = ""
         return .Some(true)
@@ -513,7 +1135,7 @@ priv fn bridge_set_status(mut s: ViewState, key: str, value: str) {
 /// host components; fire-and-forget methods update title, status, widgets,
 /// headers, footers, editor text, or notifications through the same safe
 /// component state. Returns true when visible UI state changed.
-pub fn poll_extension_ui_bridge(mut s: ViewState) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+pub fn poll_extension_ui_bridge(mut s: ViewState) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.os.Libc } {
     let root_opt = harness.app.ui_bridge_prepare()
     let .Some(root) = root_opt else { return false }
     let listed: Option<Vec<std.sys.DirEntry>> = try {
@@ -560,6 +1182,9 @@ pub fn poll_extension_ui_bridge(mut s: ViewState) -> bool needs { std.sys.Env, s
             s.extension_ui.last_route_value = ""
             let title = if doc.title.is_empty() { "extension dialog" } else { doc.title.clone() }
             s.notice = sanitize_rendered_text("extension ${doc.kind}: ${title}")
+            let prompt_context = if doc.title.is_empty() { doc.id.clone() } else { doc.title.clone() }
+            let start_payload = std.json.encode(harness.extension.HookUiPrompt { prompt: prompt_context, kind: doc.kind.clone(), result: "" })
+            let _ = harness.app.run_extension_hooks_in(s.workspace.clone(), "ui_prompt_start", start_payload, s.permission_mode is .Auto)
             changed = true
             continue
         }
@@ -593,6 +1218,10 @@ pub fn poll_extension_ui_bridge(mut s: ViewState) -> bool needs { std.sys.Env, s
             s.extension_ui.remove_kind("editor")
             if doc.action != "clear" { s.extension_ui.set_document(doc.clone()) }
             changed = true
+        } else if method == "component" || method == "overlay" {
+            s.extension_ui.remove_kind(doc.kind.clone())
+            if doc.action != "clear" { s.extension_ui.set_document(doc.clone()) }
+            changed = true
         } else if method == "renderer" {
             if doc.renderer is .Some(_) {
                 let kept = Vec.new<harness.app.UiDocument>()
@@ -609,6 +1238,8 @@ pub fn poll_extension_ui_bridge(mut s: ViewState) -> bool needs { std.sys.Env, s
                 } else {
                     s.extension_ui.renderer_docs = kept
                 }
+                s.extension_ui.transform_cache.clear()
+                s.rendered_width = 0u16
             }
             changed = true
         } else if method == "set_editor_text" {
