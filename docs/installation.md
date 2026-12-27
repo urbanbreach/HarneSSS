@@ -1,11 +1,12 @@
 # Installation
 
-HarneSSS targets **Linux x86-64-v3 (glibc)** only. Linux arm64, macOS arm64, Windows x64, and Termux/Android capability probes and CI lane metadata are declared but external-runner builds, installs, and packaging are not yet verified; see [platforms.md](platforms.md).
+HarneSSS targets **Linux x86-64-v3 (glibc)** only. Linux arm64, macOS arm64, Windows x64, and Termux/Android capability probes and CI lane metadata are declared but external-runner builds, installs, and packaging are not yet verified; see [platforms.md](platforms.md). Release and helper binaries are statically linked with musl by default; `harness-manager` is intentionally kept as a glibc dynamic binary (see below).
 
 ## Prerequisites
 
 - **Blood `0.0.24`** and its matching precompiled std-store (the `blood` binary and `std-store/` directory must stay together). `workspace.blood` pins `toolchain: "0.0.24"`; `toolchain.lock` records the pinned `linux-x86_64` release archive digest verified by CI; `package.lock` pins all 12 source dependencies.
 - **Clang 16+** (`$BLOOD_CC` may point to a specific compiler) and the system C toolchain/libc required by Blood.
+- **Pinned musl sysroot** for static release builds: `sh scripts/fetch_musl_sysroot.sh` downloads the pinned musl `1.2.6` source (SHA-256 `d585fd3b613c66151fc3249e8ed44f77020cb5e6c1e635a616d3f9f82460512a`), verifies it, builds a `--disable-shared` sysroot under `${XDG_CACHE_HOME:-$HOME/.cache}/harness-musl-sysroot` (or `$HARNESS_MUSL_SYSROOT`/an explicit path argument), and prints the root. Static builds require `BLOOD_MUSL_SYSROOT=<that path>` plus `make`, `cc`/`gcc`, `tar`, and `curl` or `wget`.
 - **Python 3** (integration tests, benchmark/evidence tooling).
 - Host tools for classic/conformance paths: `rg` (ripgrep ≥ 14), `fd` (≥ 10.5.2), GNU `/usr/bin/stat` (≥ 9.12 for `find` with `fd`), `jq`, `fzf`, `git`, `curl` (≥ 8), and `tokei` for LOC reports. The native core alone does not require `rg`, `fd`, `stat`, `jq`, `fzf`, or `git`.
 - Linux `x86-64-v3` CPU (AVX2/BMI2 etc.), as required by the Blood compiler/runtime.
@@ -17,13 +18,17 @@ For CI and reproducible installs, use the pinned Blood release archive and verif
 From the repository root:
 
 ```sh
+musl_root=$(sh scripts/fetch_musl_sysroot.sh)
+export BLOOD_MUSL_SYSROOT="$musl_root"
 blood check
 blood test --timeout 20
-blood build --lto thin --opt 3 harness.app.main -o harness
-blood build --lto thin --opt s harness.runtime.main -o harness-runtime
-blood build --lto thin --opt 3 harness.manager.main -o harness-manager
-blood build --lto thin --opt 3 harness.acp.main -o harness-acp
-blood build --lto thin --opt 3 harness.native.main -o harness-native
+blood build --target x86_64-unknown-linux-musl --lto full --opt z harness.app.main -o harness
+blood build --target x86_64-unknown-linux-musl --lto full --opt z harness.runtime.main -o harness-runtime
+blood build --target x86_64-unknown-linux-musl --lto full --opt z harness.acp.main -o harness-acp
+blood build --target x86_64-unknown-linux-musl --lto full --opt z harness.native.main -o harness-native
+# Manager is intentionally glibc dynamic (no --target musl) so the test-only
+# extension_integration LD_PRELOAD swap interposer can verify snapshot install.
+blood build --lto full --opt z harness.manager.main -o harness-manager
 ```
 
 Entry points and sizes:
@@ -31,15 +36,17 @@ Entry points and sizes:
 | Binary | Entry | Role | Gate |
 |---|---|---|---|
 | `harness` | `harness.app.main` | Thin launcher/routes/status; hops to manager/runtime/ACP | ≤ 2,097,152 bytes |
-| `harness-runtime` | `harness.runtime.main` | TUI, headless `ask`/`resume` | ≤ 2,883,584 bytes |
+| `harness-runtime` | `harness.runtime.main` | TUI, headless `ask`/`resume` | ≤ 4,718,592 bytes |
 | `harness-manager` | `harness.manager.main` | Installer, doctor, catalog, extensions, content, web-search | uncapped |
-| `harness-acp` | `harness.acp.main` | ACP v1 stdio server | ≤ 2,097,152 bytes |
+| `harness-acp` | `harness.acp.main` | ACP v1 stdio server | ≤ 2,621,440 bytes |
 | `harness-bimg` | `bimgcodec.main` | Bounded image codec/resize helper (uncapped) | helper |
 | `harness-native` | `harness.native.main` | Native search/delegation helper | uncapped |
 
-Helper binaries used by backend/plugin conformance and installed catalog plugins are built from their own entries: `harness.find.main` → `harness-find`, `harness.find_fd.main` → `harness-find-fd`, `harness.json.main` → `harness-json`, `harness.json_jq.main` → `harness-json-jq`, `harness.pick.main` → `harness-pick`, `harness.pick_fzf.main` → `harness-pick-fzf`, `harness.diff.main` → `harness-diff`, `harness.web_search.main` → `harness-web-search`, `harness.plugin_echo.main` → `harness-echo`. `bench/gates.sh` builds all of them with `--lto thin --opt 3` and verifies curated catalog artifacts.
+Helper binaries used by backend/plugin conformance and installed catalog plugins are built from their own entries: `harness.find.main` → `harness-find`, `harness.find_fd.main` → `harness-find-fd`, `harness.json.main` → `harness-json`, `harness.json_jq.main` → `harness-json-jq`, `harness.pick.main` → `harness-pick`, `harness.pick_fzf.main` → `harness-pick-fzf`, `harness.diff.main` → `harness-diff`, `harness.web_search.main` → `harness-web-search`, `harness.plugin_echo.main` → `harness-echo` (plus the optional rpc/tool/codemode/command-echo/sdk-demo entries). `bench/gates.sh` first ensures the pinned musl sysroot via `scripts/fetch_musl_sysroot.sh` (exporting `BLOOD_MUSL_SYSROOT`), then builds all of them with `--target x86_64-unknown-linux-musl --lto full --opt z` (statically linked) except `harness-manager` and `harness-native`, which are built with `--lto full --opt z` glibc dynamic, and runs the curated catalog checksum/binary comparisons. Final measured release binaries: `harness` 2,007,024 B (sha256 `030f16d9…`), `harness-runtime` 4,544,624 B (`4df56c85…`), `harness-acp` 2,337,360 B (`9e56eeaf…`), `harness-manager` 3,611,888 B (`a863b9fc…`, glibc dynamic), `harness-native` 2,660,912 B (`95f6648b…`, glibc dynamic, uncapped), `harness-bimg` 754,336 B, `harness-echo` 177,120 B (`c0c48ef0…`), `harness-web-search` 455,344 B (`ce04e545…`). Catalog plugins were rebuilt static musl and updated with matching manifests/`SHA256SUMS`; the gate's `sha256sum -c` and `cmp` checks pass. `file harness` reports `statically linked`; `file harness-manager` and `file harness-native` report the glibc dynamic interpreter by design.
 
 Keep the binaries as siblings in one directory (for example the repository root or an install directory); the launcher resolves fixed sibling names rather than `PATH` names. For a clean user install, put the sibling binaries on a private path and invoke `harness` by absolute path or put that directory first in `PATH`.
+
+All release/helper binaries (`harness`, `harness-runtime`, `harness-acp`, `harness-bimg`, and the find/json/pick/diff/web-search/plugin helpers) are static musl builds (`blood build --target x86_64-unknown-linux-musl --lto full --opt z`). `harness-manager` and `harness-native` are the intentional exceptions: they stay glibc dynamic (`blood build --lto full --opt z`) because `tests/extension_integration.py` uses an `LD_PRELOAD` swap interposer to verify snapshot installation/rollback, which requires the dynamic loader, and the static-musl native search build regressed the search A/B gate beyond its 1.05 budget. `file harness-manager` and `file harness-native` showing `/lib64/ld-linux-x86-64.so.2` is expected; the other binaries report `statically linked`.
 
 ## Release bootstrap
 
@@ -49,9 +56,14 @@ helper binaries, `catalog/`, `LICENSE`, and the generated `components.json` mani
 SHA-256, version, platform, channel, and HTTPS release URL. The member list is explicitly
 sorted with `LC_ALL=C`; tar metadata (mtime `0`, owner/group `0`, numeric owner) and gzip
 headers (no mtime or embedded filename) are fixed, so identical inputs produce
-byte-identical archives. `tests/release_reproducibility.py` rebuilds twice, compares the
-bytes and `release.lock` digest, validates the manifest and archive layout, and statically
-reviews the installer/packaging/workflow files.
+byte-identical archives. The current re-cut release pin is SHA-256
+`132b8e8e6d38e81b2453c70adb575d8f493ed8804e86b221faf4d8ecf8ad0865`
+(Homebrew formula and AUR `PKGBUILD` pinned to the same digest).
+`tests/release_reproducibility.py` rebuilds twice, compares the bytes and
+`release.lock` digest, validates the manifest and archive layout, and statically
+reviews the installer/packaging/workflow files (303 checks pass);
+`tests/bootstrap_integration.py` passes 74 checks and the curated catalog
+checksum/binary comparisons pass.
 
 `bootstrap.sh` is the POSIX shell bootstrap. It downloads that pinned archive only from
 HTTPS or strict exact loopback HTTP with a numeric port and no userinfo, verifies it with

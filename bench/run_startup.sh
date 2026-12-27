@@ -29,10 +29,15 @@ fi
 mkdir -p "$ref" "$out"
 
 # Build flags are defined once here and passed to compare.py, which records
-# them verbatim in run-metadata.json.
+# them verbatim in run-metadata.json. Static musl removes dynamic-loader
+# startup cost; the pinned sysroot is built once and cached outside the repo.
+if [ -z "${BLOOD_MUSL_SYSROOT:-}" ]; then
+    BLOOD_MUSL_SYSROOT=$(sh "$project/scripts/fetch_musl_sysroot.sh")
+    export BLOOD_MUSL_SYSROOT
+fi
 runner_cc=${CC:-cc}
 runner_cflags="-O2 -Wall -Wextra"
-harness_build_flags="--lto full --opt z harness.app.main"
+harness_build_flags="--target x86_64-unknown-linux-musl --lto full --opt z harness.app.main"
 test_cmd="blood test"
 
 # Intentional word splitting of the flag variables.

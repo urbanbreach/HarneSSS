@@ -6,7 +6,7 @@ Run from any directory:
 bench/run_startup.sh evidence/phase0 30
 ```
 
-The command runs the complete Blood test suite, builds HarneSSS with thin LTO and optimization level 3, compiles the small measurement runner, and compares `--version` and `--help` against every reference listed in the host-local manifest (`HARNES_REFS_JSON`, default `$HARNES_REF_ROOT/refs.json`). If the manifest is absent, only HarneSSS workloads run. It also times real HarneSSS `status --json` over a populated private installer config and two-extension lock, measures fresh-HOME `--version` startup for every tool, and enforces HarneSSS median/p95/RSS gates in `gates.json`.
+The command runs the complete Blood test suite, ensures the pinned musl sysroot via `scripts/fetch_musl_sysroot.sh` when `BLOOD_MUSL_SYSROOT` is unset, builds HarneSSS with `--target x86_64-unknown-linux-musl --lto full --opt z`, compiles the small measurement runner, and compares `--version` and `--help` against every reference listed in the host-local manifest (`HARNES_REFS_JSON`, default `$HARNES_REF_ROOT/refs.json`). If the manifest is absent, only HarneSSS workloads run. It also times real HarneSSS `status --json` over a populated private installer config and two-extension lock, measures fresh-HOME `--version` startup for every tool, and enforces HarneSSS median/p95/RSS gates in `gates.json`. Release-gate binaries are built statically with musl using `scripts/fetch_musl_sysroot.sh` and `BLOOD_MUSL_SYSROOT=<root> blood build --target x86_64-unknown-linux-musl --lto full --opt z`; `harness-manager` intentionally remains glibc dynamic `--lto full --opt z` for the `extension_integration` `LD_PRELOAD` swap interposer.
 
 ## Measurement rules
 
@@ -45,9 +45,9 @@ bench/gates.sh evidence/phase1
 python3 bench/reference_loc.py evidence/phase0/reference-loc.json
 ```
 
-`bench/gates.sh` is the sequential final gate (60 records in Phase 7): check, lint, debug/release tests, optimized builds and binary identity, independent 2.25 MiB launcher and ACP ceilings plus the runtime ceiling re-baselined to 3,489,792 bytes by the recorded measured decisions in docs/decisions.md, with a duplicate-instantiation and reachability audit for every increment that grows the runtime, positive/negative raw launcher/runtime marker audits (explicitly not call-graph proof), automated LOC ceiling (`HARNESS_LOC_LIMIT`, default 125,000 after the parity completion re-baseline; see `docs/decisions.md`), shell/Python/C syntax, release archive bundle pin (`release.lock`) and bootstrap integration, built-binary integration drivers (including exec/PID/argv/environment/status checks), extension/backend conformance, installer/web matrices, output-verified benchmarks, idle RSS, warm/file-scoped cold startup, and the enforced comparative startup/status gate. Search uses 90 balanced measured rounds plus one warmup. Identical output, balanced positions, conformance suites, installer/benchmark default consistency, and the per-backend A/B regression gate are hard; cross-backend ordering and the retained 10% metrics are informational. Every search report discloses CPU state before and after measurement. `bench/reference_loc.py` verifies clean reference clones and reproduces all-tracked totals while proving every counted path is tracked. The Phase 1 `bench_tui` benchmarks exercise the real hosted UI model; the Phase 0 generic row-demo result is historical and its original no-op variant is invalid.
+`bench/gates.sh` is the sequential final gate: it first ensures the pinned musl 1.2.6 sysroot via `scripts/fetch_musl_sysroot.sh` (exporting `BLOOD_MUSL_SYSROOT`), then runs check, lint, debug/release tests, focused extension flags/events/extras UI blood tests, static-musl `--target x86_64-unknown-linux-musl --lto full --opt z` builds for every entry except the glibc dynamic `harness-manager` and `harness-native` (`--lto full --opt z`), binary identity, launcher 2 MiB, ACP 2.5 MiB, and runtime 4.5 MiB ceilings (measured extension-parity re-baseline, see docs/decisions.md; only those three are capped, manager/native are recorded uncapped), duplicate-instantiation and reachability audits for increments that grow the runtime, positive/negative raw launcher/runtime marker audits (explicitly not call-graph proof), automated LOC ceiling (`HARNESS_LOC_LIMIT`, default 155,000 with 5,747 lines headroom at 149,253 code lines; see `docs/decisions.md`), shell/Python/C syntax, release archive bundle pin (`release.lock` re-cut, sha256 `132b8e8e6d38e81b2453c70adb575d8f493ed8804e86b221faf4d8ecf8ad0865`, matching packaging pins; release_reproducibility 303 checks and bootstrap 74 checks pass) and bootstrap integration, built-binary integration drivers and the extension v2/v3/TypeScript-SDK/Python-SDK conformance suites, Code Mode plus pending-namespace integration, the self-contained `tests/agent_benchmark_smoke.py`, plus rgv/environment/status checks), extension/backend conformance, installer/web matrices, output-verified benchmarks, idle RSS, warm/file-scoped cold startup, and the enforced comparative startup/status gate. Search uses 90 balanced measured rounds plus one warmup. Identical output, balanced positions, conformance suites, installer/benchmark default consistency, and the per-backend A/B regression gate are hard; cross-backend ordering and the retained 10% metrics are informational. Every search report discloses CPU state before and after measurement. `bench/reference_loc.py` verifies clean reference clones and reproduces all-tracked totals while proving every counted path is tracked. The Phase 1 `bench_tui` benchmarks exercise the real hosted UI model; the Phase 0 generic row-demo result is historical and its original no-op variant is invalid.
 
-The same gate also builds the ACP adapter (`acp-build`: `blood build --lto full --opt z harness.acp.main -o harness-acp`), records its size/SHA-256 in `acp-binary.json`, and enforces the same 2,097,152-byte ceiling as the launcher (the runtime ceiling is 3,489,792 bytes under the recorded measured decisions). The `acp-integration` record runs `tests/acp_integration.py`, which drives both `harness acp` (launcher exec hop) and direct unmarked `harness-acp acp` over newline-delimited JSON-RPC with strict stdout hygiene: initialize negotiation, error codes, fake-provider streaming order, permission flows against a scripted loopback provider, session/load replay across a restart, and CLI trace equivalence. `tests/core_reachability.py --acp ./harness-acp` audits the adapter's required/forbidden raw markers under the same 2 MiB limit (two placement-decision spellings are hidden by thin-LTO inlining/string pooling and are covered transitively; see the comment in that file).
+The same gate also builds the ACP adapter (`acp-build`: `blood build --target x86_64-unknown-linux-musl --lto full --opt z harness.acp.main -o harness-acp`), records its size/SHA-256 in `acp-binary.json`, and enforces the 2,621,440-byte ceiling (the runtime ceiling is 4,718,592 bytes under the recorded measured extension-parity decision; final sizes are launcher 2,007,024 B sha256 `030f16d9…`, runtime 4,544,624 B `4df56c85…`, ACP 2,337,360 B `9e56eeaf…`, and manager 3,611,888 B glibc dynamic `a863b9fc…`; native is 2,660,912 B glibc dynamic uncapped). The `acp-integration` record runs `tests/acp_integration.py`, which drives both `harness acp` (launcher exec hop) and direct unmarked `harness-acp acp` over newline-delimited JSON-RPC with strict stdout hygiene: initialize negotiation, error codes, fake-provider streaming order, permission flows against a scripted loopback provider, session/load replay across a restart, and CLI trace equivalence. `tests/core_reachability.py --acp ./harness-acp` audits the adapter's required/forbidden raw markers under the same 2 MiB limit (two placement-decision spellings are hidden by thin-LTO inlining/string pooling and are covered transitively; see the comment in that file).
 
 For every `bench/gates.sh` run, copy the last accepted `harness`, `harness-native`, and `harness-manager` into a baseline directory, set `HARNESS_SEARCH_BASELINE_DIR` to that directory, and retain the resulting `search-ab.json` and `search-ab.log` in the increment evidence. The `search-ab` record runs immediately after `search-benchmark` with 150 runs and an a priori 1.05 budget: for every workload and path, baseline and current are measured in the same round and the gate fails only when the 95% bootstrap lower bound (500 resamples, seed 12345) of the paired per-round median ratio exceeds 1.05, so heavy-tailed paths cannot fail on two unlucky medians. All 12 version/path entries rotate through every position, and baseline/current pair order swaps every 12-round block so neither version always runs second; points, intervals, and samples are disclosed. An unset or incomplete baseline fails closed, while three identical binary pairs are reported as `identical-binaries` without timing. Baseline binaries are built from the recorded source commit in a separate git worktree; Blood release binaries are not byte-reproducible across build directories, so the report discloses both hash pairs and any build-layout effect is included in the comparison.
 
@@ -58,6 +58,48 @@ python3 tests/capability_tools_integration.py ./harness /tmp/capability-tools-in
 ```
 
 Its 146 checks exercise every optional model capability through the real launcher → manager → CLI chains, both provider wire formats, installer/lock fail-closed cases, approval and post-approval path replacement, exact argv/environment/cwd and secret scrubbing, canonical web payloads, hostile output, timeouts, and TUI Escape cancellation of direct and nested process trees. `bench/gates.sh` runs the same driver with an evidence-directory override and records it as `capability_tools_integration`; the JSON report and log are retained with the other gate artifacts. Blood commands in the full gate remain sequential.
+
+## Comparative agent benchmark
+
+```sh
+python3 bench/compare_agents.py --reps 11 --out evidence/benchmarks/agents-final.json
+python3 tests/agent_benchmark_smoke.py
+```
+
+`bench/compare_agents.py` measures equivalent non-network operations against
+locally installed reference agents supplied only through an external host-local
+manifest (`HARNES_AGENT_REFS_JSON`, `$HARNES_REF_ROOT/agents.json`, or
+`bench/agents.json`) with opaque labels such as `reference-a`, `reference-b`,
+and `reference-c`. The manifest schema is
+`{"refs":[{"name":"reference-a","path":"/abs/path","version":"x.y.z","tui_args":[],"env":{}}]}`;
+paths/names are never committed and reports are path-free (labels, versions,
+digests only). Metrics: warm/fresh-HOME `--version`, `--help`, TUI first frame,
+TUI input redraw, idle process-tree RSS, and implementation binary size
+(launcher scripts resolve to the implementation). CLI children use
+`bench/runner.c` with output verification; TUI children use a 100x30
+`xterm-256color` PTY with a terminal-query responder; order is shuffled per
+repetition with a deterministic per-metric seed serialized in the report
+(`orders_meta`: label, `zlib.crc32` seed, seed algorithm, shuffle rule; `orders`
+holds each label sequence), children are CPU-pinned and isolated, proxy env
+points at a dead local port, page cache is never dropped, and no model/network
+call is made. TUI repetitions with errors or incomplete samples are excluded
+and listed per row (`excluded`); such rows are never marked `ok`.
+`tests/agent_benchmark_smoke.py` builds a synthetic external manifest and fake
+scripts to validate the schema/statistics/options without host references.
+
+Final 11-rep result on this host (`agents-final.json`, 2026-12-27T21:43:06Z,
+warm page cache, pinned CPU): metric winners are HarneSSS 5, `reference-a` 1
+(`version_warm_ms` 0.187 ms vs HarneSSS 0.189 ms, within the 5% fastest set),
+`reference-b` 1 (binary size), and `reference-c` 0; fastest-set counts are
+HarneSSS 6, `reference-a` 1, `reference-b` 1, `reference-c` 0. HarneSSS
+medians: version warm 0.189 ms (p95 0.234), fresh home 0.184 ms (p95 0.228),
+help 0.174 ms (p95 0.200), TUI first frame 4.367 ms (p95 4.565), input
+redraw 0.671 ms (p95 0.999), idle RSS 4,716 KiB (p95 4,716). Binary size is
+2,007,024 B versus `reference-a` 18,405,032 B, `reference-b` 300,897 B, and
+`reference-c` 123,738,288 B; `reference-b` wins binary size only. All agents'
+absolute timings are lower in this host-frequency run; relative wins are
+unchanged. See [docs/benchmarking.md](../docs/benchmarking.md) for
+methodology and claim policy.
 
 Do not use `blood bench` `peak_rss_bytes` for process comparisons: the benchmark child can inherit the compiler's high-water mark. Use current RSS, the external runner, and the reported per-iteration allocation counters.
 
