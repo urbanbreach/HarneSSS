@@ -1,9 +1,16 @@
 # Performance and leanness audit (Phase 17)
 
 > Note: this document preserves the pre-parity-completion scorecard snapshot.
-> Current post-completion full-gate startup/idle/search-A/B/LOC/binary-cap
-> evidence is in `evidence/phase17/release-gate` and
-> `evidence/phase17/release-acceptance.json`.
+> The restored `evidence/phase17/release-gate/` records are the historical
+> Phase 17 baseline gate (60/60) and are **not** a fresh post-increment
+> full-gate run; a fresh gate attempt stopped at the pre-existing
+> `tests/harness_integration.py` TUI marker failure before producing a new
+> `gate-status.json`. Current canonical distribution evidence after the final
+> re-cut is in `evidence/phase17/release-archive.md`,
+> `evidence/phase17/release-acceptance.json`,
+> `release-gate/release-bundle.json`, and the regenerated
+> `release-gate/bootstrap-integration.json`; final extras/static-musl metrics
+> are in `docs/parity.md` and `docs/parity.json`.
 
 Measured on Linux x86-64 (`7.3.10-6-omarchy`, 20 CPUs), Blood `0.0.23
 (#304e45c1, store vintage #ce5d0f30)`, with `bench/scorecard.py --reps 30

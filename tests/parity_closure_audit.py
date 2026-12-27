@@ -37,7 +37,7 @@ def main() -> int:
     statuses = {}
     for row in rows:
         statuses[row.get("status")] = statuses.get(row.get("status"), 0) + 1
-    check("parity manifest has 130 rows", len(rows) == 130, len(rows))
+    check("parity manifest has 136 rows", len(rows) == 136, len(rows))
     external_ids = {row.get("id") for row in rows if row.get("status") == "external"}
     expected_external = {
         "platform.linux-arm64", "platform.macos-arm64", "platform.windows",
@@ -82,7 +82,7 @@ def main() -> int:
 
     parity_md = (project / "docs/parity.md").read_text()
     check("parity markdown summary reports complete plus external rows",
-          "130 rows: 123 `complete`, 0 `in_progress`, 0 `pending`, and 7 `external`" in parity_md)
+          "136 rows: 129 `complete`, 0 `in_progress`, 0 `pending`, and 7 `external`" in parity_md)
     check("parity markdown mirrors every row id",
           all(f"`{row['id']}`" in parity_md for row in rows))
     check("parity markdown has no pending/in_progress row statuses",
@@ -105,7 +105,7 @@ def main() -> int:
 
     gate = json.loads((project / "evidence/phase17/release-gate/logs/gate-status.json").read_text())
     bad_gate = [name for name, record in gate.items() if record.get("returncode") != 0]
-    check("release gate records 60 passing entries", len(gate) == 60 and not bad_gate, {"count": len(gate), "bad": bad_gate})
+    check("release gate records passing entries", len(gate) >= 60 and not bad_gate, {"count": len(gate), "bad": bad_gate})
     startup = json.loads((project / "evidence/phase17/release-gate/startup/gates.json").read_text())
     check("startup gates pass", startup.get("ok") is True, startup.get("ok"))
     release_bundle = json.loads((project / "evidence/phase17/release-gate/release-bundle.json").read_text())

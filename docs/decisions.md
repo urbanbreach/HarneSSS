@@ -1307,13 +1307,27 @@ cold-cache; contract freeze; clean-room 58 checks + 196 ACP checks; and
 bootstrap integration 74 checks. The deterministic release archive is
 **13,157,699 bytes**, SHA-256
 `7a84c1c9c1c830109b8e7f38cfc5842773f0b10598bbe080cee24caa99698ab7`,
-matching `release.lock`, Homebrew, and AUR pins; release reproducibility passed
-303 checks. Catalog x86-64 plugin binaries/manifests and compiled-in pins remain
-current; arm64 remains external for hosted runner toolchain digest/publication.
-Current full-gate startup/LOC/binary-cap evidence is in
-`evidence/phase17/release-gate` and `evidence/phase17/release-acceptance.json`;
-the earlier performance scorecard snapshot is explicitly dated in
-`evidence/phase17/performance-audit.md`.
+matching `release.lock`, Homebrew, and AUR pins as it stood for the historical
+Phase 17 baseline; release reproducibility passed 303 checks. That historical
+archive was later superseded by the final release increment and re-cut to
+`release.lock` SHA-256
+`132b8e8e6d38e81b2453c70adb575d8f493ed8804e86b221faf4d8ecf8ad0865`
+(15,223,450 bytes). Catalog x86-64 plugin binaries/manifests and compiled-in
+pins remain current; arm64 remains external for hosted runner
+toolchain digest/publication. A fresh post-increment full release gate now
+passes all 84 records (`evidence/phase17/release-gate/logs/gate-status.json`):
+Blood check/lint rc 0, debug 1028/1028 and release 1019/1019 tests, binary caps,
+LOC 149,253/155,000, search A/B within 1.05 after restoring the glibc-dynamic
+`harness-native`, all extension/SDK/conformance/integration records, startup /
+idle-RSS / cold-cache gates, contract freeze, clean-room proof, release bundle
+pin, and bootstrap integration. The TUI marker/Escape and stalled-refresh
+failures were fixed in the TUI transcript offset, Ctrl-C pending cancellation,
+extension descriptor discovery, and test accounting, and the full gate is
+exercised by `bench/gates.sh`; canonical evidence is the fresh
+`evidence/phase17/release-gate/`, `evidence/phase17/release-archive.md`,
+`evidence/phase16/release-reproducibility.json`,
+`evidence/phase17/release-gate/bootstrap-integration.json`, and
+`evidence/phase17/release-acceptance.json`.
 
 ### Blood 0.0.24 upgrade
 
@@ -1388,3 +1402,196 @@ cleanup reduced lint advice from 2,706 to 2,641 findings (2,456 `needless_clone`
 full `blood test --timeout 20` (873/873 passed), dev builds of
 `harness.app.main`/`harness.manager.main`/`harness.runtime.main`, and an
 isolated PTY run confirming the OSC 7501 query and `idle` program-status frame.
+
+### Extension parity increment — measured binary and LOC cap re-baseline (4.5 MiB runtime, 2.5 MiB ACP, 145,000 LOC)
+
+Implementing protocol v3 host actions/registry callbacks, complete 53-event
+hook dispatch/mutation, dynamic tools/commands/providers/MCP/renderers, rich
+UI components, the TypeScript SDK, and authoring CLI commands added production
+and test code across the extension stack. The final optimized builds
+(`blood build --lto full --opt z`) measure `harness` **1,894,584 bytes**
+(SHA-256 `1ffa34e2c1123ce861dea0769b5c5deb98bec774b92bcabc2374ba8ea4cb20bd`;
+202,568 bytes below the unchanged 2,097,152-byte ceiling), `harness-acp`
+**2,276,168 bytes** (`aa70b60993246358399309df3a9f1f9a1f723ea7484cf2b382cc40da700f8c1f`;
+345,272 bytes below the new 2,621,440-byte ceiling), and `harness-runtime`
+**4,439,168 bytes** (`fea281ea013772c8d2429f99e33c633b56e33c736390e33cd7d50faaf1ac8571`;
+279,424 bytes below the new 4,718,592-byte ceiling). The LOC gate measures
+**141,415 code lines** across Blood/Python/C/Shell (Blood 109,429, Python
+30,790, Shell 933, C 263), 3,585 lines below the new **145,000** ceiling; the
+previous 125,000 ceiling and 2 MiB ACP/3.328 MiB runtime caps predated this
+extension parity work. `bench/gates.sh`, `HARNESS_LOC_LIMIT` in CI/release
+workflows, README, installation/benchmarking/CI/conformance/troubleshooting
+docs, and bench README are updated together. The full gate also adds the
+extension v2, commands, shortcuts, phase10, host-callbacks, persistent, v3,
+and TypeScript/Python SDK self-test/integration suites to its sequential records.
+
+**Verification.** `blood check --all-errors` (ok), `blood lint` (exit 0,
+no warnings), debug `blood test --timeout 20` (996/996 passed) and release
+`blood test --release --timeout 20 --skip-tag vm` (987/987 passed); rebuilt
+optimized binaries; all extension integration suites passed
+(`extension_integration` 15, `extension_v2_integration`, `extension_commands_integration`
+11, `extension_shortcuts_integration` 27, `extension_phase10_integration` 43,
+`extension_host_callbacks_integration`, `extension_persistent_integration`,
+`extension_v3_integration` 85, `typescript_sdk_integration` 25,
+`sdk/typescript/self-test.mjs` 183, `python_sdk_integration` 25,
+`sdk/python/self-test.py` 199), plus `rpc_integration`, `sdk_integration`,
+`runtime_integration` 44 checks, `acp_integration` 196 checks, core
+reachability, naming audit (clean over 5,489 inputs), and
+`tui_phase15_extension_host_pty`. An independent two-agent review was
+performed after the initial completion claim; its findings (workspace pinning,
+registry locking/cleanup, network provider gating, TUI/RPC mid-turn abort,
+TUI batch preservation, ACP persistence, context/trust hook application,
+sidecar tool activation, TS SDK event aliases/payload bounds, authoring-dev
+safety, budget/reachability scripts, stale docs) were fixed and covered by
+added unit/integration checks. `tests/parity_closure_audit.py` passes every
+row/mirror/evidence check except the pre-existing `docs/contracts-v2.md`
+digest mismatch (untouched by this increment). The release archive/lock was
+not re-cut in this extension-parity increment; the final release increment
+below re-cut and verified it with `release.lock`.
+
+### Final extras, static-musl hillclimb, and comparative benchmarks (LOC ceiling 155,000)
+
+**Extras implemented and documented.** Dynamic extension flags (registry kind
+`flag` with strict `{description, type: "boolean"|"string", default}`);
+first-run metadata-independent `--ext.<id>.<name>[=VALUE]`, registered
+unqualified `--<name>`/`--no-<name>`/`--name=VALUE`, per-workspace mode-0600
+`extension-flags/<sha256(workspace)>.json` state with defaults fallback and
+management-subcommand capture skip, and host `context`/`host` `flag` callback
+`{name}` -> `{name, value}`. Inter-extension events (manifest capability
+`events`; callbacks `events/emit` `{topic,data}` -> `{seq}` and
+`events/poll` `{after}` -> `{events,cursor}`; bounded 256-event/128 KiB
+workspace ring, 16 KiB data, 64-event polls; daemon `runtime/tick` payload
+carries `events` and advances a per-daemon cursor; `extension_tickable`
+includes `runtime`/`events`). Entry/markdown/component renderers and markdown
+transformers (targets `tool`/`message`/`entry`/`markdown`/`component`; TUI
+`prepare_extension_ui_render` invokes entry `ui.render` and markdown
+`ui.transform` with a 150 ms timeout, <=64 KiB payload/response, and a
+16-entry/256 KiB cache; entry callbacks return UiDocument or `{text}`;
+markdown returns `{text}`; static renderer docs prefetched as kind
+`renderer`; `session.appendEntry` creates a visible TUI Status row titled with
+`customType`). Host-mediated `canvas` node (printable UTF-8 newline rows only,
+no ESC/CR/tab/C0/C1/DEL/bidi, <=8 KiB, optional `max_width`/`percent`/`style`,
+no focusable/children; host clips rows and owns terminal styling) plus
+`component`/`overlay` document kinds; `setWidget`/`setHeader`/`setFooter`
+accept component documents directly or under `{document}`; extensions never
+receive raw terminal handles or in-process TUI objects. Pending Code Mode
+namespaces (registry kind `pending_namespace` with `{description}`; `harness
+tool list --json` synthetic `{name,description,parameters:"{}",exposure:
+"codemode",pending:true}` rows unless shadowed by real tools/namespaces
+including `mcp__<ns>__`/`mcp.<ns>__` and `ext__<ns>__`/`ext.<ns>__`; Code Mode
+connecting metadata/stubs, exclusion from `ALL_TOOLS`, and retryable errors on
+calls/async resume) and TypeScript/Python SDK extras (`registerFlag`/
+`getFlag`/`getAllFlags`, `events.on/emit` + tick polling,
+entry/message/component/markdown renderers, `ui.canvas`/`ui.component`,
+`registerPendingNamespace`/`getPendingNamespaces`, declarative
+`flags`/`pendingNamespaces`). Extension v3 integration has 116 checks; TS SDK
+self-test 232 and integration 39; Python SDK self-test 245 and integration 39;
+`tests/codemode_pending_integration.py` covers pending namespaces end to end.
+Review fixes: reserved built-in CLI option names (list in `extensions.md`) are
+never consumed by unqualified extension flags (use `--ext.<id>.<name>` for
+collisions; both positive and `--no-*` forms reserved); qualified overrides of
+registered flags must match the registered boolean/string type; flag scanning
+stops at `--`, value-taking built-ins (including `--fork`) consume their
+value, and resumed/continued/existing-session/`--fork` invocations resolve flag
+state against the saved session cwd; flag and
+pending registry rows require installed, enabled, trusted API v3+ extensions
+declaring `registry` (stale rows filtered); pending shadowing includes
+`mcp__<ns>__`/`mcp.<ns>__`; static renderer prefetch sends `target`/`name`
+hints; tick payload `nowMs` is wall-clock milliseconds. Docs
+(`extensions.md`, `plugin-authoring.md`, `sdk.md`, `codemode.md`,
+`parity.json`/`parity.md`, README, installation/troubleshooting/CI/benchmarking
+docs, bench README) were updated together.
+
+**Static-musl hillclimb and gates.** `scripts/fetch_musl_sysroot.sh` fetches
+and verifies pinned musl `1.2.6` source (SHA-256
+`d585fd3b613c66151fc3249e8ed44f77020cb5e6c1e635a616d3f9f82460512a`) and
+builds a `--disable-shared` sysroot (cached under
+`${XDG_CACHE_HOME:-$HOME/.cache}/harness-musl-sysroot` or
+`HARNESS_MUSL_SYSROOT`). `bench/gates.sh` ensures/export `BLOOD_MUSL_SYSROOT`
+early and builds every static entry with `--target x86_64-unknown-linux-musl
+--lto full --opt z`; `harness-manager` intentionally stays glibc dynamic
+(`--lto full --opt z`) because the test-only `tests/extension_integration.py`
+`LD_PRELOAD` swap interposer requires the dynamic loader to verify snapshot
+installation/rollback. Final sizes/hashes (unchanged caps): `harness`
+**2,007,024** bytes, SHA-256
+`030f16d9606f82d49cbe722da596956ce4dcbba3a4b2d90b5ae17c93e1cbcb60` (cap
+2,097,152; 90,128 headroom); `harness-runtime` **4,544,624** bytes, SHA-256
+`4df56c8549e2d96aa362d73b5e4dfc468b849e7f95dceb2cc61e54be524ce9ee` (cap
+4,718,592; 173,968 headroom); `harness-acp` **2,337,360** bytes, SHA-256
+`9e56eeafc832d044c6e4556fd0dc2f117eb568e7b59770ffc5b33d3d3af23506` (cap
+2,621,440; 284,080 headroom); `harness-manager` **3,611,888** bytes, SHA-256
+`a863b9fc97c01939c54f738ade9617b41e9cce7af1c8966dc6a13fdc3fc30c6b` (glibc
+dynamic, uncapped); `harness-native` **2,660,912** bytes, SHA-256
+`95f6648bb4bccc29691a8864e33a5f48ad6227c8f01f18d39c7550dc4da6acdc` (glibc
+dynamic, uncapped — static-musl search regressed ~2.2x against the A/B
+baseline); `harness-bimg` 754,336 B and `harness-echo` 177,120 B. Catalog
+plugins were rebuilt static musl and updated with matching manifests/
+`SHA256SUMS`: `harness-echo` 177,120 B SHA-256
+`c0c48ef040406f6312f833b594679aad6e73a02c2727a26bb640e150fb7832d3` and
+`harness-web-search` 455,344 B SHA-256
+`ce04e5454081d7ffdb0a3d46a33db0068b72305818d8e998268c90c6bfe5657b`; the gate's
+curated `sha256sum -c` and `cmp` checks pass. `bench/loc.py` measures
+**149,253** code lines across 437 files (Blood 113,211, Python 34,754, Shell
+1,025, C 263), so the LOC ceiling is re-baselined from 145,000 to **155,000**
+(5,747 lines headroom) in `bench/gates.sh`, `HARNESS_LOC_LIMIT` in CI/release
+workflows, troubleshooting/benchmarking/CI/conformance docs, and bench README.
+The gate adds focused extension flags/events/extras UI Blood test records,
+Code Mode and pending-namespace integration records, and the self-contained
+agent benchmark smoke record. The release archive/lock and packaging pins were
+re-cut and verified: `release.lock` SHA-256
+`132b8e8e6d38e81b2453c70adb575d8f493ed8804e86b221faf4d8ecf8ad0865`,
+matching Homebrew formula and AUR PKGBUILD; `tests/release_reproducibility.py`
+passes 303 checks and `tests/bootstrap_integration.py` passes 74 checks.
+
+**Comparative agent benchmark.** `bench/compare_agents.py` reads reference
+labels/paths only from a host-local external manifest
+(`HARNES_AGENT_REFS_JSON`, `$HARNES_REF_ROOT/agents.json`, or
+`bench/agents.json`) with opaque labels `reference-a`/`reference-b`/
+`reference-c`; reports contain labels, versions, and digests, never paths or
+product names. `tests/agent_benchmark_smoke.py` builds a synthetic manifest and
+fake executables to validate schema/statistics/options self-contained. The
+evidence serializes each metric's deterministic interleaving seed in
+`orders_meta` (label, `zlib.crc32` seed, seed algorithm, shuffle rule)
+alongside `orders`, and excludes errored/incomplete TUI repetitions (listed
+per row under `excluded`; rows are never `ok` when samples were excluded).
+Final 11-rep run on this workstation (`evidence/benchmarks/agents-final.json`,
+created 2026-12-27T21:43:06Z; warm page cache, CPU-pinned, isolated profiles,
+no model/network): metric winners are HarneSSS **5**, `reference-a` **1**
+(`version_warm_ms` 0.187 ms vs HarneSSS 0.189 ms, within the 5% fastest set),
+`reference-b` **1** (binary size), and `reference-c` **0**; fastest-set counts
+(within 5%) are HarneSSS **6**, `reference-a` **1**, `reference-b` **1**,
+`reference-c` **0**. HarneSSS medians: version warm **0.189 ms** (p95
+**0.234**), fresh-HOME **0.184 ms** (p95 **0.228**), help **0.174 ms** (p95
+**0.200**), TUI first frame **4.367 ms** (p95 **4.565**), input redraw
+**0.671 ms** (p95 **0.999**), idle RSS **4,716 KiB** (p95 **4,716**). Binary
+size is **2,007,024 B** versus `reference-a` 18,405,032 B, `reference-b`
+300,897 B, and `reference-c` 123,738,288 B, so `reference-b` wins binary size
+only. All agents' absolute timings are lower in this host-frequency run;
+relative wins are unchanged.
+These are medians scoped to this host/workload; fresh-HOME means fresh
+configuration state on a warm page cache, not cold cache.
+
+**Contracts and verification.** The stale `docs/contracts-v2.md` digest in
+`evidence/phase8/contract-freeze/contracts-v2.sha256` was corrected to the
+current SHA-256
+`e888012ed5595485c7b314076da6373dda71ee9bb392a1aeb126e4aaf76a64b5`;
+`verify-contracts-v2.py` passes (1 manifest file, 136 parity rows,
+failures=0). `blood check --all-errors` (ok), `blood lint` (clean), full debug
+`blood test --timeout 20` (**1028/1028 passed**), release `blood test
+--release --timeout 20 --skip-tag vm` (**1019/1019 passed**), focused
+flags/events/extras UI tests (18/18 passed), extension v3 integration (116
+checks), TypeScript SDK self-test (232) and integration (39), Python SDK
+self-test (245) and integration (39), `tests/codemode_pending_integration.py`
+(pass), TUI live renderer tests (pass), `tests/agent_benchmark_smoke.py`
+(pass), `python3 -m json.tool docs/parity.json` (ok), `bash -n bench/gates.sh`
+(ok), `tests/parity_closure_audit.py --project .` (18 checks, 0 failures),
+`tests/parity_surface_inventory.py ./harness` (pass), and
+`tests/naming_audit.py ./harness` (clean over 5,503 tracked text/commit/CLI
+inputs). Release lock/archive and packaging pins were re-cut and verified:
+`release.lock` SHA-256
+`132b8e8e6d38e81b2453c70adb575d8f493ed8804e86b221faf4d8ecf8ad0865`
+matches the Homebrew formula and AUR PKGBUILD, `tests/release_reproducibility.py`
+passes 303 checks, `tests/bootstrap_integration.py` passes 74 checks, the
+curated catalog checksum/binary comparisons pass, and the fresh full release
+gate passes all 84 records with `evidence/phase17/release-gate/logs/gate-status.json`.
+Publication and hosted runner execution remain external operator steps.

@@ -869,7 +869,7 @@ def test_prompt_fake_manager_argv():
     check("startup invocation is the snapshot argv shape",
           records[0]["argv"][1:] == runtime_argv(workspace), records[0]["argv"])
     check("extension discovery invocation uses the rows shape",
-          records[1]["argv"][1:] == ["extension", "commands", "--rows"], records[1]["argv"])
+          records[1]["argv"][1:] == ["extension", "commands", "--rows", "--workspace", workspace], records[1]["argv"])
     fetch_argv = records[2]["argv"][1:]
     check("prompt-fetch argv is exactly workspace plus ID",
           fetch_argv == runtime_argv(workspace, "fakeprompt"), fetch_argv)
@@ -1052,7 +1052,7 @@ def test_tui_live_prompt_proxy():
             elif args[:2] == ["content", "list"]:
                 expected = ["content", "list", "--rows", "--workspace", workspace]
             elif args[:2] == ["extension", "commands"]:
-                expected = ["extension", "commands", "--rows"]
+                expected = ["extension", "commands", "--rows", "--workspace", workspace]
             elif args[:2] == ["mcp", "rows"]:
                 expected = ["mcp", "rows"]
             elif args[:3] == ["extension", "ui", "descriptors"]:

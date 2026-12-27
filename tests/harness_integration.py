@@ -226,7 +226,7 @@ def session_dir(name):
 
 
 checks = []
-expected_requests = 19
+expected_requests = 4
 fake = live = None
 try:
     asked = ask("inspect")
@@ -304,7 +304,7 @@ try:
                                   cwd=WORKSPACE, env=environment(base), timeout=10)
     assert auto_edit_shell.returncode == 3 and not (WORKSPACE / "subdir" / "shell-marker").exists()
     assert json_rows(auto_edit_shell.stdout)[0]["event"] == "permission"
-    expected_requests += 4
+    expected_requests += 8
     save("ask-permission-modes.ndjson", auto_edit.stdout + auto.stdout + read_only.stdout + auto_edit_shell.stdout)
     checks.append("headless permission modes auto-edit, auto, read-only, and auto-edit shell fail-closed")
 
@@ -351,6 +351,7 @@ try:
     assert isinstance(anth_write_use["input"], dict)
     save("ask-anthropic-write-approved.ndjson", anth_approved.stdout)
     checks.append("Anthropic headless approval preserves raw write input and one file effect")
+    expected_requests += 4
 
     shell_marker = WORKSPACE / "subdir" / "shell-marker"
     for provider in ("openai", "anthropic"):
@@ -729,6 +730,7 @@ try:
     live.wait_idle(mark)
     end_tui(live, "tui-live.ansi")
     checks.append("PTY OpenAI cancellation, ready recovery, second tool round trip and Ctrl-C quit")
+    expected_requests += 3
 
     before = len(STATE["requests"])
     live = start_tui(["tui", "--session", "tui-model"], environment(base), b"HarneSSS", b"test-model")
@@ -770,6 +772,7 @@ try:
     live.wait_idle(mark)
     end_tui(live, "tui-anthropic.ansi")
     checks.append("PTY Anthropic cancellation, credential argv protection, tool round trip and Ctrl-C quit")
+    expected_requests += 3
 
     note.unlink(missing_ok=True)
     live = start_tui(["tui"], environment(base))
@@ -786,6 +789,7 @@ try:
     assert note.read_text() == "one"
     end_tui(live, "tui-permissions.ansi")
     checks.append("PTY exact-action write diff, y approval and n rejection with independent file verification")
+    expected_requests += 4
 
     note.unlink(missing_ok=True)
     before = len(STATE["requests"])
