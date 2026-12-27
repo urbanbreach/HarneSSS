@@ -139,8 +139,250 @@ priv fn export_render_session(session: str, format: str, theme_name: str, prefix
 }
 
 priv fn share_usage() -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("usage: harness share --session NAME|PATH [--format md|jsonl|html] [--output FILE | --destination URL] [--theme NAME] [--yes] [--json]")
+    std.sys.Stdio.eprintln("usage: harness share --session NAME|PATH [--format md|jsonl|html] [--output FILE | --destination URL|auto|radius|gist] [--theme NAME] [--yes] [--json]")
     2u8
+}
+
+pub struct ShareOutcome {
+    pub ok: bool
+    pub url: str
+    pub gist_url: str
+    pub detail: str
+}
+
+priv fn share_gh_path() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("HARNESS_SHARE_GH") {
+        .Some(value) if value.starts_with("/") && value.len() <= 4096u64 && !value.contains("\n") && !value.contains("\r") && !value.contains("\0") => value,
+        _ => "/usr/bin/gh",
+    }
+}
+
+priv fn share_viewer_base() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("HARNESS_SHARE_VIEWER_URL") {
+        .Some(value) if !value.is_empty() && value.len() <= 2048u64 && !value.contains("\n") && !value.contains("\r") && !value.contains("\0") => value,
+        _ => "https://share.harness.dev/session/",
+    }
+}
+
+priv fn share_radius_gateway() -> str needs { std.sys.Env } {
+    let value = std.sys.Env.var("HARNESS_RADIUS_GATEWAY") ?? std.sys.Env.var("RADIUS_OAUTH_GATEWAY") ?? std.sys.Env.var("RADIUS_GATEWAY") ?? "https://radius.earendil.com"
+    let trimmed = value.trim()
+    let out = trimmed
+    while out.ends_with("/") && out.len() > 1u64 {
+        out = out[0..out.len() - 1u64].clone()
+    }
+    out
+}
+
+priv fn share_program(program: str, args: [str], timeout_ns: u64) -> Option<(u8, str, str)> needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let cmd = harness.process.command(program, args)
+    std.sys.timeout(mut cmd, timeout_ns)
+    let result: Option<std.sys.BytesOutput> = try std.sys.run_bytes(cmd, 131_072u64)
+    let .Some(output) = result else { return .None }
+    if output.truncated || output.timed_out { return .None }
+    let code = match output.status {
+        std.sys.Exit.Code { code } => code,
+        _ => return .None,
+    }
+    let stdout = harness.app.utf8_text(output.stdout.view_of()) ?? ""
+    let stderr = harness.app.utf8_text(output.stderr.view_of()) ?? ""
+    .Some((code, stdout, stderr))
+}
+
+priv fn share_artifact_canonical_url(body: str) -> Option<str> {
+    let parsed: Option<str> = try {
+        let bytes = std.bytes.of_str(body)
+        let root = std.json.Cursor.new(bytes)
+        let artifact = root.field("artifact")?
+        .Some(artifact.field("canonical_url")?.as_str()?.clone())
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    parsed
+}
+
+priv fn share_radius_upload(rendered_jsonl: str, theme_name: str, log_path: str) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.os.Libc } {
+    let token_opt: Option<str> = try {
+        harness.app.oauth_active_token("radius")?
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(token) = token_opt else {
+        return .Err("Radius authentication is not configured. Run 'harness auth oauth login radius' first.")
+    }
+    if token.is_empty() || token.len() > 16_384u64 || token.contains("\n") || token.contains("\r") || token.contains("\0") {
+        return .Err("Radius credential is invalid")
+    }
+    let gateway = share_radius_gateway()
+    let endpoint = "${gateway}/v1/artifacts?visibility=organization&title=HarneSSS%20session"
+    if !harness.webcontract.valid_url(endpoint.clone(), false) {
+        return .Err("Radius gateway URL is invalid")
+    }
+    let dir = std.path.parent(log_path.clone()) ?? "."
+    let tag = "${std.perf.now_ns()}"
+    let payload_path = std.path.join(dir, ".harness-share-radius-${tag}.payload")
+    let header_path = std.path.join(dir, ".harness-share-radius-${tag}.header")
+    let response_path = std.path.join(dir, ".harness-share-radius-${tag}.response")
+    defer harness.tools.remove_quiet(payload_path.clone())
+    defer harness.tools.remove_quiet(header_path.clone())
+    defer harness.tools.remove_quiet(response_path.clone())
+    if !export_write_output(payload_path.clone(), rendered_jsonl) {
+        return .Err("upload staging failed")
+    }
+    if !export_write_output(header_path.clone(), "Authorization: Bearer ${token}\nContent-Type: application/x-ndjson\nAccept: application/json\n") {
+        return .Err("upload auth staging failed")
+    }
+    let args = Vec.new<str>()
+    args.push("-i")
+    for arg in ["PATH=/usr/bin:/bin", "HOME=/nonexistent", "LANG=C.UTF-8", "LC_ALL=C.UTF-8", "/usr/bin/curl", "--disable", "--globoff", "--silent", "--show-error", "--noproxy", "127.0.0.1,localhost,::1", "--max-redirs", "0", "--proto", "=https,http", "--max-time", "30", "--max-filesize", "65536", "--request", "POST", "--header"] {
+        args.push(arg.clone())
+    }
+    args.push("@${header_path}")
+    args.push("--data-binary")
+    args.push("@${payload_path}")
+    args.push("--output")
+    args.push(response_path.clone())
+    args.push("--write-out")
+    args.push("%{http_code}")
+    args.push("--url")
+    args.push(endpoint.clone())
+    let cmd = harness.process.command("/usr/bin/env", args.view_of())
+    std.sys.timeout(mut cmd, 35_000_000_000u64)
+    let result: Option<std.sys.BytesOutput> = try std.sys.run_bytes(cmd, 4096u64)
+    let .Some(output_result) = result else { return .Err("upload failed (spawn)") }
+    if output_result.truncated || output_result.timed_out || !(output_result.status is std.sys.Exit.Code { code: 0u8 }) {
+        let detail = harness.app.utf8_text(output_result.stderr.view_of()) ?? ""
+        return .Err("upload failed (${detail.trim()})")
+    }
+    let status_text = harness.app.utf8_text(output_result.stdout.view_of()) ?? ""
+    let status = std.num.parse_u64(status_text.trim()) ?? 0u64
+    let body_opt: Option<str> = try { .Some(std.sys.Fs.read_text(response_path.clone())?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }
+    let body = body_opt ?? ""
+    if status < 200u64 || status >= 300u64 {
+        let _ = theme_name
+        return .Err("upload failed (${body.trim()})")
+    }
+    let url_opt = share_artifact_canonical_url(body.clone())
+    let .Some(url) = url_opt else { return .Err("upload failed (response has no artifact canonical_url)") }
+    if !harness.webcontract.valid_url(url.clone(), false) { return .Err("upload failed (response URL is invalid)") }
+    .Ok(url)
+}
+
+priv fn share_gist_upload(rendered_html: str, log_path: str) -> Result<(str, str), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.os.Libc } {
+    let dir = std.path.parent(log_path.clone()) ?? "."
+    let payload_path = std.path.join(dir, ".harness-share-gist-${std.perf.now_ns()}.html")
+    defer harness.tools.remove_quiet(payload_path.clone())
+    if !export_write_output(payload_path.clone(), rendered_html) {
+        return .Err("share temp file could not be written")
+    }
+    let gh = share_gh_path()
+    let auth_args = Vec.new<str>()
+    auth_args.push("auth")
+    auth_args.push("status")
+    let auth = share_program(gh.clone(), auth_args.view_of(), 10_000_000_000u64)
+    let .Some((auth_code, _auth_out, auth_err)) = auth else {
+        return .Err("GitHub CLI (gh) is not installed. Install it from https://cli.github.com/")
+    }
+    if auth_code != 0u8 {
+        let _ = auth_err
+        return .Err("GitHub CLI is not logged in. Run 'gh auth login' first.")
+    }
+    let create_args = Vec.new<str>()
+    create_args.push("gist")
+    create_args.push("create")
+    create_args.push("--public=false")
+    create_args.push(payload_path.clone())
+    let created = share_program(gh, create_args.view_of(), 30_000_000_000u64)
+    let .Some((code, stdout, stderr)) = created else {
+        return .Err("Failed to create gist: process failed")
+    }
+    if code != 0u8 {
+        return .Err("Failed to create gist: ${stderr.trim()}")
+    }
+    let gist_url = stdout.trim()
+    if gist_url.is_empty() || gist_url.len() > 4096u64 {
+        return .Err("Failed to parse gist URL from gh output")
+    }
+    let segments = std.text.split(gist_url.clone(), "/")
+    if segments.len() == 0u64 { return .Err("Failed to parse gist ID from gh output") }
+    let gist_id = segments[segments.len() - 1u64].clone()
+    if gist_id.is_empty() || gist_id.contains("\n") || gist_id.contains("\r") || gist_id.len() > 256u64 {
+        return .Err("Failed to parse gist ID from gh output")
+    }
+    let viewer = "${share_viewer_base()}#${gist_id}"
+    .Ok((viewer, gist_url.clone()))
+}
+
+priv fn share_render_quiet(session: str, format: str, theme_name: str) -> Option<(str, str, str)> needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Process, std.os.Libc } {
+    let .Some(paths) = harness.app.resolve_session_paths(session.clone(), .None) else { return .None }
+    let opened: Option<(harness.app.SessionStore, Option<harness.session.AgentState>)> = try harness.app.SessionStore.open(paths.log, paths.snapshot, Vec.new<str>())
+    let .Some((store, state_opt)) = opened else { return .None }
+    let .Some(state) = state_opt else { return .None }
+    let workspace = std.sys.cwd() ?? "."
+    let palette_opt = harness.app.ui.load_theme(workspace, theme_name)
+    let .Some(palette) = palette_opt else { return .None }
+    let label = std.path.parent(paths.log) ?? session.clone()
+    let _ = store.log_bytes_read
+    let log_path = paths.log.clone()
+    if format == "jsonl" { return .Some((export_jsonl(state, session), log_path, "jsonl")) }
+    if format == "html" { return .Some((export_html(state, label, palette), log_path, "html")) }
+    .Some((export_markdown(state, session), log_path, "md"))
+}
+
+/// Render, redact, and upload a durable session to a named network destination.
+/// `destination` must be `auto`, `radius`, or `gist`. The caller is responsible
+/// for explicit user approval before calling this function.
+pub fn share_remote(session: str, format: str, theme_name: str, destination: str, approved: bool) -> ShareOutcome needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    if !approved {
+        return ShareOutcome { ok: false, url: "", gist_url: "", detail: "network upload requires --yes" }
+    }
+    if destination != "auto" && destination != "radius" && destination != "gist" {
+        return ShareOutcome { ok: false, url: "", gist_url: "", detail: "invalid destination (use auto, radius, or gist)" }
+    }
+    let target = destination.clone()
+    if target == "auto" {
+        let workspace = std.sys.cwd() ?? "."
+        let setting: Option<str> = try {
+            .Some(harness.app.session_share_destination_setting(workspace)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+            std.json.Bad { .. } => .None,
+        }
+        let selected = setting ?? "auto"
+        if selected == "radius" || selected == "gist" {
+            target = selected
+        } else {
+            let has_radius: Option<str> = try { harness.app.oauth_active_token("radius")? } catch { std.sys.IoError { .. } => .None }
+            target = if has_radius is .Some(_) { "radius" } else { "gist" }
+        }
+    }
+    let wire_format = if target == "radius" { "jsonl" } else { "html" }
+    let rendered_opt = share_render_quiet(session.clone(), wire_format, theme_name.clone())
+    let .Some((rendered, log_path, _actual_format)) = rendered_opt else {
+        return ShareOutcome { ok: false, url: "", gist_url: "", detail: "session is missing, corrupt, or unreadable" }
+    }
+    let workspace = std.sys.cwd() ?? "."
+    let secrets = share_known_secrets(workspace)
+    let redacted = share_redact(rendered, secrets.view_of())
+    if redacted.len() > 2_097_152u64 {
+        return ShareOutcome { ok: false, url: "", gist_url: "", detail: "bundle exceeds 2 MiB" }
+    }
+    if share_contains_secret_marker(redacted) {
+        return ShareOutcome { ok: false, url: "", gist_url: "", detail: "refused; bundle contains secret material" }
+    }
+    let _ = format
+    if target == "radius" {
+        let uploaded = share_radius_upload(redacted, theme_name, log_path)
+        return match uploaded {
+            .Ok(url) => ShareOutcome { ok: true, url, gist_url: "", detail: "" },
+            .Err(detail) => ShareOutcome { ok: false, url: "", gist_url: "", detail },
+        }
+    }
+    let uploaded = share_gist_upload(redacted, log_path)
+    match uploaded {
+        .Ok((url, gist_url)) => ShareOutcome { ok: true, url, gist_url, detail: "" },
+        .Err(detail) => ShareOutcome { ok: false, url: "", gist_url: "", detail },
+    }
 }
 
 priv fn share_redact(move text: str, secrets: [str]) -> str {
@@ -213,7 +455,7 @@ priv fn parse_export_options(args: [str], share: bool) -> Option<ExportOptions> 
     .Some(opts)
 }
 
-pub fn share_main(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Process, std.os.Libc } {
+pub fn share_main(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.os.Libc } {
     let parsed = parse_export_options(args, true)
     let .Some(opts) = parsed else { return share_usage() }
     let session = opts.session.clone()
@@ -227,8 +469,9 @@ pub fn share_main(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Fs
     if format != "md" && format != "jsonl" && format != "html" { return share_usage() }
     if output.is_empty() && destination.is_empty() { output = "harness-share.md" }
     if !output.is_empty() && !destination.is_empty() { return share_usage() }
+    let named_destination = destination == "auto" || destination == "radius" || destination == "gist"
     if !destination.is_empty() {
-        if !harness.webcontract.valid_url(destination, true) {
+        if !named_destination && !harness.webcontract.valid_url(destination, true) {
             std.sys.Stdio.eprintln("share: invalid destination URL")
             return 1u8
         }
@@ -236,6 +479,27 @@ pub fn share_main(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Fs
             std.sys.Stdio.eprintln("share: network upload requires --yes")
             return 3u8
         }
+    }
+    if named_destination {
+        let outcome = share_remote(session.clone(), format.clone(), theme_name, destination.clone(), approved)
+        if !outcome.ok {
+            std.sys.Stdio.eprintln("share: ${outcome.detail}")
+            return 1u8
+        }
+        if json_output {
+            let encoded = "{\"ok\":true,\"destination\":${std.json.encode<str>(destination)},\"url\":${std.json.encode<str>(outcome.url)}"
+            if !outcome.gist_url.is_empty() {
+                encoded.push(",\"gist\":${std.json.encode<str>(outcome.gist_url)}")
+            }
+            encoded.push("}")
+            let _ = export_write_stdout("${encoded}\n")
+            return 0u8
+        }
+        let _ = export_write_stdout("Share URL: ${outcome.url}\n")
+        if !outcome.gist_url.is_empty() {
+            let _ = export_write_stdout("Gist: ${outcome.gist_url}\n")
+        }
+        return 0u8
     }
     let rendered_opt = export_render_session(session.clone(), format.clone(), theme_name, "share")
     let .Some((rendered, log_path)) = rendered_opt else { return 1u8 }

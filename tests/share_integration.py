@@ -17,10 +17,23 @@ SECRET = "super-secret-token-123"
 
 class ShareHandler(BaseHTTPRequestHandler):
     requests: list[tuple[str, str, str, bytes]] = []
+    posts: list[tuple[str, str, str, bytes]] = []
     status = 200
 
     def log_message(self, *_args) -> None:
         return
+
+    def do_POST(self) -> None:
+        length = int(self.headers.get("Content-Length", "0"))
+        body = self.rfile.read(length)
+        ShareHandler.posts.append((self.command, self.path,
+                                   self.headers.get("Authorization", ""), body))
+        payload = json.dumps({"artifact": {"canonical_url": self.server.viewer_url}}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
 
     def do_PUT(self) -> None:
         length = int(self.headers.get("Content-Length", "0"))
@@ -120,6 +133,100 @@ def main() -> int:
         finally:
             server.shutdown()
             server.server_close()
+
+        # Named destinations: Radius artifact upload and GitHub gist via gh.
+        radius_server = ThreadingHTTPServer(("127.0.0.1", 0), ShareHandler)
+        radius_base = f"http://127.0.0.1:{radius_server.server_address[1]}"
+        radius_server.viewer_url = radius_base + "/viewer/art1"
+        radius_thread = threading.Thread(target=radius_server.serve_forever, daemon=True)
+        radius_thread.start()
+        try:
+            auth_path = root / "config" / "harness" / "auth.json"
+            radius_env = env.copy()
+            radius_env.update({
+                "HARNESS_RADIUS_GATEWAY": radius_base + "/radius",
+                "HARNESS_SHARE_VIEWER_URL": "https://viewer.example/session/",
+            })
+            ShareHandler.posts = []
+            missing_radius = run(["share", "--session", "demo", "--destination", "radius", "--yes"], ws, radius_env)
+            assert missing_radius.returncode == 1 and b"Radius authentication is not configured" in missing_radius.stderr, missing_radius
+            auth_doc = {
+                "version": 1,
+                "providers": {
+                    "radius": {
+                        "active": "acct-1",
+                        "accounts": [{
+                            "id": "acct-1", "access_token": "radius-token-1",
+                            "refresh_token": "", "token_type": "Bearer",
+                            "expires_at": 4102444800, "issuer": "", "token_endpoint": "",
+                            "revocation_endpoint": "", "client_id": "", "scope": "",
+                            "identity_token_file": "", "audience": "",
+                        }],
+                    },
+                },
+            }
+            auth_path.write_text(json.dumps(auth_doc))
+            auth_path.chmod(0o600)
+            denied_remote = run(["share", "--session", "demo", "--destination", "radius"], ws, radius_env)
+            assert denied_remote.returncode == 3 and b"requires --yes" in denied_remote.stderr, denied_remote
+            assert ShareHandler.posts == []
+            radius = run(["share", "--session", "demo", "--destination", "radius", "--yes", "--json"], ws, radius_env)
+            assert radius.returncode == 0 and radius.stderr == b"", (radius.returncode, radius.stdout, radius.stderr)
+            summary = json.loads(radius.stdout)
+            assert summary["ok"] and summary["url"] == radius_base + "/viewer/art1"
+            assert len(ShareHandler.posts) == 1
+            method, path, auth, body = ShareHandler.posts[0]
+            assert method == "POST" and path.startswith("/radius/v1/artifacts?") and auth == "Bearer radius-token-1"
+            assert "visibility=organization" in path and "title=HarneSSS%20session" in path
+            decoded = body.decode()
+            assert '"type":"message"' in decoded and "[REDACTED]" in decoded and SECRET not in decoded
+
+            seen_gist = root / "seen-gist.html"
+            gh_path = root / "fake-gh"
+            gh_path.write_text(
+                f"#!{sys.executable}\n"
+                "import pathlib, sys\n"
+                "if sys.argv[1:3] == ['auth', 'status']:\n"
+                "    raise SystemExit(0)\n"
+                "if sys.argv[1:4] == ['gist', 'create', '--public=false']:\n"
+                f"    pathlib.Path({str(seen_gist)!r}).write_bytes(pathlib.Path(sys.argv[4]).read_bytes())\n"
+                "    print('https://gist.github.com/test/gist123')\n"
+                "    raise SystemExit(0)\n"
+                "raise SystemExit(2)\n"
+            )
+            gh_path.chmod(0o755)
+            gist_env = radius_env.copy()
+            gist_env["HARNESS_SHARE_GH"] = str(gh_path)
+            gist = run(["share", "--session", "demo", "--destination", "gist", "--yes", "--json"], ws, gist_env)
+            assert gist.returncode == 0 and gist.stderr == b"", (gist.returncode, gist.stdout, gist.stderr)
+            summary = json.loads(gist.stdout)
+            assert summary["ok"] and summary["url"] == "https://viewer.example/session/#gist123"
+            assert summary["gist"] == "https://gist.github.com/test/gist123"
+            html = seen_gist.read_text()
+            assert html.startswith("<!doctype html>") and "[REDACTED]" in html and SECRET not in html
+
+            # auto prefers Radius when authenticated, and honors sessionShareDestination.
+            auto = run(["share", "--session", "demo", "--destination", "auto", "--yes", "--json"], ws, gist_env)
+            assert auto.returncode == 0, auto.stderr
+            assert json.loads(auto.stdout)["url"] == radius_base + "/viewer/art1"
+            config.write_text(json.dumps({"provider": "openai", "model": "gpt-5.2", "api_key": SECRET,
+                                          "sessionShareDestination": "gist"}))
+            config.chmod(0o600)
+            forced = run(["share", "--session", "demo", "--destination", "auto", "--yes", "--json"], ws, gist_env)
+            assert forced.returncode == 0, forced.stderr
+            assert json.loads(forced.stdout)["gist"] == "https://gist.github.com/test/gist123"
+            bad_gh = root / "bad-gh"
+            bad_gh.write_text(f"#!{sys.executable}\nimport sys\nraise SystemExit(1)\n")
+            bad_gh.chmod(0o755)
+            denied_gh = dict(gist_env)
+            denied_gh["HARNESS_SHARE_GH"] = str(bad_gh)
+            failed_gist = run(["share", "--session", "demo", "--destination", "gist", "--yes"], ws, denied_gh)
+            assert failed_gist.returncode == 1 and b"not logged in" in failed_gist.stderr, failed_gist
+            session_dir = root / "state" / "harness" / "sessions" / "demo"
+            assert not any(session_dir.glob(".harness-share-*"))
+        finally:
+            radius_server.shutdown()
+            radius_server.server_close()
     print("ok: share integration checks")
     return 0
 

@@ -68,9 +68,11 @@ RUNTIME_REQUIRED = (
     b"harness.app:harness.app.scan_prompt_candidates",
     b"harness.app:harness.app.valid_prompt_id",
     # parse_slash_command and the fetch_prompt wrappers inline under full LTO;
-    # expand_new_input_timeout and decode_content_instructions keep the shipped
-    # slash/prompt-fetch path covered (behavior is asserted by skills integration).
-    b"harness.app:harness.app.expand_new_input_timeout",
+    # expand_new_input_with_options (now called directly with discovery and
+    # explicit-resource options) and decode_content_instructions keep the
+    # shipped slash/prompt-fetch path covered (behavior is asserted by skills
+    # and explicit-resource integration).
+    b"harness.app:harness.app.expand_new_input_with_options",
     # Stage 2 wired production row/client APIs: the strict row decoder and
     # the fixed-sibling list and scoped-mutation capture bodies. The shared
     # preparation wrapper prepare_new_input_timeout inlines under thin LTO

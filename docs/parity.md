@@ -6,7 +6,7 @@ This document and its machine-readable companion [`docs/parity.json`](parity.jso
 - **IDs:** stable lowercase dot-separated identifiers (`area.topic`); IDs are never reused for different behavior.
 - **Neutral naming:** rows describe parity-target behavior using feature names only. Provider and protocol identifiers are retained where they are part of a public contract. No other harness, agent, or product names are used.
 - **Row fields:** `id`, `area`, `phase` (8-17), `component` (owning component from the `PLAN.md` composition table), `summary`, `status`, `verification` (tests and gates to run), and optional `notes`.
-- **Current state:** 130 rows: 130 `complete`, 0 `in_progress`, and 0 `pending`.
+- **Current state:** 130 rows: 123 `complete`, 0 `in_progress`, 0 `pending`, and 7 `external`.
 
 ## Phase map
 
@@ -30,6 +30,7 @@ This document and its machine-readable companion [`docs/parity.json`](parity.jso
 | `pending` | Not yet implemented or not yet verified against the parity target. |
 | `in_progress` | Implementation started; verification items or evidence are incomplete. |
 | `complete` | All verification items pass, required evidence is recorded, and measured budgets are met where applicable. |
+| `external` | Locally testable implementation and evidence pass; an unavailable host, hosted runner/toolchain digest, or registry publication action remains external. |
 
 ## How rows are verified
 
@@ -163,18 +164,18 @@ Rows without a built-in verification harness at creation name the planned suite 
 | `tui.theme-parity` | tui | 15 | app/ui | Built-in themes plus user, project, and package JSON themes map semantic color roles, fail closed on invalid definitions, reload live, and keep consistent HarneSSS branding assets in the default theme. | complete |
 | `tui.performance` | tui | 15 | app/ui | Differential rendering, transcript virtualization, zero-allocation steady-state frames, bounded resize and Unicode work, non-blocking streaming output, and off-render-path image decode preserve startup, idle RSS, frame, input, and memory budgets. | complete |
 | `platform.linux-x64` | platform | 16 | harness-runtime | Linux x86-64-v3 is the baseline platform with descriptor and path abstractions, process-group and signal cleanup, PTY, terminal discovery, shell discovery, terminal capabilities, clipboard and images, crypto helpers, and fixed host tool availability. | complete |
-| `platform.linux-arm64` | platform | 16 | harness-runtime | Linux arm64 builds, passes platform suites, and ships release artifacts under the same pinned locks and capability probes as the baseline. | complete |
-| `platform.macos-arm64` | platform | 16 | harness-runtime | macOS arm64 builds and passes platform, PTY, terminal, path, and clean-room install suites without Linux-specific assumptions. | complete |
-| `platform.windows` | platform | 16 | harness-runtime | Windows x86-64 supports PowerShell tool and shell settings, platform path semantics, job-object process cleanup, reparse point, reserved-name, and case-insensitivity handling, and a native or WSL execution mode. | complete |
-| `platform.termux` | platform | 16 | harness-runtime | Termux on Android supports text input, file tools, shell commands, Android shared storage access, Termux:API clipboard text integration, and documented clipboard image limitations. | complete |
-| `platform.build-ci-matrix` | platform | 16 | CI/build | Every claimed platform builds, lints, tests, and packages with pinned toolchain metadata and PTY, integration, provider-fixture, extension, and installer lanes; Linux-v3 assumptions are isolated behind capability probes. | complete |
+| `platform.linux-arm64` | platform | 16 | harness-runtime | Linux arm64 builds, passes platform suites, and ships release artifacts under the same pinned locks and capability probes as the baseline. | external |
+| `platform.macos-arm64` | platform | 16 | harness-runtime | macOS arm64 builds and passes platform, PTY, terminal, path, and clean-room install suites without Linux-specific assumptions. | external |
+| `platform.windows` | platform | 16 | harness-runtime | Windows x86-64 supports PowerShell tool and shell settings, platform path semantics, job-object process cleanup, reparse point, reserved-name, and case-insensitivity handling, and a native or WSL execution mode. | external |
+| `platform.termux` | platform | 16 | harness-runtime | Termux on Android supports text input, file tools, shell commands, Android shared storage access, Termux:API clipboard text integration, and documented clipboard image limitations. | external |
+| `platform.build-ci-matrix` | platform | 16 | CI/build | Every claimed platform builds, lints, tests, and packages with pinned toolchain metadata and PTY, integration, provider-fixture, extension, and installer lanes; Linux-v3 assumptions are isolated behind capability probes. | external |
 | `distribution.installers` | distribution | 16 | harness-manager | POSIX shell and PowerShell bootstrap scripts, deterministic release archives and locks, optional component manifests, platform package manager integrations, offline mode, version and channel documentation, and a published release workflow with reproducible artifact checks are provided. | complete |
 | `distribution.self-update-rollback` | distribution | 16 | harness-manager | Self-update validates release metadata and checksums, replaces atomically with rollback on interruption or failure, preserves compatible catalog and package state, reports component changes, and shares installer lock and transaction semantics. | complete |
-| `release.parity-closure` | release | 17 | harness-manager | Every parity row is verified complete with tests, evidence, performance numbers, and documented intentional differences after a fresh reference-behavior audit; no row remains partial. | complete |
+| `release.parity-closure` | release | 17 | harness-manager | Every parity row is verified complete with tests, evidence, performance numbers, and documented intentional differences after a fresh reference-behavior audit; no row remains partial. | external |
 | `release.performance-leanness` | release | 17 | harness-runtime | A full scorecard covers startup, idle RSS, TUI frame and input latency, provider streaming, tool dispatch, Code Mode, MCP, extension overhead, session resume, package and installer timing, binary sizes, and LOC per component, proves optional components do not burden absent-feature startup or RSS, and records measured caps and decisions. | complete |
 | `benchmark.methodology` | benchmark | 17 | bench | Benchmark scripts verify outputs and record variance, host, toolchain, page-cache state, and CPU pinning; no unmeasured performance claims are recorded. | complete |
 | `security.fuzz-robustness` | security | 17 | harness-manager | Fuzz and seeded property lanes, hostile-input and permission-bypass matrices, plugin and extension trust tests, provider and MCP auth redaction audits, dependency and toolchain locks, and an independent review are complete, with non-sandbox and non-signature limitations documented. | complete |
 | `security.crypto-review` | security | 17 | harness-manager | Crypto review confirms every production primitive uses audited Blood code or the approved minimal helper with passing test vectors, and transport stays on the approved fixed-host path. | complete |
 | `docs.contracts-v2` | docs | 17 | docs | Contracts v2 and the parity manifest are frozen, a migration guide from 0.1.0 is written, and docs cover parity status, providers and auth, installer and features, Blood tools, extensions and SDK, packages, skills, prompts and context, Code Mode, MCP, sessions, CLI, RPC and SDK, TUI and keybindings, platform and installation, security, benchmarking, and troubleshooting. | complete |
 | `release.naming-audit` | release | 17 | harness-manager | New source, fixtures, docs, and commit messages contain no other harness, agent, or product names; help, version, and TUI branding are audited. | complete |
-| `release.artifacts-acceptance` | release | 17 | harness-manager | 1.0 release artifacts, locks, CI status, and acceptance records are published after the full release gate passes locally and in CI. | complete |
+| `release.artifacts-acceptance` | release | 17 | harness-manager | 1.0 release artifacts, locks, CI status, and acceptance records are published after the full release gate passes locally and in CI. | external |

@@ -17,8 +17,8 @@ from an explicitly `LC_ALL=C`-sorted member list with fixed mtime/owner modes
   SHA-256, and byte size; version/channel/platform metadata; core/helpers/
   catalog/license required; optional components marked `required: false`)
 
-Current archive: **12,469,455 bytes**, SHA-256
-`f7b6ba07950e6e329b5ebfad672112afdf5e15892d2f4ad0ed81ed7b26f37b42`,
+Current archive: **13,157,699 bytes**, SHA-256
+`7a84c1c9c1c830109b8e7f38cfc5842773f0b10598bbe080cee24caa99698ab7`,
 matching `release.lock` (version `0.1.0`, platform `linux-x86_64-v3`, channel
 `stable`).
 

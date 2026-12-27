@@ -2,9 +2,10 @@
 
 HarneSSS manages immutable packages through `harness package`. Packages bundle
 extensions, skills, prompts, themes, and provider/model data from local paths,
-local git refs or commits, and verified local catalogs. Installs are hash-pinned,
-transactional, and fail closed on symlinks, symlink parents, unsafe modes,
-unknown or duplicate JSON keys, and embedded credentials.
+local and remote git refs or commits, npm registry packages, reference package
+manifests, and verified local catalogs. Installs are hash-pinned, transactional,
+and fail closed on symlinks, symlink parents, unsafe modes, unknown or duplicate
+JSON keys, embedded credentials, traversals, and oversized inputs.
 
 Component-specific commands remain available:
 
@@ -30,6 +31,9 @@ remain available as `harness package ...` with identical output and exit codes.
 harness package install PATH_OR_DIR_OR_MANIFEST [--json]
 harness package install PATH [--project WORKSPACE --trust-project] [--json]
 harness package install PATH [--manifest-sha256 HEX --tree-sha256 HEX] [--json]
+harness package install git+https://HOST/REPO[@REF] [--json]
+harness package install git+ssh://git@HOST/REPO[@REF] [--json]
+harness package install npm:PACKAGE[@VERSION_OR_TAG] [--json]
 harness package install --catalog CATALOG_PATH ID[@VERSION] [--json]
 harness package remove ID [--json]
 harness package uninstall ID [--json]
@@ -40,9 +44,13 @@ harness package config ID [KEY=VALUE ...] [--json] [--reset] [--schema]
 ```
 
 - `install` accepts a package directory containing `harness-package.json`, a
-  path to a manifest JSON file, `git+file:///ABS/REPO@REF` (branch, tag, or
-  full 40-hex commit), or `--catalog PATH ID[@VERSION]` (add `--version
-  VERSION` to disambiguate a catalog with multiple versions of the same id).
+  directory or file containing a reference package manifest (`package.json`
+  with a neutral `harness` resources mapping), a path to a manifest JSON file,
+  `git+file:///ABS/REPO@REF`, `git+https://HOST/REPO[@REF]`,
+  `git+ssh://git@HOST/REPO[@REF]`, a plain `https://...git` repository URL,
+  `npm:PACKAGE[@VERSION_OR_TAG]`, or `--catalog PATH ID[@VERSION]` (add
+  `--version VERSION` to disambiguate a catalog with multiple versions of the
+  same id).
 - `update ID SOURCE` replaces the installed package only after the new source
   is fully verified; identical pins are a no-op and preserve the lock inode.
 - `remove` and `uninstall` are aliases. They remove the package payload, owned
@@ -164,18 +172,80 @@ Field rules:
   with `enum`, `minimum`, `maximum`, `minLength`, `maxLength`, `description`).
   Embedded defaults or credential-like fields are rejected.
 
+## Reference package manifest import
+
+A package directory, git tree, or npm tarball without `harness-package.json` may
+provide a reference package manifest as `package.json` with a neutral `harness`
+resources mapping:
+
+```json
+{
+  "name": "@acme/toolkit",
+  "version": "1.2.0",
+  "harness": {
+    "skills": ["./resources/skills"],
+    "prompts": ["./resources/prompts/*.md"],
+    "themes": ["./resources/themes/*.json"]
+  }
+}
+```
+
+- Paths are relative to the package root; `*`, `?`, and `**` globs are
+  supported, and `!` entries exclude matches. Traversal, absolute paths,
+  control characters, duplicate keys, and unmatched include patterns fail
+  closed.
+- Skill directories must contain `SKILL.md`; bundled files under the skill
+  directory become `skills/<id>/...` resources. Prompts and themes map to
+  `prompts/<id>.md` and `themes/<id>.json`.
+- The package id is derived from the npm-style `name` (`@scope/name` becomes
+  `scope.name`). The `version` uses the normal package version rules.
+- Reference `extensions` arrays are rejected because importing extension source
+  would require executing or compiling code; only skills, prompts, and themes
+  are imported. `scripts`, dependency fields, and unknown keys are rejected.
+- Import computes exact SHA-256 pins for every imported file and writes the
+  canonical `harness-package.json` manifest into the immutable package store.
+  Nothing in the source package is executed.
+
 ## Sources and pinning
 
-- **Local paths:** a directory with `harness-package.json` or a manifest JSON
-  file. The source path and manifest parent are walked without following
-  symlinks. Optional `--manifest-sha256` and `--tree-sha256` verify the same
-  pins recorded in the lock.
-- **Git:** `git+file:///ABS/REPO@REF` or `@40-hex-commit`. The manager resolves
-  the ref to a full commit with a fixed `/usr/bin/git` environment, walks the
-  repository tree with `ls-tree -z`, rejects symlinks, submodules, and unsafe
-  paths, and reads blobs with `cat-file blob` so working-tree filters and hooks
-  are never involved. The resolved commit is recorded in the lock. Network git
-  URLs are default-denied.
+- **Local paths:** a directory with `harness-package.json`, a directory or JSON
+  file with a reference package manifest, or a `package.json` path. The source
+  path and manifest parent are walked without following symlinks. Optional
+  `--manifest-sha256` and `--tree-sha256` verify the same pins recorded in the
+  lock.
+- **Git:** local `git+file:///ABS/REPO@REF`, remote
+  `git+https://HOST/REPO[@REF]`, `git+ssh://git@HOST/REPO[@REF]`, and plain
+  `https://...git` URLs (a ref defaults to `HEAD`). The manager resolves the
+  ref to a full 40-hex commit with a fixed `/usr/bin/git` environment, walks
+  the repository tree with `ls-tree -z`, rejects symlinks, submodules, unsafe
+  paths, and duplicates, and reads blobs with `cat-file blob` so working-tree
+  filters and hooks are never involved. Remote repos are fetched into a private
+  temporary bare repository under `package-staging`; `git+http://` is accepted
+  only for loopback hosts, embedded credentials are rejected, and `git+ssh://`
+  requires the `git@` user with host-key checking enabled. The canonical origin
+  URL (without the ref) and resolved commit are recorded in the lock.
+- **npm registry:** `npm:PACKAGE[@VERSION_OR_TAG]` (including scoped names) uses
+  `https://registry.npmjs.org` by default, or `HARNESS_PACKAGE_NPM_REGISTRY_URL`
+  when set (HTTPS or loopback HTTP only, without credentials, query, or
+  fragment). Registry metadata is fetched with fixed `/usr/bin/curl` flags
+  (no config file, proxy, credentials, or redirects) and resolves the exact
+  version or dist-tag (`latest` when omitted). The selected version must provide
+  a `dist.integrity` entry using SHA-512 or SHA-256; the downloaded tarball is
+  verified through the fixed external `/usr/bin/sha512sum` or
+  `/usr/bin/sha256sum` before extraction. Gzip decompression and tar extraction
+  are bounded, require every entry under `package/`, reject symlinks, links,
+  special files, traversal, duplicates, and unsafe entries, and materialize
+  regular files with private modes. `package.json` must match the resolved
+  package name/version and must not declare lifecycle scripts. Both
+  `harness-package.json` and the neutral reference manifest mapping are
+  supported. The lock records `source_kind: "npm"`, the tarball URL as
+  `source_origin`, and `source_integrity` as `sha512:<hex>` or `sha256:<hex>`.
+  No npm lifecycle scripts or npm runtime dependencies are installed or run.
+- **Lock source pins:** `source_kind` is `local`, `git`, `catalog`, or `npm`;
+  `source_origin` records the local path, repository URL, or npm tarball URL;
+  `git_commit` is the full pinned commit for git sources (empty otherwise); and
+  `source_integrity` is the canonical SHA-512 or SHA-256 tarball digest for npm
+  sources (empty otherwise).
 - **Verified catalogs:** a local strict JSON file pinned by SHA-256:
 
 ```json
@@ -230,18 +300,26 @@ Field rules:
   theme discovery read them without a second convention.
 - Provider/model data is validated and installed under `providers/` and
   `models/` inside the package directory with `package list` and `package
-  config` metadata. Merging package provider/model rows into the runtime model
-  catalog remains a separate integration boundary.
+  config` metadata. User package provider/model rows merge into the runtime
+  model catalog (`harness models`); workspace-scoped project package
+  provider/model discovery is not yet wired into the runtime model catalog and
+  remains a separate integration boundary.
 
 ## Security boundaries
 
 - No lifecycle scripts run at any point; manifests with script fields fail as
-  unknown keys.
-- Checksums are exact SHA-256 pins, not signatures. The package manager relies
-  on the fixed external `/usr/bin/sha256sum` helper and never trusts a small
-  pre-alpha crypto implementation for package verification.
+  unknown keys, and npm `package.json` script fields are rejected.
+- Checksums are exact SHA-256 pins (plus npm registry SHA-512/SHA-256 tarball
+  integrity), not signatures. The package manager relies on the fixed external
+  `/usr/bin/sha256sum`, `/usr/bin/sha512sum`, `/usr/bin/git`, `/usr/bin/curl`,
+  and `/usr/bin/tar` helpers and never trusts a small pre-alpha crypto
+  implementation for package verification.
+- Remote git and npm fetches are bounded, loopback-only for plaintext HTTP, and
+  never permit embedded credentials. Verified local catalogs and catalog
+  locations remain network-denied; remote catalogs are not fetched.
 - Reads fail closed on symlink components, changed file identity during read,
   oversized inputs, duplicate keys, unknown keys, invalid UTF-8/frontmatter,
-  and embedded credentials in provider/model data or config schemas.
+  symlink/hardlink/special archive entries, traversal, unmatched import
+  patterns, and embedded credentials in provider/model data or config schemas.
 - All package state stays out of startup hot paths; the `harness` launcher only
   routes `package` commands to `harness-manager`.

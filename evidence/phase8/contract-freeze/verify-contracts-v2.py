@@ -106,7 +106,7 @@ def main() -> int:
     require(parity.get("schema_version") == 1, "parity schema_version", failures)
     rows = parity.get("rows", [])
     require(len(rows) >= 60, "parity row count >= 60", failures)
-    require(all(row.get("status") in {"pending", "in_progress", "complete"} for row in rows), "parity statuses", failures)
+    require(all(row.get("status") in {"pending", "in_progress", "complete", "external"} for row in rows), "parity statuses", failures)
 
     print(f"summary: {len(manifest_rows)} manifest files, {len(rows)} parity rows, failures={len(failures)}")
     if args.output:

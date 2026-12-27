@@ -37,6 +37,7 @@ class OAuthHandler(BaseHTTPRequestHandler):
     refresh_calls = 0
     device_polls = 0
     exchange_calls = 0
+    userinfo_calls = 0
     workload_calls: list[dict[str, list[str]]] = []
     refresh_delay = 0.0
 
@@ -61,13 +62,26 @@ class OAuthHandler(BaseHTTPRequestHandler):
                 "revocation_endpoint": f"{self.base}/revoke",
             })
             return
+        if self.path == "/oauth/userinfo":
+            OAuthHandler.userinfo_calls += 1
+            auth = self.headers.get("Authorization", "")
+            if auth.startswith("Bearer access-"):
+                self.reply(200, {
+                    "sub": "user-sub-1",
+                    "email": "stencil.user@example.com",
+                    "preferred_username": "stencil-user",
+                })
+            else:
+                self.reply(401, {"error": "invalid_token"})
+            return
         self.reply(404, {"error": "not_found"})
 
     def do_POST(self) -> None:
         length = int(self.headers.get("Content-Length", "0"))
         form = urllib.parse.parse_qs(self.rfile.read(length).decode(),
                                      keep_blank_values=True)
-        if self.path == "/device":
+        path = self.path[6:] if self.path.startswith("/oauth/") else self.path
+        if path == "/device":
             OAuthHandler.forms.append(form)
             self.reply(200, {
                 "device_code": "dev-code-1",
@@ -77,7 +91,7 @@ class OAuthHandler(BaseHTTPRequestHandler):
                 "expires_in": 60,
             })
             return
-        if self.path == "/token":
+        if path == "/token":
             OAuthHandler.forms.append(form)
             OAuthHandler.token_calls.append(form)
             grant = form.get("grant_type", [""])[0]
@@ -120,7 +134,7 @@ class OAuthHandler(BaseHTTPRequestHandler):
                 return
             self.reply(400, {"error": "unsupported_grant_type"})
             return
-        if self.path == "/revoke":
+        if path == "/revoke":
             OAuthHandler.revocations.append(form)
             token = form.get("token", [""])[0]
             self.reply(400 if "revoked" in token else 200, {})
@@ -335,6 +349,113 @@ def main() -> int:
             link.symlink_to(token_file)
             linked = workload_login(link, "acct-bad")
             assert linked.returncode == 1
+
+            # Stencil (OMP Pass) uses built-in preset defaults: public client
+            # `omp`, auth.stencil.so endpoints, PKCE, and loopback paste-back.
+            stencil_env = env.copy()
+            stencil_env["STENCIL_AUTH_URL"] = base
+            stencil_header_path = config_home / "providers" / "stencil.header"
+
+            def write_stencil_config(model: str) -> None:
+                config_path.write_text(json.dumps({"provider": "stencil", "model": model}))
+                config_path.chmod(0o600)
+
+            def stencil_login(code: str, extra_args: list[str] | None = None,
+                              json_output: bool = True) -> subprocess.CompletedProcess[str]:
+                args = [str(BIN), "auth", "oauth", "login", "stencil"]
+                if extra_args:
+                    args.extend(extra_args)
+                if json_output:
+                    args.append("--json")
+                proc = subprocess.Popen(
+                    args, cwd=ws, env=stencil_env, stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                )
+                assert proc.stderr is not None and proc.stdin is not None and proc.stdout is not None
+                open_line = proc.stderr.readline()
+                prompt_line = proc.stderr.readline()
+                assert open_line.startswith("Open "), (open_line, prompt_line)
+                assert "Paste the redirect URL" in prompt_line, (open_line, prompt_line)
+                auth_url = open_line[len("Open "):].strip()
+                parts = urllib.parse.urlsplit(auth_url)
+                query = urllib.parse.parse_qs(parts.query)
+                assert parts.path == "/oauth/authorize", auth_url
+                assert query["response_type"] == ["code"] and query["client_id"] == ["omp"]
+                assert query["redirect_uri"] == ["http://127.0.0.1:54547/callback"]
+                assert query["scope"] == ["openid profile email offline_access"]
+                assert query["code_challenge_method"] == ["S256"]
+                assert len(query["code_challenge"][0]) == 43
+                state = query["state"][0]
+                redirect_uri = query["redirect_uri"][0]
+                proc.stdin.write(f"{redirect_uri}?code={code}&state={state}\n")
+                proc.stdin.close()
+                stdout = proc.stdout.read()
+                stderr_rest = proc.stderr.read()
+                rc = proc.wait(timeout=30)
+                calls = [f for f in OAuthHandler.token_calls
+                         if f.get("code") == [code] and f.get("client_id") == ["omp"]]
+                assert calls, OAuthHandler.token_calls
+                verifier = calls[-1].get("code_verifier", [""])[0]
+                assert len(verifier) >= 43 and pkce_challenge(verifier) == query["code_challenge"][0]
+                assert calls[-1].get("redirect_uri") == [redirect_uri]
+                return subprocess.CompletedProcess(
+                    proc.args, rc, stdout, open_line + prompt_line + stderr_rest)
+
+            write_stencil_config("deepseek/deepseek-v4.1-flash")
+            # No flags after the provider name: preset defaults must be enough.
+            stencil = stencil_login("code-stencil", json_output=False)
+            assert stencil.returncode == 0, (stencil.stdout, stencil.stderr)
+            assert "access-code-stencil" not in stencil.stdout + stencil.stderr
+            assert "refresh-code-stencil" not in stencil.stdout + stencil.stderr
+            assert stencil.stdout.strip() == "logged in stencil stencil.user@example.com"
+            stored = json.loads(auth_path.read_text())["providers"]["stencil"]
+            stored_account = stored["accounts"][0]
+            assert stored_account["id"] == "stencil.user@example.com"
+            assert stored_account["client_id"] == "omp"
+            assert stored_account["issuer"] == base
+            assert stored_account["token_endpoint"] == base + "/oauth/token"
+            assert stored_account["revocation_endpoint"] == base + "/oauth/revoke"
+            checked = run_auth(["check"], ws, env)
+            assert checked.returncode == 0, checked.stderr
+            assert checked.stdout.strip() == "ok provider=openai model=deepseek/deepseek-v4.1-flash"
+            assert stencil_header_path.read_text() == "Authorization: Bearer access-code-stencil\n"
+
+            # Vendor-prefixed Stencil ids stay on the stencil provider; Messages
+            # and Responses models use their native wires with bearer auth.
+            write_stencil_config("anthropic/claude-opus-5-6")
+            checked = run_auth(["check"], ws, env)
+            assert checked.returncode == 0, checked.stderr
+            assert checked.stdout.strip() == "ok provider=anthropic model=anthropic/claude-opus-5-6"
+            assert stencil_header_path.read_text() == "Authorization: Bearer access-code-stencil\n"
+            write_stencil_config("openai/gpt-6.3-astra")
+            checked = run_auth(["check"], ws, env)
+            assert checked.returncode == 0, checked.stderr
+            assert checked.stdout.strip() == "ok provider=openai model=openai/gpt-6.3-astra"
+            assert stencil_header_path.read_text() == "Authorization: Bearer access-code-stencil\n"
+
+            # Expired Stencil tokens refresh with client_id=omp and rotate the
+            # stored credentials; explicit --account skips userinfo labeling.
+            expired_stencil = stencil_login("code-stencil-expired")
+            assert expired_stencil.returncode == 0, (expired_stencil.stdout, expired_stencil.stderr)
+            handler.refresh_calls = 0
+            checked = run_auth(["check"], ws, env)
+            assert checked.returncode == 0, checked.stderr
+            assert handler.refresh_calls == 1
+            refresh_form = [f for f in OAuthHandler.token_calls
+                            if f.get("grant_type") == ["refresh_token"]][-1]
+            assert refresh_form["client_id"] == ["omp"]
+            assert refresh_form["refresh_token"] == ["refresh-code-stencil-expired"]
+            assert stencil_header_path.read_text() == "Authorization: Bearer access-refreshed-1\n"
+
+            before_userinfo = handler.userinfo_calls
+            explicit = stencil_login("code-stencil-explicit", ["--account", "work"])
+            assert explicit.returncode == 0, (explicit.stdout, explicit.stderr)
+            assert json.loads(explicit.stdout)["account"] == "work"
+            assert handler.userinfo_calls == before_userinfo
+            revoked_stencil = run_auth(["oauth", "revoke", "stencil", "--account", "work", "--json"], ws, env)
+            assert revoked_stencil.returncode == 0, revoked_stencil.stderr
+            assert handler.revocations[-1]["token"] == ["refresh-code-stencil-explicit"]
+            assert handler.revocations[-1]["client_id"] == ["omp"]
 
             # API-key login clears OAuth store; logout also clears it locally.
             key_login = run_auth(["login", "deepseek", "deepseek-chat"], ws, env, stdin="sk-api-key\n")

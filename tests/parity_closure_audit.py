@@ -38,7 +38,15 @@ def main() -> int:
     for row in rows:
         statuses[row.get("status")] = statuses.get(row.get("status"), 0) + 1
     check("parity manifest has 130 rows", len(rows) == 130, len(rows))
-    check("every parity row is complete", statuses == {"complete": len(rows)} and len(rows) > 0, statuses)
+    external_ids = {row.get("id") for row in rows if row.get("status") == "external"}
+    expected_external = {
+        "platform.linux-arm64", "platform.macos-arm64", "platform.windows",
+        "platform.termux", "platform.build-ci-matrix",
+        "release.artifacts-acceptance", "release.parity-closure",
+    }
+    check("parity statuses are complete or explicitly external",
+          statuses == {"complete": len(rows) - len(expected_external), "external": len(expected_external)}
+          and external_ids == expected_external, statuses)
     check("every parity row has verification items",
           all(isinstance(row.get("verification"), list) and len(row["verification"]) > 0 for row in rows),
           [row.get("id") for row in rows if not row.get("verification")])
@@ -73,18 +81,27 @@ def main() -> int:
     check("required phase16/17 evidence files exist", not missing_evidence, missing_evidence)
 
     parity_md = (project / "docs/parity.md").read_text()
-    check("parity markdown summary reports all complete",
-          "130 rows: 130 `complete`, 0 `in_progress`, and 0 `pending`" in parity_md)
+    check("parity markdown summary reports complete plus external rows",
+          "130 rows: 123 `complete`, 0 `in_progress`, 0 `pending`, and 7 `external`" in parity_md)
     check("parity markdown mirrors every row id",
           all(f"`{row['id']}`" in parity_md for row in rows))
     check("parity markdown has no pending/in_progress row statuses",
           "| pending |" not in parity_md and "| in_progress |" not in parity_md)
+    check("parity markdown marks every external row",
+          all(f"| `{row_id}` |" in parity_md for row_id in expected_external)
+          and sum(1 for line in parity_md.splitlines() if line.startswith("| `") and line.rstrip().endswith("| external |")) == len(expected_external))
 
     contracts = subprocess.run(
         [sys.executable, str(project / "evidence/phase8/contract-freeze/verify-contracts-v2.py"),
          "--project", str(project)],
         capture_output=True, text=True)
     check("contracts-v2 verifier passes", contracts.returncode == 0, contracts.stdout[-400:] + contracts.stderr[-400:])
+
+    inventory = subprocess.run(
+        [sys.executable, str(project / "tests/parity_surface_inventory.py"), str(project / "harness")],
+        cwd=project, capture_output=True, text=True)
+    check("parity surface inventory passes", inventory.returncode == 0,
+          inventory.stdout[-500:] + inventory.stderr[-500:])
 
     gate = json.loads((project / "evidence/phase17/release-gate/logs/gate-status.json").read_text())
     bad_gate = [name for name, record in gate.items() if record.get("returncode") != 0]

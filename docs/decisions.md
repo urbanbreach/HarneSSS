@@ -1277,6 +1277,44 @@ lines** (3,020-line headroom); `bench/gates.sh` default, CI/release workflow
 `docs/conformance-testing.md` are updated together. Binary caps are unchanged
 (launcher/ACP 2 MiB, runtime 3.328 MiB).
 
+### Phase 17 parity completion — LOC ceiling measured re-baseline (125,000)
+
+The completed parity surface measures **120,501 code lines across 396 files**
+with the gate's Python fallback (`tokei` unavailable locally; Blood counted by
+`bench/loc.py`): **77,644 production** lines (240 files) and **42,857 test**
+lines (156 files). The increase of 11,521 code lines over the 108,980-line
+consolidation snapshot is the completed catalog/OAuth, TUI/CLI/settings,
+RPC/SDK, package, extension-host, and parity-test work. This measured
+decision raises the LOC gate to **125,000 code lines** (4,499-line headroom),
+matching the `HARNESS_LOC_LIMIT` already used by CI and release workflows;
+`bench/gates.sh` default and `bench/README.md`, `docs/benchmarking.md`,
+`docs/ci.md`, and `docs/conformance-testing.md` are updated together. Binary
+caps are unchanged (launcher/ACP 2 MiB, runtime 3.328 MiB).
+
+### Phase 17 parity completion — final release gate and archive (2026-12-27)
+
+After removing third-party harness/product references from source, docs,
+evidence, and rewritten history, the final post-completion release gate ran as
+`HARNESS_SEARCH_BASELINE_DIR=/tmp/harnes-parity-baseline-bin bash bench/gates.sh evidence/phase17/release-gate`,
+with the search baseline built from the pre-patchset HEAD commit (harness,
+harness-native, harness-manager). **All 60 records passed**: Blood check and lint
+rc 0; debug tests 908 passed (638 executed, 270 cached) and release tests 899
+passed; all optimized builds and binary caps; LOC 120,501/125,000;
+launcher/runtime/ACP raw-marker reachability ok (1,715,576 B / 3,311,440 B /
+1,911,480 B); search A/B against pre-patchset HEAD within the 1.05 budget with
+all outputs verified; all startup gates, idle RSS (5,408 KiB median), and
+cold-cache; contract freeze; clean-room 58 checks + 196 ACP checks; and
+bootstrap integration 74 checks. The deterministic release archive is
+**13,157,699 bytes**, SHA-256
+`7a84c1c9c1c830109b8e7f38cfc5842773f0b10598bbe080cee24caa99698ab7`,
+matching `release.lock`, Homebrew, and AUR pins; release reproducibility passed
+303 checks. Catalog x86-64 plugin binaries/manifests and compiled-in pins remain
+current; arm64 remains external for hosted runner toolchain digest/publication.
+Current full-gate startup/LOC/binary-cap evidence is in
+`evidence/phase17/release-gate` and `evidence/phase17/release-acceptance.json`;
+the earlier performance scorecard snapshot is explicitly dated in
+`evidence/phase17/performance-audit.md`.
+
 ### Blood 0.0.24 upgrade
 
 **Toolchain and dependencies.** Updated from Blood `0.0.23` (`f3fc22cb0bea`) to

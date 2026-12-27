@@ -1,10 +1,10 @@
 # Providers and authentication
 
 `harness providers [--json]` lists the built-in catalog profiles (OpenAI,
-Anthropic, DeepSeek, OpenRouter, Groq, Cerebras, xAI, Mistral, Together,
-Fireworks, NVIDIA, Gemini-compatible, Moonshot, MiniMax, ZAI, Hugging Face,
-Baseten, AI Gateway, Zen, Radius, TypeSafe, Qwen, Kimi, Xiaomi, Azure
-OpenAI, Cloudflare Workers AI, Cloudflare AI Gateway, and
+Anthropic, DeepSeek, Stencil (OMP Pass), OpenRouter, Groq, Cerebras, xAI,
+Mistral, Together, Fireworks, NVIDIA, Gemini-compatible, Moonshot, MiniMax,
+ZAI, Hugging Face, Baseten, AI Gateway, Zen, Radius, TypeSafe, Qwen, Kimi,
+Xiaomi, Azure OpenAI, Cloudflare Workers AI, Cloudflare AI Gateway, and
 loopback profiles for Ollama, LM Studio, llama.cpp, and vLLM). Each profile
 declares its wire adapter (`openai` or `anthropic`), default endpoint when
 known, primary API-key environment variable, and local/loopback flag. The `zen`
@@ -45,7 +45,7 @@ OAuth accounts live in a strict mode-0600 `$XDG_CONFIG_HOME/harness/auth.json`
 access/refresh tokens are never printed by `auth accounts` or errors. Commands:
 
 ```sh
-harness auth oauth login PROVIDER --issuer URL --client-id ID [--scope S]
+harness auth oauth login PROVIDER [--issuer URL] [--client-id ID] [--scope S]
     [--redirect-uri URL] [--authorize-url URL] [--token-url URL]
     [--device-url URL] [--revoke-url URL] [--device] [--open-browser]
     [--account LABEL] [--json]
@@ -65,6 +65,35 @@ verification URL/code and polls with bounded interval/deadline. Expired tokens
 refresh automatically under an exclusive `auth.lock` (concurrent callers share
 one refresh); failed refresh/revoked tokens fail closed. Revocation calls the
 configured revocation endpoint and removes local credentials on success.
+
+The built-in `stencil` preset signs in to OMP Pass (Stencil Cloud): it defaults
+to issuer `https://auth.stencil.so`, public client `omp`, scopes
+`openid profile email offline_access`, redirect URI
+`http://127.0.0.1:54547/callback`, PKCE S256, and the `/oauth/*` endpoints.
+`STENCIL_AUTH_URL`, `STENCIL_CLIENT_ID`, and `STENCIL_REDIRECT_URI` override
+the defaults; explicit flags win. Sign-in prints the authorize URL and accepts
+the pasted final redirect URL (the loopback listener is optional). When
+`--account` is omitted, `/oauth/userinfo` supplies a valid
+`email`/`preferred_username`/`sub` account label. Stencil tokens refresh five
+minutes before expiry and rotated refresh tokens are persisted.
+
+Select the `stencil` provider with a Stencil model id such as
+`deepseek/deepseek-v4.1-flash` (the model for `HARNESS_PROVIDER=stencil
+HARNESS_STENCIL_MODEL=deepseek/deepseek-v4.1-flash`, or in `config.json`).
+Requests use `https://cloud.stencil.so/v1` with bearer auth on every wire:
+`openai/*` models use Responses, `anthropic/*` models use Messages, and all
+other prefixes use Chat Completions. `STENCIL_API_KEY` remains an API-key
+alternative. The bundled catalog seeds the 17 Stencil chat models.
+
+Additional built-in presets supply defaults for `auth oauth login PROVIDER`:
+`anthropic`, `openrouter`, `radius` (device flow requiring
+`RADIUS_OAUTH_CLIENT_ID` or explicit `--client-id`, default `auto` share
+destination), `kimi-coding` (device flow), `xai` (device flow with referrer),
+`meta` (PKCE), `github-copilot` (device flow with Enterprise domain and
+Copilot API token exchange), and `google-ai-ultra` (PKCE with configured
+client credentials). Provider-specific environment overrides remain
+supported; explicit CLI flags win over preset defaults, and unknown providers
+still require all OAuth endpoints explicitly.
 
 Workload identity uses the same store with `auth oauth login PROVIDER --workload
 --token-file /abs/path --audience AUD --token-url URL [--client-id ID]

@@ -1,5 +1,10 @@
 # Performance and leanness audit (Phase 17)
 
+> Note: this document preserves the pre-parity-completion scorecard snapshot.
+> Current post-completion full-gate startup/idle/search-A/B/LOC/binary-cap
+> evidence is in `evidence/phase17/release-gate` and
+> `evidence/phase17/release-acceptance.json`.
+
 Measured on Linux x86-64 (`7.3.10-6-omarchy`, 20 CPUs), Blood `0.0.23
 (#304e45c1, store vintage #ce5d0f30)`, with `bench/scorecard.py --reps 30
 --sidecar-reps 10 --tool-runs 15 --idle-reps 30 --cold-reps 30`. Startup

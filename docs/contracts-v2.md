@@ -59,6 +59,29 @@ existing v1 clients and migrated 0.1.0 session files.
   `set_thinking_level`, `set_model`, `set_session_name`,
   `get_last_assistant_text`, `clear_queue`, `abort`,
   `get_available_thinking_levels`, `get_commands`, and `shutdown`.
+- Additive command surface: `cycle_thinking_level`, `bash {command,
+  excludeFromContext?}`, `abort_bash`, `export_html {outputPath?}`,
+  `new_session {parentSession?}`, `switch_session {sessionPath}`,
+  `fork {entryId}`, `clone`, `get_fork_messages`, and `get_entries {since?}`.
+  Bash uses the existing bounded shell action, permission, cwd-pinning, and
+  redaction path (ignored output can be excluded from context), supports abort
+  with `bash_execution_update` events carrying the command id, and injects
+  completed output into the next prompt's conversation context. Session
+  commands operate on the durable SessionStore and switch the live runtime;
+  fork/clone/new persist real session files with bounded `branch.json` lineage.
+  `get_entries` returns append-order tree entries and a `leafId` cursor with
+  fail-closed `since` validation; `get_fork_messages` returns active-branch user
+  entries. `export_html` writes theme-aware session HTML using mode-0600 atomic
+  writes. `cycle_thinking_level` updates the active level and emits
+  `thinking_level_changed`.
+- Additive reference-compatible extension UI method commands: dialogs
+  `select`, `confirm`, `input`, and `editor` emit `extension_ui_request` and
+  strictly validate the matching `extension_ui_response` (value, confirmed,
+  cancelled, option membership, id, unknown fields, contradictions, timeout
+  default, and safe text all fail closed); fire-and-forget `notify`,
+  `setStatus`, `setWidget`, `setTitle`, and `set_editor_text` emit requests and
+  reply immediately with `{requestId}`. The existing `extension_ui_render`
+  document/response path remains unchanged and additive.
 - Initial events: `agent_start`, `message_start`, `turn_start`,
   `message_update` (`text_delta`, `thinking_delta`, usage, error),
   `tool_execution_end`, `turn_end`, `message_end`, `agent_end`,

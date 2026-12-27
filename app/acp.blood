@@ -336,6 +336,12 @@ priv struct AcpServer {
     priv system_prompt_override: str = ""
     priv append_system_prompt: str = ""
     priv no_context_files: bool = false
+    priv no_skills: bool = false
+    priv no_prompt_templates: bool = false
+    priv no_extensions: bool = false
+    priv no_themes: bool = false
+    priv explicit_skills: Vec<str> = []
+    priv explicit_prompt_templates: Vec<str> = []
 }
 
 priv struct AcpStartup {
@@ -433,7 +439,7 @@ priv fn internal_error(id_raw: str, message: str) -> AcpIdleAction needs { std.s
 
 // ---------- startup chain (mirrors ask_main) ----------
 
-priv fn acp_startup(fake: bool, cwd: str, system_override: str, append_system: str, no_context_files: bool) -> Option<AcpStartup> needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.os.Libc } {
+priv fn acp_startup(fake: bool, cwd: str, system_override: str, append_system: str, no_context_files: bool, no_skills: bool, no_prompt_templates: bool, no_extensions: bool, no_themes: bool, explicit_skills: [str]) -> Option<AcpStartup> needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.os.Libc } {
     let config: harness.provider.ProviderConfig = if fake {
         with_runtime_capabilities(move fake_provider(), cwd)
     } else {
@@ -442,19 +448,24 @@ priv fn acp_startup(fake: bool, cwd: str, system_override: str, append_system: s
         loaded
     }
     if !system_override.is_empty() {
-        config = harness.provider.ProviderConfig.with_system_prompt(config, system_override.clone())
+        config = harness.provider.ProviderConfig.with_system_prompt(config, harness.app.cli_resolve_prompt_value(system_override.clone()))
     }
     if !append_system.is_empty() {
-        config = harness.provider.ProviderConfig.with_append_system_prompt(config, append_system.clone())
+        config = harness.provider.ProviderConfig.with_append_system_prompt(config, harness.app.cli_resolve_prompt_value(append_system.clone()))
     }
     if no_context_files {
         config = harness.provider.ProviderConfig.with_no_context_files(config, true)
     }
+    config.no_skills = no_skills
+    config.no_prompts = no_prompt_templates
+    config.no_extensions = no_extensions
+    config.no_themes = no_themes
     apply_manager_capability_state(mut config, cwd)
     let secrets: Option<Vec<str>> = try harness.provider.ProviderConfig.secrets(config)
     let .Some(secrets) = secrets else { return .None }
-    let resolved: Option<()> = resolve_startup_instructions(mut config, cwd)
+    let resolved: Option<()> = resolve_startup_instructions_with_options(mut config, cwd, !no_context_files, no_skills, explicit_skills)
     if resolved.is_none() { return .None }
+    filter_instruction_resources_with_explicit(mut config, no_skills, no_prompt_templates, no_extensions, no_themes, explicit_skills.len() > 0u64)
     .Some(AcpStartup { config, secrets })
 }
 
@@ -546,7 +557,7 @@ priv fn handle_session_new(mut server: AcpServer, line: [u8], id_raw: str) -> Ac
     for rejected in ["additionalDirectories", "systemPrompt", "configOptions"] {
         if acp_field_present(params, rejected) != .Some(false) { return invalid_params(id_raw) }
     }
-    let startup = acp_startup(server.fake, cwd, server.system_prompt_override.clone(), server.append_system_prompt.clone(), server.no_context_files)
+    let startup = acp_startup(server.fake, cwd, server.system_prompt_override.clone(), server.append_system_prompt.clone(), server.no_context_files, server.no_skills, server.no_prompt_templates, server.no_extensions, server.no_themes, server.explicit_skills.view_of())
     let .Some(startup) = startup else { return internal_error(id_raw, "session startup failed") }
     let AcpStartup { config, secrets } = move startup
     let opened = acp_open_fresh(mut server, secrets.view_of())
@@ -587,7 +598,7 @@ priv fn handle_session_load(mut server: AcpServer, line: [u8], id_raw: str) -> A
     let paths: Option<SessionPaths> = try session_paths(session_id)
     let .Some(paths) = paths else { return invalid_params(id_raw) }
     if acp_find_session(server.sessions.view_of(), session_id).is_some() { return invalid_params(id_raw) }
-    let startup = acp_startup(server.fake, cwd, server.system_prompt_override.clone(), server.append_system_prompt.clone(), server.no_context_files)
+    let startup = acp_startup(server.fake, cwd, server.system_prompt_override.clone(), server.append_system_prompt.clone(), server.no_context_files, server.no_skills, server.no_prompt_templates, server.no_extensions, server.no_themes, server.explicit_skills.view_of())
     let .Some(startup) = startup else { return internal_error(id_raw, "session startup failed") }
     let AcpStartup { config, secrets } = move startup
     let opened: Option<(SessionStore, Option<harness.session.AgentState>)> = try SessionStore.open(paths.log, paths.snapshot, std.slice.to_vec(secrets.view_of()))
@@ -653,7 +664,7 @@ priv fn acp_cursor_diff(session_id: str, messages: [harness.provider.Message], s
     .Some((cursor, current_tool))
 }
 
-priv fn handle_session_prompt(mut server: AcpServer, line: [u8], id_raw: str) -> AcpIdleAction needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+priv fn handle_session_prompt(mut server: AcpServer, line: [u8], id_raw: str) -> AcpIdleAction needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
     let root = std.json.Cursor.new(line)
     let params_opt: Option<Option<std.json.Cursor>> = try root.opt_field("params")
     let .Some(params_inner) = params_opt else { return invalid_params(id_raw) }
@@ -667,10 +678,19 @@ priv fn handle_session_prompt(mut server: AcpServer, line: [u8], id_raw: str) ->
     let paths: Option<SessionPaths> = try session_paths(session_id)
     let .Some(paths) = paths else { return invalid_params(id_raw) }
     let _ = paths
-    if acp_find_session(server.sessions.view_of(), session_id).is_none() { return unknown_session(id_raw, session_id) }
+    let session_index_opt = acp_find_session(server.sessions.view_of(), session_id)
+    let .Some(session_index) = session_index_opt else { return unknown_session(id_raw, session_id) }
     let parsed_prompt = parse_prompt_blocks(params)
     let .Some(parsed_prompt) = parsed_prompt else { return invalid_params(id_raw) }
-    let text = parsed_prompt.text.clone()
+    let session_cwd = server.sessions[session_index].cwd.clone()
+    let session_secrets = server.sessions[session_index].secrets.clone()
+    let text = match harness.app.expand_new_input_with_options(parsed_prompt.text.clone(), session_cwd, session_secrets.view_of(), 2_000_000_000u64, !server.no_prompt_templates, !server.no_skills, server.explicit_skills.view_of(), server.explicit_prompt_templates.view_of()) {
+        .Literal => parsed_prompt.text.clone(),
+        .Expanded { text } => text,
+        .Message { text } => text,
+        .ContentFailed => return internal_error(id_raw, "content resolution failed"),
+        .ExpansionFailed => return internal_error(id_raw, "prompt expansion failed"),
+    }
     let images = parsed_prompt.images
     let taken = acp_take_session(mut server.sessions, session_id)
     let .Some(session) = taken else { return unknown_session(id_raw, session_id) }
@@ -712,8 +732,12 @@ priv fn handle_session_prompt(mut server: AcpServer, line: [u8], id_raw: str) ->
         if server.no_context_files {
             mut_cfg = harness.provider.ProviderConfig.with_no_context_files(mut_cfg, true)
         }
+        mut_cfg.no_skills = server.no_skills
+        mut_cfg.no_prompts = server.no_prompt_templates
+        mut_cfg.no_extensions = server.no_extensions
+        mut_cfg.no_themes = server.no_themes
         apply_manager_capability_state(mut mut_cfg, cwd.clone())
-        let resolved: Option<()> = resolve_startup_instructions(mut mut_cfg, cwd.clone())
+        let resolved: Option<()> = resolve_startup_instructions_with_options(mut mut_cfg, cwd.clone(), !server.no_context_files, server.no_skills, server.explicit_skills.view_of())
         if resolved.is_none() {
             match move agent {
                 .Some(existing) => harness.agent.Agent.close(move existing),
@@ -721,6 +745,7 @@ priv fn handle_session_prompt(mut server: AcpServer, line: [u8], id_raw: str) ->
             }
             return internal_error(id_raw, "virtual router content resolution failed")
         }
+        filter_instruction_resources_with_explicit(mut mut_cfg, server.no_skills, server.no_prompt_templates, server.no_extensions, server.no_themes, server.explicit_skills.len() > 0u64)
         routed_config = .Some(mut_cfg)
     }
     let agent: harness.agent.Agent = match move agent {
@@ -904,7 +929,7 @@ priv fn handle_session_history(mut server: AcpServer, line: [u8], id_raw: str) -
     if emit(respond_result(id_raw, body)) { .Continue } else { .Exit { code: 1u8 } }
 }
 
-priv fn handle_idle_request(mut server: AcpServer, line: [u8], id_raw: str, method: str) -> AcpIdleAction needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+priv fn handle_idle_request(mut server: AcpServer, line: [u8], id_raw: str, method: str) -> AcpIdleAction needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
     if !server.initialized && method != "initialize" {
         return if emit(respond_error(id_raw, -32600i64, "Invalid Request", "")) { .Continue } else { .Exit { code: 1u8 } }
     }
@@ -921,7 +946,7 @@ priv fn handle_idle_request(mut server: AcpServer, line: [u8], id_raw: str, meth
     if emit(respond_error(id_raw, -32601i64, "Method not found", "")) { .Continue } else { .Exit { code: 1u8 } }
 }
 
-priv fn handle_idle_line(mut server: AcpServer, move line: Vec<u8>) -> AcpIdleAction needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+priv fn handle_idle_line(mut server: AcpServer, move line: Vec<u8>) -> AcpIdleAction needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
     let envelope = parse_envelope(line.view_of())
     match move envelope {
         .ParseError => if emit(respond_error("null", -32700i64, "Parse error", "")) { .Continue } else { .Exit { code: 1u8 } },
@@ -1226,7 +1251,7 @@ priv fn reader_loop(input: std.sync.Channel<AcpInput>) -> () needs { std.sys.Std
 
 // ---------- main server loop ----------
 
-priv fn server_loop(input: std.sync.Channel<AcpInput>, fake: bool, yes: bool, system_override: str, append_system: str, no_context_files: bool) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+priv fn server_loop(input: std.sync.Channel<AcpInput>, fake: bool, yes: bool, system_override: str, append_system: str, no_context_files: bool, no_skills: bool, no_prompt_templates: bool, no_extensions: bool, no_themes: bool, explicit_skills: Vec<str>, explicit_prompt_templates: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
     let server = AcpServer {
         sessions: Vec.new_linear<AcpSession>(),
         initialized: false,
@@ -1238,6 +1263,12 @@ priv fn server_loop(input: std.sync.Channel<AcpInput>, fake: bool, yes: bool, sy
         system_prompt_override: system_override.clone(),
         append_system_prompt: append_system.clone(),
         no_context_files,
+        no_skills,
+        no_prompt_templates,
+        no_extensions,
+        no_themes,
+        explicit_skills: explicit_skills.clone(),
+        explicit_prompt_templates: explicit_prompt_templates.clone(),
     }
     let code = 0u8
     loop {
@@ -1272,16 +1303,16 @@ priv fn server_loop(input: std.sync.Channel<AcpInput>, fake: bool, yes: bool, sy
     code
 }
 
-priv const ACP_USAGE: str = "usage: harness-acp acp [--fake] [--yes] [--system-prompt TEXT] [--append-system-prompt TEXT] [--no-context-files]"
+priv const ACP_USAGE: str = "usage: harness-acp acp [--fake] [--yes] [--skill PATH] [--prompt-template PATH] [--no-skills] [--no-prompts] [--no-extensions] [--no-themes] [--no-resources] [--system-prompt TEXT] [--append-system-prompt TEXT] [--no-context-files]"
 
 priv fn acp_usage() -> u8 needs { std.sys.Stdio } {
     cli_usage(ACP_USAGE)
 }
 
-pub fn acp_main(args: [str]) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } {
+pub fn acp_main(args: [str]) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } {
     let fake = false
     let yes = false
-    let no_context_files = false
+    let resources = CliResourceOptions {}
     let prompts = CliPromptOptions {}
     let index = 1u64
     while index < args.len() {
@@ -1294,13 +1325,26 @@ pub fn acp_main(args: [str]) -> u8 needs { std.sys.Env, std.sys.Process, std.sys
             let .Some(next_index) = parse_prompt_option(mut prompts, args, index) else { return acp_usage() }
             index = next_index
             continue
-        } else if arg == "--no-context-files" {
-            no_context_files = true
+        } else if is_explicit_resource_option(arg) {
+            let .Some(next_index) = parse_explicit_resource_option(mut resources, args, index) else { return acp_usage() }
+            index = next_index
+            continue
+        } else if parse_resource_option(mut resources, arg) {
+            index += 1u64
+            continue
         } else {
             return acp_usage()
         }
         index += 1u64
     }
+    match cli_validate_explicit_resources(resources) {
+        .Ok(value) => resources = value,
+        .Err(message) => {
+            std.sys.Stdio.eprintln("harness: ${message}")
+            return 1u8
+        },
+    }
+    let no_context_files = resources.no_context_files
     let system_text = match prompts.system { .Some(value) => value, .None => "" }
     let append_text = match prompts.append { .Some(value) => value, .None => "" }
     let input = std.sync.Channel.new<AcpInput>(64u64)
@@ -1309,7 +1353,7 @@ pub fn acp_main(args: [str]) -> u8 needs { std.sys.Env, std.sys.Process, std.sys
         let task = fork {
             reader_loop(input)
         }
-        code = server_loop(input, fake, yes, system_text, append_text, no_context_files)
+        code = server_loop(input, fake, yes, system_text, append_text, no_context_files, resources.no_skills, resources.no_prompt_templates, resources.no_extensions, resources.no_themes, resources.explicit_skills.clone(), resources.explicit_prompt_templates.clone())
         input.close()
         std.tasks.Task.join_ok(move task)
     }

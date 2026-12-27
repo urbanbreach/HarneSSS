@@ -1,0 +1,129 @@
+namespace harness.app.ui
+
+/// Native OS clipboard bridge for terminals without OSC 52 support. Termux
+/// uses Termux:API text commands under the configured PREFIX; Linux desktop
+/// sessions use fixed wl-clipboard/xclip binaries only when the corresponding
+/// display environment is present. Commands are bounded and timeout-aborted.
+pub struct NativeClipboard {
+    pub backend: str
+    pub copy: (str, Vec<str>)
+    pub paste: (str, Vec<str>)
+}
+
+priv fn clipboard_env_prefix() -> str needs { std.sys.Env } {
+    std.sys.Env.var("PREFIX") ?? ""
+}
+
+priv fn fixed_clipboard_binary(candidates: [str]) -> Option<str> needs { std.sys.Fs, std.os.Libc } {
+    for candidate in candidates {
+        match harness.process.fixed_executable(candidate.clone()) {
+            .Some((path, fd)) => {
+                harness.tools.close_fd_option(move fd)
+                return .Some(path)
+            },
+            .None => (),
+        }
+    }
+    .None
+}
+
+pub fn native_clipboard_backend() -> Option<NativeClipboard> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let env = harness.platform.env_probe()
+    if harness.platform.is_termux_env(env.clone()) {
+        let prefix = clipboard_env_prefix()
+        if !prefix.starts_with("/") || prefix.len() > 4096u64 || prefix.contains("\0") { return .None }
+        let copy_bin = harness.process.fixed_executable(std.path.join(prefix.clone(), "bin/termux-clipboard-set"))
+        let .Some((copy_path, copy_fd)) = copy_bin else { return .None }
+        harness.tools.close_fd_option(move copy_fd)
+        let paste_bin = harness.process.fixed_executable(std.path.join(prefix, "bin/termux-clipboard-get"))
+        let .Some((paste_path, paste_fd)) = paste_bin else { return .None }
+        harness.tools.close_fd_option(move paste_fd)
+        return .Some(NativeClipboard { backend: "termux-api", copy: (copy_path, Vec.new<str>()), paste: (paste_path, Vec.new<str>()) })
+    }
+    let platform = harness.platform.current_platform()
+    if platform is .LinuxX64 || platform is .LinuxArm64 {
+        if !env.wayland_display.is_empty() {
+            let copy = fixed_clipboard_binary(["/usr/bin/wl-copy", "/bin/wl-copy"])
+            let .Some(copy_path) = copy else { return .None }
+            let paste = fixed_clipboard_binary(["/usr/bin/wl-paste", "/bin/wl-paste"])
+            let .Some(paste_path) = paste else { return .None }
+            return .Some(NativeClipboard { backend: "wayland", copy: (copy_path, Vec.new<str>()), paste: (paste_path, Vec.new<str>()) })
+        }
+        if !env.display.is_empty() {
+            let copy = fixed_clipboard_binary(["/usr/bin/xclip", "/bin/xclip"])
+            let .Some(copy_path) = copy else { return .None }
+            let paste = fixed_clipboard_binary(["/usr/bin/xclip", "/bin/xclip"])
+            let .Some(paste_path) = paste else { return .None }
+            let copy_args = Vec.new<str>()
+            copy_args.push("-selection")
+            copy_args.push("clipboard")
+            let paste_args = Vec.new<str>()
+            paste_args.push("-selection")
+            paste_args.push("clipboard")
+            paste_args.push("-o")
+            return .Some(NativeClipboard { backend: "x11", copy: (copy_path, copy_args), paste: (paste_path, paste_args) })
+        }
+    }
+    .None
+}
+
+pub fn native_clipboard_copy(text: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    if text.len() > 1024u64 * 1024u64 { return false }
+    let backend_opt = native_clipboard_backend()
+    let .Some(backend) = backend_opt else { return false }
+    let (program, args) = backend.copy
+    let cmd = harness.process.command(program, args.view_of())
+    std.sys.timeout(mut cmd, 3_000_000_000u64)
+    let options = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Pipe,
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let spawned: Option<std.sys.IoChild> = try std.sys.spawn_io(cmd, options)
+    let .Some(child) = spawned else { return false }
+    let bytes = std.bytes.of_str(text)
+    let written: Option<()> = try {
+        child.write_all(bytes.view_of())?
+        child.close_stdin()
+        .Some(())
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if written.is_none() {
+        child.abort()
+        return false
+    }
+    let closed_opt: Option<std.sys.Output> = try {
+        .Some(child.close()?)
+    } catch {
+        _ => .None,
+    }
+    let .Some(output) = closed_opt else { return false }
+    if output.timed_out { return false }
+    match output.status {
+        std.sys.Exit.Code { code } => code == 0u8,
+        _ => false,
+    }
+}
+
+pub fn native_clipboard_paste(max_bytes: u64) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let backend_opt = native_clipboard_backend()
+    let .Some(backend) = backend_opt else { return .None }
+    let (program, args) = backend.paste
+    let cmd = harness.process.command(program, args.view_of())
+    cmd.stdout = .Capture
+    cmd.stderr = .Null
+    std.sys.timeout(mut cmd, 3_000_000_000u64)
+    let result: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    let .Some(output) = result else { return .None }
+    if output.timed_out { return .None }
+    match output.status {
+        std.sys.Exit.Code { code } => if code != 0u8 { return .None },
+        _ => return .None,
+    }
+    if output.stdout.len() > max_bytes { return .None }
+    let text = output.stdout.clone()
+    .Some(text)
+}

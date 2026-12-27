@@ -74,7 +74,16 @@ def main() -> int:
         ws = root / "ws"
         ws.mkdir()
         (ws / "LICENSE").write_text("MIT\n")
+        (ws / ".harness" / "prompts").mkdir(parents=True)
+        (ws / ".harness" / "prompts" / "fix-tests.md").write_text(
+            "---\ndescription: Fix failing tests\n---\nFix $1\n"
+        )
         home = root / "env"
+        trust_dir = home / "config/harness"
+        trust_dir.mkdir(parents=True, exist_ok=True)
+        trust_path = trust_dir / "trust.json"
+        trust_path.write_text(json.dumps({"format_version": 1, "roots": [str(ws)]}, separators=(",", ":")))
+        trust_path.chmod(0o600)
         commands = [
             json.dumps({"id": "s1", "type": "get_state"}),
             json.dumps({"id": "m1", "type": "get_messages"}),
@@ -127,7 +136,11 @@ def main() -> int:
         check("last assistant text", by_id["q1"]["success"] and by_id["q1"]["data"]["text"] == "Done")
         check("clear_queue shape", by_id["q3"]["data"] == {"steering": [], "followUp": []})
         check("abort success", by_id["q4"]["success"])
-        check("commands listed", by_id["q5"]["success"] and len(by_id["q5"]["data"]["commands"]) >= 1)
+        command_rows = by_id["q5"]["data"]["commands"] if by_id["q5"]["success"] else []
+        check("commands listed", len(command_rows) >= 3
+              and any(row.get("name") == "fix-tests" and row.get("source") == "prompt"
+                      and row.get("description") == "Fix failing tests" for row in command_rows),
+              command_rows)
         check("steering mode set", by_id["sm1"]["success"] and not by_id["sm2"]["success"])
         check("auto toggles accepted", by_id["ac1"]["success"] and by_id["ar1"]["success"] and by_id["ab1"]["success"])
         check("available models includes current", by_id["am1"]["success"]
@@ -304,6 +317,350 @@ def main() -> int:
               and "available option" in by_id["d3"]["error"], (by_id.get("d1"), by_id.get("d2"), by_id.get("d3")))
         check("RPC extension UI reports orphan responses without crashing",
               errors and "no pending extension UI request" in errors[0]["error"], errors)
+
+        # ---- new command surface: thinking cycle, bash, entries -------------
+        command_ws = root / "new-command-ws"
+        command_ws.mkdir()
+        (command_ws / "LICENSE").write_text("MIT\n")
+        command_env = root / "new-command-env"
+        command_lines = [
+            json.dumps({"id": "ct1", "type": "cycle_thinking_level"}),
+            json.dumps({"id": "ct2", "type": "get_state"}),
+            json.dumps({"id": "ct3", "type": "cycle_thinking_level"}),
+            json.dumps({"id": "b1", "type": "bash", "command": "printf hello"}),
+            json.dumps({"id": "b2", "type": "bash", "command": "exit 3"}),
+            json.dumps({"id": "b3", "type": "bash", "command": "sleep 5"}),
+            json.dumps({"id": "ab1", "type": "abort_bash"}),
+            json.dumps({"id": "b4", "type": "bash", "command": "echo after-abort"}),
+            json.dumps({"id": "b5", "type": "bash", "command": "echo hidden", "excludeFromContext": True}),
+            json.dumps({"id": "btrunc", "type": "bash", "command": "yes x | head -c 70000",
+                        "excludeFromContext": True}),
+            json.dumps({"id": "p1", "type": "prompt", "message": "after bash"}),
+            json.dumps({"id": "gm1", "type": "get_messages"}),
+            json.dumps({"id": "ge1", "type": "get_entries"}),
+            json.dumps({"id": "gf1", "type": "get_fork_messages"}),
+            json.dumps({"id": "last1", "type": "get_last_assistant_text"}),
+            json.dumps({"id": "x", "type": "shutdown"}),
+        ]
+        code, rows, stderr = run_rpc(command_lines, command_ws, command_env)
+        by_id = responses(rows)
+        thinking_events = [row.get("level") for row in rows if row.get("type") == "thinking_level_changed"]
+        bash_updates = [row for row in rows if row.get("type") == "bash_execution_update"]
+        check("RPC new commands exit cleanly", code == 0 and stderr == "", (code, stderr))
+        check("RPC cycle_thinking_level updates state and emits events",
+              by_id["ct1"]["success"] and by_id["ct1"]["data"] == {"level": "minimal"}
+              and by_id["ct2"]["data"]["thinkingLevel"] == "minimal"
+              and by_id["ct3"]["data"] == {"level": "low"}
+              and thinking_events == ["minimal", "low"], (by_id.get("ct1"), thinking_events))
+        check("RPC bash executes and streams update events",
+              by_id["b1"]["success"] and by_id["b1"]["data"] == {
+                  "output": "hello", "exitCode": 0, "cancelled": False, "truncated": False}
+              and any(row.get("id") == "b1" and row.get("delta") == "hello" for row in bash_updates),
+              (by_id.get("b1"), bash_updates[:2]))
+        check("RPC bash reports nonzero exit codes",
+              by_id["b2"]["success"] and by_id["b2"]["data"]["exitCode"] == 3
+              and by_id["b2"]["data"]["cancelled"] is False, by_id.get("b2"))
+        check("RPC abort_bash cancels the running command",
+              by_id["ab1"]["success"] and by_id["b3"]["success"] and by_id["b3"]["data"]["cancelled"] is True,
+              (by_id.get("ab1"), by_id.get("b3")))
+        check("RPC bash executes after abort and bounds truncated output",
+              by_id["b4"]["data"]["output"] == "after-abort\n"
+              and by_id["b5"]["data"]["output"] == "hidden\n"
+              and by_id["btrunc"]["data"]["truncated"] is True
+              and len(by_id["btrunc"]["data"]["output"].encode()) <= 65536
+              and "fullOutputError" in by_id["btrunc"]["data"], by_id.get("btrunc"))
+        user_contents = [message.get("content", "") for message in by_id["gm1"]["data"]["messages"]
+                         if message.get("role") == "User"]
+        check("RPC bash output joins conversation context",
+              "Ran `printf hello`\n```\nhello\n```\n" in user_contents
+              and "Ran `echo after-abort`\n```\nafter-abort\n```\n" in user_contents
+              and "after bash" in user_contents
+              and not any("hidden" in content for content in user_contents)
+              and not any("xxxx" in content for content in user_contents), user_contents)
+        entries_data = by_id["ge1"]["data"]
+        check("RPC get_entries returns real message entries and leaf cursor",
+              entries_data["entries"] and entries_data["leafId"] == entries_data["entries"][-1]["id"]
+              and all(entry.get("type") == "message" for entry in entries_data["entries"])
+              and entries_data["entries"][0]["parentId"] is None
+              and any(entry["message"].get("role") == "User" for entry in entries_data["entries"]),
+              entries_data["entries"][:2])
+        check("RPC get_fork_messages returns active-branch user messages",
+              by_id["gf1"]["success"] and any(item["text"] == "after bash"
+                                              for item in by_id["gf1"]["data"]["messages"]),
+              by_id.get("gf1"))
+        check("RPC last assistant text after bash prompt",
+              by_id["last1"]["success"] and by_id["last1"]["data"]["text"] == "Done", by_id.get("last1"))
+
+        marker = command_ws / "bash-permission-marker"
+        code, rows, stderr = run_rpc([
+            json.dumps({"id": "deny", "type": "bash", "command": "echo bad > bash-permission-marker"}),
+            json.dumps({"id": "empty", "type": "bash", "command": ""}),
+            json.dumps({"id": "x", "type": "shutdown"}),
+        ], command_ws, root / "bash-deny-env", ["--fake", "--no-session"])
+        by_id = responses(rows)
+        check("RPC bash requires permission without --yes and fails closed",
+              code == 0 and stderr == "" and not by_id["deny"]["success"]
+              and "permission required" in by_id["deny"]["error"]
+              and any(row.get("type") == "permission_request" for row in rows)
+              and not marker.exists(), by_id.get("deny"))
+        check("RPC bash rejects empty commands", "deny" in by_id and not by_id["empty"]["success"]
+              and by_id["empty"]["error"], by_id.get("empty"))
+
+        # ---- durable session commands: fork, clone, new, switch -------------
+        sessions_root = root / "command-sessions"
+        session_ws = root / "session-command-ws"
+        session_ws.mkdir()
+        (session_ws / "LICENSE").write_text("MIT\n")
+        session_env = root / "session-command-env"
+        seed_log = sessions_root / "seed" / "session.log"
+        extra = ["--fake", "--yes", "--session", "seed", "--session-dir", str(sessions_root),
+                 "--name", "Seed"]
+        default_html = session_ws / "harness-session.html"
+        explicit_html = root / "explicit-session.html"
+        phase1 = [
+            json.dumps({"id": "p1", "type": "prompt", "message": "first"}),
+            json.dumps({"id": "p2", "type": "prompt", "message": "second"}),
+            json.dumps({"id": "f1", "type": "get_fork_messages"}),
+            json.dumps({"id": "e1", "type": "get_entries"}),
+            json.dumps({"id": "ex_default", "type": "export_html"}),
+            json.dumps({"id": "ex_explicit", "type": "export_html", "outputPath": str(explicit_html)}),
+            json.dumps({"id": "x", "type": "shutdown"}),
+        ]
+        code, rows, stderr = run_rpc(phase1, session_ws, session_env, extra)
+        by_id = responses(rows)
+        check("RPC session command phase one clean", code == 0 and stderr == "",
+              (code, stderr))
+        fork_msgs = by_id["f1"]["data"]["messages"]
+        check("RPC get_fork_messages lists both session prompts",
+              [item["text"] for item in fork_msgs] == ["first", "second"]
+              and all(item["entryId"] for item in fork_msgs), fork_msgs)
+        phase1_entries = by_id["e1"]["data"]["entries"]
+        check("RPC get_entries returns durable append-order entries",
+              len(phase1_entries) >= 7 and by_id["e1"]["data"]["leafId"] == phase1_entries[-1]["id"]
+              and phase1_entries[0]["parentId"] is None
+              and phase1_entries[1]["parentId"] == phase1_entries[0]["id"],
+              phase1_entries[:2])
+        default_ok = default_html.exists() and (default_html.stat().st_mode & 0o777) == 0o600
+        explicit_ok = explicit_html.exists() and (explicit_html.stat().st_mode & 0o777) == 0o600
+        check("RPC export_html writes real HTML at default and explicit paths",
+              by_id["ex_default"]["success"] and by_id["ex_default"]["data"]["path"] == str(default_html)
+              and by_id["ex_explicit"]["data"]["path"] == str(explicit_html)
+              and default_ok and explicit_ok
+              and default_html.read_text().startswith("<!doctype html>")
+              and "first" in default_html.read_text() and "Done" in default_html.read_text(),
+              (by_id.get("ex_default"), by_id.get("ex_explicit")))
+        first_id = next(item["entryId"] for item in fork_msgs if item["text"] == "first")
+        second_id = next(item["entryId"] for item in fork_msgs if item["text"] == "second")
+        assistant_id = next(entry["id"] for entry in phase1_entries
+                            if entry["message"].get("role") == "Assistant")
+
+        resume_extra = ["--fake", "--yes", "--session", "seed",
+                        "--session-dir", str(sessions_root), "--resume"]
+        phase2 = [
+            json.dumps({"id": "e_since", "type": "get_entries", "since": first_id}),
+            json.dumps({"id": "e_bad", "type": "get_entries", "since": "missing-entry"}),
+            json.dumps({"id": "fb_bad", "type": "fork", "entryId": "missing-entry"}),
+            json.dumps({"id": "fb_role", "type": "fork", "entryId": assistant_id}),
+            json.dumps({"id": "fb_first", "type": "fork", "entryId": first_id}),
+            json.dumps({"id": "m_first", "type": "get_messages"}),
+            json.dumps({"id": "st_first", "type": "get_state"}),
+            json.dumps({"id": "sw_missing", "type": "switch_session",
+                        "sessionPath": str(sessions_root / "missing" / "session.log")}),
+            json.dumps({"id": "sw_back", "type": "switch_session", "sessionPath": str(seed_log)}),
+            json.dumps({"id": "m_seed", "type": "get_messages"}),
+            json.dumps({"id": "fork_second", "type": "fork", "entryId": second_id}),
+            json.dumps({"id": "m_fork2", "type": "get_messages"}),
+            json.dumps({"id": "st_fork2", "type": "get_state"}),
+            json.dumps({"id": "sw_back2", "type": "switch_session", "sessionPath": str(seed_log)}),
+            json.dumps({"id": "clone1", "type": "clone"}),
+            json.dumps({"id": "m_clone", "type": "get_messages"}),
+            json.dumps({"id": "st_clone", "type": "get_state"}),
+            json.dumps({"id": "new_parent", "type": "new_session", "parentSession": str(seed_log)}),
+            json.dumps({"id": "m_new", "type": "get_messages"}),
+            json.dumps({"id": "e_new", "type": "get_entries"}),
+            json.dumps({"id": "st_new", "type": "get_state"}),
+            json.dumps({"id": "sw_after_new", "type": "switch_session", "sessionPath": str(seed_log)}),
+            json.dumps({"id": "m_after_switch", "type": "get_messages"}),
+            json.dumps({"id": "x", "type": "shutdown"}),
+        ]
+        code, rows, stderr = run_rpc(phase2, session_ws, session_env, resume_extra)
+        by_id = responses(rows)
+        check("RPC session command phase two clean", code == 0 and stderr == "",
+              (code, stderr))
+        since_entries = by_id["e_since"]["data"]["entries"]
+        check("RPC get_entries honors since and rejects unknown cursors",
+              by_id["e_since"]["success"]
+              and all(entry["id"] != first_id for entry in since_entries)
+              and any(entry["id"] == second_id for entry in since_entries)
+              and not by_id["e_bad"]["success"] and "unknown" in by_id["e_bad"]["error"],
+              (by_id.get("e_since"), by_id.get("e_bad")))
+        check("RPC fork rejects unknown and non-user entries",
+              not by_id["fb_bad"]["success"] and not by_id["fb_role"]["success"]
+              and "user" in by_id["fb_role"]["error"], (by_id.get("fb_bad"), by_id.get("fb_role")))
+        first_user = [m["content"] for m in by_id["m_first"]["data"]["messages"]
+                      if m.get("role") == "User"]
+        check("RPC fork before an earlier user message creates a new session",
+              by_id["fb_first"]["success"] and by_id["fb_first"]["data"] == {
+                  "text": "first", "cancelled": False}
+              and "first" not in first_user and "second" not in first_user,
+              (by_id.get("fb_first"), first_user))
+        first_state = by_id["st_first"]["data"]
+        first_file = Path(first_state["sessionFile"])
+        first_branch = json.loads((first_file.parent / "branch.json").read_text())
+        check("RPC fork switches to a durable linked session",
+              first_state["sessionName"].startswith("fork-") and first_file.exists()
+              and first_file != seed_log and first_branch["parent"] == "seed"
+              and first_branch["kind"] == "fork", (first_state, first_branch))
+        check("RPC switch_session rejects missing and loads existing sessions",
+              not by_id["sw_missing"]["success"] and by_id["sw_back"]["success"]
+              and by_id["sw_back"]["data"] == {"cancelled": False}, (by_id.get("sw_missing"), by_id.get("sw_back")))
+        seed_users = [m["content"] for m in by_id["m_seed"]["data"]["messages"]
+                      if m.get("role") == "User"]
+        check("RPC switch_session restores the seed transcript",
+              "first" in seed_users and "second" in seed_users, seed_users)
+        fork2_users = [m["content"] for m in by_id["m_fork2"]["data"]["messages"]
+                       if m.get("role") == "User"]
+        check("RPC fork before a later message keeps earlier context only",
+              by_id["fork_second"]["data"] == {"text": "second", "cancelled": False}
+              and "first" in fork2_users and "second" not in fork2_users,
+              (by_id.get("fork_second"), fork2_users))
+        clone_users = [m["content"] for m in by_id["m_clone"]["data"]["messages"]
+                       if m.get("role") == "User"]
+        clone_state = by_id["st_clone"]["data"]
+        clone_file = Path(clone_state["sessionFile"])
+        clone_branch = json.loads((clone_file.parent / "branch.json").read_text())
+        check("RPC clone duplicates the active branch into a linked session",
+              by_id["clone1"]["success"] and by_id["clone1"]["data"] == {"cancelled": False}
+              and clone_state["sessionName"].startswith("clone-") and clone_file.exists()
+              and clone_file != seed_log and clone_users == seed_users
+              and clone_branch["parent"] == "seed" and clone_branch["kind"] == "clone",
+              (by_id.get("clone1"), clone_state, clone_users))
+        new_state = by_id["st_new"]["data"]
+        new_file = Path(new_state["sessionFile"])
+        new_branch = json.loads((new_file.parent / "branch.json").read_text())
+        check("RPC new_session starts a fresh durable session with parent metadata",
+              by_id["new_parent"]["success"] and by_id["new_parent"]["data"] == {"cancelled": False}
+              and new_state["sessionName"].startswith("session-") and new_file.exists()
+              and by_id["m_new"]["data"]["messages"] == []
+              and by_id["e_new"]["data"] == {"entries": [], "leafId": None}
+              and new_branch["parent"] == str(seed_log) and new_branch["kind"] == "new",
+              (by_id.get("new_parent"), new_state, new_branch))
+        after_users = [m["content"] for m in by_id["m_after_switch"]["data"]["messages"]
+                       if m.get("role") == "User"]
+        check("RPC switch_session works after new_session",
+              by_id["sw_after_new"]["success"] and "first" in after_users and "second" in after_users,
+              after_users)
+
+        # ---- reference-compatible extension UI method surface ---------------
+        method_commands = [
+            json.dumps({"id": "s1", "type": "select", "title": "Choose?", "options": ["Allow", "Block"]}),
+            json.dumps({"type": "extension_ui_response", "id": "ui-1", "value": "Allow"}),
+            json.dumps({"id": "c1", "type": "confirm", "title": "Proceed?", "message": "Again?"}),
+            json.dumps({"type": "extension_ui_response", "id": "ui-2", "confirmed": True}),
+            json.dumps({"id": "c2", "type": "confirm", "title": "Proceed?", "message": "Again?"}),
+            json.dumps({"type": "extension_ui_response", "id": "ui-3", "confirmed": False}),
+            json.dumps({"id": "i1", "type": "input", "title": "Name", "placeholder": "type"}),
+            json.dumps({"type": "extension_ui_response", "id": "ui-4", "value": ""}),
+            json.dumps({"id": "e1", "type": "editor", "title": "Edit", "prefill": "abc"}),
+            json.dumps({"type": "extension_ui_response", "id": "ui-5", "value": "edited\ntext"}),
+            json.dumps({"id": "n1", "type": "notify", "message": "notice", "notifyType": "warning"}),
+            json.dumps({"id": "st1", "type": "setStatus", "statusKey": "k1", "statusText": "busy"}),
+            json.dumps({"id": "st2", "type": "setStatus", "statusKey": "k1"}),
+            json.dumps({"id": "w1", "type": "setWidget", "widgetKey": "w1",
+                        "widgetLines": ["a", "b"], "widgetPlacement": "belowEditor"}),
+            json.dumps({"id": "w2", "type": "setWidget", "widgetKey": "w1"}),
+            json.dumps({"id": "t1", "type": "setTitle", "title": "Window Title"}),
+            json.dumps({"id": "et1", "type": "set_editor_text", "text": "draft"}),
+            json.dumps({"id": "mx1", "type": "select", "title": "Pick", "options": ["Allow", "Block"]}),
+            json.dumps({"type": "extension_ui_response", "id": "ui-13", "value": "Nope"}),
+            json.dumps({"id": "mx2", "type": "select", "title": "Pick", "options": ["Allow"]}),
+            json.dumps({"type": "extension_ui_response", "id": "ui-14", "value": "Allow", "bogus": True}),
+            json.dumps({"id": "mx3", "type": "confirm", "title": "Sure", "message": "m"}),
+            json.dumps({"type": "extension_ui_response", "id": "ui-15", "cancelled": True, "confirmed": True}),
+            json.dumps({"id": "mx4", "type": "confirm", "title": "Sure", "message": "m"}),
+            json.dumps({"type": "extension_ui_response", "id": "ui-16", "value": "yes"}),
+            json.dumps({"id": "mx5", "type": "input", "title": "Name"}),
+            json.dumps({"type": "extension_ui_response", "id": "ui-17", "confirmed": True}),
+            json.dumps({"id": "mx6", "type": "input", "title": "Name"}),
+            json.dumps({"type": "extension_ui_response", "id": "ui-18", "value": "bad\u001b"}),
+            json.dumps({"id": "mx7", "type": "select", "title": "Pick", "options": ["Allow"]}),
+            json.dumps({"type": "extension_ui_response", "id": "ui-999", "value": "Allow"}),
+            json.dumps({"id": "mx8", "type": "select", "title": "Pick", "options": ["Allow"]}),
+            json.dumps({"type": "extension_ui_response", "value": "Allow"}),
+            json.dumps({"id": "bad1", "type": "select", "title": "Pick"}),
+            json.dumps({"id": "bad2", "type": "select", "title": "Pick", "options": ["A", "A"]}),
+            json.dumps({"id": "bad3", "type": "confirm", "title": "Sure", "message": "m", "timeout": 0}),
+            json.dumps({"id": "bad4", "type": "notify", "message": "m", "notifyType": "loud"}),
+            json.dumps({"id": "bad5", "type": "setStatus", "statusKey": "bad key"}),
+            json.dumps({"id": "bad6", "type": "setWidget", "widgetKey": "w", "widgetPlacement": "side"}),
+            json.dumps({"id": "bad7", "type": "input", "title": "Name", "bogus": True}),
+            json.dumps({"id": "tx1", "type": "input", "title": "Timeout", "timeout": 20}),
+            json.dumps({"id": "x", "type": "shutdown"}),
+        ]
+        code, rows, stderr = run_rpc(method_commands, ws, root / "ui-method-env")
+        by_id = responses(rows)
+        request_by_id = {row["id"]: row for row in rows if row.get("type") == "extension_ui_request"}
+        orphan_errors = [row for row in rows if row.get("type") == "extension_ui_error"]
+        check("RPC UI method surface exits cleanly without orphans",
+              code == 0 and stderr == "" and not orphan_errors, (code, stderr, orphan_errors))
+        check("RPC select/confirm/input/editor dialog round trips",
+              by_id["s1"]["success"] and by_id["s1"]["data"]["value"] == "Allow"
+              and by_id["c1"]["success"] and by_id["c1"]["data"]["confirmed"] is True
+              and by_id["c2"]["success"] and by_id["c2"]["data"]["confirmed"] is False
+              and by_id["c2"]["data"]["cancelled"] is False
+              and by_id["i1"]["success"] and by_id["i1"]["data"]["value"] == ""
+              and by_id["e1"]["success"] and by_id["e1"]["data"]["value"] == "edited\ntext",
+              (by_id.get("s1"), by_id.get("c1"), by_id.get("c2"), by_id.get("i1"), by_id.get("e1")))
+        check("RPC reference UI requests carry reference fields",
+              request_by_id["ui-1"].get("method") == "select"
+              and request_by_id["ui-1"].get("title") == "Choose?"
+              and request_by_id["ui-1"].get("options") == ["Allow", "Block"]
+              and request_by_id["ui-2"].get("method") == "confirm"
+              and request_by_id["ui-2"].get("title") == "Proceed?"
+              and request_by_id["ui-2"].get("message") == "Again?"
+              and request_by_id["ui-4"].get("method") == "input"
+              and request_by_id["ui-4"].get("placeholder") == "type"
+              and request_by_id["ui-5"].get("method") == "editor"
+              and request_by_id["ui-5"].get("prefill") == "abc",
+              (request_by_id.get("ui-1"), request_by_id.get("ui-2"),
+               request_by_id.get("ui-4"), request_by_id.get("ui-5")))
+        check("RPC fire-and-forget UI methods emit additive requests",
+              by_id["n1"]["success"] and by_id["st1"]["success"] and by_id["st2"]["success"]
+              and by_id["w1"]["success"] and by_id["w2"]["success"]
+              and by_id["t1"]["success"] and by_id["et1"]["success"]
+              and request_by_id["ui-6"].get("method") == "notify"
+              and request_by_id["ui-6"].get("message") == "notice"
+              and request_by_id["ui-6"].get("notifyType") == "warning"
+              and request_by_id["ui-7"].get("statusKey") == "k1"
+              and request_by_id["ui-7"].get("statusText") == "busy"
+              and "statusText" not in request_by_id["ui-8"]
+              and request_by_id["ui-9"].get("widgetLines") == ["a", "b"]
+              and request_by_id["ui-9"].get("widgetPlacement") == "belowEditor"
+              and "widgetLines" not in request_by_id["ui-10"]
+              and request_by_id["ui-10"].get("widgetPlacement") == "aboveEditor"
+              and request_by_id["ui-11"].get("method") == "setTitle"
+              and request_by_id["ui-11"].get("title") == "Window Title"
+              and request_by_id["ui-12"].get("method") == "set_editor_text"
+              and request_by_id["ui-12"].get("text") == "draft",
+              (request_by_id.get("ui-6"), request_by_id.get("ui-8"), request_by_id.get("ui-10")))
+        check("RPC UI method replies fail closed on malformed responses",
+              not by_id["mx1"]["success"] and "available option" in by_id["mx1"]["error"]
+              and not by_id["mx2"]["success"] and "malformed" in by_id["mx2"]["error"]
+              and not by_id["mx3"]["success"] and "malformed" in by_id["mx3"]["error"]
+              and not by_id["mx4"]["success"] and "malformed" in by_id["mx4"]["error"]
+              and not by_id["mx5"]["success"] and "malformed" in by_id["mx5"]["error"]
+              and not by_id["mx6"]["success"] and "unsafe" in by_id["mx6"]["error"]
+              and not by_id["mx7"]["success"] and "id mismatch" in by_id["mx7"]["error"]
+              and not by_id["mx8"]["success"] and "missing id" in by_id["mx8"]["error"],
+              {key: by_id.get(key) for key in ("mx1", "mx2", "mx3", "mx4", "mx5", "mx6", "mx7", "mx8")})
+        check("RPC UI method requests validate strictly",
+              all(not by_id[key]["success"] for key in ("bad1", "bad2", "bad3", "bad4", "bad5", "bad6", "bad7"))
+              and "options" in by_id["bad1"]["error"]
+              and "malformed extension UI request" in by_id["bad7"]["error"],
+              {key: by_id.get(key) for key in ("bad1", "bad2", "bad3", "bad4", "bad5", "bad6", "bad7")})
+        check("RPC timed UI dialogs auto-resolve with defaults",
+              by_id["tx1"]["success"] and by_id["tx1"]["data"]["cancelled"] is True
+              and request_by_id["ui-21"].get("timeout") == 20, (by_id.get("tx1"), request_by_id.get("ui-21")))
 
         # ---- strict LF framing, oversized lines, and EOF -------------------
         big = json.dumps({"id": "big", "type": "prompt", "message": "x" * (4 * 1024 * 1024 + 16)})

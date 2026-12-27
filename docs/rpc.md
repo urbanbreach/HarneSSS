@@ -28,9 +28,44 @@ Session and state: `prompt`, `steer`, `follow_up` (alias `followUp`), `abort`,
 `set_steering_mode`, `set_follow_up_mode`, `set_auto_compaction`,
 `set_auto_retry`, `abort_retry`, `compact`, and `shutdown`.
 
+Session management: `new_session {parentSession?}` starts a fresh durable
+session (or clears in-memory state under `--no-session`) and replies
+`{cancelled:bool}`; `parentSession` is recorded in `branch.json`.
+`switch_session {sessionPath}` opens an existing durable session by name or
+path and replies `{cancelled:bool}`. `fork {entryId}` creates a new session
+containing the active branch before the selected user entry and replies
+`{text,cancelled:false}`; `clone` duplicates the active branch into a new
+session and replies `{cancelled:false}`. Both write `branch.json` lineage
+(`parent`, `kind`) and switch the live runtime to the new session.
+`get_fork_messages` returns active-branch user messages as
+`{messages:[{entryId,text}]}`. `get_entries {since?}` returns append-order
+message entries as `{entries:[{type:"message",id,parentId,timestamp,message}],
+leafId}`; `parentId` and `leafId` are `null` where absent, and an unknown
+`since` cursor fails the command. `export_html {outputPath?}` writes a real
+theme-aware HTML export via atomic mode-0600 replacement (defaulting to
+`$WORKSPACE/harness-session.html`) and replies `{path}`.
+
+Bash: `bash {command, excludeFromContext?}` executes through the same bounded
+shell action, permission gate, cwd pinning, and secret redaction as model shell
+calls. Without `--yes` (or `approve:true`) it emits `permission_request` and
+fails closed with `permission required`. Output is bounded to 64 KiB by the
+shell action; truncated results report `truncated:true` and
+`fullOutputError`. Successful completions report `output`, `exitCode`,
+`cancelled:false`, and `truncated`; non-zero exits keep their exit code.
+`bash_execution_update` events repeat the originating command `id` and carry
+redacted `delta` text. `abort_bash` (or `abort` while a bash command is active)
+replies and cancels the running shell process, and the bash response reports
+`cancelled:true`. Unless `excludeFromContext` is true, completed output enters
+conversation context before the next prompt as a user message of the form
+``Ran `command`\n```\noutput\n```\n``. Pipelined later commands stay ordered
+behind the active bash command; only live `abort_bash`/`abort` controls preempt
+it.
+
 Model and thinking: `set_model {provider, modelId}` validates the model id;
 `set_thinking_level {level}` accepts `off`, `minimal`, `low`, `medium`, `high`,
-`xhigh`, `max` and emits `thinking_level_changed`.
+`xhigh`, `max` and emits `thinking_level_changed`. `cycle_thinking_level`
+advances to the next level (wrapping after `max`), updates the active config,
+emits `thinking_level_changed`, and replies `{level}`.
 
 Tool controls: `set_tools {tools|includeTools, excludeTools|exclude_tools,
 reset}` and `get_tools`. Entries use the same canonical names and aliases as
@@ -109,6 +144,45 @@ validated component documents (`render_extension_ui` /
 - `extension_ui_render` response data is
   `{"requestId":"ui-n","cancelled":bool,"confirmed"?:bool,"value"?:string}`.
 
+### Reference-compatible extension UI methods
+
+Additive commands match the reference request method names while keeping the
+document-based `extension_ui_render` path above unchanged. Each assigns a
+unique `ui-<n>` request id and emits a reference-shaped
+`extension_ui_request`:
+
+- Dialog methods `select {title, options, timeout?}`,
+  `confirm {title, message, timeout?}`, `input {title, placeholder?,
+  timeout?}`, and `editor {title, prefill?, timeout?}` emit
+  `{type:"extension_ui_request",id,method,title,...}` and wait for the matching
+  `extension_ui_response` (a queued non-response command is not consumed out of
+  order). `select` requires 1..=64 unique non-empty options; `confirm` replies
+  `{requestId,cancelled:false,confirmed:bool}`; `select`/`input`/`editor`
+  reply `{requestId,cancelled:false,value}` (empty `input`/`editor` values are
+  preserved). `cancelled:true` is accepted for any dialog. A positive `timeout`
+  (milliseconds, at most 3,600,000) auto-resolves select/input/editor as
+  cancelled and confirm as `confirmed:false` when no reply arrives.
+- Fire-and-forget methods emit a request and immediately reply
+  `{requestId}`: `notify {message, notifyType?}` (`notifyType` is `info`,
+  `warning`, or `error`, default `info`), `setStatus {statusKey,
+  statusText?}` (omitting `statusText` clears the entry),
+  `setWidget {widgetKey, widgetLines?, widgetPlacement?}` (`widgetPlacement`
+  defaults to `aboveEditor`; `belowEditor` is the other allowed value;
+  omitting `widgetLines` clears the widget), `setTitle {title}`, and
+  `set_editor_text {text}`.
+- Requests are decoded with strict unknown-field rejection and bounded safe
+  text: title 256 bytes, message/status/widget lines 2048 bytes, editor text
+  65536 bytes, and token keys `[A-Za-z0-9._-]{1,64}`. Unsafe control or bidi
+  characters, duplicate/empty select options, invalid notify types, invalid
+  widget placements, and unsupported fields fail closed before any request is
+  emitted.
+- Dialog replies are decoded strictly: unknown fields, missing/mismatched ids,
+  explicit `cancelled:false`, contradictory `cancelled` with `value`/
+  `confirmed`, `confirmed` on select/input/editor, `value` on confirm, values
+  not present in the select options, or unsafe control text fail the command
+  closed. `confirm` accepts only `confirmed:true|false` or `cancelled:true`.
+  The same strict reply rules and id checks apply to `extension_ui_render`.
+
 ### Exact TUI hook
 
 `app/ui/extui.blood` already consumes the same host route for the TUI:
@@ -130,7 +204,9 @@ hook.
   malformed replies.
 - `evidence/phase12/rpc-conformance.jsonl`: line-oriented conformance fixture
   for tool controls, steering/queue, abort, and error envelopes.
-- `tests/rpc_integration.py`: framing, commands, tool filters, extension UI
-  subprotocol, oversized lines, EOF, and aliases.
+- `tests/rpc_integration.py`: framing, commands, thinking cycling, bash and
+  abort/truncation/permission paths, durable session fork/clone/new/switch,
+  entry cursors, HTML export, strict extension UI methods, tool filters,
+  extension UI document subprotocol, oversized lines, EOF, and aliases.
 - `tests/phase12_cli_rpc_matrix.py`: CLI matrix plus live held-stream
   `steer`/`abort`/`shutdown` ordering and offline update metadata.

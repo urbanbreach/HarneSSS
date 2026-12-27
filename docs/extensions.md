@@ -116,10 +116,32 @@ conflicts surface as a bounded notice pointing at
 `harness extension shortcuts --rows`. Manager failure surfaces the
 `extension shortcuts unavailable; run harness doctor` notice.
 
-## Current boundaries
+## Hooks, host context, and protocol v2
 
-Bidirectional callbacks/notifications, streaming responses, concurrent request
-IDs, cancellation, restart isolation, runtime model-schema registration for
-extension tools, dynamic command registration (commands are manifest-declared),
-network-command approval prompts, hooks/providers/UI/session state,
-and package management remain parity work tracked in `docs/parity.md`.
+Framed API v2 supports bidirectional host callbacks (`callback` /
+`callback_response`), fire-and-forget notifications, sequenced streaming
+responses, concurrent request IDs, cancellation frames, bounded message sizes,
+and restart isolation with a verified entry descriptor. Hook manifests accept
+53 canonical lifecycle/agent event names covering session, agent, turn,
+message, model, provider-header/request/response, tool, user-shell, input,
+compaction, resource-discovery, MCP, config, and reload events; modifiable
+hooks can transform input/tool/model payloads and denying hooks fail closed.
+Extensions also expose provider streams, MCP registrations, session-state
+hooks, and bounded JSON tool/message renderer components.
+
+The host-context callback surface (`host`, `context`, `session`, `model`, and
+`tools` capabilities) answers bounded read-only operations: `context` /
+`getContext`, `session` / `getSessionState`, `model` / `getModel`, `tools` /
+`listTools`, and `cwd`. Payloads carry workspace, cwd, session name/file,
+provider/model/thinking, `hasUI`, and exposed tool names; unknown or
+unauthorized callback operations return a structured callback error rather
+than terminating the resident sidecar. Extension UI components are host
+mediated: extensions return bounded JSON dialogs/pickers/renderers and never
+receive terminal handles; RPC mode implements `select`, `confirm`, `input`,
+`editor`, `notify`, `setStatus`, `setWidget`, `setTitle`, and
+`set_editor_text` request methods with timeout defaults.
+
+Remaining platform-dependent or design-sensitive work (runtime model-schema
+registration for extension tools, dynamic command/provider registration after
+launch, extension-initiated session replacement/compaction control from inside
+a TUI hook, and external platform runners) is tracked in `docs/parity.md`.

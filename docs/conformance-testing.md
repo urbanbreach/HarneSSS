@@ -33,7 +33,7 @@ Fuzz failures print a `bt1_` replay token; replay it on the same source. ASan ru
 ## Full release gate
 
 ```sh
-TOKEI=$(command -v tokei) HARNESS_LOC_LIMIT=112000 \
+TOKEI=$(command -v tokei) HARNESS_LOC_LIMIT=125000 \
   HARNESS_SEARCH_BASELINE_DIR=/path/to/previous-release-binaries \
   bash bench/gates.sh evidence/phase7/gate
 ```

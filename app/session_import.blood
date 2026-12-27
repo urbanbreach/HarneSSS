@@ -1,0 +1,386 @@
+namespace harness.app
+
+/// Import a reference-format JSONL session (v1-v3) or a neutral JSONL export
+/// into a durable HarneSSS session. The header session id becomes the session
+/// name when it satisfies local session-name rules; the header cwd is preserved
+/// in both agent state and session metadata.
+pub struct ImportSummary {
+    pub name: str
+    pub cwd: str
+    pub messages: u64
+    pub model: str
+    pub thinking: str
+}
+
+priv struct ImportFail {
+    message: str
+}
+
+priv struct ImportEntry {
+    id: str
+    parent: str
+    messages: Vec<harness.provider.Message>
+    model: str
+    thinking: str
+}
+
+priv fn import_opt_str(cursor: std.json.Cursor, name: str) -> str fails { std.json.Bad } {
+    match cursor.get_field(name)? {
+        .Some(field) => {
+            if field.kind()? is .Str { field.as_str()?.clone() } else { "" }
+        },
+        .None => "",
+    }
+}
+
+priv fn import_opt_u64(cursor: std.json.Cursor, name: str) -> u64 fails { std.json.Bad } {
+    match cursor.get_field(name)? {
+        .Some(field) => {
+            if field.kind()? is .Number { field.as_u64()? } else { 0u64 }
+        },
+        .None => 0u64,
+    }
+}
+
+priv fn import_utf8(raw: [u8]) -> str {
+    std.text.from_utf8_slice(raw) ?? ""
+}
+
+priv fn import_block_type(block: std.json.Cursor) -> str fails { std.json.Bad } {
+    import_opt_str(block, "type")?
+}
+
+priv fn import_text_content(content: std.json.Cursor, mut images: Vec<harness.provider.ImageBlock>) -> str fails { std.json.Bad } {
+    let out = ""
+    let kind = content.kind()?
+    if kind is .Str { return content.as_str()?.clone() }
+    if !(kind is .Array) { return out }
+    let iter = content
+    loop {
+        let next = iter.next_elem()?
+        let .Some(block) = next else { break }
+        if !(block.kind()? is .Object) { continue }
+        let block_type = import_block_type(block)?
+        if block_type == "text" {
+            let text = import_opt_str(block, "text")?
+            if !out.is_empty() && !text.is_empty() { out.push("\n") }
+            out.push(text)
+        } else if block_type == "image" {
+            let data = import_opt_str(block, "data")?
+            let mime = import_opt_str(block, "mimeType")?
+            let image = harness.provider.ImageBlock { data, mime_type: mime }
+            if harness.provider.ImageBlock.valid(image.clone()) && images.len() < harness.provider.MAX_IMAGES_PER_MESSAGE {
+                images.push(move image)
+            }
+        }
+    }
+    out
+}
+
+priv fn import_tool_arguments(block: std.json.Cursor) -> str fails { std.json.Bad } {
+    match block.get_field("arguments")? {
+        .Some(args) => {
+            let raw = args.raw()?
+            let text = import_utf8(raw)
+            if text.is_empty() { "{}" } else { text }
+        },
+        .None => "{}",
+    }
+}
+
+priv fn import_user_message(message: std.json.Cursor) -> Option<Vec<harness.provider.Message>> fails { std.json.Bad } {
+    let images = Vec.new<harness.provider.ImageBlock>()
+    let content_opt = message.get_field("content")?
+    let .Some(content) = content_opt else { return .Some(Vec.new<harness.provider.Message>()) }
+    let text = import_text_content(content, mut images)?
+    let item = harness.provider.Message.new_with_images(.User, text, images)
+    let out = Vec.new<harness.provider.Message>()
+    out.push(item)
+    .Some(move out)
+}
+
+priv fn import_assistant_message(message: std.json.Cursor) -> Option<Vec<harness.provider.Message>> fails { std.json.Bad } {
+    let out = Vec.new<harness.provider.Message>()
+    let text = ""
+    let thinking = ""
+    let call_ids = Vec.new<str>()
+    let call_names = Vec.new<str>()
+    let call_args = Vec.new<str>()
+    let content_opt = message.get_field("content")?
+    if content_opt is .Some(content) {
+        let kind = content.kind()?
+        if kind is .Array {
+            let iter = content
+            loop {
+                let next = iter.next_elem()?
+                let .Some(block) = next else { break }
+                if !(block.kind()? is .Object) { continue }
+                let block_type = import_block_type(block)?
+                if block_type == "text" {
+                    let part = import_opt_str(block, "text")?
+                    if !text.is_empty() && !part.is_empty() { text.push("\n") }
+                    text.push(part)
+                } else if block_type == "thinking" {
+                    let part = import_opt_str(block, "thinking")?
+                    if !thinking.is_empty() && !part.is_empty() { thinking.push("\n") }
+                    thinking.push(part)
+                } else if block_type == "toolCall" {
+                    call_ids.push(import_opt_str(block, "id")?)
+                    call_names.push(import_opt_str(block, "name")?)
+                    call_args.push(import_tool_arguments(block)?)
+                }
+            }
+        }
+    }
+    if call_ids.len() == 0u64 {
+        if text.is_empty() && thinking.is_empty() { return .Some(move out) }
+        let assistant = harness.provider.Message.new(.Assistant, text)
+        assistant.thinking = thinking
+        out.push(assistant)
+        return .Some(move out)
+    }
+    let first = true
+    for index in 0..call_ids.len() {
+        let content = if first { text.clone() } else { "" }
+        let call = harness.provider.Message.new(.AssistantTool, content)
+        call.id = call_ids[index].clone()
+        call.name = call_names[index].clone()
+        call.arguments = call_args[index].clone()
+        if first { call.thinking = thinking.clone() }
+        first = false
+        out.push(call)
+    }
+    .Some(move out)
+}
+
+priv fn import_tool_result_message(message: std.json.Cursor) -> Option<Vec<harness.provider.Message>> fails { std.json.Bad } {
+    let out = Vec.new<harness.provider.Message>()
+    let images = Vec.new<harness.provider.ImageBlock>()
+    let text = ""
+    let content_opt = message.get_field("content")?
+    if content_opt is .Some(content) {
+        let kind = content.kind()?
+        if kind is .Str {
+            text = content.as_str()?.clone()
+        } else if kind is .Array {
+            text = import_text_content(content, mut images)?
+        }
+    }
+    let result = harness.provider.Message.new_with_images(.ToolResult, text, images)
+    result.id = import_opt_str(message, "toolCallId")?
+    result.name = import_opt_str(message, "toolName")?
+    out.push(result)
+    .Some(move out)
+}
+
+priv fn import_pi_message(message: std.json.Cursor) -> Option<Vec<harness.provider.Message>> fails { std.json.Bad } {
+    let role = import_opt_str(message, "role")?
+    if role == "user" { return import_user_message(message)? }
+    if role == "assistant" { return import_assistant_message(message)? }
+    if role == "toolResult" { return import_tool_result_message(message)? }
+    .Some(Vec.new<harness.provider.Message>())
+}
+
+priv fn import_sanitize_name(raw: str) -> str {
+    let out = ""
+    for scalar in raw.chars() {
+        let valid = (scalar >= 'a' && scalar <= 'z') || (scalar >= 'A' && scalar <= 'Z') || (scalar >= '0' && scalar <= '9') || scalar == '-' || scalar == '_'
+        if valid { std.text.push_scalar(mut out, scalar) } else if out.len() < 63u64 { out.push("-") }
+        if out.len() >= 64u64 { break }
+    }
+    if out.is_empty() { "imported" } else { out }
+}
+
+priv fn import_write_session(name: str, move state: harness.session.AgentState, meta: harness.app.SessionMeta) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let paths_opt = harness.app.resolve_session_paths(name.clone(), .None)
+    let .Some(paths) = paths_opt else { return .Err("session name is invalid") }
+    if std.sys.Fs.exists(paths.log.clone()) ?? false {
+        return .Err("session already exists: ${name} (choose a different imported session id)")
+    }
+    let normalized_opt: Option<harness.session.AgentState> = try {
+        .Some(harness.session.ensure_agent_tree(move state)?)
+    } catch {
+        _ => .None,
+    }
+    let .Some(normalized) = normalized_opt else { return .Err("imported session state is invalid") }
+    let written: Option<()> = try {
+        let dir_path = std.path.parent(paths.log.clone()) ?? "."
+        let dir = harness.session.ensure_session_dir(dir_path)?
+        harness.tools.close_dir(move dir)
+        let encoded = harness.session.encode_agent_state(normalized)
+        let payload = std.bytes.Bytes.with_capacity(encoded.len() + 2u64)
+        payload.push_byte(harness.session.FORMAT_VERSION)
+        payload.push_byte(b"A"[0])
+        payload.push_bytes(encoded.view_of())
+        harness.session.append_payload(paths.log.clone(), 1u64, payload.view_of())?
+        harness.session.write_snapshot(paths.snapshot.clone(), paths.log.clone(), encoded.view_of())?
+        .Some(())
+    } catch {
+        _ => .None,
+    }
+    if written.is_none() { return .Err("session write failed") }
+    if !harness.app.write_session_meta(paths, meta.clone()) { return .Err("session metadata write failed") }
+    .Ok(())
+}
+
+pub fn import_jsonl_file(path: str, workspace: str) -> Result<ImportSummary, str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    if path.is_empty() || path.len() > 4096u64 || path.contains("\0") {
+        return .Err("usage: /import PATH")
+    }
+    let bytes_opt: Option<std.bytes.Bytes> = try {
+        .Some(std.sys.Fs.read_regular_bounded_nofollow(path.clone(), 8_388_608u64)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(bytes) = bytes_opt else {
+        return .Err("import file is missing, unreadable, or exceeds 8 MiB")
+    }
+    let text_opt: Option<str> = try { .Some(bytes.to_str()?) } catch { std.Malformed { .. } => .None }
+    let .Some(text) = text_opt else { return .Err("import file is not valid UTF-8") }
+    let lines = std.text.split(text, "\n")
+    let header_seen = false
+    let version = 1u64
+    let header_id = ""
+    let header_cwd = ""
+    let header_model = ""
+    let header_thinking = ""
+    let entries = Vec.new<ImportEntry>()
+    let linear_messages = Vec.new<harness.provider.Message>()
+    let linear_mode = false
+    let parsed: Result<(), str> = try {
+        for raw_line in lines.view_of() {
+            let line = raw_line.trim()
+            if line.is_empty() { continue }
+            let line_bytes = std.bytes.of_str(line.clone())
+            let root = std.json.Cursor.new(line_bytes)
+            if !(root.kind()? is .Object) { fail ImportFail { message: "import line is not a JSON object" } }
+            let entry_type = import_opt_str(root, "type")?
+            if !header_seen {
+                if entry_type != "session" { fail ImportFail { message: "import file must start with a session header" } }
+                header_seen = true
+                version = import_opt_u64(root, "version")?
+                if version == 0u64 { version = 1u64 }
+                if version < 1u64 || version > 3u64 { fail ImportFail { message: "unsupported session version: ${std.text.show(version)}" } }
+                header_id = import_opt_str(root, "id")?
+                header_cwd = import_opt_str(root, "cwd")?
+                header_model = import_opt_str(root, "model")?
+                header_thinking = import_opt_str(root, "thinking")?
+                continue
+            }
+            if entry_type == "message" {
+                let top_role = import_opt_str(root, "role")?
+                if !top_role.is_empty() {
+                    // Neutral JSONL export shape: {"type":"message","role":...,"message":{...}}
+                    let message_opt = root.get_field("message")?
+                    let .Some(message_cursor) = message_opt else { continue }
+                    let raw = message_cursor.raw()?
+                    let decoded: Option<harness.provider.Message> = try {
+                        .Some(std.json.decode<harness.provider.Message>(import_utf8(raw))?)
+                    } catch {
+                        _ => .None,
+                    }
+                    let .Some(message) = decoded else { fail ImportFail { message: "neutral message entry is malformed" } }
+                    linear_mode = true
+                    linear_messages.push(message)
+                    continue
+                }
+                let id = import_opt_str(root, "id")?
+                let parent = import_opt_str(root, "parentId")?
+                let message_opt = root.get_field("message")?
+                let .Some(message_cursor) = message_opt else { continue }
+                if !(message_cursor.kind()? is .Object) { continue }
+                let messages_opt = import_pi_message(message_cursor)?
+                let messages = messages_opt ?? Vec.new<harness.provider.Message>()
+                let entry = ImportEntry { id, parent, messages, model: "", thinking: "" }
+                if linear_mode { linear_messages.push(entry.messages[0].clone()) } else { entries.push(move entry) }
+                continue
+            }
+            let id = import_opt_str(root, "id")?
+            let parent = import_opt_str(root, "parentId")?
+            let entry = ImportEntry { id, parent, messages: Vec.new<harness.provider.Message>(), model: "", thinking: "" }
+            if entry_type == "model_change" {
+                let model = import_opt_str(root, "modelId")?
+                if model.is_empty() { entry.model = import_opt_str(root, "model")? } else { entry.model = model }
+            } else if entry_type == "thinking_level_change" {
+                entry.thinking = import_opt_str(root, "thinkingLevel")?
+            }
+            if !entry.id.is_empty() { entries.push(move entry) }
+        }
+        if !header_seen { fail ImportFail { message: "import file is empty" } }
+        .Ok(())
+    } catch {
+        std.json.Bad { .. } => .Err("import file contains malformed JSON"),
+        ImportFail { message } => .Err(message.clone()),
+    }
+    match parsed {
+        .Err(message) => return .Err(message),
+        .Ok(_) => (),
+    }
+    let messages = Vec.new<harness.provider.Message>()
+    let model = header_model.clone()
+    let thinking = header_thinking.clone()
+    let turn = 0u64
+    if linear_mode {
+        for message in linear_messages.view_of() {
+            if message.role is .User { turn += 1u64 }
+            messages.push(message.clone())
+        }
+    } else {
+        let index_by_id = std.Map.new<str, u64>()
+        for index in 0..entries.len() {
+            let entry = entries[index]
+            if !entry.id.is_empty() { index_by_id.insert(move entry.id.clone(), index) }
+        }
+        let chain = Vec.new<u64>()
+        if entries.len() > 0u64 {
+            let cursor = entries.len() - 1u64
+            let guard = 0u64
+            while guard <= entries.len() && !entries[cursor].id.is_empty() {
+                chain.push(cursor)
+                let parent = entries[cursor].parent.clone()
+                if parent.is_empty() { break }
+                match index_by_id.lookup(parent) {
+                    .Some(previous) => {
+                        if previous >= cursor { break }
+                        cursor = previous
+                    },
+                    .None => break,
+                }
+                guard += 1u64
+            }
+        }
+        let position = chain.len()
+        while position > 0u64 {
+            let index = chain[position - 1u64]
+            let entry = entries[index]
+            if !entry.model.is_empty() { model = entry.model.clone() }
+            if !entry.thinking.is_empty() { thinking = entry.thinking.clone() }
+            for message in entry.messages.view_of() {
+                if message.role is .User { turn += 1u64 }
+                messages.push(message.clone())
+            }
+            position -= 1u64
+        }
+    }
+    let cwd = if header_cwd.is_empty() { workspace.clone() } else { header_cwd.clone() }
+    let raw_name = if header_id.is_empty() { "imported-${std.perf.now_ns()}" } else { header_id.clone() }
+    let name = import_sanitize_name(raw_name)
+    let state = harness.session.AgentState {
+        messages: move messages,
+        turn,
+        provider_turn: 0u64,
+        status: .Ready,
+        current: "",
+        pending: Vec.new<harness.session.Operation>(),
+        uncertain: Vec.new<harness.session.Operation>(),
+        model: if model.is_empty() { header_model.clone() } else { model.clone() },
+        thinking: if thinking.is_empty() { "off" } else { thinking.clone() },
+        cwd: cwd.clone(),
+    }
+    let message_count = state.messages.len()
+    let meta = harness.app.SessionMeta { cwd: cwd.clone(), name: "", model: state.model.clone(), thinking: state.thinking.clone() }
+    match import_write_session(name.clone(), move state, meta) {
+        .Err(message) => .Err(message),
+        .Ok(_) => .Ok(ImportSummary { name, cwd, messages: message_count, model, thinking }),
+    }
+}

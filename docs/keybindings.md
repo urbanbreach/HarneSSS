@@ -32,11 +32,28 @@ fallbacks, suspend/resume, and image input paths.
 | `undo` | `ctrl+alt+z` | Undo the last editor edit |
 | `redo` | `ctrl+alt+shift+z` | Redo the last undone editor edit |
 | `help` | `f1` | Show active keys and slash commands |
+| `new-line` | `shift+enter` | Insert a newline in the editor |
+| `submit` | `enter` | Submit the editor input |
+| `scroll-top` | unbound | Scroll to the beginning of the transcript |
+| `session-new` | unbound | Start a new session |
+| `session-tree` | unbound | Open the session tree |
+| `session-fork` | unbound | Fork the current session |
+| `session-resume` | unbound | Open the session resume picker |
 
-Editor-local keys (`enter`, `shift+enter`, `escape`, arrows, `home`/`end`,
-`backspace`, `delete`, `ctrl+a/e/u/w/y`) remain in the composer widget.
-`enter` submits, `shift+enter` inserts a newline, and `escape` cancels the
-active turn, overlay, picker, or search.
+Editor-local keys (`escape`, arrows, `home`/`end`, `backspace`, `delete`,
+`ctrl+a/e/u/w/y`) remain in the composer widget. `escape` cancels the active
+turn, overlay, picker, or search.
+
+`keybindings.json` accepts both the flat reference map
+(`{"app.session.new": "ctrl+shift+n", "tui.editor.pageUp": []}`) and the
+versioned `{"version": 1, "bindings": {...}}` HarneSSS format (recommended when
+using local action ids such as `session-new` or `open-model`). All reference
+action ids from the reference 90-action keybinding reference are recognized; editor
+movement/deletion/yank ids and model-panel/tree-filter ids are accepted
+without failing the file, while host actions with native equivalents
+(map navigation, session new/resume/tree/fork, model/thinking, copy/queue,
+page/scroll, submit/newline, kill-line) apply their configured chords.
+Empty lists disable an action's chords.
 
 ## `keybindings.json`
 
@@ -58,9 +75,10 @@ Locations, applied in order (later valid files override earlier ones):
 
 Validation is strict and fail-closed:
 
-- The file is a single bounded JSON object (16 KiB cap) with `version: 1` and
-  a required `bindings` object. Unknown fields, duplicate fields, duplicate
-  actions, unknown action ids, and trailing JSON are rejected.
+- The file is a single bounded JSON object (16 KiB cap). Flat reference maps
+  ignore unrecognized extension/model-panel action ids; versioned files require
+  `version: 1` and a `bindings` object and reject unknown fields, duplicate
+  fields, duplicate actions, unknown action ids, and trailing JSON.
 - Chords use lowercase modifiers in `ctrl`, `alt`, `shift` order and one key:
   `a-z`, `0-9`, `f1-f12`, or a named key (`enter`, `escape`, `tab`,
   `backspace`, `delete`, `insert`, `left`, `right`, `up`, `down`, `home`,
@@ -105,7 +123,10 @@ through the same session reopen path with fresh instructions.
   payloads drain as an unknown event and never leak keystrokes.
 - Copy writes the internal clipboard and OSC 52 (`ctrl+x`, `/copy [ROW]`, search
   copy). Under tmux the payload uses tmux passthrough, and under GNU screen it
-  is chunked to 252-byte DCS frames; when OSC 52 is unavailable or the payload
+  is chunked to 252-byte DCS frames. When OSC 52 is unavailable, fixed native
+  clipboard tools are tried instead: `wl-copy`/`wl-paste` under Wayland,
+  `xclip` under X11, or `termux-clipboard-set`/`termux-clipboard-get` under
+  `$PREFIX/bin` on Termux. If native copy/paste is unavailable or the payload
   exceeds 1 MiB, internal copy is retained and `/paste` or `ctrl+v` inserts it.
   OSC 52 is never emitted inside an unsupported multiplexer pane.
 - Suspend and resume use the normal job-control signal path and reopen the

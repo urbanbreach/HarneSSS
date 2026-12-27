@@ -61,8 +61,18 @@ Top-level commands: `ask`, `resume`, `tui`, `rpc`, `json-v2`, `acp`, `tool`,
 `--no-session`, `--name NAME`, `--thinking LEVEL`, `--models PATTERNS`,
 `--tools LIST`, `--exclude-tools LIST`, `--no-tools`, `--no-skills`,
 `--no-prompts`/`--no-prompt-templates`, `--no-extensions`, `--no-themes`,
-`--no-resources`, `--offline`, `--verbose`, `--system-prompt TEXT`,
-`--append-system-prompt TEXT`, `--no-context-files`, and `--`.
+`--no-resources`, `--skill PATH`, `--prompt-template PATH`, `--offline`,
+`--verbose`, `--system-prompt TEXT`, `--append-system-prompt TEXT`,
+`--no-context-files`, and `--`. `--skill` and `--prompt-template` are
+repeatable (`--skill=PATH`/`--prompt-template=PATH` also accepted): `--skill`
+accepts a skill directory containing `SKILL.md` or a `SKILL.md` file, and
+`--prompt-template` accepts a Markdown `<name>.md` prompt file. Relative paths
+resolve against the working directory; NUL/control bytes, paths over 4096
+bytes, symlinks, non-regular files, unreadable/missing files, malformed
+frontmatter, and oversized files fail closed with an actionable diagnostic.
+Explicit resources load even when `--no-skills`/`--no-prompt-templates`
+disable discovery (`--no-resources` implies both), and they never mutate the
+persistent content store.
 `--list-models [SEARCH] [--provider NAME] [--json]` (and the
 `--list-models=SEARCH` form) lists the catalog with optional fuzzy search.
 `--provider`/`--model` are resolved by the launcher (including

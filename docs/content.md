@@ -31,7 +31,12 @@ and respects workspace trust.
   expansion. Explicit template files expand with `/prompt FILE [ARGS...]`
   (alias `/prompt-file FILE [ARGS...]`); relative paths resolve against the
   workspace, final symlinks/non-files/missing files fail closed, and shell-like
-  argument quoting/shape bounds match content prompt expansion.
+  argument quoting/shape bounds match content prompt expansion. Repeatable
+  `--prompt-template PATH` flags add validated Markdown prompt files
+  (command ID from the filename stem) to listing and expansion for ask, TUI,
+  RPC, and ACP; they load even when `--no-prompt-templates` disables discovery
+  and never write to the content store. Invalid, unreadable, symlinked,
+  malformed, or oversized explicit paths fail closed.
 - **Context:** workspace `AGENTS.md` files are discovered root-to-leaf and
   injected with an untrusted-data label; project content requires trust.
   `SYSTEM.md` / `APPEND_SYSTEM.md` load from `<config home>/harness/` (user)
@@ -72,9 +77,16 @@ and respects workspace trust.
   grant and untrusted project skills shadow/fail closed rather than falling
   through to user skills; symlinked files/directories and malformed or
   control/bidi-bearing metadata are rejected. Bundled `references/` and
-  `assets/` directories remain available beside the advertised SKILL.md path.
+  `  assets/` directories remain available beside the advertised SKILL.md path.
   Installed content-store skill records continue to resolve as selected
-  kind-1 instruction blocks.
+  kind-1 instruction blocks. Repeatable `--skill PATH` flags accept a skill
+  directory containing `SKILL.md` or a `SKILL.md` file directly; validated
+  frontmatter supplies the command ID, description, argument hint, and
+  invocation controls. Explicit skills are advertised in the kind-7 index,
+  listed in commands, and fetched lazily by `/skill:<name>` even when
+  `--no-skills` disables discovery, without mutating the content store.
+  Invalid, unreadable, symlinked, malformed, or oversized explicit paths fail
+  closed.
 
 ## Current boundaries
 

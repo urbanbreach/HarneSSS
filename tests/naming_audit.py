@@ -2,9 +2,8 @@
 """Naming audit: tracked text, commit messages, help/version, and TUI branding.
 
 Forbidden product tokens are represented only by SHA-256 digests so this gate
-contains no third-party names. Historical external captures in evidence
-phases 1-7 are excluded; all new source, fixtures, docs, tests, and commit
-messages are scanned.
+contains no third-party names. All tracked text source, fixtures, docs, tests,
+evidence, and commit messages are scanned (vendor and binary artifacts excepted).
 """
 from __future__ import annotations
 
@@ -32,7 +31,6 @@ TOKEN = re.compile(r"[A-Za-z0-9_]+")
 BIGRAM_WORDS = re.compile(r"[a-z0-9_-]+")
 TEXT_SUFFIXES = {".md", ".txt", ".json", ".jsonl", ".blood", ".py", ".sh", ".c", ".h",
                  ".yml", ".yaml", ".toml", ".lock", ".cfg", ".ini", ".xml", ""}
-HISTORICAL = {"phase1", "phase2", "phase3", "phase4", "phase5", "phase6", "phase7"}
 
 
 def digest(text: str) -> str:
@@ -72,16 +70,6 @@ def main() -> int:
         if path.name.startswith("harness") or path.suffix in {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bin", ".o", ".so", ".a", ".gz", ".tar", ".zip"}:
             continue
         if path.parts and path.parts[0] == "vendor":
-            continue
-        if path.is_relative_to("evidence") and any(part in HISTORICAL for part in path.parts):
-            continue
-        # Live reference-tool captures intentionally contain the tools' own
-        # help/version output and host-local reference binary paths; they are
-        # external benchmark inputs, not HarneSSS source, fixtures, docs, or
-        # branding.
-        if path.is_relative_to("evidence/phase17/performance/scorecard"):
-            continue
-        if path.is_relative_to("evidence/phase17/release-gate/startup"):
             continue
         if path.suffix not in TEXT_SUFFIXES and path.name not in {"release.lock", "package.lock", "toolchain.lock"}:
             continue

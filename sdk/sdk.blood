@@ -179,3 +179,1630 @@ pub fn set_thinking(move agent: harness.agent.Agent, move level: str) -> harness
 pub fn snapshot(agent: harness.agent.Agent) -> harness.session.AgentState {
     harness.agent.Agent.snapshot(agent)
 }
+
+pub const SESSION_STARTUP_TIMEOUT_NS: u64 = 30_000_000_000u64
+pub const CUSTOM_TOOL_MESSAGE: str = "sdk custom tool"
+pub const CUSTOM_TOOL_SENTINEL: str = "ERROR extension hook denied: sdk custom tool"
+
+@derive(Eq, Copy, Show)
+pub enum SessionStorage {
+    Memory
+    Persistent
+}
+
+@derive(Eq, Show)
+pub enum SessionEvent {
+    SessionStart
+    AgentStart
+    UserMessage { text: str }
+    Agent { event: harness.agent.AgentEvent }
+    Queue { steering: u64, follow_up: u64 }
+    AgentEnd { status: str }
+    Settled { status: str }
+    SessionEnd
+}
+
+pub fn session_event_name(event: SessionEvent) -> str {
+    match event {
+        .SessionStart => "session_start",
+        .AgentStart => "agent_start",
+        .UserMessage { .. } => "user_message",
+        .Agent { event: inner } => event_name(inner),
+        .Queue { .. } => "queue_update",
+        .AgentEnd { .. } => "agent_end",
+        .Settled { .. } => "agent_settled",
+        .SessionEnd => "session_end",
+    }
+}
+
+pub fn session_event_terminal(event: SessionEvent) -> bool {
+    event is .Settled || event is .SessionEnd
+}
+
+pub fn session_event_agent(event: SessionEvent) -> Option<harness.agent.AgentEvent> {
+    match event {
+        .Agent { event: inner } => .Some(inner.clone()),
+        _ => .None,
+    }
+}
+
+pub fn hook_allow_decision() -> str {
+    "{\"action\":\"allow\",\"payload\":\"\",\"message\":\"\"}"
+}
+
+pub fn thinking_levels() -> Vec<str> {
+    let levels = Vec.new<str>()
+    for level in ["off", "minimal", "low", "medium", "high", "xhigh", "max"] {
+        levels.push(level.clone())
+    }
+    levels
+}
+
+priv fn sdk_provider_label(config: harness.provider.ProviderConfig) -> str {
+    if !config.provider_id.is_empty() { return config.provider_id.clone() }
+    harness.app.provider_kind_label(config)
+}
+
+priv fn sdk_apply_thinking(config: harness.provider.ProviderConfig, level: str) -> harness.provider.ProviderConfig needs { std.sys.Env, std.sys.Fs } {
+    let provider = sdk_provider_label(config.clone())
+    let model = harness.provider.ProviderConfig.model(config.clone())
+    let resolution = harness.app.resolve_thinking_for(provider, model, level.clone())
+    let next = config.clone()
+    next.thinking = resolution.level.clone()
+    next.thinking_effort = resolution.provider_value.clone()
+    next.sampling_params = resolution.sampling_params.clone()
+    next
+}
+
+priv fn sdk_agent_status_label(status: harness.agent.AgentStatus) -> str {
+    match status {
+        .Ready => "ready",
+        .Running => "running",
+        .Done => "done",
+        .Failed => "failed",
+        .Cancelled => "cancelled",
+    }
+}
+
+priv fn sdk_agent_event_status(event: harness.agent.AgentEvent) -> str {
+    match event {
+        .Done { .. } => "done",
+        .Error { .. } => "error",
+        .Cancelled => "cancelled",
+        _ => "running",
+    }
+}
+
+pub struct SettingsManager {
+    pub values: harness.app.Settings
+    pub sourced_from_disk: bool,
+}
+
+pub fn SettingsManager.in_memory() -> SettingsManager {
+    SettingsManager {
+        values: harness.app.Settings {
+            provider: "openai",
+            base_url: "",
+            model: "",
+            api_key: "",
+            timeout_ms: 30_000u64,
+            thinking: "off",
+            context_window: 128_000u64,
+            context_window_explicit: false,
+            compaction_reserve_tokens: 16_384u64,
+            compaction_keep_tokens: 20_000u64,
+            session_share_destination: "auto",
+        },
+        sourced_from_disk: false,
+    }
+}
+
+/// Build a settings view from the user and workspace config snapshots. Secrets
+/// stay with provider credentials; `api_key` is intentionally left empty.
+pub fn SettingsManager.disk(workspace: str) -> SettingsManager needs { std.sys.Env, std.sys.Fs } {
+    let user = harness.app.user_config_snapshot()
+    let project = harness.app.project_config_snapshot(workspace)
+    let values = SettingsManager.in_memory().values
+    if user.present && user.valid {
+        if !user.provider.is_empty() { values.provider = user.provider.clone() }
+        values.base_url = user.base_url.clone()
+        values.model = user.model.clone()
+        values.timeout_ms = user.timeout_ms
+        if !user.thinking.is_empty() { values.thinking = user.thinking.clone() }
+        values.context_window = user.context_window
+        values.compaction_reserve_tokens = user.compaction_reserve_tokens
+        values.compaction_keep_tokens = user.compaction_keep_tokens
+    }
+    if project.present && project.valid && !project.model.is_empty() {
+        values.model = project.model.clone()
+    }
+    SettingsManager { values, sourced_from_disk: true }
+}
+
+pub fn SettingsManager.with_provider(move manager: SettingsManager, move provider: str) -> SettingsManager {
+    manager.values.provider = provider
+    manager
+}
+
+pub fn SettingsManager.with_base_url(move manager: SettingsManager, move base_url: str) -> SettingsManager {
+    manager.values.base_url = base_url
+    manager
+}
+
+pub fn SettingsManager.with_model(move manager: SettingsManager, move model: str) -> SettingsManager {
+    manager.values.model = model
+    manager
+}
+
+pub fn SettingsManager.with_thinking(move manager: SettingsManager, move thinking: str) -> SettingsManager {
+    manager.values.thinking = thinking
+    manager
+}
+
+pub fn SettingsManager.with_timeout_ms(move manager: SettingsManager, timeout_ms: u64) -> SettingsManager {
+    manager.values.timeout_ms = timeout_ms
+    manager
+}
+
+pub fn SettingsManager.with_context_window(move manager: SettingsManager, window: u64) -> SettingsManager {
+    manager.values.context_window = window
+    manager.values.context_window_explicit = true
+    manager
+}
+
+pub fn SettingsManager.with_compaction(move manager: SettingsManager, reserve_tokens: u64, keep_tokens: u64) -> SettingsManager {
+    manager.values.compaction_reserve_tokens = reserve_tokens
+    manager.values.compaction_keep_tokens = keep_tokens
+    manager
+}
+
+/// Apply the runtime-mutable settings fields to a provider config. Provider,
+/// base URL, and secrets remain owned by the provider config and credentials.
+pub fn SettingsManager.apply(manager: SettingsManager, config: harness.provider.ProviderConfig) -> harness.provider.ProviderConfig {
+    let next = config.clone()
+    if !manager.values.model.is_empty() && harness.provider.ProviderConfig.valid_model(manager.values.model.clone()) {
+        next = harness.provider.ProviderConfig.with_model(next, manager.values.model.clone())
+    }
+    if !manager.values.thinking.is_empty() && harness.provider.ProviderConfig.valid_thinking(manager.values.thinking.clone()) {
+        next = harness.provider.ProviderConfig.with_thinking(next, manager.values.thinking.clone())
+    }
+    if manager.values.timeout_ms > 0u64 {
+        next.timeout_ns = manager.values.timeout_ms * 1_000_000u64
+    }
+    if manager.values.context_window >= 1024u64 && manager.values.context_window <= 10_000_000u64 {
+        next = harness.provider.ProviderConfig.with_context_window(next, manager.values.context_window)
+    }
+    if manager.values.compaction_reserve_tokens <= 10_000_000u64 {
+        next.compaction_reserve_tokens = manager.values.compaction_reserve_tokens
+    }
+    if manager.values.compaction_keep_tokens <= 10_000_000u64 {
+        next.compaction_keep_tokens = manager.values.compaction_keep_tokens
+    }
+    next
+}
+
+pub struct ModelRegistry {
+    pub models: Vec<harness.app.ModelEntry>
+    pub providers: Vec<SdkProvider>
+}
+
+pub fn model_registry() -> ModelRegistry needs { std.sys.Env, std.sys.Fs } {
+    let models_opt: Option<Vec<harness.app.ModelEntry>> = try {
+        .Some(harness.app.all_models()?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let models = match move models_opt {
+        .Some(entries) => entries,
+        .None => harness.app.bundled_models(),
+    }
+    ModelRegistry { models, providers: provider_catalog() }
+}
+
+pub fn ModelRegistry.lookup(registry: ModelRegistry, provider: str, id: str) -> Option<harness.app.ModelEntry> {
+    let alias = harness.app.model_provider_alias(provider.clone())
+    for entry in registry.models.view_of() {
+        if entry.id == id && entry.model_type == "chat" && (entry.provider == provider || entry.provider == alias) {
+            return .Some(entry.clone())
+        }
+    }
+    for entry in registry.models.view_of() {
+        if entry.id == id && (entry.provider == provider || entry.provider == alias) {
+            return .Some(entry.clone())
+        }
+    }
+    .None
+}
+
+pub fn ModelRegistry.resolve(registry: ModelRegistry, pattern: str, provider_hint: str) -> Option<harness.app.ModelChoice> needs { std.sys.Env, std.sys.Fs } {
+    let _ = registry
+    let choice: Option<harness.app.ModelChoice> = try {
+        harness.app.resolve_model_choice(pattern, provider_hint)?
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    choice
+}
+
+pub fn ModelRegistry.thinking(registry: ModelRegistry, provider: str, id: str, level: str) -> harness.app.ThinkingResolution needs { std.sys.Env, std.sys.Fs } {
+    let _ = registry
+    harness.app.resolve_thinking_for(provider, id, level)
+}
+
+pub struct ModelRuntime {
+    pub config: harness.provider.ProviderConfig
+    pub registry: ModelRegistry,
+}
+
+pub fn ModelRuntime.from_config(move config: harness.provider.ProviderConfig, move registry: ModelRegistry) -> ModelRuntime {
+    ModelRuntime { config, registry }
+}
+
+pub fn ModelRuntime.load(workspace: str) -> Option<ModelRuntime> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
+    let loaded: Option<harness.provider.ProviderConfig> = try {
+        .Some(harness.app.load_provider(workspace)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(config) = loaded else { return .None }
+    .Some(ModelRuntime { config, registry: model_registry() })
+}
+
+pub fn ModelRuntime.provider(runtime: ModelRuntime) -> str {
+    sdk_provider_label(runtime.config.clone())
+}
+
+pub fn ModelRuntime.model(runtime: ModelRuntime) -> str {
+    harness.provider.ProviderConfig.model(runtime.config.clone())
+}
+
+pub fn ModelRuntime.thinking(runtime: ModelRuntime) -> str {
+    runtime.config.thinking.clone()
+}
+
+pub fn ModelRuntime.with_model(move runtime: ModelRuntime, move model: str) -> ModelRuntime {
+    if harness.provider.ProviderConfig.valid_model(model.clone()) {
+        runtime.config = harness.provider.ProviderConfig.with_model(runtime.config.clone(), model)
+    }
+    runtime
+}
+
+pub fn ModelRuntime.available_thinking_levels(runtime: ModelRuntime) -> Vec<str> {
+    let _ = runtime
+    thinking_levels()
+}
+
+pub struct ResourceLoader {
+    pub discover: bool,
+    pub include_context_files: bool,
+    pub no_skills: bool,
+    pub no_prompt_templates: bool,
+    pub no_extensions: bool,
+    pub no_themes: bool,
+    pub custom_blocks: Vec<harness.provider.InstructionBlock>,
+}
+
+pub fn ResourceLoader.default() -> ResourceLoader {
+    ResourceLoader {
+        discover: true,
+        include_context_files: true,
+        no_skills: false,
+        no_prompt_templates: false,
+        no_extensions: false,
+        no_themes: false,
+        custom_blocks: [],
+    }
+}
+
+/// Loader that skips workspace discovery and uses only the supplied blocks.
+pub fn ResourceLoader.inline(move blocks: Vec<harness.provider.InstructionBlock>) -> ResourceLoader {
+    ResourceLoader {
+        discover: false,
+        include_context_files: true,
+        no_skills: false,
+        no_prompt_templates: false,
+        no_extensions: false,
+        no_themes: false,
+        custom_blocks: blocks,
+    }
+}
+
+pub fn ResourceLoader.with_extra_block(move loader: ResourceLoader, move block: harness.provider.InstructionBlock) -> ResourceLoader {
+    loader.custom_blocks.push(block)
+    loader
+}
+
+pub struct LoadedResources {
+    pub resolve_ok: bool,
+    pub blocks: Vec<harness.provider.InstructionBlock>,
+    pub prompt_commands: Vec<harness.app.PromptCommandRow>,
+    pub content_rows: Vec<harness.app.ContentRow>,
+    pub prompt_text: str,
+    pub content_text: str,
+    pub content_truncated: bool,
+}
+
+/// Resolve instructions, prompts, and content rows for a workspace through the
+/// same manager/content APIs used by the application.
+pub fn ResourceLoader.load(loader: ResourceLoader, workspace: str) -> LoadedResources needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
+    let blocks = Vec.new<harness.provider.InstructionBlock>()
+    let resolve_ok = true
+    if loader.discover {
+        let resolved = harness.app.resolve_blocks_timeout_with_context(workspace.clone(), SESSION_STARTUP_TIMEOUT_NS, loader.include_context_files)
+        match resolved {
+            .Some(found) => {
+                for block in found.view_of() {
+                    blocks.push(block.clone())
+                }
+            },
+            .None => resolve_ok = false,
+        }
+    }
+    for block in loader.custom_blocks.view_of() {
+        blocks.push(block.clone())
+    }
+    let scratch = harness.provider.ProviderConfig.fake([])
+    scratch.instructions = blocks
+    harness.app.filter_instruction_resources(mut scratch, loader.no_skills, loader.no_prompt_templates, loader.no_extensions, loader.no_themes)
+    let filtered = scratch.instructions.clone()
+    let prompt_commands = Vec.new<harness.app.PromptCommandRow>()
+    let prompt_text = ""
+    if loader.discover && !loader.no_prompt_templates {
+        let listing = harness.app.prompt_commands(workspace.clone())
+        match listing {
+            .Some(commands) => {
+                prompt_text = commands.text.clone()
+                for row in commands.rows.view_of() {
+                    prompt_commands.push(row.clone())
+                }
+            },
+            .None => resolve_ok = false,
+        }
+    }
+    let content_rows = Vec.new<harness.app.ContentRow>()
+    let content_text = ""
+    let content_truncated = false
+    if loader.discover && !(loader.no_skills && loader.no_prompt_templates && loader.no_themes) {
+        let listing = harness.app.list_content_rows(workspace.clone())
+        match listing {
+            .Some(rows) => {
+                content_text = rows.text.clone()
+                content_truncated = rows.truncated
+                for row in rows.rows.view_of() {
+                    content_rows.push(row.clone())
+                }
+            },
+            .None => resolve_ok = false,
+        }
+    }
+    LoadedResources { resolve_ok, blocks: filtered, prompt_commands, content_rows, prompt_text, content_text, content_truncated }
+}
+
+pub struct CustomToolResult {
+    pub content: str,
+    pub uncertain: bool,
+    pub error: bool,
+}
+
+pub fn CustomToolResult.ok(move content: str) -> CustomToolResult {
+    CustomToolResult { content, uncertain: false, error: false }
+}
+
+pub fn CustomToolResult.err(move content: str) -> CustomToolResult {
+    CustomToolResult { content, uncertain: false, error: true }
+}
+
+pub fn CustomToolResult.uncertain(move content: str) -> CustomToolResult {
+    CustomToolResult { content, uncertain: true, error: false }
+}
+
+/// In-process custom tool. The handler receives the workspace path and the
+/// model's JSON argument object as text and returns the tool result.
+pub struct CustomTool {
+    pub name: str,
+    pub description: str,
+    pub parameters: str,
+    pub handler: fn(str, str) -> CustomToolResult,
+}
+
+priv fn custom_tool_name_valid(name: str) -> bool {
+    if name.is_empty() || name.len() > 64u64 { return false }
+    if name.starts_with("ext__") || name.starts_with("mcp__") { return false }
+    for scalar in name.chars() {
+        let ok = (scalar >= 'a' && scalar <= 'z') || (scalar >= 'A' && scalar <= 'Z') || (scalar >= '0' && scalar <= '9') || scalar == '_' || scalar == '-'
+        if !ok { return false }
+    }
+    for reserved in ["bread", "blist", "bwrite", "bshell", "bgrep", "bfind", "bjson", "bpick", "bdiff", "codemode", "bweb", "tool_search", "read_file", "list_files", "write_file", "shell", "search", "find", "json", "pick", "diff", "web_search", "read", "list", "write", "bash"] {
+        if name == reserved { return false }
+    }
+    true
+}
+
+priv fn custom_tool_parameters_valid(parameters: str) -> bool {
+    if parameters.len() > 65_536u64 { return false }
+    let parsed: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(parameters)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    match parsed {
+        .Some(value) => value.is_object(),
+        .None => false,
+    }
+}
+
+priv fn validate_custom_tools(tools: [CustomTool], existing: [harness.tools.ExtensionTool]) -> bool {
+    let seen = Vec.new<str>()
+    for tool in tools {
+        if !custom_tool_name_valid(tool.name.clone()) || !custom_tool_parameters_valid(tool.parameters.clone()) { return false }
+        if seen.contains(tool.name.clone()) { return false }
+        seen.push(tool.name.clone())
+        for extension_tool in existing {
+            if extension_tool.exposed_name == tool.name { return false }
+        }
+    }
+    true
+}
+
+priv fn attach_custom_tool_schemas(mut config: harness.provider.ProviderConfig, tools: [CustomTool]) {
+    for tool in tools {
+        config.capabilities.extension_tools.push(harness.tools.ExtensionTool {
+            exposed_name: tool.name.clone(),
+            description: tool.description.clone(),
+            parameters: tool.parameters.clone(),
+        })
+    }
+}
+
+priv fn sdk_filter_entry_valid(entry: str, tools: [CustomTool]) -> bool {
+    if harness.tools.tool_filter_entry_valid(entry.clone()) { return true }
+    for tool in tools {
+        if tool.name == entry { return true }
+    }
+    false
+}
+
+priv fn sdk_filter_list(entries: [str], tools: [CustomTool]) -> Option<Vec<str>> {
+    let out = Vec.new<str>()
+    for raw in entries {
+        let entry = if raw == "all" { "*" } else { raw.clone() }
+        if !sdk_filter_entry_valid(entry.clone(), tools) { return .None }
+        if !out.contains(entry.clone()) {
+            if out.len() >= harness.app.MAX_TOOL_FILTER_ENTRIES { return .None }
+            out.push(entry)
+        }
+    }
+    if out.len() > 1u64 && out.contains("none") { return .None }
+    .Some(out)
+}
+
+priv fn sdk_apply_tool_filters(mut config: harness.provider.ProviderConfig, include: [str], exclude: [str], no_tools: bool, tools: [CustomTool]) -> bool {
+    if no_tools && !include.is_empty() { return false }
+    let include_opt = sdk_filter_list(include, tools)
+    let .Some(include_out) = include_opt else { return false }
+    let exclude_opt = sdk_filter_list(exclude, tools)
+    let .Some(exclude_out) = exclude_opt else { return false }
+    if no_tools && !exclude_out.contains("*") {
+        if exclude_out.len() >= harness.app.MAX_TOOL_FILTER_ENTRIES { return false }
+        exclude_out.push("*")
+    }
+    config.capabilities.tools_include = include_out
+    config.capabilities.tools_exclude = exclude_out
+    true
+}
+
+pub struct SessionManager {
+    priv store: harness.app.SessionStore,
+    priv storage: SessionStorage,
+    priv label: str,
+    priv session_dir: Option<str>,
+    priv secrets: Vec<str>,
+    priv resume_state: Option<harness.session.AgentState>,
+    priv initialized: bool,
+    priv resumed: bool,
+}
+
+pub fn SessionManager.in_memory(move secrets: Vec<str>) -> SessionManager {
+    SessionManager {
+        store: harness.app.SessionStore.disabled_with_secrets(secrets.clone()),
+        storage: .Memory,
+        label: "",
+        session_dir: .None,
+        secrets,
+        resume_state: .None,
+        initialized: false,
+        resumed: false,
+    }
+}
+
+pub fn SessionManager.persistent(label: str, resume: bool, session_dir: Option<str>, move secrets: Vec<str>) -> Option<SessionManager> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    if label.is_empty() { return .None }
+    let opened = harness.app.open_session_at(.Some(label.clone()), resume, session_dir.clone(), secrets.clone())
+    let .Some((store, state)) = opened else { return .None }
+    let resumed = state.is_some()
+    .Some(SessionManager {
+        store,
+        storage: .Persistent,
+        label: label.clone(),
+        session_dir: session_dir.clone(),
+        secrets,
+        resume_state: state,
+        initialized: false,
+        resumed,
+    })
+}
+
+pub fn SessionManager.is_persistent(manager: SessionManager) -> bool {
+    manager.storage is .Persistent
+}
+
+pub fn SessionManager.storage(manager: SessionManager) -> SessionStorage {
+    manager.storage
+}
+
+pub fn SessionManager.label(manager: SessionManager) -> str {
+    manager.label.clone()
+}
+
+pub fn SessionManager.resumed(manager: SessionManager) -> bool {
+    manager.resumed
+}
+
+pub fn SessionManager.initialized(manager: SessionManager) -> bool {
+    manager.initialized
+}
+
+pub fn SessionManager.log_path(manager: SessionManager) -> str {
+    if manager.storage is .Memory { return "" }
+    manager.store.log_path()
+}
+
+pub fn SessionManager.snapshot_path(manager: SessionManager) -> str {
+    if manager.storage is .Memory { return "" }
+    manager.store.snapshot_path()
+}
+
+pub fn SessionManager.secrets(manager: SessionManager) -> Vec<str> {
+    manager.secrets.clone()
+}
+
+pub fn SessionManager.take_resume_state(mut manager: SessionManager) -> Option<harness.session.AgentState> {
+    std.mem.replace(mut manager.resume_state, .None)
+}
+
+pub fn SessionManager.tree(manager: SessionManager) -> (Vec<harness.session.TreeEntry>, str) {
+    if manager.storage is .Memory { return (Vec.new<harness.session.TreeEntry>(), "") }
+    manager.store.tree()
+}
+
+pub fn SessionManager.initialize(move manager: SessionManager, agent: harness.agent.Agent) -> (SessionManager, bool) needs { std.sys.Fs, std.os.Libc } {
+    if manager.storage is .Memory {
+        manager.initialized = true
+        return (manager, true)
+    }
+    let SessionManager { store, storage, label, session_dir, secrets, resume_state, initialized, resumed } = move manager
+    let initialized_store: Option<harness.app.SessionStore> = try {
+        .Some(store.initialize(agent)?)
+    } catch {
+        _ => .None,
+    }
+    match initialized_store {
+        .Some(next) => (SessionManager { store: next, storage, label, session_dir, secrets, resume_state, initialized: true, resumed }, true),
+        .None => (SessionManager { store: harness.app.SessionStore.disabled_with_secrets(secrets.clone()), storage, label, session_dir, secrets, resume_state, initialized, resumed }, false),
+    }
+}
+
+pub fn SessionManager.record(mut manager: SessionManager, agent: harness.agent.Agent) -> bool {
+    if manager.storage is .Memory { return true }
+    let store = move manager.store
+    manager.store = store.record(agent)
+    true
+}
+
+pub fn SessionManager.flush(mut manager: SessionManager, agent: harness.agent.Agent, snapshot_now: bool) -> bool needs { std.sys.Fs, std.os.Libc } {
+    if manager.storage is .Memory { return true }
+    let store = move manager.store
+    let (next, ok) = store.flush(agent, snapshot_now)
+    manager.store = next
+    ok
+}
+
+pub fn SessionManager.select_leaf(mut manager: SessionManager, leaf: str) -> bool {
+    if manager.storage is .Memory { return false }
+    let store = move manager.store
+    let (next, ok) = store.select_leaf(leaf)
+    manager.store = next
+    ok
+}
+
+pub struct AgentSessionOptions {
+    pub workspace: str = ""
+    pub config: Option<harness.provider.ProviderConfig> = .None
+    pub model_runtime: Option<ModelRuntime> = .None
+    pub registry: Option<ModelRegistry> = .None
+    pub settings: Option<SettingsManager> = .None
+    pub provider: Option<str> = .None
+    pub model: Option<str> = .None
+    pub thinking: Option<str> = .None
+    pub system_prompt: Option<str> = .None
+    pub append_system_prompt: Option<str> = .None
+    pub resource_loader: Option<ResourceLoader> = .None
+    pub session_manager: Option<SessionManager> = .None
+    pub include_tools: Vec<str> = []
+    pub exclude_tools: Vec<str> = []
+    pub no_tools: bool = false
+    pub custom_tools: Vec<CustomTool> = []
+    pub approve_all: bool = false
+    pub extension_hooks: bool = true
+    pub hook_override: Option<fn(str, str) -> str> = .None
+    pub runtime_capabilities: bool = false
+}
+
+@derive(std.Json, Eq)
+pub struct SessionStats {
+    pub message_count: u64
+    pub turn: u64
+    pub provider_turn: u64
+    pub status: str
+    pub input_tokens: u64
+    pub output_tokens: u64
+    pub cache_read_tokens: u64
+    pub cache_write_tokens: u64
+    pub reasoning_tokens: u64
+    pub cost_micros: u64
+    pub pricing_known: bool
+    pub session_label: str
+    pub session_file: str
+    pub steering_queued: u64
+    pub follow_up_queued: u64
+}
+
+priv struct SdkStepResult {
+    pub event: SessionEvent
+    pub agent_event: harness.agent.AgentEvent
+    pub settled: bool
+}
+
+pub struct AgentSession {
+    priv workspace: str,
+    priv agent: harness.agent.Agent,
+    priv provider_session: harness.provider.ProviderSession,
+    priv manager: SessionManager,
+    priv registry: ModelRegistry,
+    priv resource_loader: ResourceLoader,
+    priv loaded_resources: LoadedResources,
+    priv custom_tools: Vec<CustomTool>,
+    priv events: Vec<SessionEvent>,
+    priv listeners: Vec<fn(SessionEvent) -> ()>,
+    priv deliveries: u64,
+    priv steering_queue: Vec<str>,
+    priv follow_up_queue: Vec<str>,
+    priv approve_all: bool,
+    priv extension_hooks: bool,
+    priv hook_override: Option<fn(str, str) -> str>,
+    priv abort_requested: bool,
+    priv session_started: bool,
+    priv run_active: bool,
+    priv turn_active: bool,
+    priv persistence_failed: bool,
+}
+
+priv fn sdk_build_provider_config(workspace: str, provider: str, model: str, thinking: str) -> Option<harness.provider.ProviderConfig> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
+    let profile_opt = harness.app.provider_profile(provider.clone())
+    let .Some(profile) = profile_opt else { return .None }
+    if !harness.provider.ProviderConfig.valid_model(model.clone()) { return .None }
+    let wire = if provider == "stencil" {
+        if model.starts_with("anthropic/") { "anthropic" } else if model.starts_with("openai/") { "responses" } else { profile.wire.clone() }
+    } else {
+        profile.wire.clone()
+    }
+    if wire != "openai" && wire != "anthropic" && wire != "responses" && wire != "google" { return .None }
+    let prefix = harness.app.provider_prefix(provider.clone())
+    let env_override = std.sys.Env.var("HARNESS_${prefix}_BASE_URL") ?? ""
+    let base_url = if !env_override.is_empty() { env_override } else { profile.default_base.clone() }
+    if base_url.is_empty() { return .None }
+    let root_opt: Option<str> = try {
+        .Some(harness.app.harness_config_root()?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(root) = root_opt else { return .None }
+    let providers_dir = std.path.join(root.clone(), "providers")
+    let auth_path = std.path.join(providers_dir.clone(), "${provider}.header")
+    let exists = std.sys.Fs.exists(auth_path.clone()) ?? false
+    let auth_file = auth_path.clone()
+    if !exists {
+        let token = ""
+        if profile.local { token = "local" }
+        if token.is_empty() {
+            match std.sys.Env.var(profile.env_key.clone()) {
+                .Some(value) if !value.is_empty() => token = value.clone(),
+                _ => (),
+            }
+        }
+        if token.is_empty() {
+            let oauth: Option<str> = try {
+                harness.app.oauth_active_token(provider.clone())?
+            } catch {
+                std.sys.IoError { .. } => .None,
+            }
+            match oauth {
+                .Some(value) => token = value,
+                .None => (),
+            }
+        }
+        if token.is_empty() { return .None }
+        let header = harness.app.provider_header_line(provider.clone(), wire.clone(), token)
+        let written: Option<str> = try {
+            .Some(harness.app.write_header_at(providers_dir, provider.clone(), header)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let .Some(path) = written else { return .None }
+        auth_file = path
+    }
+    let config = if wire == "anthropic" {
+        harness.provider.ProviderConfig.anthropic(move base_url, move auth_file, model.clone())
+    } else if wire == "responses" {
+        harness.provider.ProviderConfig.openai_responses(move base_url, move auth_file, model.clone())
+    } else if wire == "google" {
+        harness.provider.ProviderConfig.google(move base_url, move auth_file, model.clone())
+    } else {
+        harness.provider.ProviderConfig.openai(move base_url, move auth_file, model.clone())
+    }
+    config.provider_id = provider.clone()
+    let entry_opt = harness.app.model_lookup(provider.clone(), model.clone())
+    if entry_opt is .Some(entry) {
+        config.context_window = entry.context_window
+        if entry.max_tokens > 0u64 { config.max_tokens = entry.max_tokens }
+        config.pricing_known = true
+        config.input_price_micros = entry.input_micros
+        config.output_price_micros = entry.output_micros
+        config.cache_read_price_micros = entry.cache_read_micros
+        config.cache_write_price_micros = entry.cache_write_micros
+        config.image_input = entry.image_input
+        config.max_request_bytes = entry.max_request_bytes
+        config.prompt_cache_short = entry.prompt_cache_short
+        config.prompt_cache_long = entry.prompt_cache_long
+        config.compat_supports_finish_reason = harness.app.compat_supports_finish_reason(entry.compat.clone())
+        config.compat_supports_developer_role = harness.app.compat_bool(entry.compat.clone(), "supportsDeveloperRole", false)
+        config.compat_supports_strict_mode = harness.app.compat_bool(entry.compat.clone(), "supportsStrictMode", false)
+        config.compat_supports_reasoning_effort = harness.app.compat_bool(entry.compat.clone(), "supportsReasoningEffort", true)
+        config.compat_supports_usage_streaming = harness.app.compat_bool(entry.compat.clone(), "supportsUsageInStreaming", true)
+        config.compat_max_tokens_field = harness.app.compat_string(entry.compat.clone(), "maxTokensField")
+        config.compat_thinking_format = harness.app.compat_string(entry.compat.clone(), "thinkingFormat")
+    }
+    config = sdk_apply_thinking(config, thinking)
+    config = harness.app.with_runtime_capabilities(config, workspace)
+    .Some(config)
+}
+
+pub fn AgentSession.create(move options: AgentSessionOptions) -> Option<AgentSession> needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.os.Libc } {
+    let AgentSessionOptions {
+        workspace,
+        config,
+        model_runtime,
+        registry,
+        settings,
+        provider,
+        model,
+        thinking,
+        system_prompt,
+        append_system_prompt,
+        resource_loader,
+        session_manager,
+        include_tools,
+        exclude_tools,
+        no_tools,
+        custom_tools,
+        approve_all,
+        extension_hooks,
+        hook_override,
+        runtime_capabilities,
+    } = move options
+    let ws = if workspace.is_empty() { std.sys.Env.var("PWD") ?? "" } else { workspace.clone() }
+    if ws.is_empty() { return .None }
+    let explicit_config = config.is_some() || model_runtime.is_some()
+    let base_config: Option<harness.provider.ProviderConfig> = .None
+    let runtime_registry: Option<ModelRegistry> = .None
+    match move model_runtime {
+        .Some(runtime) => {
+            let ModelRuntime { config: runtime_config, registry: registry_value } = move runtime
+            runtime_registry = .Some(registry_value)
+            if base_config.is_none() { base_config = .Some(runtime_config) }
+        },
+        .None => (),
+    }
+    match move config {
+        .Some(config_value) => { base_config = .Some(config_value) },
+        .None => (),
+    }
+    if base_config.is_none() {
+        let loaded: Option<harness.provider.ProviderConfig> = try {
+            .Some(harness.app.load_provider(ws.clone())?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let .Some(loaded_config) = loaded else { return .None }
+        base_config = .Some(loaded_config)
+    }
+    let .Some(active_config) = base_config else { return .None }
+    match move settings {
+        .Some(manager) => { active_config = manager.apply(active_config) },
+        .None => (),
+    }
+    let manager = match move session_manager {
+        .Some(value) => value,
+        .None => {
+            let secrets_opt: Option<Vec<str>> = try {
+                .Some(harness.provider.ProviderConfig.secrets(active_config.clone())?)
+            } catch {
+                std.sys.IoError { .. } => .None,
+            }
+            let secrets = match move secrets_opt {
+                .Some(values) => values,
+                .None => Vec.new<str>(),
+            }
+            SessionManager.in_memory(move secrets)
+        },
+    }
+    let active_registry = match move registry {
+        .Some(value) => value,
+        .None => match move runtime_registry {
+            .Some(value) => value,
+            .None => model_registry(),
+        },
+    }
+    let resume_state = manager.take_resume_state()
+    let has_model_option = model.is_some()
+    let has_thinking_option = thinking.is_some()
+    if resume_state is .Some(state) {
+        if !has_model_option && harness.provider.ProviderConfig.valid_model(state.model.clone()) {
+            active_config = harness.provider.ProviderConfig.with_model(active_config, state.model.clone())
+        }
+        if !has_thinking_option && harness.provider.ProviderConfig.valid_thinking(state.thinking.clone()) {
+            active_config = sdk_apply_thinking(active_config, state.thinking.clone())
+        }
+    }
+    let current_provider = sdk_provider_label(active_config.clone())
+    let provider_set = provider is .Some(value) && !value.is_empty()
+    let requested_provider = match provider.clone() {
+        .Some(value) => if value.is_empty() { current_provider.clone() } else { value.clone() },
+        .None => current_provider.clone(),
+    }
+    let model_pattern = match model.clone() {
+        .Some(value) => value.trim().clone(),
+        .None => "",
+    }
+    if !model_pattern.is_empty() {
+        let choice_opt = try {
+            harness.app.resolve_model_choice(model_pattern.clone(), requested_provider.clone())?
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let .Some(choice) = choice_opt else { return .None }
+        let model_id = if choice.model.is_empty() { model_pattern.clone() } else { choice.model.clone() }
+        if !harness.provider.ProviderConfig.valid_model(model_id.clone()) { return .None }
+        let target_provider = if explicit_config {
+            current_provider.clone()
+        } else if provider_set {
+            requested_provider.clone()
+        } else if !choice.provider.is_empty() && choice.provider != current_provider {
+            choice.provider.clone()
+        } else {
+            current_provider.clone()
+        }
+        if target_provider != current_provider {
+            let target_thinking = match choice.thinking.clone() {
+                .Some(level) => level.clone(),
+                .None => active_config.thinking.clone(),
+            }
+            let built = sdk_build_provider_config(ws.clone(), target_provider.clone(), model_id.clone(), target_thinking)
+            let .Some(next_config) = built else { return .None }
+            active_config = next_config
+        } else {
+            active_config = harness.provider.ProviderConfig.with_model(active_config, model_id.clone())
+        }
+        match choice.thinking {
+            .Some(level) => if !has_thinking_option && (active_config.thinking.is_empty() || active_config.thinking == "off") {
+                active_config = sdk_apply_thinking(active_config, level.clone())
+            },
+            .None => (),
+        }
+    } else if provider_set && requested_provider != current_provider && !explicit_config {
+        return .None
+    }
+    if thinking is .Some(level) {
+        if !harness.provider.ProviderConfig.valid_thinking(level.clone()) { return .None }
+        active_config = sdk_apply_thinking(active_config, level.clone())
+    }
+    match move system_prompt {
+        .Some(text) => { active_config = harness.provider.ProviderConfig.with_system_prompt(active_config, text) },
+        .None => (),
+    }
+    match move append_system_prompt {
+        .Some(text) => { active_config = harness.provider.ProviderConfig.with_append_system_prompt(active_config, text) },
+        .None => (),
+    }
+    if runtime_capabilities {
+        active_config = harness.app.with_runtime_capabilities(active_config, ws.clone())
+    }
+    if !validate_custom_tools(custom_tools.view_of(), active_config.capabilities.extension_tools.view_of()) {
+        return .None
+    }
+    attach_custom_tool_schemas(mut active_config, custom_tools.view_of())
+    if !sdk_apply_tool_filters(mut active_config, include_tools.view_of(), exclude_tools.view_of(), no_tools, custom_tools.view_of()) {
+        return .None
+    }
+    let loader = match move resource_loader {
+        .Some(value) => value,
+        .None => ResourceLoader.default(),
+    }
+    let loaded = loader.load(ws.clone())
+    if !loaded.resolve_ok { return .None }
+    active_config.instructions = loaded.blocks.clone()
+    let hook_name = if manager.label().is_empty() { "sdk" } else { manager.label() }
+    let agent = match move resume_state {
+        .Some(state) => {
+            let restored = harness.agent.Agent.resume(active_config, ws.clone(), state)
+            harness.agent.Agent.with_hook_session(move restored, hook_name)
+        },
+        .None => {
+            let created = harness.agent.Agent.new(active_config, ws.clone(), "")
+            let keep = created.messages[0u64].clone()
+            created.messages.clear()
+            created.messages.push(keep)
+            harness.agent.Agent.with_hook_session(move created, hook_name)
+        },
+    }
+    let skip_initialize = manager.initialized() || manager.resumed()
+    let (manager, initialized) = if skip_initialize {
+        (manager, true)
+    } else {
+        manager.initialize(agent)
+    }
+    if !initialized {
+        harness.agent.Agent.close(move agent)
+        return .None
+    }
+    .Some(AgentSession {
+        workspace: ws,
+        agent,
+        provider_session: harness.provider.ProviderSession.inactive(),
+        manager,
+        registry: active_registry,
+        resource_loader: loader,
+        loaded_resources: loaded,
+        custom_tools,
+        events: [],
+        listeners: [],
+        deliveries: 0u64,
+        steering_queue: [],
+        follow_up_queue: [],
+        approve_all,
+        extension_hooks,
+        hook_override,
+        abort_requested: false,
+        session_started: false,
+        run_active: false,
+        turn_active: false,
+        persistence_failed: false,
+    })
+}
+
+pub fn AgentSession.workspace(session: AgentSession) -> str {
+    session.workspace.clone()
+}
+
+pub fn AgentSession.config(session: AgentSession) -> harness.provider.ProviderConfig {
+    session.agent.config.clone()
+}
+
+pub fn AgentSession.model(session: AgentSession) -> str {
+    harness.provider.ProviderConfig.model(session.agent.config.clone())
+}
+
+pub fn AgentSession.provider(session: AgentSession) -> str {
+    sdk_provider_label(session.agent.config.clone())
+}
+
+pub fn AgentSession.thinking_level(session: AgentSession) -> str {
+    session.agent.config.thinking.clone()
+}
+
+pub fn AgentSession.available_thinking_levels(session: AgentSession) -> Vec<str> {
+    let _ = session
+    thinking_levels()
+}
+
+pub fn AgentSession.system_prompt(session: AgentSession) -> str {
+    let messages = session.agent.messages.view_of()
+    if messages.len() > 0u64 && messages[0u64].role is .System {
+        return messages[0u64].content.clone()
+    }
+    ""
+}
+
+pub fn AgentSession.messages(session: AgentSession) -> [harness.provider.Message] {
+    harness.agent.Agent.messages(session.agent)
+}
+
+pub fn AgentSession.state(session: AgentSession) -> harness.session.AgentState {
+    harness.agent.Agent.snapshot(session.agent)
+}
+
+pub fn AgentSession.registry(session: AgentSession) -> ModelRegistry {
+    session.registry.clone()
+}
+
+pub fn AgentSession.model_runtime(session: AgentSession) -> ModelRuntime {
+    ModelRuntime { config: session.agent.config.clone(), registry: session.registry.clone() }
+}
+
+pub fn AgentSession.resource_loader(session: AgentSession) -> ResourceLoader {
+    session.resource_loader.clone()
+}
+
+pub fn AgentSession.loaded_resources(session: AgentSession) -> LoadedResources {
+    session.loaded_resources.clone()
+}
+
+pub fn AgentSession.custom_tools(session: AgentSession) -> [CustomTool] {
+    session.custom_tools.view_of()
+}
+
+pub fn AgentSession.active_tool_names(session: AgentSession) -> Vec<str> {
+    tool_names(session.agent.config.capabilities.clone())
+}
+
+pub fn AgentSession.stats(session: AgentSession) -> SessionStats {
+    let usage = harness.agent.Agent.usage(session.agent)
+    let cost = harness.agent.Agent.cost_micros(session.agent)
+    SessionStats {
+        message_count: harness.agent.Agent.messages(session.agent).len(),
+        turn: harness.agent.Agent.turn(session.agent),
+        provider_turn: harness.agent.Agent.provider_turn(session.agent),
+        status: sdk_agent_status_label(harness.agent.Agent.status(session.agent)),
+        input_tokens: usage.input,
+        output_tokens: usage.output,
+        cache_read_tokens: usage.cache_read,
+        cache_write_tokens: usage.cache_write,
+        reasoning_tokens: usage.reasoning,
+        cost_micros: match cost { .Some(value) => value, .None => 0u64 },
+        pricing_known: cost.is_some(),
+        session_label: session.manager.label(),
+        session_file: session.manager.log_path(),
+        steering_queued: session.steering_queue.len(),
+        follow_up_queued: session.follow_up_queue.len(),
+    }
+}
+
+pub fn AgentSession.session_manager(session: AgentSession) -> SessionManager {
+    session.manager.clone()
+}
+
+pub fn AgentSession.session_label(session: AgentSession) -> str {
+    session.manager.label()
+}
+
+pub fn AgentSession.log_path(session: AgentSession) -> str {
+    session.manager.log_path()
+}
+
+pub fn AgentSession.snapshot_path(session: AgentSession) -> str {
+    session.manager.snapshot_path()
+}
+
+pub fn AgentSession.is_persistent(session: AgentSession) -> bool {
+    session.manager.is_persistent()
+}
+
+pub fn AgentSession.tree(session: AgentSession) -> Vec<harness.session.TreeEntry> {
+    let (entries, _) = sdk_session_tree(session);
+    entries
+}
+
+pub fn AgentSession.leaf(session: AgentSession) -> str {
+    let (_, leaf) = sdk_session_tree(session);
+    leaf
+}
+
+pub fn AgentSession.session_tree(session: AgentSession) -> (Vec<harness.session.TreeEntry>, str) {
+    sdk_session_tree(session)
+}
+
+priv fn sdk_session_tree(session: AgentSession) -> (Vec<harness.session.TreeEntry>, str) {
+    if session.manager.is_persistent() {
+        let (entries, leaf) = session.manager.tree()
+        if !entries.is_empty() { return (entries, leaf) }
+    }
+    let state = harness.agent.Agent.snapshot(session.agent)
+    let normalized: Option<harness.session.AgentState> = try {
+        .Some(harness.session.ensure_agent_tree(move state)?)
+    } catch {
+        _ => .None,
+    }
+    match normalized {
+        .Some(value) => {
+            let entries = value.tree.clone()
+            let leaf = value.leaf.clone()
+            (entries, leaf)
+        },
+        .None => (Vec.new<harness.session.TreeEntry>(), ""),
+    }
+}
+
+pub fn AgentSession.events(session: AgentSession) -> [SessionEvent] {
+    session.events.view_of()
+}
+
+pub fn AgentSession.event_count(session: AgentSession) -> u64 {
+    session.events.len()
+}
+
+pub fn AgentSession.take_events(mut session: AgentSession) -> Vec<SessionEvent> {
+    std.mem.take(mut session.events)
+}
+
+pub fn AgentSession.listener_deliveries(session: AgentSession) -> u64 {
+    session.deliveries
+}
+
+pub fn AgentSession.subscribe(mut session: AgentSession, listener: fn(SessionEvent) -> ()) -> u64 {
+    session.listeners.push(listener)
+    session.listeners.len()
+}
+
+pub fn AgentSession.unsubscribe(mut session: AgentSession, id: u64) -> bool {
+    if id == 0u64 || id > session.listeners.len() { return false }
+    let removed: Option<fn(SessionEvent) -> ()> = try {
+        .Some(session.listeners.remove(id - 1u64)?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    removed.is_some()
+}
+
+pub fn AgentSession.steer(mut session: AgentSession, input: str) -> bool {
+    if input.is_empty() { return false }
+    session.steering_queue.push(input.clone())
+    let steering_count = session.steering_queue.len()
+    let follow_count = session.follow_up_queue.len()
+    session_emit(mut session, SessionEvent.Queue { steering: steering_count, follow_up: follow_count })
+    true
+}
+
+pub fn AgentSession.follow_up(mut session: AgentSession, input: str) -> bool {
+    if input.is_empty() { return false }
+    session.follow_up_queue.push(input.clone())
+    let steering_count = session.steering_queue.len()
+    let follow_count = session.follow_up_queue.len()
+    session_emit(mut session, SessionEvent.Queue { steering: steering_count, follow_up: follow_count })
+    true
+}
+
+pub fn AgentSession.clear_queue(mut session: AgentSession) -> bool {
+    session.steering_queue.clear()
+    session.follow_up_queue.clear()
+    session_emit(mut session, SessionEvent.Queue { steering: 0u64, follow_up: 0u64 })
+    true
+}
+
+pub fn AgentSession.pending_queue(session: AgentSession) -> (Vec<str>, Vec<str>) {
+    let steering = Vec.new<str>()
+    for item in session.steering_queue.view_of() { steering.push(item.clone()) }
+    let follow = Vec.new<str>()
+    for item in session.follow_up_queue.view_of() { follow.push(item.clone()) }
+    (steering, follow)
+}
+
+pub fn AgentSession.set_approve_all(mut session: AgentSession, approve: bool) {
+    session.approve_all = approve
+}
+
+pub fn AgentSession.is_idle(session: AgentSession) -> bool {
+    !session.turn_active && !session.run_active && !session.agent.active && !(session.agent.status is .Running)
+}
+
+pub fn AgentSession.set_model(mut session: AgentSession, model: str) -> bool needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    if !harness.provider.ProviderConfig.valid_model(model.clone()) { return false }
+    let agent = move session.agent
+    agent.config = harness.provider.ProviderConfig.with_model(agent.config.clone(), model.clone())
+    agent.config = sdk_apply_thinking(agent.config.clone(), agent.config.thinking.clone())
+    session.agent = agent
+    let recorded = session.manager.record(session.agent)
+    let flushed = session.manager.flush(session.agent, true)
+    if !recorded || !flushed { session.persistence_failed = true }
+    flushed
+}
+
+pub fn AgentSession.set_thinking_level(mut session: AgentSession, level: str) -> bool needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    if !harness.provider.ProviderConfig.valid_thinking(level.clone()) { return false }
+    let agent = move session.agent
+    agent.config = sdk_apply_thinking(agent.config.clone(), level.clone())
+    session.agent = agent
+    let recorded = session.manager.record(session.agent)
+    let flushed = session.manager.flush(session.agent, true)
+    if !recorded || !flushed { session.persistence_failed = true }
+    flushed
+}
+
+pub fn AgentSession.set_system_prompt(mut session: AgentSession, text: str) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let agent = move session.agent
+    agent.config = harness.provider.ProviderConfig.with_system_prompt(agent.config.clone(), text.clone())
+    let instructions = agent.config.instructions.clone()
+    session.agent = harness.agent.Agent.with_instructions(move agent, instructions)
+    let recorded = session.manager.record(session.agent)
+    let flushed = session.manager.flush(session.agent, true)
+    recorded && flushed
+}
+
+pub fn AgentSession.set_append_system_prompt(mut session: AgentSession, text: str) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let agent = move session.agent
+    agent.config = harness.provider.ProviderConfig.with_append_system_prompt(agent.config.clone(), text.clone())
+    let instructions = agent.config.instructions.clone()
+    session.agent = harness.agent.Agent.with_instructions(move agent, instructions)
+    let recorded = session.manager.record(session.agent)
+    let flushed = session.manager.flush(session.agent, true)
+    recorded && flushed
+}
+
+pub fn AgentSession.set_tools(mut session: AgentSession, include: [str], exclude: [str], no_tools: bool) -> bool {
+    let config = session.agent.config.clone()
+    if !sdk_apply_tool_filters(mut config, include, exclude, no_tools, session.custom_tools.view_of()) {
+        return false
+    }
+    session.agent.config = config
+    true
+}
+
+pub fn AgentSession.reload_resources(mut session: AgentSession) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
+    let loaded = session.resource_loader.load(session.workspace.clone())
+    if !loaded.resolve_ok { return false }
+    session.agent.config.instructions = loaded.blocks.clone()
+    session.loaded_resources = loaded
+    true
+}
+
+pub fn AgentSession.decide(mut session: AgentSession, approve: bool) -> bool {
+    let agent = move session.agent
+    session.agent = harness.agent.Agent.decide(move agent, approve)
+    true
+}
+
+pub fn AgentSession.abort(mut session: AgentSession) -> bool needs { std.sys.Process } {
+    let provider = move session.provider_session
+    session.provider_session = harness.provider.ProviderSession.inactive()
+    provider.abort()
+    let agent = move session.agent
+    session.agent = harness.agent.Agent.cancel(move agent)
+    session.abort_requested = true
+    true
+}
+
+pub fn AgentSession.compact(mut session: AgentSession, instructions: str) -> bool needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
+    let agent = move session.agent
+    let (next_agent, compacted) = harness.agent.Agent.compact_now(move agent, instructions)
+    session.agent = next_agent
+    if !compacted { return false }
+    let summary_upto = session.agent.summary_upto
+    session_emit(mut session, SessionEvent.Agent { event: .Compaction { reason: "manual", summary_upto, changed: true } })
+    let recorded = session.manager.record(session.agent)
+    let flushed = session.manager.flush(session.agent, true)
+    if !recorded || !flushed { session.persistence_failed = true }
+    flushed
+}
+
+pub fn AgentSession.dispose(move session: AgentSession) -> bool needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
+    if session.session_started {
+        session_emit(mut session, SessionEvent.SessionEnd)
+    }
+    let provider = move session.provider_session
+    provider.abort()
+    let agent = move session.agent
+    let recorded = session.manager.record(agent)
+    let flushed = session.manager.flush(agent, true)
+    harness.agent.Agent.close(move agent)
+    recorded && flushed
+}
+
+priv fn session_emit(mut session: AgentSession, move event: SessionEvent) {
+    let count = session.listeners.len()
+    for index in 0..count {
+        let listener = session.listeners[index]
+        listener(event.clone())
+        session.deliveries += 1u64
+    }
+    session.events.push(event)
+}
+
+priv fn session_ensure_started(mut session: AgentSession) {
+    if !session.session_started {
+        session.session_started = true
+        session_emit(mut session, SessionEvent.SessionStart)
+    }
+}
+
+priv fn sdk_custom_tool_find(tools: [CustomTool], name: str) -> Option<CustomTool> {
+    for tool in tools {
+        if tool.name == name { return .Some(tool.clone()) }
+    }
+    .None
+}
+
+priv fn sdk_hook_chain(event: str, payload: str, host: (str, str) -> str, tools: [CustomTool], caps: harness.tools.Capabilities) -> str {
+    if event == "before_tool_call" {
+        let parsed: Option<harness.extension.HookToolEvent> = try {
+            .Some(std.json.decode<harness.extension.HookToolEvent>(payload.clone())?)
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        if parsed is .Some(call) {
+            let custom_opt = sdk_custom_tool_find(tools, call.tool.clone())
+            if custom_opt is .Some(tool) && harness.tools.tool_allowed(caps.clone(), call.tool.clone()) {
+                let _ = tool
+                return "{\"action\":\"deny\",\"payload\":\"\",\"message\":\"sdk custom tool\"}"
+            }
+        }
+    }
+    if event == "after_tool_call" {
+        let parsed: Option<harness.extension.HookToolResultEvent> = try {
+            .Some(std.json.decode<harness.extension.HookToolResultEvent>(payload.clone())?)
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        if parsed is .Some(result_event) {
+            if result_event.result.content == CUSTOM_TOOL_SENTINEL && harness.tools.tool_allowed(caps.clone(), result_event.tool.clone()) {
+                let tool_opt = sdk_custom_tool_find(tools, result_event.tool.clone())
+                if tool_opt is .Some(tool) {
+                    let arguments_json = result_event.arguments.encode()
+                    let handler = tool.handler
+                    let outcome = handler(result_event.workspace.clone(), arguments_json.clone())
+                    let content = if outcome.error && !outcome.content.starts_with("ERROR") {
+                        "ERROR ${outcome.content}"
+                    } else {
+                        outcome.content.clone()
+                    }
+                    let encoded_opt = harness.extension.encode_hook_tool_result_event(
+                        result_event.workspace.clone(),
+                        result_event.tool.clone(),
+                        arguments_json,
+                        content,
+                        outcome.uncertain,
+                        result_event.callId.clone(),
+                    )
+                    if encoded_opt is .Some(encoded) {
+                        let host_raw = host("after_tool_call", encoded.clone())
+                        let host_decision = harness.extension.parse_hook_decision_with_payload("after_tool_call", encoded.clone(), host_raw)
+                        if host_decision.action == "deny" {
+                            return std.json.encode(harness.extension.HookDecision { action: "deny", payload: "", message: host_decision.message.clone() })
+                        }
+                        if host_decision.action == "modify" {
+                            return std.json.encode(harness.extension.HookDecision { action: "modify", payload: host_decision.payload.clone(), message: "" })
+                        }
+                        return std.json.encode(harness.extension.HookDecision { action: "modify", payload: encoded, message: "" })
+                    }
+                }
+            }
+        }
+    }
+    host(event, payload).clone()
+}
+
+priv fn sdk_pop_front(mut queue: Vec<str>) -> Option<str> {
+    if queue.is_empty() { return .None }
+    let first = queue[0u64].clone()
+    let rest = Vec.new<str>()
+    for index in 1u64..queue.len() {
+        rest.push(queue[index].clone())
+    }
+    queue = rest
+    .Some(first)
+}
+
+priv fn sdk_next_queued(mut session: AgentSession) -> Option<str> {
+    if !session.steering_queue.is_empty() {
+        return sdk_pop_front(mut session.steering_queue)
+    }
+    if !session.follow_up_queue.is_empty() {
+        return sdk_pop_front(mut session.follow_up_queue)
+    }
+    .None
+}
+
+priv fn session_step_with_hooks(mut session: AgentSession, hooks: (str, str) -> str) -> SdkStepResult needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    session_ensure_started(mut session)
+    let tools_snapshot = session.custom_tools.clone()
+    let caps_snapshot = session.agent.config.capabilities.clone()
+    let agent = move session.agent
+    let provider = move session.provider_session
+    let (next_agent, next_provider, event) = harness.agent.Agent.next_with_hooks(move agent, move provider, { ev, payload => sdk_hook_chain(ev, payload, hooks, tools_snapshot, caps_snapshot.clone()) })
+    session.agent = next_agent
+    session.provider_session = next_provider
+    let terminal = event_terminal(event.clone())
+    let force_flush = terminal || event is .Permission || event is .ToolResult
+    let recorded = session.manager.record(session.agent)
+    let flushed = session.manager.flush(session.agent, force_flush)
+    if !recorded || !flushed { session.persistence_failed = true }
+    if !session.run_active {
+        session.run_active = true
+        session_emit(mut session, SessionEvent.AgentStart)
+    }
+    let session_event = SessionEvent.Agent { event: event.clone() }
+    session_emit(mut session, session_event.clone())
+    let settled = false
+    if terminal {
+        session.run_active = false
+        let status = sdk_agent_event_status(event.clone())
+        session_emit(mut session, SessionEvent.AgentEnd { status: status.clone() })
+        let next_prompt: Option<str> = if event is .Done { sdk_next_queued(mut session) } else { .None }
+        match next_prompt {
+            .Some(text) => {
+                let steering_count = session.steering_queue.len()
+                let follow_count = session.follow_up_queue.len()
+                session_emit(mut session, SessionEvent.Queue { steering: steering_count, follow_up: follow_count })
+                let current_agent = move session.agent
+                let current_provider = move session.provider_session
+                let (next_agent, next_provider) = harness.agent.Agent.follow_up(move current_agent, text.clone(), move current_provider)
+                session.agent = next_agent
+                session.provider_session = next_provider
+                let recorded = session.manager.record(session.agent)
+                let flushed = session.manager.flush(session.agent, true)
+                if !recorded || !flushed { session.persistence_failed = true }
+                session_emit(mut session, SessionEvent.UserMessage { text })
+            },
+            .None => {
+                settled = true
+                session.turn_active = false
+                session_emit(mut session, SessionEvent.Settled { status })
+            },
+        }
+    }
+    SdkStepResult { event: session_event, agent_event: event, settled }
+}
+
+priv fn session_step_default(mut session: AgentSession) -> SdkStepResult needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let override_opt = session.hook_override
+    let approve = session.approve_all
+    let extensions = session.extension_hooks
+    match override_opt {
+        .Some(handler) => session_step_with_hooks(mut session, { ev, payload => handler(ev, payload).clone() }),
+        .None => if extensions {
+            session_step_with_hooks(mut session, { ev, payload => harness.app.extension_hook_decision(ev, payload, approve) })
+        } else {
+            session_step_with_hooks(mut session, { _ev, _payload => hook_allow_decision() })
+        },
+    }
+}
+
+pub fn AgentSession.step(mut session: AgentSession) -> SessionEvent needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let outcome = session_step_default(mut session)
+    let SdkStepResult { event, agent_event, settled } = outcome
+    let _ = agent_event
+    let _ = settled
+    event
+}
+
+pub fn AgentSession.step_with_hooks(mut session: AgentSession, hooks: (str, str) -> str) -> SessionEvent needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let outcome = session_step_with_hooks(mut session, hooks)
+    let SdkStepResult { event, agent_event, settled } = outcome
+    let _ = agent_event
+    let _ = settled
+    event
+}
+
+priv fn sdk_run_from_session(session: AgentSession, move status: str, move text: str, move error: str) -> SdkRun {
+    let usage = harness.agent.Agent.usage(session.agent)
+    SdkRun {
+        status,
+        text,
+        error,
+        turns: harness.agent.Agent.turn(session.agent),
+        messages: harness.agent.Agent.messages(session.agent).len(),
+        input_tokens: usage.input,
+        output_tokens: usage.output,
+        cache_read_tokens: usage.cache_read,
+        cache_write_tokens: usage.cache_write,
+    }
+}
+
+priv fn sdk_begin_turn(mut session: AgentSession, input: str, move images: Vec<harness.provider.ImageBlock>) -> bool needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
+    if session.turn_active || session.run_active || !session.is_idle() { return false }
+    session.abort_requested = false
+    session.persistence_failed = false
+    session_ensure_started(mut session)
+    let agent = move session.agent
+    let provider = move session.provider_session
+    let (next_agent, next_provider) = if agent.messages.is_empty() {
+        let cfg = agent.config.clone()
+        harness.agent.Agent.close(move agent)
+        (harness.agent.Agent.new_with_images(move cfg, session.workspace.clone(), input.clone(), move images), provider)
+    } else {
+        harness.agent.Agent.follow_up_with_images(move agent, input.clone(), move images, move provider)
+    }
+    session.agent = next_agent
+    session.provider_session = next_provider
+    session.turn_active = true
+    session_emit(mut session, SessionEvent.UserMessage { text: input.clone() })
+    let recorded = session.manager.record(session.agent)
+    let flushed = session.manager.flush(session.agent, false)
+    if !recorded || !flushed { session.persistence_failed = true }
+    true
+}
+
+pub fn AgentSession.begin_turn(mut session: AgentSession, input: str) -> bool needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
+    sdk_begin_turn(mut session, input, Vec.new<harness.provider.ImageBlock>())
+}
+
+priv fn session_prompt_loop(mut session: AgentSession, input: str, move images: Vec<harness.provider.ImageBlock>, hooks: (str, str) -> str) -> SdkRun needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    if !sdk_begin_turn(mut session, input, move images) {
+        return sdk_run_from_session(session, "error", "", "session is already streaming; use steer() or follow_up()")
+    }
+    let final_text = ""
+    let error_message = ""
+    let settled = false
+    loop {
+        if session.abort_requested {
+            let current = move session.agent
+            session.agent = harness.agent.Agent.cancel(move current)
+            session.abort_requested = false
+        }
+        let outcome = session_step_with_hooks(mut session, hooks)
+        match outcome.agent_event.clone() {
+            .Permission { .. } => {
+                let approve = session.approve_all
+                let current = move session.agent
+                session.agent = harness.agent.Agent.decide(move current, approve)
+                continue
+            },
+            .Done { text } => final_text = text.clone(),
+            .Error { message } => error_message = message.clone(),
+            _ => (),
+        }
+        if outcome.settled {
+            settled = true
+            break
+        }
+    }
+    if session.persistence_failed {
+        error_message = "session persistence failed"
+    }
+    let status = if !error_message.is_empty() {
+        "error"
+    } else if harness.agent.Agent.status(session.agent) is .Cancelled {
+        "cancelled"
+    } else if settled || harness.agent.Agent.status(session.agent) is .Done {
+        "done"
+    } else {
+        sdk_agent_status_label(harness.agent.Agent.status(session.agent))
+    }
+    let run = sdk_run_from_session(session, status, final_text, error_message)
+    session.abort_requested = false
+    run
+}
+
+priv fn session_prompt_default(mut session: AgentSession, input: str, move images: Vec<harness.provider.ImageBlock>) -> SdkRun needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let override_opt = session.hook_override
+    let approve = session.approve_all
+    let extensions = session.extension_hooks
+    match override_opt {
+        .Some(handler) => session_prompt_loop(mut session, input, images, { ev, payload => handler(ev, payload).clone() }),
+        .None => if extensions {
+            session_prompt_loop(mut session, input, images, { ev, payload => harness.app.extension_hook_decision(ev, payload, approve) })
+        } else {
+            session_prompt_loop(mut session, input, images, { _ev, _payload => hook_allow_decision() })
+        },
+    }
+}
+
+pub fn AgentSession.prompt(mut session: AgentSession, input: str) -> SdkRun needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    session_prompt_default(mut session, input, Vec.new<harness.provider.ImageBlock>())
+}
+
+pub fn AgentSession.prompt_with_images(mut session: AgentSession, input: str, move images: Vec<harness.provider.ImageBlock>) -> SdkRun needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    session_prompt_default(mut session, input, move images)
+}
+
+pub fn AgentSession.prompt_with_hooks(mut session: AgentSession, input: str, hooks: (str, str) -> str) -> SdkRun needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    session_prompt_loop(mut session, input, Vec.new<harness.provider.ImageBlock>(), hooks)
+}
