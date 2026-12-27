@@ -1,0 +1,187 @@
+namespace harness.extension
+
+/// Stateful protocol-v2 sidecar session for persistent extension hosts.
+///
+/// Unlike [[serve]], `Session` exposes each framed message so an extension can
+/// keep arbitrary in-memory state across requests, receive host `runtime.tick`
+/// requests while idle, and issue host UI callbacks/notifications at any time.
+/// The host daemon serializes requests to one sidecar, so `next_message` never
+/// races another request while a callback response is being awaited.
+pub struct Session {
+    priv input: std.bytes.Bytes
+    priv next_callback_id: u64
+}
+
+priv fn session_read_message(mut input: std.bytes.Bytes) -> Option<WireMessage> needs { std.sys.Stdio } {
+    loop {
+        if input.len() >= harness.frame.HEADER_LEN {
+            let max_payload = MAX_MESSAGE_BYTES + 4096u64
+            let payload_len: Option<u64> = try { .Some(harness.frame.header_payload_len(input.view_of(), max_payload)?) } catch { _ => .None }
+            let .Some(plen) = payload_len else { return .None }
+            let frame_len = harness.frame.HEADER_LEN + plen
+            if input.len() >= frame_len {
+                let decoded: Option<harness.frame.Decoded> = try { .Some(harness.frame.decode_prefix(input.view_of())?) } catch { _ => .None }
+                let .Some(frame) = decoded else { return .None }
+                let message: Option<WireMessage> = try { .Some(decode_wire_message(frame.payload.view_of())?) } catch { _ => .None }
+                let .Some(decoded_message) = message else { return .None }
+                input.consume(frame.consumed)
+                return .Some(move decoded_message)
+            }
+        }
+        let read: Option<u64> = try { .Some(std.sys.Stdio.read_in(mut input)?) } catch { std.sys.IoError { .. } => .None }
+        let .Some(count) = read else { return .None }
+        if count == 0u64 { return .None }
+    }
+}
+
+priv fn session_write_message(move message: WireMessage) -> bool needs { std.sys.Stdio } {
+    let encoded: Option<Vec<u8>> = try { .Some(encode_wire_message(message)?) } catch { _ => .None }
+    let .Some(payload) = encoded else { return false }
+    let framed: Option<std.bytes.Bytes> = try { .Some(harness.frame.encode(payload.view_of())?) } catch { _ => .None }
+    let .Some(bytes) = framed else { return false }
+    let sent: Option<()> = try {
+        std.sys.Stdio.write_out(bytes.view_of())?
+        .Some(())
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    sent.is_some()
+}
+
+/// Perform the v2 hello handshake advertising `capabilities`. Include
+/// `"runtime"` in `capabilities` to receive host `tick` requests while idle.
+/// Returns `.None` on malformed framing, a non-hello first message, or a write
+/// error.
+pub fn Session.start(capabilities: [str]) -> Option<Session> needs { std.sys.Stdio } {
+    let input = std.bytes.Bytes.new()
+    let first = session_read_message(mut input) ?? return .None
+    let request = match move first {
+        .Request(value) => value,
+        _ => return .None,
+    }
+    if request.operation != "hello" || request.id != 0u64 { return .None }
+    let response_opt: Option<Response> = try { .Some(hello_response_v2(capabilities)?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(response) = response_opt else { return .None }
+    let encoded: Option<Vec<u8>> = try { .Some(encode_response(response)?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(payload) = encoded else { return .None }
+    let framed: Option<std.bytes.Bytes> = try { .Some(harness.frame.encode(payload.view_of())?) } catch { _ => .None }
+    let .Some(bytes) = framed else { return .None }
+    let sent: Option<()> = try {
+        std.sys.Stdio.write_out(bytes.view_of())?
+        .Some(())
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if sent.is_none() { return .None }
+    .Some(Session { input, next_callback_id: 1u64 })
+}
+
+/// Block until the next complete frame arrives or stdin closes.
+pub fn Session.next_message(mut session: Session) -> Option<WireMessage> needs { std.sys.Stdio } {
+    session_read_message(mut session.input)
+}
+
+pub fn Session.respond(mut session: Session, move response: Response) -> bool needs { std.sys.Stdio } {
+    session_write_message(.Response(move response))
+}
+
+pub fn Session.ok(mut session: Session, id: u64, move payload: str) -> bool needs { std.sys.Stdio } {
+    session_write_message(.Response(ok_response_v2(id, move payload)))
+}
+
+pub fn Session.error(mut session: Session, id: u64, move message: str) -> bool needs { std.sys.Stdio } {
+    session_write_message(.Response(error_response_v2(id, move message)))
+}
+
+pub fn Session.notify(mut session: Session, topic: str, payload: str) -> bool needs { std.sys.Stdio } {
+    session.next_callback_id += 1u64
+    let id = session.next_callback_id
+    let note = Notification { version: PROTOCOL_V2, kind: "notification", id, topic: topic.clone(), payload: payload.clone() }
+    session_write_message(.Notification(note))
+}
+
+/// Emit one host callback request and wait for its matching response. While
+/// waiting, a host `cancel` frame ends the wait with `.None`.
+pub fn Session.call_host(mut session: Session, capability: str, operation: str, payload: str) -> Option<CallbackResponse> needs { std.sys.Stdio } {
+    session.next_callback_id += 1u64
+    let id = session.next_callback_id
+    let request = CallbackRequest { version: PROTOCOL_V2, kind: "callback", id, capability: capability.clone(), operation: operation.clone(), payload: payload.clone() }
+    if !session_write_message(.Callback(request)) { return .None }
+    loop {
+        let message = session_read_message(mut session.input) ?? return .None
+        match move message {
+            .CallbackResponse(response) => {
+                if response.id == id { return .Some(response) }
+                return .None
+            },
+            .Request(_) => return .None,
+            .Cancel(_) => return .None,
+            .Notification(_) | .Stream(_) | .Response(_) | .Callback(_) => (),
+        }
+    }
+}
+
+priv fn session_json_mime_lines(lines: [str]) -> str {
+    let out = "["
+    for index in 0..lines.len() {
+        if index > 0u64 { out.push(",") }
+        out.push(std.json.encode<str>(lines[index]))
+    }
+    out.push("]")
+    out
+}
+
+pub fn Session.ui_notify(mut session: Session, notify_type: str, message: str) -> bool needs { std.sys.Stdio } {
+    let payload = "{\"notifyType\":${std.json.encode<str>(notify_type)},\"message\":${std.json.encode<str>(message)}}"
+    session.notify("ui.notify", payload)
+}
+
+pub fn Session.ui_set_status(mut session: Session, key: str, text: str) -> bool needs { std.sys.Stdio } {
+    let payload = "{\"statusKey\":${std.json.encode<str>(key)},\"statusText\":${std.json.encode<str>(text)}}"
+    session.notify("ui.setStatus", payload)
+}
+
+pub fn Session.ui_set_widget(mut session: Session, key: str, lines: [str]) -> bool needs { std.sys.Stdio } {
+    let payload = "{\"widgetKey\":${std.json.encode<str>(key)},\"widgetLines\":${session_json_mime_lines(lines)}}"
+    session.notify("ui.setWidget", payload)
+}
+
+pub fn Session.ui_set_header(mut session: Session, lines: [str]) -> bool needs { std.sys.Stdio } {
+    let payload = "{\"lines\":${session_json_mime_lines(lines)}}"
+    session.notify("ui.setHeader", payload)
+}
+
+pub fn Session.ui_set_footer(mut session: Session, lines: [str]) -> bool needs { std.sys.Stdio } {
+    let payload = "{\"lines\":${session_json_mime_lines(lines)}}"
+    session.notify("ui.setFooter", payload)
+}
+
+pub fn Session.ui_set_title(mut session: Session, title: str) -> bool needs { std.sys.Stdio } {
+    let payload = "{\"title\":${std.json.encode<str>(title)}}"
+    session.notify("ui.setTitle", payload)
+}
+
+pub fn Session.ui_set_editor_text(mut session: Session, text: str) -> bool needs { std.sys.Stdio } {
+    let payload = "{\"text\":${std.json.encode<str>(text)}}"
+    session.notify("ui.set_editor_text", payload)
+}
+
+pub fn Session.ui_select(mut session: Session, title: str, options: [str]) -> Option<CallbackResponse> needs { std.sys.Stdio } {
+    let payload = "{\"title\":${std.json.encode<str>(title)},\"options\":${session_json_mime_lines(options)}}"
+    session.call_host("ui", "select", payload)
+}
+
+pub fn Session.ui_confirm(mut session: Session, title: str, message: str) -> Option<CallbackResponse> needs { std.sys.Stdio } {
+    let payload = "{\"title\":${std.json.encode<str>(title)},\"message\":${std.json.encode<str>(message)}}"
+    session.call_host("ui", "confirm", payload)
+}
+
+pub fn Session.ui_input(mut session: Session, title: str, placeholder: str) -> Option<CallbackResponse> needs { std.sys.Stdio } {
+    let payload = "{\"title\":${std.json.encode<str>(title)},\"placeholder\":${std.json.encode<str>(placeholder)}}"
+    session.call_host("ui", "input", payload)
+}
+
+pub fn Session.ui_editor(mut session: Session, title: str, prefill: str) -> Option<CallbackResponse> needs { std.sys.Stdio } {
+    let payload = "{\"title\":${std.json.encode<str>(title)},\"prefill\":${std.json.encode<str>(prefill)}}"
+    session.call_host("ui", "editor", payload)
+}

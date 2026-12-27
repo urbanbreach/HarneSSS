@@ -15,6 +15,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import time
 from pathlib import Path
 
@@ -230,7 +231,7 @@ def main() -> int:
         "TUI_TEST_MANAGER_LOG": str(log_path),
         "TUI_TEST_MCP_STATE": str(state_path),
     })
-    for key in ("TMUX", "ZELLIJ", "SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY", "TERM_PROGRAM"):
+    for key in ("TMUX", "ZELLIJ", "SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY", "TERM_PROGRAM", "DISPLAY", "WAYLAND_DISPLAY"):
         env.pop(key, None)
 
     out_dir = args.out.resolve()
@@ -262,7 +263,7 @@ def main() -> int:
 
     try:
         tui.wait(b"HarneSSS")
-        tui.wait(b"Press ctrl+o")
+        tui.wait(b"Press alt+t")
         tui.settle()
         entries = manager_log(log_path)
         flat = [" ".join(e["args"]) for e in entries]
@@ -359,6 +360,24 @@ def main() -> int:
         capture("22-mcp-oauth-cancel", b"MCP OAuth sign-in cancelled: alpha", ["MCP OAuth sign-in cancelled: alpha"])
         entries = manager_log(log_path)
         assert any(e["args"][:3] == ["mcp", "auth", "cancel"] for e in entries), entries
+
+        send_command(b"/mcp")
+        tui.wait(b"MCP alpha", mark)
+        tui.settle()
+        tui.send(b"\r")
+        tui.wait(b"Change exposure", mark)
+        tui.settle()
+        tui.send(b"\x1b[B" * 8 + b"\r")
+        tui.wait(b"MCP OAuth sign-in", mark)
+        tui.settle()
+        with socket.create_connection(("127.0.0.1", 8912), timeout=2.0) as conn:
+            conn.sendall(b"GET /callback?code=abc&state=abc HTTP/1.1\r\nHost: 127.0.0.1:8912\r\nConnection: close\r\n\r\n")
+            response = conn.recv(4096)
+        assert b"200 OK" in response, response
+        capture("23-mcp-oauth-loopback", b"MCP OAuth authenticated: alpha", ["MCP OAuth authenticated: alpha", "scope=read"])
+        entries = manager_log(log_path)
+        completed = [e for e in entries if e["args"][:3] == ["mcp", "auth", "complete"]]
+        assert completed and "state=abc" in completed[-1]["extra"] and "code=abc" in completed[-1]["extra"], completed
 
         tui.send(b"/quit\r")
         tui.close()

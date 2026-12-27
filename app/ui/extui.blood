@@ -28,6 +28,12 @@ pub struct ExtensionUiState {
     pub renderer_docs: Vec<harness.app.UiDocument>,
     pub focus: str,
     pub last_action: str,
+    pub bridge_id: str = "",
+    pub bridge_method: str = "",
+    pub bridge_path: str = "",
+    pub last_route_action: str = "",
+    pub last_route_id: str = "",
+    pub last_route_value: str = "",
 }
 
 pub fn ExtensionUiState.new() -> ExtensionUiState {
@@ -390,7 +396,29 @@ pub fn route_extension_modal_key(mut s: ViewState, code: u32, mods: u8, kind: u8
     if kind == terminal.KEY_RELEASE { return .None }
     let idx_opt = s.extension_ui.active_modal_index()
     let .Some(idx) = idx_opt else { return .None }
-    let .Some(key) = key_name_from_event(code, mods) else { return .Some(true) }
+    let chord = match key_chord_from_event(code, mods) {
+        .Some(value) => value,
+        .None => "",
+    }
+    let routed_key = if s.keybindings.bound_chord(.SelectCancel, chord.clone()) || code == 3u32 {
+        "escape"
+    } else if s.keybindings.bound_chord(.SelectConfirm, chord.clone()) {
+        "enter"
+    } else if s.keybindings.bound_chord(.SelectUp, chord.clone()) {
+        "up"
+    } else if s.keybindings.bound_chord(.SelectDown, chord.clone()) {
+        "down"
+    } else if s.keybindings.bound_chord(.Complete, chord.clone()) {
+        "tab"
+    } else if s.keybindings.bound_chord(.DeleteCharBackward, chord.clone()) {
+        "backspace"
+    } else {
+        match key_name_from_event(code, mods) {
+            .Some(value) => value,
+            .None => return .Some(true),
+        }
+    }
+    let key = routed_key
     let doc = s.extension_ui.documents[idx].clone()
     if key == "backspace" {
         let focus = if s.extension_ui.focus.is_empty() { doc.focus.clone() } else { s.extension_ui.focus.clone() }
@@ -417,6 +445,9 @@ pub fn route_extension_modal_key(mut s: ViewState, code: u32, mods: u8, kind: u8
             "extension ui ${route.action}: ${route.id}=${route.value}"
         }
         s.extension_ui.last_action = summary.clone()
+        s.extension_ui.last_route_action = route.action.clone()
+        s.extension_ui.last_route_id = route.id.clone()
+        s.extension_ui.last_route_value = route.value.clone()
         s.notice = sanitize_rendered_text(summary)
         s.extension_ui.remove_index(idx)
         s.extension_ui.focus = ""
@@ -424,4 +455,213 @@ pub fn route_extension_modal_key(mut s: ViewState, code: u32, mods: u8, kind: u8
     }
     s.extension_ui.documents[idx] = updated
     .Some(true)
+}
+
+priv fn bridge_token_ok(text: str, maximum: u64) -> bool {
+    if text.is_empty() || text.len() > maximum { return false }
+    for scalar in text.chars() {
+        let valid = (scalar >= 'a' && scalar <= 'z') || (scalar >= 'A' && scalar <= 'Z')
+            || (scalar >= '0' && scalar <= '9') || scalar == '.' || scalar == '_' || scalar == '-' || scalar == ':'
+        if !valid { return false }
+    }
+    true
+}
+
+priv fn bridge_file_remove(path: str) needs { std.sys.Fs } {
+    let _: Option<()> = try {
+        std.sys.Fs.remove(path)?
+        .Some(())
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+priv fn bridge_read_request(path: str) -> Option<harness.app.UiBridgeRequest> needs { std.sys.Fs } {
+    let bytes_opt: Option<std.bytes.Bytes> = try {
+        .Some(std.sys.Fs.read_regular_bounded_nofollow(path, 65_536u64)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(bytes) = bytes_opt else { return .None }
+    let text_opt: Option<str> = try bytes.to_str()
+    let .Some(text) = text_opt else { return .None }
+    let decoded: Option<harness.app.UiBridgeRequest> = try {
+        .Some(std.json.decode<harness.app.UiBridgeRequest>(text)?)
+    } catch {
+        _ => .None,
+    }
+    let .Some(request) = decoded else { return .None }
+    if !bridge_token_ok(request.id.clone(), 80u64) || !bridge_token_ok(request.method.clone(), 64u64) { return .None }
+    let encoded = std.json.encode<harness.app.UiDocument>(request.document.clone())
+    let valid = harness.app.parse_ui_document(encoded)
+    let .Some(document) = valid else { return .None }
+    if document.kind != request.document.kind || document.id != request.document.id { return .None }
+    request.document = document
+    .Some(request)
+}
+
+priv fn bridge_set_status(mut s: ViewState, key: str, value: str) {
+    let out = Vec.new<(str, str)>()
+    for entry in s.extension_status.view_of() {
+        if entry.0 != key { out.push((entry.0.clone(), entry.1.clone())) }
+    }
+    if !value.is_empty() { out.push((key.clone(), value.clone())) }
+    s.extension_status = out
+}
+
+/// Poll the extension UI bridge directory. Dialog requests become modal
+/// host components; fire-and-forget methods update title, status, widgets,
+/// headers, footers, editor text, or notifications through the same safe
+/// component state. Returns true when visible UI state changed.
+pub fn poll_extension_ui_bridge(mut s: ViewState) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+    let root_opt = harness.app.ui_bridge_prepare()
+    let .Some(root) = root_opt else { return false }
+    let listed: Option<Vec<std.sys.DirEntry>> = try {
+        .Some(std.sys.Fs.list(root.clone())?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(entries) = listed else { return false }
+    let names = Vec.new<str>()
+    for entry in entries.view_of() {
+        if !(entry.kind is std.sys.FileKind.File) { continue }
+        if entry.name.starts_with("req-") && entry.name.ends_with(".json") { names.push(entry.name.clone()) }
+    }
+    names.sort()
+    let changed = false
+    for name in names.view_of() {
+        let path = std.path.join(root.clone(), name.clone())
+        let parsed = bridge_read_request(path.clone())
+        let .Some(request) = parsed else {
+            bridge_file_remove(path)
+            continue
+        }
+        let doc = request.document.clone()
+        let method = request.method.clone()
+        let modal = method == "document" || method == "select" || method == "confirm"
+            || method == "input" || method == "editor_prompt"
+        if modal {
+            if s.extension_ui.active_modal_index() is .Some(_) { continue }
+            bridge_file_remove(path)
+            s.extension_ui.remove_kind(doc.kind.clone())
+            s.extension_ui.set_document(doc.clone())
+            let focus = if doc.focus.is_empty() {
+                let order = harness.app.ui_focus_order(doc.clone())
+                if order.len() > 0u64 { order[0u64].clone() } else { "" }
+            } else {
+                doc.focus.clone()
+            }
+            s.extension_ui.focus = focus
+            s.extension_ui.bridge_id = request.id.clone()
+            s.extension_ui.bridge_method = if method == "document" { doc.kind.clone() } else { method.clone() }
+            s.extension_ui.bridge_path = harness.app.ui_bridge_response_path(root.clone(), request.id.clone())
+            s.extension_ui.last_route_action = ""
+            s.extension_ui.last_route_id = ""
+            s.extension_ui.last_route_value = ""
+            let title = if doc.title.is_empty() { "extension dialog" } else { doc.title.clone() }
+            s.notice = sanitize_rendered_text("extension ${doc.kind}: ${title}")
+            changed = true
+            continue
+        }
+        bridge_file_remove(path)
+        if method == "notify" {
+            let level = doc.title.clone()
+            let message = doc.text.clone()
+            if level == "error" {
+                push_row(mut s, .Error, message)
+            } else {
+                push_row(mut s, .Status, message)
+            }
+            s.notice = ""
+            changed = true
+        } else if method == "set_status" {
+            bridge_set_status(mut s, doc.title.clone(), doc.text.clone())
+            changed = true
+        } else if method == "set_widget" || method == "widget" {
+            s.extension_ui.remove_kind("widget")
+            if doc.action != "clear" { s.extension_ui.set_document(doc.clone()) }
+            changed = true
+        } else if method == "set_header" || method == "header" {
+            s.extension_ui.remove_kind("header")
+            if doc.action != "clear" { s.extension_ui.set_document(doc.clone()) }
+            changed = true
+        } else if method == "set_footer" || method == "footer" {
+            s.extension_ui.remove_kind("footer")
+            if doc.action != "clear" { s.extension_ui.set_document(doc.clone()) }
+            changed = true
+        } else if method == "editor" {
+            s.extension_ui.remove_kind("editor")
+            if doc.action != "clear" { s.extension_ui.set_document(doc.clone()) }
+            changed = true
+        } else if method == "renderer" {
+            if doc.renderer is .Some(_) {
+                let kept = Vec.new<harness.app.UiDocument>()
+                for existing in s.extension_ui.renderer_docs.view_of() {
+                    let same = match (existing.renderer.clone(), doc.renderer.clone()) {
+                        (.Some(a), .Some(b)) => a.target == b.target && a.name == b.name && a.extension == b.extension,
+                        _ => false,
+                    }
+                    if !same { kept.push(existing.clone()) }
+                }
+                kept.push(doc.clone())
+                if kept.len() > EXTENSION_UI_MAX_RENDERERS {
+                    s.extension_ui.renderer_docs = kept.slice(kept.len() - EXTENSION_UI_MAX_RENDERERS, kept.len())
+                } else {
+                    s.extension_ui.renderer_docs = kept
+                }
+            }
+            changed = true
+        } else if method == "set_editor_text" {
+            s.input.set_text(doc.text.clone())
+            s.pastes.clear()
+            s.paste_counter = 0u64
+            update_completion_from_input(mut s)
+            changed = true
+        } else if method == "paste_to_editor" {
+            if !doc.text.is_empty() {
+                let _ = paste_text_into_editor(mut s, doc.text.clone())
+            }
+            changed = true
+        } else if method == "set_title" {
+            let title = doc.text.clone()
+            if title.is_empty() {
+                let clear_seq = "\u{1b}]0;\u{7}"
+                let _: Option<()> = try { std.sys.Stdio.write_out(clear_seq)?; .Some(()) } catch { std.sys.IoError { .. } => .None }
+            } else {
+                let seq = "\u{1b}]2;${title}\u{7}"
+                let _: Option<()> = try { std.sys.Stdio.write_out(seq)?; .Some(()) } catch { std.sys.IoError { .. } => .None }
+            }
+        }
+    }
+    changed
+}
+
+/// Write the modal response back to the extension bridge after a dialog
+/// finishes. Manual `/extui` documents have no response path and are skipped.
+pub fn flush_extension_ui_bridge_response(mut s: ViewState) needs { std.sys.Fs, std.os.Libc } {
+    let path = s.extension_ui.bridge_path.clone()
+    if path.is_empty() { return }
+    let method = s.extension_ui.bridge_method.clone()
+    let action = s.extension_ui.last_route_action.clone()
+    let route_id = s.extension_ui.last_route_id.clone()
+    let value = s.extension_ui.last_route_value.clone()
+    let cancelled = action == "cancel"
+    let confirmed = if method == "confirm" {
+        value == "true" || route_id == "yes"
+    } else {
+        false
+    }
+    let reply = harness.app.UiBridgeReply {
+        cancelled,
+        confirmed,
+        value: if method == "confirm" { "" } else { value },
+    }
+    let payload = std.json.encode<harness.app.UiBridgeReply>(reply)
+    let _ = harness.tools.atomic_private_write_quiet(path, payload, 384u32, false, false)
+    s.extension_ui.bridge_id = ""
+    s.extension_ui.bridge_method = ""
+    s.extension_ui.bridge_path = ""
+    s.extension_ui.last_route_action = ""
+    s.extension_ui.last_route_id = ""
+    s.extension_ui.last_route_value = ""
 }

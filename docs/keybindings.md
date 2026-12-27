@@ -6,54 +6,70 @@ fallbacks, suspend/resume, and image input paths.
 
 ## Default key matrix
 
+All 93 typed actions are wired to live behavior in the composer, pickers,
+menus, tree, session list, scoped-model panel, search, and extension dialogs.
+The default chords match the reference matrix except for three HarneSSS-specific
+choices: transcript search is `ctrl+alt+f` (not `ctrl+shift+f`), tool/help
+expansion is `alt+t` (not `ctrl+o`), and permission-mode cycling is `alt+p`.
+`ctrl+o` remains bound to `app.tree.filter.cycleForward` while `/tree` is focused.
+
+Core application chords:
+
 | Action id | Default chord | Behavior |
 | --- | --- | --- |
-| `toggle-search` | `ctrl+shift+f` | Open transcript search |
-| `interrupt` | `ctrl+c` | Cancel active turn/request; clear editor; twice exits |
-| `exit` | `ctrl+d` | Exit when the editor is empty |
-| `queue-follow-up` | `alt+enter` | Queue input as a follow-up while busy, otherwise submit |
-| `edit-queued` | `alt+up` | Restore queued messages to the editor |
-| `toggle-tools` | `ctrl+o` | Expand tools, startup help, and loaded resources |
-| `toggle-thinking` | `ctrl+t` | Show or hide thinking blocks |
-| `external-editor` | `ctrl+g` | Open the external editor for durable sessions |
-| `suspend` | `ctrl+z` | Suspend to the shell for durable sessions |
-| `kill-line` | `ctrl+k` | Delete to end of line |
-| `paste-clipboard` | `ctrl+v` | Paste the internal clipboard |
-| `cycle-model` | `ctrl+p` | Cycle scoped or previous models |
-| `open-model` | `ctrl+l` | Open the model picker |
-| `copy-assistant` | `ctrl+x` | Copy the last assistant message |
-| `next-thinking` | `shift+tab` | Cycle thinking level |
-| `complete` | `tab` | Complete commands, prompts, skills, and `@` files |
-| `page-up` | `pageup` | Scroll transcript up |
-| `page-down` | `pagedown` | Scroll transcript down |
-| `scroll-bottom` | `ctrl+end` | Scroll to the newest row |
-| `history-previous` | `up` | Previous input history entry (empty editor) |
-| `history-next` | `down` | Next input history entry (empty editor) |
-| `undo` | `ctrl+alt+z` | Undo the last editor edit |
-| `redo` | `ctrl+alt+shift+z` | Redo the last undone editor edit |
+| `app.interrupt` | `escape` | Cancel active turn/request, restore queued input, or double-tap within 500 ms to open tree/fork/none (`doubleEscapeAction`) |
+| `app.clear` | `ctrl+c` | Clear the composer; second press within 500 ms exits |
+| `app.exit` | `ctrl+d` | Exit when the editor is empty (otherwise delete forward) |
+| `app.suspend` | `ctrl+z` | Suspend to the shell for durable sessions |
+| `app.editor.external` | `ctrl+g` | Open the external editor for durable sessions |
+| `app.clipboard.pasteImage` | `ctrl+v` | Paste clipboard files, images, or text; large pastes collapse to markers |
+| `app.model.select` | `ctrl+l` | Open the model picker |
+| `app.model.cycleForward` | `ctrl+p` | Cycle scoped or previous models |
+| `app.model.cycleBackward` | `ctrl+shift+p` | Cycle models backward |
+| `app.thinking.cycle` | `shift+tab` | Cycle thinking level |
+| `app.thinking.toggle` | `ctrl+t` | Show or hide thinking blocks |
+| `app.permissions.cycle` | `alt+p` | Cycle the session permission mode (`ask`, `auto-edit`, `auto`, `read-only`) |
+| `app.tools.expand` | `alt+t` | Expand tools, startup help, and loaded resources |
+| `app.message.copy` | `ctrl+x` | Copy the last assistant message |
+| `app.message.followUp` | `alt+enter` | Queue input as a follow-up while busy, otherwise submit |
+| `app.message.dequeue` | `alt+up` | Restore queued messages to the editor |
+| `tui.altScreen.search` | `ctrl+alt+f` | Open transcript search |
+| `tui.altScreen.searchNext` | `enter`, `ctrl+g` | Next match while searching |
+| `tui.altScreen.searchPrevious` | `shift+enter`, `ctrl+shift+g` | Previous match while searching |
+| `tui.altScreen.searchClose` | `escape` | Close transcript search |
+| `tui.altScreen.pageUp` / `pageDown` | `pageup` / `pagedown` | Scroll transcript by page |
+| `tui.altScreen.previousPrompt` / `nextPrompt` | `ctrl+shift+up`/`ctrl+up`, `ctrl+shift+down`/`ctrl+down` | Jump between user prompts |
+| `tui.altScreen.top` / `bottom` | `ctrl+home` / `ctrl+end` | Jump to transcript start/end |
+| `tui.editor.undo` | `ctrl+-` | Undo the last editor edit |
+| `tui.editor.yank` / `yankPop` | `ctrl+y` / `alt+y` | Paste and cycle killed text |
+| `tui.editor.deleteWordBackward` / `Forward` | `ctrl+w`, `alt+backspace` / `alt+d`, `alt+delete` | Kill by word |
+| `tui.editor.deleteToLineStart` / `End` | `ctrl+u` / `ctrl+k` | Kill to line start/end |
+| `tui.editor.jumpForward` / `Backward` | `ctrl+]` / `ctrl+alt+]` | Jump to a character |
+| `tui.input.newLine` | `shift+enter`, `ctrl+j` | Insert a newline in the editor |
+| `tui.input.submit` | `enter` | Submit the editor input |
+| `tui.input.tab` | `tab` | Complete commands, prompts, skills, and `@` files; `shift+tab` moves backward in pickers |
 | `help` | `f1` | Show active keys and slash commands |
-| `new-line` | `shift+enter` | Insert a newline in the editor |
-| `submit` | `enter` | Submit the editor input |
-| `scroll-top` | unbound | Scroll to the beginning of the transcript |
-| `session-new` | unbound | Start a new session |
-| `session-tree` | unbound | Open the session tree |
-| `session-fork` | unbound | Fork the current session |
-| `session-resume` | unbound | Open the session resume picker |
 
-Editor-local keys (`escape`, arrows, `home`/`end`, `backspace`, `delete`,
-`ctrl+a/e/u/w/y`) remain in the composer widget. `escape` cancels the active
-turn, overlay, picker, or search.
+Session selectors (`/resume`, `/tree`) use `ctrl+p` path display, `ctrl+s`
+sort, `ctrl+n` named-only filter, `ctrl+r` rename, `ctrl+d` delete, and
+`ctrl+backspace` non-invasive delete. Tree navigation adds `ctrl+left`/`alt+left`
+fold/up, `ctrl+right`/`alt+right` unfold/down, `shift+l` edit label, `shift+t`
+toggle label ordinals, and `ctrl+d`/`ctrl+t`/`ctrl+u`/`ctrl+l`/`ctrl+a`/`ctrl+o`/
+`ctrl+shift+o` filters. Scoped models adds `ctrl+a` enable all, `ctrl+x` clear
+all, `ctrl+p` toggle provider, `alt+up`/`alt+down` reorder, and `ctrl+s` save.
+Settings/thinking panels use `ctrl+s` to save; pickers use arrows/page keys,
+`enter` to confirm, and `escape`/`ctrl+c` to cancel. Session new/tree/fork/resume
+have no default chords but can be bound; double-escape defaults to opening the
+tree, configurable as `tree`, `fork`, or `none` (settings menu or
+`doubleEscapeAction` in the reference settings file).
 
 `keybindings.json` accepts both the flat reference map
 (`{"app.session.new": "ctrl+shift+n", "tui.editor.pageUp": []}`) and the
-versioned `{"version": 1, "bindings": {...}}` HarneSSS format (recommended when
-using local action ids such as `session-new` or `open-model`). All reference
-action ids from the reference 90-action keybinding reference are recognized; editor
-movement/deletion/yank ids and model-panel/tree-filter ids are accepted
-without failing the file, while host actions with native equivalents
-(map navigation, session new/resume/tree/fork, model/thinking, copy/queue,
-page/scroll, submit/newline, kill-line) apply their configured chords.
-Empty lists disable an action's chords.
+versioned `{"version": 1, "bindings": {...}}` HarneSSS format. Reference action
+ids and native short aliases (`session-new`, `open-model`, `undo`, `help`, …)
+resolve to the same typed actions; every recognized action is applied by its
+respective context instead of being accepted as a no-op. Empty lists disable an
+action's chords.
 
 ## `keybindings.json`
 
@@ -79,11 +95,16 @@ Validation is strict and fail-closed:
   ignore unrecognized extension/model-panel action ids; versioned files require
   `version: 1` and a `bindings` object and reject unknown fields, duplicate
   fields, duplicate actions, unknown action ids, and trailing JSON.
-- Chords use lowercase modifiers in `ctrl`, `alt`, `shift` order and one key:
-  `a-z`, `0-9`, `f1-f12`, or a named key (`enter`, `escape`, `tab`,
+- Chords normalize modifier order to `ctrl`, `alt`, `shift`, `super` and one
+  key: `a-z`, `0-9`, `f1-f12`, a named key (`enter`, `escape`, `tab`,
   `backspace`, `delete`, `insert`, `left`, `right`, `up`, `down`, `home`,
-  `end`, `pageup`, `pagedown`, `space`). Letter/digit chords require `ctrl` or
-  `alt`.
+  `end`, `pageup`, `pagedown`, `space`), or any printable ASCII symbol
+  (`-`, `=`, `[`, `]`, `\`, `;`, `'`, `,`, `.`, `/`, `!`, `@`, `#`, `$`, `%`,
+  `^`, `&`, `*`, `(`, `)`, `_`, `+`, `|`, `~`, `{`, `}`, `:`, `<`, `>`, `?`).
+  User keybindings may bind any valid chord; extension shortcut manifests
+  require lowercase/canonical modifier order and a non-shift modifier
+  (`ctrl`, `alt`, or `super`) for printable single keys so extensions cannot
+  hijack ordinary typing.
 - Two actions may not share a chord. Invalid files at startup keep defaults
   with a notice; `/reload` preserves the previous valid matrix. `/reload`
   also refreshes extension shortcuts and UI renderer descriptors.
@@ -119,8 +140,9 @@ through the same session reopen path with fresh instructions.
   `file://` URI, or `data:image/...;base64,...` token (single or newline list)
   attaches it as a pending image; mixed text falls back to the editor.
 - Pasted text is sanitized against terminal hazards and inserted as one undoable
-  edit. The terminal decoder accepts bracketed payloads up to 1 MiB; larger
-  payloads drain as an unknown event and never leak keystrokes.
+  edit. The TUI host consumes streaming bracketed-paste chunks and assembles
+  arbitrarily large pastes off the render path; unterminated pastes expire
+  safely instead of inserting content.
 - Copy writes the internal clipboard and OSC 52 (`ctrl+x`, `/copy [ROW]`, search
   copy). Under tmux the payload uses tmux passthrough, and under GNU screen it
   is chunked to 252-byte DCS frames. When OSC 52 is unavailable, fixed native
@@ -155,10 +177,10 @@ center-cropped cell boxes plus protocol payloads:
 
 The TUI renders a bounded attachment notice/editor chip and file markers in the
 transcript; raw graphics emission is mediated by the host rather than written
-by extensions or arbitrary content. Exact residual capability: terminals that
-drag files as a plain path paste are covered; a terminal that exposes drag only
-as a private protocol event outside bracketed paste/OSC 52 is not detectable
-from the supported decoder. Inline mode disables mouse press/wheel regions.
+by extensions or arbitrary content. Kitty OSC 72 drag-and-drop is negotiated
+and decoded (URI-list image attachment or path/text insertion); terminals that
+drag files as a plain path paste remain covered. Inline mode disables mouse
+press/wheel regions.
 
 ## Terminal setup checklist
 

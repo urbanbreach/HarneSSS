@@ -443,14 +443,604 @@ pub fn ui_renderer_rows_text(rows: Vec<UiRendererRow>) -> str {
 /// bytes itself.
 pub fn render_extension_ui(extension: str, kind: str, approved: bool) -> (Option<UiDocument>, Option<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
     if !ui_kind_allowed(kind.clone()) { return (.None, .Some("invalid extension UI kind")) }
-    let (resident_opt, open_error) = open_extension_resident_error(extension.clone(), "ui", approved, "extension UI resident failed to open")
-    let .Some(resident) = resident_opt else { return (.None, open_error) }
     let payload = "{\"kind\":${std.json.encode<str>(kind.clone())},\"context\":\"\"}"
-    let (reply_opt, reply_error) = extension_resident_call(move resident, "ui", "render", payload, 5_000_000_000u64, "extension UI returned no response")
+    let host_context = extension_host_context_from_payload(std.sys.Env.var("PWD") ?? ".", payload.clone())
+    let host_json = std.json.encode<ExtensionHostContext>(host_context)
+    let reply_opt: Option<harness.extension.Response> = .None
+    let reply_error: Option<str> = .None
+    if extension_host_call(extension.clone(), "ui", "render", payload.clone(), 5_000_000_000u64, approved, host_json) is .Some(result) {
+        let (normalized, failure) = extension_reply_result(result.response, result.error, "extension UI returned no response")
+        reply_opt = normalized
+        reply_error = failure
+    } else {
+        let (resident_opt, open_error) = open_extension_resident_error(extension.clone(), "ui", approved, "extension UI resident failed to open")
+        let .Some(resident) = resident_opt else { return (.None, open_error) }
+        let (normalized, failure) = extension_resident_call(move resident, "ui", "render", payload, 5_000_000_000u64, "extension UI returned no response")
+        reply_opt = normalized
+        reply_error = failure
+    }
     let .Some(reply) = reply_opt else { return (.None, reply_error) }
     let parsed = parse_ui_document(reply.payload)
     let .Some(document) = parsed else { return (.None, .Some("extension UI returned an invalid component document")) }
     if document.kind != kind { return (.None, .Some("extension UI document kind does not match request")) }
     if kind == "renderer" && document.renderer is .None { return (.None, .Some("extension UI renderer document requires a renderer descriptor")) }
     (.Some(document), .None)
+}
+
+// ---------- live extension UI bridge (TUI host callbacks) ----------
+
+@derive(std.Json)
+pub struct UiBridgeRequest {
+    pub id: str
+    pub method: str
+    pub timeout_ms: u64 = 300_000u64
+    pub document: UiDocument
+}
+
+@derive(std.Json)
+pub struct UiBridgeReply {
+    pub cancelled: bool = false
+    pub confirmed: bool = false
+    pub value: str = ""
+}
+
+pub fn is_ui_callback_capability(capability: str) -> bool {
+    capability == "ui"
+}
+
+priv fn ui_bridge_state_dir() -> Option<str> needs { std.sys.Env } {
+    let state = match std.sys.Env.var("XDG_STATE_HOME") {
+        .Some(path) if path.starts_with("/") && path.len() > 1u64 => path,
+        _ => match std.sys.Env.var("HOME") {
+            .Some(home) if home.starts_with("/") && home.len() > 1u64 => std.path.join(home, ".local/state"),
+            _ => return .None,
+        },
+    }
+    .Some(std.path.join(state, "harness"))
+}
+
+priv fn ui_bridge_root_for_pid(pid: u64) -> Option<str> needs { std.sys.Env } {
+    let harness = ui_bridge_state_dir() ?? return .None
+    .Some(std.path.join(harness, "ui-bridge-${std.text.show(pid)}"))
+}
+
+priv fn ui_bridge_dir_exists(path: str) -> bool needs { std.sys.Fs } {
+    let stat = try { std.sys.Fs.lstat(path)? } catch { std.sys.IoError { .. } => return false }
+    stat.kind is std.sys.FileKind.Dir
+}
+
+priv fn ui_bridge_ppid(pid: u64) -> Option<u64> needs { std.sys.Fs } {
+    let text: Option<str> = try { .Some(std.sys.Fs.read_text("/proc/${std.text.show(pid)}/status")?) } catch { _ => .None }
+    let .Some(content) = text else { return .None }
+    for line in content.lines() {
+        if line.starts_with("PPid:") {
+            let rest = line[5u64..].trim()
+            let parsed = std.num.parse_u64(rest) ?? return .None
+            if parsed == 0u64 { return .None }
+            return .Some(parsed)
+        }
+    }
+    .None
+}
+
+/// Resolves the UI bridge directory. A sidecar runs as a descendant of the
+/// TUI host (TUI -> manager -> sidecar), so an active `ui-bridge-<pid>` owned
+/// by itself or an ancestor is chosen. This lets request-scoped extension
+/// workers reach the live terminal without exposing a shared global path.
+pub fn ui_bridge_root() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let pid = std.os.current_pid().to_u64()
+    for _ in 0..8u64 {
+        let root = ui_bridge_root_for_pid(pid) ?? return .None
+        if ui_bridge_dir_exists(root.clone()) { return .Some(root) }
+        match ui_bridge_ppid(pid) {
+            .Some(parent) => pid = parent,
+            .None => break,
+        }
+    }
+    .None
+}
+
+/// Create the per-process bridge directory used by the TUI host loop. The
+/// extension worker only enqueues when this directory already exists, so
+/// headless/CLI extension runs fail closed instead of waiting for a UI.
+pub fn ui_bridge_prepare() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let root = ui_bridge_root_for_pid(std.os.current_pid().to_u64()) ?? return .None
+    let parent = std.path.parent(root.clone()) ?? return .None
+    let created: Option<()> = try {
+        std.sys.Fs.make_dir_all(parent)?
+        std.sys.Fs.make_dir_all(root.clone())?
+        .Some(())
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if created.is_none() { return .None }
+    let stat = try { std.sys.Fs.lstat(root.clone())? } catch { std.sys.IoError { .. } => return .None }
+    if !(stat.kind is std.sys.FileKind.Dir) { return .None }
+    .Some(root)
+}
+
+priv fn ui_bridge_existing_root() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let root = ui_bridge_root() ?? return .None
+    let stat = try { std.sys.Fs.lstat(root.clone())? } catch { std.sys.IoError { .. } => return .None }
+    if !(stat.kind is std.sys.FileKind.Dir) { return .None }
+    .Some(root)
+}
+
+pub fn ui_bridge_response_path(root: str, id: str) -> str {
+    std.path.join(root, "resp-${id}.json")
+}
+
+pub fn ui_bridge_request_path(root: str, id: str) -> str {
+    std.path.join(root, "req-${id}.json")
+}
+
+priv fn ui_bridge_enqueue_at(root: str, document: UiDocument, method: str, timeout_ms: u64) -> Option<str> needs { std.sys.Fs, std.os.Libc } {
+    if root.is_empty() { return .None }
+    let id = "u${std.perf.now_ns()}"
+    let req = UiBridgeRequest { id: id.clone(), method: method.clone(), timeout_ms, document: document.clone() }
+    let payload = std.json.encode<UiBridgeRequest>(req)
+    let path = ui_bridge_request_path(root, id.clone())
+    if !harness.tools.atomic_private_write_quiet(path, payload, 384u32, false, false) { return .None }
+    .Some(id)
+}
+
+priv fn ui_bridge_enqueue(document: UiDocument, method: str, timeout_ms: u64) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let root = ui_bridge_existing_root() ?? return .None
+    ui_bridge_enqueue_at(root, document, method, timeout_ms)
+}
+
+priv fn ui_bridge_wait_at(root: str, id: str, timeout_ms: u64) -> Option<UiBridgeReply> needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    if root.is_empty() { return .None }
+    let path = ui_bridge_response_path(root, id)
+    let started = std.perf.now_ns()
+    let limit_ns = if timeout_ms == 0u64 { 300_000_000_000u64 } else if timeout_ms > 600_000u64 { 600_000_000_000u64 } else { timeout_ms * 1_000_000u64 }
+    let deadline = started + limit_ns
+    loop {
+        if std.perf.now_ns() >= deadline { return .None }
+        if std.os.linux() {
+            let name = std.path.file_name(root.clone()) ?? ""
+            if name.starts_with("ui-bridge-") {
+                let parsed: Option<u64> = try std.num.parse_u64(name[10u64..].clone())
+                if parsed is .Some(host_pid) {
+                    let alive: bool = std.sys.Fs.exists("/proc/${std.text.show(host_pid)}") ?? true
+                    if !alive { return .None }
+                }
+            }
+        }
+        let exists: bool = try { std.sys.Fs.exists(path.clone())? } catch { std.sys.IoError { .. } => false }
+        if exists {
+            let bytes_opt: Option<std.bytes.Bytes> = try {
+                .Some(std.sys.Fs.read_regular_bounded_nofollow(path.clone(), 8192u64)?)
+            } catch {
+                std.sys.IoError { .. } => .None,
+            }
+            let .Some(bytes) = bytes_opt else { return .None }
+            let text_opt: Option<str> = try bytes.to_str()
+            let .Some(text) = text_opt else { return .None }
+            let decoded: Option<UiBridgeReply> = try { .Some(std.json.decode<UiBridgeReply>(text)?) } catch { _ => .None }
+            let _: Option<()> = try { std.sys.Fs.remove(path.clone())?; .Some(()) } catch { std.sys.IoError { .. } => .None }
+            return decoded
+        }
+        std.time.sleep(std.time.millis(10))
+    }
+}
+
+priv fn ui_bridge_wait(id: str, timeout_ms: u64) -> Option<UiBridgeReply> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let root = ui_bridge_root() ?? return .None
+    ui_bridge_wait_at(root, id, timeout_ms)
+}
+
+priv fn ui_bridge_cb_ok(id: u64, move payload: str) -> harness.extension.CallbackResponse {
+    harness.extension.CallbackResponse { version: harness.extension.PROTOCOL_V2, kind: "callback_response", id, ok: true, payload, error: "" }
+}
+
+priv fn ui_bridge_cb_error(id: u64, move message: str) -> harness.extension.CallbackResponse {
+    harness.extension.CallbackResponse { version: harness.extension.PROTOCOL_V2, kind: "callback_response", id, ok: false, payload: "", error: message }
+}
+
+pub fn ui_bridge_cleanup_requests(root: str) needs { std.sys.Fs } {
+    let listed: Option<Vec<std.sys.DirEntry>> = try { .Some(std.sys.Fs.list(root.clone())?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(entries) = listed else { return }
+    for entry in entries.view_of() {
+        if entry.name.starts_with("req-") {
+            let _: Option<()> = try { std.sys.Fs.remove(std.path.join(root.clone(), entry.name.clone()))?; .Some(()) } catch { std.sys.IoError { .. } => .None }
+        }
+    }
+}
+
+priv fn ui_json_str_field(payload: str, key: str, maximum: u64) -> Option<str> {
+    if payload.len() > 65_536u64 { return .None }
+    let bytes: [u8] = payload
+    let root = std.json.Cursor.new(bytes)
+    let root_kind: Option<std.json.Kind> = try { .Some(root.kind()?) } catch { _ => .None }
+    let .Some(rk) = root_kind else { return .None }
+    if rk != .Object { return .None }
+    let field_opt: Option<Option<std.json.Cursor>> = try { .Some(root.get_field(key.clone())?) } catch { _ => .None }
+    let .Some(field) = field_opt else { return .None }
+    let .Some(cursor) = field else { return .None }
+    let kind_opt: Option<std.json.Kind> = try { .Some(cursor.kind()?) } catch { _ => .None }
+    let .Some(kind) = kind_opt else { return .None }
+    if !(kind is .Str) { return .None }
+    let text_opt: Option<str> = try { .Some(cursor.as_str()?.clone()) } catch { _ => .None }
+    let .Some(text) = text_opt else { return .None }
+    if text.len() > maximum || !ui_safe_text(text.clone(), maximum) { return .None }
+    .Some(text)
+}
+
+priv fn ui_json_u64_field(payload: str, key: str, fallback: u64) -> u64 {
+    if payload.len() > 65_536u64 { return fallback }
+    let bytes: [u8] = payload
+    let root = std.json.Cursor.new(bytes)
+    let root_kind: Option<std.json.Kind> = try { .Some(root.kind()?) } catch { _ => .None }
+    let .Some(rk) = root_kind else { return fallback }
+    if rk != .Object { return fallback }
+    let field_opt: Option<Option<std.json.Cursor>> = try { .Some(root.get_field(key.clone())?) } catch { _ => .None }
+    let .Some(field) = field_opt else { return fallback }
+    let .Some(cursor) = field else { return fallback }
+    let kind_opt: Option<std.json.Kind> = try { .Some(cursor.kind()?) } catch { _ => .None }
+    let .Some(kind) = kind_opt else { return fallback }
+    if !(kind is .Number) { return fallback }
+    let value: Option<u64> = try { .Some(cursor.as_u64()?) } catch { _ => .None }
+    value ?? fallback
+}
+
+priv fn ui_json_strings_field(payload: str, key: str, maximum: u64) -> Option<Vec<str>> {
+    if payload.len() > 65_536u64 { return .None }
+    let bytes: [u8] = payload
+    let root = std.json.Cursor.new(bytes)
+    let root_kind: Option<std.json.Kind> = try { .Some(root.kind()?) } catch { _ => .None }
+    let .Some(rk) = root_kind else { return .None }
+    if rk != .Object { return .None }
+    let field_opt: Option<Option<std.json.Cursor>> = try { .Some(root.get_field(key.clone())?) } catch { _ => .None }
+    let .Some(field) = field_opt else { return .None }
+    let .Some(cursor) = field else { return .None }
+    let kind_opt: Option<std.json.Kind> = try { .Some(cursor.kind()?) } catch { _ => .None }
+    let .Some(kind) = kind_opt else { return .None }
+    if !(kind is .Array) { return .None }
+    let out = Vec.new<str>()
+    let iter = cursor
+    loop {
+        let next: Option<Option<std.json.Cursor>> = try { .Some(iter.next_elem()?) } catch { _ => return .None }
+        let .Some(elem_opt) = next else { return .None }
+        let .Some(elem) = elem_opt else { break }
+        if out.len() >= maximum { return .None }
+        let elem_kind: Option<std.json.Kind> = try { .Some(elem.kind()?) } catch { _ => return .None }
+        let .Some(ek) = elem_kind else { return .None }
+        if !(ek is .Str) { return .None }
+        let text_opt: Option<str> = try { .Some(elem.as_str()?.clone()) } catch { _ => return .None }
+        let .Some(text) = text_opt else { return .None }
+        if !ui_safe_text(text.clone(), MAX_UI_TEXT_BYTES) { return .None }
+        out.push(text)
+    }
+    .Some(out)
+}
+
+priv fn ui_token_id(prefix: str, index: u64) -> str {
+    let out = prefix.clone()
+    std.text.push_u64(mut out, index)
+    out
+}
+
+priv fn ui_text_child(move text: str, id: str) -> UiNode {
+    UiNode { kind: "text", id: id.clone(), text, focusable: false }
+}
+
+priv fn ui_make_select(payload: str) -> Option<UiDocument> {
+    let title = ui_json_str_field(payload.clone(), "title", 256u64) ?? "Select".clone()
+    let options_opt = ui_json_strings_field(payload, "options", 32u64)
+    let .Some(options) = options_opt else { return .None }
+    if options.is_empty() { return .None }
+    let children = Vec.new<UiNode>()
+    let first_id = ui_token_id("opt", 0u64)
+    for i in 0..options.len() {
+        let value = options[i].clone()
+        let node_id = ui_token_id("opt", i)
+        children.push(UiNode {
+            kind: "list_item",
+            id: node_id,
+            text: value.clone(),
+            value,
+            focusable: true,
+            selected: i == 0u64,
+            children: [],
+        })
+    }
+    let doc = UiDocument {
+        version: UI_PROTOCOL_VERSION,
+        kind: "picker",
+        id: "select",
+        title,
+        text: "",
+        focus: first_id,
+        theme: [],
+        children,
+        renderer: .None,
+        bounds: .None,
+        action: "",
+    }
+    if validate_ui_values(doc.clone()) { .Some(doc) } else { .None }
+}
+
+priv fn ui_make_confirm(payload: str) -> Option<UiDocument> {
+    let title = ui_json_str_field(payload.clone(), "title", 256u64) ?? "Confirm".clone()
+    let message = ui_json_str_field(payload, "message", MAX_UI_TEXT_BYTES) ?? "".clone()
+    let yes = UiNode { kind: "button", id: "yes", text: "Yes", value: "true", focusable: true, children: [] }
+    let no = UiNode { kind: "button", id: "no", text: "No", value: "false", focusable: true, children: [] }
+    let children = Vec.new<UiNode>()
+    children.push(yes)
+    children.push(no)
+    let doc = UiDocument {
+        version: UI_PROTOCOL_VERSION,
+        kind: "dialog",
+        id: "confirm",
+        title,
+        text: message,
+        focus: "yes",
+        theme: [],
+        children,
+        renderer: .None,
+        bounds: .None,
+        action: "",
+    }
+    if validate_ui_values(doc.clone()) { .Some(doc) } else { .None }
+}
+
+priv fn ui_make_input(payload: str, prefill: bool) -> Option<UiDocument> {
+    let title = ui_json_str_field(payload.clone(), "title", 256u64) ?? "Input".clone()
+    let placeholder = ui_json_str_field(payload.clone(), "placeholder", MAX_UI_TEXT_BYTES) ?? "".clone()
+    let prefill_text = if prefill { ui_json_str_field(payload, "prefill", MAX_UI_TEXT_BYTES) ?? "".clone() } else { "" }
+    let input = UiNode {
+        kind: "input",
+        id: "input",
+        text: "",
+        value: prefill_text,
+        placeholder,
+        focusable: true,
+        children: [],
+    }
+    let children = Vec.new<UiNode>()
+    children.push(input)
+    let doc = UiDocument {
+        version: UI_PROTOCOL_VERSION,
+        kind: "dialog",
+        id: "input",
+        title,
+        text: "",
+        focus: "input",
+        theme: [],
+        children,
+        renderer: .None,
+        bounds: .None,
+        action: "",
+    }
+    if validate_ui_values(doc.clone()) { .Some(doc) } else { .None }
+}
+
+priv fn ui_make_notification(payload: str, title: str) -> Option<UiDocument> {
+    let message = ui_json_str_field(payload, "message", MAX_UI_TEXT_BYTES) ?? "".clone()
+    if message.is_empty() { return .None }
+    let doc = UiDocument {
+        version: UI_PROTOCOL_VERSION,
+        kind: "notification",
+        id: "notify",
+        title: title.clone(),
+        text: message,
+        focus: "",
+        theme: [],
+        children: [],
+        renderer: .None,
+        bounds: .None,
+        action: "",
+    }
+    if validate_ui_values(doc.clone()) { .Some(doc) } else { .None }
+}
+
+priv fn ui_make_lines_document(kind: str, payload: str, default_title: str) -> Option<UiDocument> {
+    let lines_opt = ui_json_strings_field(payload, "lines", 32u64)
+    let .Some(lines) = lines_opt else { return .None }
+    let children = Vec.new<UiNode>()
+    for i in 0..lines.len() {
+        let id = ui_token_id("line", i)
+        children.push(ui_text_child(lines[i].clone(), id))
+    }
+    let doc = UiDocument {
+        version: UI_PROTOCOL_VERSION,
+        kind: kind.clone(),
+        id: "lines",
+        title: default_title.clone(),
+        text: "",
+        focus: "",
+        theme: [],
+        children,
+        renderer: .None,
+        bounds: .None,
+        action: if lines.is_empty() { "clear".clone() } else { "" },
+    }
+    if validate_ui_values(doc.clone()) { .Some(doc) } else { .None }
+}
+
+/// Perform one sidecar-initiated host callback for `ui` operations. Dialog
+/// methods enqueue a validated document for the TUI host loop and wait for the
+/// response file; fire-and-forget methods enqueue and return immediately.
+pub fn extension_ui_bridge_callback(request: harness.extension.CallbackRequest) -> harness.extension.CallbackResponse needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let root = ui_bridge_existing_root() ?? ""
+    extension_ui_bridge_callback_at(root, request)
+}
+
+/// Host bridge callback routed to an explicit bridge directory. Persistent
+/// extension daemons run outside the TUI process ancestry and receive the
+/// prepared bridge root from their session launcher.
+pub fn extension_ui_bridge_callback_at(root: str, request: harness.extension.CallbackRequest) -> harness.extension.CallbackResponse needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let id = request.id
+    if request.version != harness.extension.PROTOCOL_V2 {
+        return ui_bridge_cb_error(id, "invalid extension UI callback version")
+    }
+    if request.payload.len() > 65_536u64 {
+        return ui_bridge_cb_error(id, "extension UI callback payload exceeds its bound")
+    }
+    let operation = request.operation.clone()
+    let payload = request.payload.clone()
+    let method = if operation == "select" { "select" }
+        else if operation == "confirm" { "confirm" }
+        else if operation == "input" { "input" }
+        else if operation == "editor" { "editor" }
+        else if operation == "notify" { "notify" }
+        else if operation == "setStatus" { "set_status" }
+        else if operation == "setWidget" { "set_widget" }
+        else if operation == "setHeader" { "set_header" }
+        else if operation == "setFooter" { "set_footer" }
+        else if operation == "setTitle" { "set_title" }
+        else if operation == "set_editor_text" || operation == "setEditorText" { "set_editor_text" }
+        else if operation == "pasteToEditor" { "paste_to_editor" }
+        else if operation == "document" || operation == "render" { "document" }
+        else { "" }
+    if method.is_empty() {
+        return ui_bridge_cb_error(id, "unsupported extension UI callback operation")
+    }
+    let doc_opt: Option<UiDocument> = if method == "select" {
+        ui_make_select(payload.clone())
+    } else if method == "confirm" {
+        ui_make_confirm(payload.clone())
+    } else if method == "input" {
+        ui_make_input(payload.clone(), false)
+    } else if method == "editor" {
+        ui_make_input(payload.clone(), true)
+    } else if method == "notify" {
+        let level = ui_json_str_field(payload.clone(), "notifyType", 32u64) ?? "info".clone()
+        let title = if level == "error" { "error" } else if level == "warning" { "warning" } else { "info" }
+        ui_make_notification(payload.clone(), title)
+    } else if method == "set_status" {
+        let key = ui_json_str_field(payload.clone(), "statusKey", 64u64) ?? "".clone()
+        if !ui_token_valid(key.clone(), 64u64) { return ui_bridge_cb_error(id, "invalid extension status key") }
+        let text = ui_json_str_field(payload.clone(), "statusText", 512u64) ?? "".clone()
+        let doc = UiDocument {
+            version: UI_PROTOCOL_VERSION,
+            kind: "notification",
+            id: "status",
+            title: key,
+            text,
+            focus: "",
+            theme: [],
+            children: [],
+            renderer: .None,
+            bounds: .None,
+            action: "status",
+        }
+        if validate_ui_values(doc.clone()) { .Some(doc) } else { .None }
+    } else if method == "set_widget" {
+        let key = ui_json_str_field(payload.clone(), "widgetKey", 64u64) ?? "".clone()
+        if !ui_token_valid(key.clone(), 64u64) { return ui_bridge_cb_error(id, "invalid extension widget key") }
+        let lines_opt = ui_json_strings_field(payload.clone(), "widgetLines", 32u64)
+        let .Some(lines) = lines_opt else { return ui_bridge_cb_error(id, "extension widget lines are invalid") }
+        let children = Vec.new<UiNode>()
+        for i in 0..lines.len() {
+            let node_id = ui_token_id("line", i)
+            children.push(ui_text_child(lines[i].clone(), node_id))
+        }
+        let doc = UiDocument {
+            version: UI_PROTOCOL_VERSION,
+            kind: "widget",
+            id: key,
+            title: "",
+            text: "",
+            focus: "",
+            theme: [],
+            children,
+            renderer: .None,
+            bounds: .None,
+            action: if lines.is_empty() { "clear".clone() } else { "" },
+        }
+        if validate_ui_values(doc.clone()) { .Some(doc) } else { .None }
+    } else if method == "set_header" {
+        ui_make_lines_document("header", payload.clone(), "header")
+    } else if method == "set_footer" {
+        ui_make_lines_document("footer", payload.clone(), "footer")
+    } else if method == "set_title" {
+        let title = ui_json_str_field(payload.clone(), "title", 256u64) ?? "".clone()
+        let doc = UiDocument {
+            version: UI_PROTOCOL_VERSION,
+            kind: "notification",
+            id: "title",
+            title: "",
+            text: title,
+            focus: "",
+            theme: [],
+            children: [],
+            renderer: .None,
+            bounds: .None,
+            action: "title",
+        }
+        if validate_ui_values(doc.clone()) { .Some(doc) } else { .None }
+    } else if method == "set_editor_text" {
+        let text = ui_json_str_field(payload.clone(), "text", MAX_UI_TEXT_BYTES) ?? "".clone()
+        let doc = UiDocument {
+            version: UI_PROTOCOL_VERSION,
+            kind: "notification",
+            id: "editor",
+            title: "",
+            text,
+            focus: "",
+            theme: [],
+            children: [],
+            renderer: .None,
+            bounds: .None,
+            action: "editor",
+        }
+        if validate_ui_values(doc.clone()) { .Some(doc) } else { .None }
+    } else if method == "paste_to_editor" {
+        let text = ui_json_str_field(payload.clone(), "text", MAX_UI_TEXT_BYTES) ?? "".clone()
+        let doc = UiDocument {
+            version: UI_PROTOCOL_VERSION,
+            kind: "notification",
+            id: "paste",
+            title: "",
+            text,
+            focus: "",
+            theme: [],
+            children: [],
+            renderer: .None,
+            bounds: .None,
+            action: "paste",
+        }
+        if validate_ui_values(doc.clone()) { .Some(doc) } else { .None }
+    } else {
+        parse_ui_document(payload.clone())
+    }
+    let .Some(document) = doc_opt else {
+        return ui_bridge_cb_error(id, "extension UI request payload is invalid")
+    }
+    let timeout_ms = ui_json_u64_field(payload, "timeout", 300_000u64)
+    let fire_and_forget = method == "notify" || method == "set_status" || method == "set_widget"
+        || method == "set_header" || method == "set_footer" || method == "set_title"
+        || method == "set_editor_text" || method == "paste_to_editor"
+        || ((method == "document" || method == "render") && document.kind != "dialog" && document.kind != "picker")
+    let enqueue_method = if method == "document" || method == "render" {
+        if document.kind == "dialog" || document.kind == "picker" { "document" } else { document.kind.clone() }
+    } else if method == "editor" && !fire_and_forget {
+        "editor_prompt".clone()
+    } else {
+        method.clone()
+    }
+    let queued = ui_bridge_enqueue_at(root.clone(), document, enqueue_method, timeout_ms)
+    let .Some(request_id) = queued else {
+        return ui_bridge_cb_error(id, "extension UI is unavailable")
+    }
+    if fire_and_forget {
+        let payload = "{\"requestId\":${std.json.encode<str>(request_id)}}"
+        return ui_bridge_cb_ok(id, move payload)
+    }
+    let reply_opt = ui_bridge_wait_at(root.clone(), request_id.clone(), timeout_ms)
+    let .Some(reply) = reply_opt else {
+        return ui_bridge_cb_error(id, "extension UI request timed out or was cancelled")
+    }
+    let cancelled = if reply.cancelled { "true" } else { "false" }
+    let payload_json = if method == "confirm" {
+        let confirmed = if reply.confirmed { "true" } else { "false" }
+        "{\"cancelled\":${cancelled},\"confirmed\":${confirmed}}"
+    } else if method == "select" || method == "input" || method == "editor" || method == "document" || method == "render" {
+        "{\"cancelled\":${cancelled},\"value\":${std.json.encode<str>(reply.value)}}"
+    } else {
+        "{\"cancelled\":${cancelled}}"
+    }
+    ui_bridge_cb_ok(id, move payload_json)
 }

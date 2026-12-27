@@ -26,12 +26,14 @@ priv const MCP_MENU_ACTION_PREFIXES: [(str, str); 8] = [
 /// are correlated Content requests, each keyed by a nonzero wrapping ID.
 pub enum Command {
     Prompt { request_id: u64, raw_text: str, images: Vec<str> }
+    ExtensionCommand { request_id: u64, name: str, arguments: str }
     Shell { request_id: u64, raw: str, include_context: bool }
     ContentList { request_id: u64 }
     ContentMutation { request_id: u64, content_id: str, select: bool }
     CancelPending { request_id: u64 }
     Model { name: str }
     Thinking { level: str }
+    PermissionMode { mode: str }
     Decision { approve: bool }
     Compact { instructions: str }
     Share { destination: str, theme: str }
@@ -339,17 +341,12 @@ priv fn update_mouse_pointer(mut s: ViewState, col: u32, row: u32) needs { std.s
     if written.is_some() { s.terminal_pointer = want }
 }
 
-priv fn copy_selection(mut s: ViewState, requested: Option<u64>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
-    let candidate = copy_candidate(s, requested)
-    let .Some(text) = candidate else {
-        s.notice = "no transcript row to copy"
-        return
-    }
+priv fn copy_plain_text(mut s: ViewState, move text: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
     if text.len() > MAX_COPY_BYTES {
         s.notice = "copy exceeds 1 MiB; no bytes copied"
         return
     }
-    s.clipboard_text = text
+    s.clipboard_text = move text
     let osc52_allowed = s.caps.osc52 || !(s.caps.mux is terminal.Mux.None)
     if !(s.caps.mux is terminal.Mux.Zellij) && osc52_allowed {
         let sequence = terminal.clip_seq_for(s.clipboard_text, s.caps.mux)
@@ -376,6 +373,22 @@ priv fn copy_selection(mut s: ViewState, requested: Option<u64>) needs { std.sys
         return
     }
     s.notice = "clipboard write failed; internal copy retained | /paste"
+}
+
+priv fn copy_selection(mut s: ViewState, requested: Option<u64>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let candidate = copy_candidate(s, requested)
+    let .Some(text) = candidate else {
+        s.notice = "no transcript row to copy"
+        return
+    }
+    copy_plain_text(mut s, move text)
+}
+
+priv fn copy_active_selection(mut s: ViewState) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let text_opt = selection_text(s)
+    let .Some(text) = text_opt else { return false }
+    copy_plain_text(mut s, text)
+    true
 }
 
 priv fn open_command_completions(mut s: ViewState, text: str) -> bool {
@@ -763,6 +776,9 @@ priv fn request_session_switch(mut s: ViewState, name: str, resume: bool, comman
     s.session_target = name.clone()
     s.session_target_resume = resume
     s.session_target_leaf = ""
+    s.session_target_prefill = ""
+    s.session_target_summarize = false
+    s.session_target_summary_instructions = ""
     let _ = send_command(commands, waker, .Quit)
     tui.Action.Quit
 }
@@ -865,6 +881,7 @@ priv fn debug_log_text(s: ViewState) -> str {
     out.push("provider: ${s.provider}\n")
     out.push("model: ${s.model}\n")
     out.push("thinking: ${s.thinking.label()}\n")
+    out.push("permission_mode: ${s.permission_mode.label()}\n")
     out.push("messages: ${s.session_messages}\n")
     out.push("busy: ${harness.app.json_bool_text(s.busy)} streaming: ${harness.app.json_bool_text(s.streaming)}\n\n")
     out.push("## Rendered terminal rows\n")
@@ -917,6 +934,7 @@ priv fn bug_report_text(s: ViewState, description: str) -> str needs { std.sys.E
     out.push("- workspace: ${s.workspace}\n")
     out.push("- provider: ${s.provider}\n")
     out.push("- model: ${s.model}\n")
+    out.push("- permission_mode: ${s.permission_mode.label()}\n")
     out.push("- messages: ${s.session_messages}\n")
     out.push("- description: ${described}\n\n")
     out.push("## Environment\n")
@@ -982,7 +1000,7 @@ priv fn builtin_submission(mut s: ViewState, id: str, args_text: str, commands: 
     }
     if id == "help" {
         push_row(mut s, .Status, "/new [NAME] | /resume [NAME] | /import PATH | /name NEW | /fork [NAME] | /clone [NAME] | /tree | /compact | /export [FILE] | /share [FILE|auto|radius|gist] | /search TEXT")
-        push_row(mut s, .Status, "/next | /prev | /copy [ROW] | /paste | /pick | /plugins | /content | /model [NAME] | /scoped-models | /thinking LEVEL | /theme NAME | /settings | /hotkeys | /changelog | /session")
+        push_row(mut s, .Status, "/next | /prev | /copy [ROW] | /paste | /pick | /plugins | /content | /model [NAME] | /scoped-models | /thinking LEVEL | /permissions [MODE] | /theme NAME | /settings | /hotkeys | /changelog | /session")
         push_row(mut s, .Status, "/login [PROVIDER [MODEL]] | /logout | /trust | /mcp | /llama [list|load|unload|download] | /image PATH | /debug | /bug [TEXT] | /reload | /clear | /quit | pgup/pgdn scroll")
         push_row(mut s, .Status, "/prompt FILE [ARGS...] | enter send | up/down history | shift-enter newline | alt-enter queue | tab complete")
         return tui.Action.Redraw
@@ -1079,7 +1097,13 @@ priv fn builtin_submission(mut s: ViewState, id: str, args_text: str, commands: 
         }
         return request_session_switch(mut s, arg.clone(), true, commands, waker)
     }
-    if id == "fork" || id == "clone" {
+    if id == "fork" {
+        if reject_unexpected_args(mut s, "fork", args_text) { return tui.Action.Redraw }
+        if reject_busy_state(mut s, "branching unavailable while busy or another request is pending") { return tui.Action.Redraw }
+        open_fork_menu(mut s)
+        return tui.Action.Redraw
+    }
+    if id == "clone" {
         if reject_busy_state(mut s, "branching unavailable while busy or another request is pending") { return tui.Action.Redraw }
         if s.session_name.is_empty() || !session_has_log(s.session_name) { return error_redraw(mut s, "current session is not durable yet; send a turn first") }
         let arg = args_text.trim()
@@ -1280,6 +1304,21 @@ priv fn builtin_submission(mut s: ViewState, id: str, args_text: str, commands: 
     if id == "image" {
         return image_preview_submission(mut s, args_text)
     }
+    if id == "permissions" {
+        let raw = args_text.trim()
+        if raw.is_empty() {
+            push_row(mut s, .Status, "permission mode: ${s.permission_mode.label()} | use /permissions ask|auto-edit|auto|read-only")
+            return tui.Action.Redraw
+        }
+        let parsed_mode = harness.tools.PermissionMode.parse(raw)
+        let .Some(mode) = parsed_mode else {
+            return error_redraw(mut s, "usage: /permissions ask|auto-edit|auto|read-only")
+        }
+        if reject_decision_pending(mut s) { return tui.Action.Redraw }
+        if s.pending.is_some() { return notice_redraw(mut s, "permission mode unavailable while a request is pending") }
+        let _ = apply_permission_mode(mut s, mode, commands, waker)
+        return tui.Action.Redraw
+    }
     if id == "settings" || id == "hotkeys" || id == "session" || id == "theme" || id == "thinking" || id == "reload" {
         if reject_decision_pending(mut s) { return tui.Action.Redraw }
         if id != "theme" && id != "thinking" && reject_unexpected_args(mut s, id, args_text) { return tui.Action.Redraw }
@@ -1299,6 +1338,15 @@ priv fn builtin_submission(mut s: ViewState, id: str, args_text: str, commands: 
             let reload_payload = std.json.encode(harness.extension.HookReload { reason: "command" })
             let reload_hook = harness.app.run_extension_hooks("reload", reload_payload, false)
             if reload_hook.decision == "deny" { return error_redraw(mut s, "reload denied: ${reload_hook.message}") }
+            if s.extension_host_active {
+                let reload_pid = std.os.current_pid().to_u64()
+                harness.app.stop_extension_hosts(s.workspace.clone(), reload_pid)
+                if harness.app.ui_bridge_prepare() is .Some(reload_bridge) {
+                    s.extension_host_active = harness.app.start_extension_hosts(s.workspace.clone(), reload_pid, reload_bridge)
+                } else {
+                    s.extension_host_active = false
+                }
+            }
             refresh_resources(mut s)
             let reloaded = reload_theme(mut s)
             let base = if reloaded { "resources and theme reloaded; keybindings reloaded" } else { "theme reload failed; resources refreshed; keybindings reloaded" }
@@ -1416,23 +1464,130 @@ priv fn builtin_submission(mut s: ViewState, id: str, args_text: str, commands: 
     }
     if id == "paste" {
         if s.clipboard_text.is_empty() {
-            match native_clipboard_paste(MAX_COPY_BYTES) {
-                .Some(text) => if text.is_empty() {
-                    s.notice = "clipboard is empty"
-                } else {
-                    let _ = s.input.paste(text)
-                    s.notice = "pasted clipboard"
-                },
-                .None => s.notice = "internal clipboard is empty",
-            }
-        } else {
-            let _ = s.input.paste(s.clipboard_text.clone())
-            s.notice = "pasted internal copy"
+            return paste_clipboard_into_editor(mut s)
         }
+        let text = s.clipboard_text.clone()
+        let _ = paste_text_into_editor(mut s, text)
+        if s.pending_images.is_empty() { s.notice = "pasted internal copy" }
         return tui.Action.Redraw
     }
     if id == "content" {
         return content_submission(mut s, args_text, commands, waker)
+    }
+    tui.Action.Redraw
+}
+
+/// Normalize pasted text once, collapse large payloads into a marker that is
+/// expanded on submit, and insert at the composer caret.
+priv fn paste_text_into_editor(mut s: ViewState, raw: str) -> bool needs { std.sys.Fs } {
+    let clean = sanitize_rendered_text(raw)
+    let normalized = clean.replace("\r\n", "\n").replace("\r", "\n").replace("\t", "    ")
+    if normalized.is_empty() { return false }
+    let lines = normalized.split("\n").len()
+    if lines > 10u64 || normalized.len() > 1000u64 {
+        s.paste_counter += 1u64
+        let marker = if lines > 10u64 {
+            "[paste #${s.paste_counter} +${lines} lines]"
+        } else {
+            "[paste #${s.paste_counter} ${normalized.len()} chars]"
+        }
+        s.pastes.push((marker.clone(), normalized.clone()))
+        let _ = s.input.insert(marker)
+    } else {
+        let _ = s.input.insert(normalized)
+    }
+    s.notice = ""
+    s.ctrl_c_armed = false
+    s.escape_armed = false
+    update_completion_from_input(mut s)
+    true
+}
+
+/// Paste clipboard files/images/text in Pi order: image files and image bytes
+/// attach to the next message, URLs/file paths stay as text tokens, and plain
+/// text uses the large-paste marker path.
+priv fn paste_clipboard_into_editor(mut s: ViewState) -> tui.Action needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let files_opt = native_clipboard_file_paths()
+    if files_opt is .Some(files) {
+        let joined = std.text.join(files.clone(), "\n")
+        let images = paste_image_tokens(joined.clone())
+        if !images.is_empty() {
+            if s.pending_images.len() + images.len() > harness.provider.MAX_IMAGES_PER_MESSAGE {
+                s.notice = "image attachment limit reached (maximum 16 per message)"
+            } else {
+                let first = images[0u64].clone()
+                let count = images.len()
+                for token in images.view_of() { s.pending_images.push(token.clone()) }
+                s.notice = if count == 1u64 { "image attached: ${short_image_label(first.clone())}" } else { "${count} images attached" }
+                let _ = image_preview_submission(mut s, first)
+            }
+            return tui.Action.Redraw
+        }
+        let _ = paste_text_into_editor(mut s, joined)
+        s.notice = "pasted clipboard files"
+        return tui.Action.Redraw
+    }
+    let image_opt = native_clipboard_image()
+    if image_opt is .Some(image) {
+        if image.bytes.len() <= bimg.MAX_SOURCE_BYTES {
+            let data = std.enc.base64_str(image.bytes.view_of(), .Standard)
+            let token = "data:${image.mime_type};base64,${data}"
+            if s.pending_images.len() + 1u64 > harness.provider.MAX_IMAGES_PER_MESSAGE {
+                s.notice = "image attachment limit reached (maximum 16 per message)"
+            } else {
+                s.pending_images.push(token.clone())
+                let label = short_image_label(token)
+                s.notice = "image attached: ${label}"
+                let _ = image_preview_submission(mut s, token)
+            }
+            return tui.Action.Redraw
+        }
+    }
+    let text = s.clipboard_text.clone()
+    if !text.is_empty() {
+        let images = paste_image_tokens(text.clone())
+        if !images.is_empty() {
+            if s.pending_images.len() + images.len() > harness.provider.MAX_IMAGES_PER_MESSAGE {
+                s.notice = "image attachment limit reached (maximum 16 per message)"
+            } else {
+                let first = images[0u64].clone()
+                let count = images.len()
+                for token in images.view_of() { s.pending_images.push(token.clone()) }
+                let label = short_image_label(first.clone())
+                if count == 1u64 {
+                    s.notice = "image attached: ${label}"
+                } else {
+                    s.notice = "${count} images attached: ${label} and ${count - 1u64} more"
+                }
+                let _ = image_preview_submission(mut s, first)
+            }
+            return tui.Action.Redraw
+        }
+        let _ = paste_text_into_editor(mut s, text)
+        return tui.Action.Redraw
+    }
+    match native_clipboard_paste(MAX_COPY_BYTES) {
+        .Some(pasted) => {
+            if pasted.is_empty() {
+                s.notice = "clipboard is empty"
+            } else {
+                let images = paste_image_tokens(pasted.clone())
+                if !images.is_empty() {
+                    if s.pending_images.len() + images.len() > harness.provider.MAX_IMAGES_PER_MESSAGE {
+                        s.notice = "image attachment limit reached (maximum 16 per message)"
+                    } else {
+                        let first = images[0u64].clone()
+                        let count = images.len()
+                        for token in images.view_of() { s.pending_images.push(token.clone()) }
+                        s.notice = if count == 1u64 { "image attached: ${short_image_label(first.clone())}" } else { "${count} images attached" }
+                        let _ = image_preview_submission(mut s, first)
+                    }
+                } else {
+                    let _ = paste_text_into_editor(mut s, pasted)
+                }
+            }
+        },
+        .None => s.notice = "clipboard is empty; /copy copies a transcript row",
     }
     tui.Action.Redraw
 }
@@ -1469,6 +1624,21 @@ priv fn submission(mut s: ViewState, move text: str, commands: std.sync.Channel<
             if is_reserved_command(id) {
                 builtin_submission(mut s, id, args_text, commands, waker)
             } else {
+                let extension_command = false
+                for row in s.extension_commands.view_of() {
+                    if row.name == id { extension_command = true; break }
+                }
+                if extension_command {
+                    if reject_busy_state(mut s, INPUT_BUSY_MESSAGE) { return tui.Action.Redraw }
+                    let request_id = begin_pending(mut s, .Prompt)
+                    if send_command(commands, waker, .ExtensionCommand { request_id, name: id.clone(), arguments: args_text }) {
+                        s.notice = "running extension command: /${id}"
+                    } else {
+                        s.pending = .None
+                        push_row(mut s, .Error, "worker unavailable")
+                    }
+                    return tui.Action.Redraw
+                }
                 prompt_submission(mut s, move text, pending_images, commands, waker)
             }
         },
@@ -1509,69 +1679,98 @@ priv fn picker_insert_selected(mut s: ViewState) -> bool {
 }
 
 priv fn picker_key(mut s: ViewState, code: u32, mods: u8, kind: u8, commands: std.sync.Channel<Command>, waker: terminal.Waker) -> tui.Action needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, terminal.TermWakeSys, std.os.Libc } {
-    if cancel_key(code, mods) || code == 3u32 {
+    if kind == terminal.KEY_RELEASE { return tui.Action.None }
+    let chord = match key_chord_from_event(code, mods) {
+        .Some(value) => value,
+        .None => "",
+    }
+    if s.keybindings.bound_chord(.SelectCancel, chord) || code == 3u32 {
         s.picker.close()
         return tui.Action.Redraw
     }
-    if code == terminal.KEY_TAB {
-        if (mods & terminal.MOD_SHIFT) != 0u8 {
+    if s.keybindings.bound_chord(.Complete, chord)
+        || (s.keybindings.bound_chord(.Complete, "tab") && chord == "shift+tab") {
+        if chord == "shift+tab" || (mods & terminal.MOD_SHIFT) != 0u8 {
             s.picker.move_selection(-1i64)
             return tui.Action.Redraw
         }
         let _ = picker_insert_selected(mut s)
         return tui.Action.Redraw
     }
-    if mods == 0u8 && code == terminal.KEY_UP {
+    if s.keybindings.bound_chord(.SelectUp, chord) {
         s.picker.move_selection(-1i64)
         return tui.Action.Redraw
     }
-    if mods == 0u8 && code == terminal.KEY_DOWN {
+    if s.keybindings.bound_chord(.SelectDown, chord) {
         s.picker.move_selection(1i64)
         return tui.Action.Redraw
     }
-    if code == terminal.KEY_PAGE_UP {
+    if s.keybindings.bound_chord(.SelectPageUp, chord) {
         s.picker.move_selection(-page_rows(s))
         return tui.Action.Redraw
     }
-    if code == terminal.KEY_PAGE_DOWN {
+    if s.keybindings.bound_chord(.SelectPageDown, chord) {
         s.picker.move_selection(page_rows(s))
         return tui.Action.Redraw
     }
-    let action = s.input.handle_key(tui.KeyEvent { code, mods, kind })
-    match action {
-        .None => tui.Action.Redraw,
-        .Changed => {
-            if s.picker.inline { update_completion_from_input(mut s) } else { let _ = picker_filter(mut s) }
-            tui.Action.Redraw
-        },
-        .Cancel => {
-            s.picker.close()
-            tui.Action.Redraw
-        },
-        .Submit => {
-            if s.picker.inline {
-                let current = s.input.text()
-                let is_command = current.starts_with("/")
-                let selected = s.picker.selected_candidate()
-                let exact = match selected {
-                    .Some(candidate) => is_command && candidate == current,
-                    .None => false,
+    if s.keybindings.bound_chord(.SelectConfirm, chord) {
+        if s.picker.inline {
+            let current = s.input.text()
+            let is_command = current.starts_with("/")
+            let selected = s.picker.selected_candidate()
+            let exact = match selected {
+                .Some(candidate) => is_command && candidate == current,
+                .None => false,
+            }
+            let no_match = selected.is_none()
+            if exact || (is_command && no_match) {
+                s.picker.close()
+                match take_input(mut s) {
+                    .Some(text) => return submission(mut s, move text, commands, waker),
+                    .None => return tui.Action.Redraw,
                 }
-                let no_match = selected.is_none()
-                if exact || (is_command && no_match) {
-                    s.picker.close()
-                    match take_input(mut s) {
-                        .Some(text) => return submission(mut s, move text, commands, waker),
-                        .None => return tui.Action.Redraw,
-                    }
-                }
-                let _ = picker_insert_selected(mut s)
-                return tui.Action.Redraw
             }
             let _ = picker_insert_selected(mut s)
-            tui.Action.Redraw
-        },
+            return tui.Action.Redraw
+        }
+        let _ = picker_insert_selected(mut s)
+        return tui.Action.Redraw
     }
+    let editor_actions: [KeyAction; 23] = [
+        .CursorUp, .CursorDown, .HistoryPrevious, .HistoryNext,
+        .CursorLeft, .CursorRight, .CursorWordLeft, .CursorWordRight,
+        .CursorLineStart, .CursorLineEnd, .JumpForward, .JumpBackward,
+        .EditorPageUp, .EditorPageDown, .DeleteCharBackward, .DeleteCharForward,
+        .DeleteWordBackward, .DeleteWordForward, .DeleteToLineStart, .DeleteToLineEnd,
+        .Yank, .YankPop, .Undo,
+    ]
+    let before = s.input.text()
+    for candidate in editor_actions {
+        if s.keybindings.bound_chord(candidate, chord.clone()) {
+            let _ = editor_apply_action(mut s, candidate)
+            if s.input.text() != before {
+                if s.picker.inline { update_completion_from_input(mut s) } else { let _ = picker_filter(mut s) }
+            }
+            return tui.Action.Redraw
+        }
+    }
+    let plain_mods = mods & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER)
+    let printable = plain_mods == 0u8 && code >= 32u32 && code != 127u32 && code <= 0x10FFFFu32
+        && !(code >= 0x80u32 && code <= 0x9Fu32)
+        && !(code >= 0xD800u32 && code <= 0xDFFFu32)
+        && !(code >= 0xE000u32 && code <= 0xF8FFu32)
+        && !terminal.is_term_hazard(code)
+    if printable {
+        let action = s.input.handle_key(tui.KeyEvent { code, mods, kind })
+        match action {
+            .Changed => {
+                if s.picker.inline { update_completion_from_input(mut s) } else { let _ = picker_filter(mut s) }
+            },
+            .Cancel => s.picker.close(),
+            .None | .Submit => (),
+        }
+    }
+    tui.Action.Redraw
 }
 
 priv fn last_assistant_row(s: ViewState) -> Option<u64> {
@@ -1622,6 +1821,17 @@ priv fn previous_scoped_model(s: ViewState) -> Option<str> {
         }
     }
     .Some(s.scoped_models[s.scoped_models.len() - 1u64].clone())
+}
+
+priv fn next_scoped_model(s: ViewState) -> Option<str> {
+    if s.scoped_models.is_empty() { return .None }
+    for i in 0..s.scoped_models.len() {
+        if s.scoped_models[i] == s.model {
+            if i + 1u64 >= s.scoped_models.len() { return .Some(s.scoped_models[0u64].clone()) }
+            return .Some(s.scoped_models[i + 1u64].clone())
+        }
+    }
+    .Some(s.scoped_models[0u64].clone())
 }
 
 priv fn record_model_history(mut s: ViewState, next_model: str) {
@@ -1717,12 +1927,19 @@ priv fn mcp_menu_action(mut s: ViewState, action: str, name: str) needs { std.sy
                 s.menu.mcp_auth_url = info.authorization_url.clone()
                 s.menu.mcp_auth_redirect = info.redirect_uri.clone()
                 s.menu.mcp_auth_expires = std.text.show(info.expires_at)
+                let loopback = mcp_loopback_start(mut s, info)
                 s.menu.items = [
                     MenuItem { id: "mcp:auth:complete", label: "Complete sign-in", value: "paste redirect URL or code", description: "Paste the final redirect URL or authorization code and press enter" },
                     MenuItem { id: "mcp:auth:cancel", label: "Cancel sign-in", value: "escape", description: "Clear pending OAuth state for this server" },
                 ]
                 s.menu.recompute()
-                s.notice = "MCP OAuth sign-in started: ${name}"
+                if loopback {
+                    let auth_url = s.menu.mcp_auth_url.clone()
+                    mcp_loopback_open_browser(auth_url)
+                    s.notice = "MCP OAuth sign-in started: ${name} (browser callback listening on 127.0.0.1:${s.mcp_oauth_port})"
+                } else {
+                    s.notice = "MCP OAuth sign-in started: ${name} (paste redirect URL or code)"
+                }
             },
             .Err(message) => {
                 s.menu.close()
@@ -1899,6 +2116,13 @@ priv fn menu_activate(mut s: ViewState, commands: std.sync.Channel<Command>, wak
             } else if item.id == "thinking" {
                 open_thinking_menu(mut s)
                 s.menu.return_to_settings = true
+            } else if item.id == "permission-mode" {
+                let next_mode = harness.tools.PermissionMode.next(s.permission_mode)
+                if apply_permission_mode(mut s, next_mode, commands, waker) {
+                    menu_rebuild_settings(mut s)
+                    s.menu.recompute()
+                    menu_select_id(mut s, "permission-mode")
+                }
             } else if cycle_setting(mut s, item.id) {
                 let _ = persist_tui_settings(mut s)
             }
@@ -1993,6 +2217,70 @@ priv fn menu_activate(mut s: ViewState, commands: std.sync.Channel<Command>, wak
         .McpAuth | .Login | .LoginMethod | .None | .Changelog | .Hotkeys | .Help | .Session => {
             s.menu.close()
         },
+        .TreeSummary => {
+            if item.id == "summary:none" || item.id == "summary:yes" {
+                let leaf = s.menu.tree_pending_leaf.clone()
+                let editor_text = s.menu.tree_pending_text.clone()
+                let summarize = item.id == "summary:yes"
+                s.menu.close()
+                s.session_switch = true
+                s.session_target = s.session_name.clone()
+                s.session_target_resume = true
+                s.session_target_leaf = leaf
+                s.session_target_prefill = editor_text
+                s.session_target_summarize = summarize
+                s.session_target_summary_instructions = ""
+                return tui.Action.Quit
+            }
+            if item.id == "summary:custom" {
+                s.menu.kind = .TreeSummaryCustom
+                s.menu.search = true
+                s.menu.query = ""
+                s.menu.items = [
+                    MenuItem { id: "summary:custom-run", label: "Run summarization", value: "", description: "Enter custom instructions, then press enter" },
+                ]
+                s.menu.recompute()
+                return tui.Action.Redraw
+            }
+            s.menu.close()
+            return tui.Action.Redraw
+        },
+        .TreeSummaryCustom => {
+            let instructions = s.menu.query.trim().clone()
+            let leaf = s.menu.tree_pending_leaf.clone()
+            let editor_text = s.menu.tree_pending_text.clone()
+            s.menu.close()
+            s.session_switch = true
+            s.session_target = s.session_name.clone()
+            s.session_target_resume = true
+            s.session_target_leaf = leaf
+            s.session_target_prefill = editor_text
+            s.session_target_summarize = true
+            s.session_target_summary_instructions = instructions
+            return tui.Action.Quit
+        },
+        .Fork => {
+            if item.id.starts_with("fork:") {
+                let entry_id = item.id[5u64..].clone()
+                s.menu.close()
+                match fork_session_before_entry(mut s, entry_id) {
+                    .Some((target, selected_text)) => {
+                        let act = request_session_switch(mut s, target, true, commands, waker)
+                        if act is .Quit {
+                            s.session_target_prefill = selected_text
+                            s.notice = "Forked to new session"
+                        }
+                        return act
+                    },
+                    .None => {
+                        s.notice = "Failed to fork session"
+                        return tui.Action.Redraw
+                    },
+                }
+            }
+            s.menu.close()
+            return tui.Action.Redraw
+        },
         .Sessions | .Tree => {
             if item.id.starts_with("session:") {
                 let name = item.id[8u64..].clone()
@@ -2008,11 +2296,22 @@ priv fn menu_activate(mut s: ViewState, commands: std.sync.Channel<Command>, wak
                     s.menu.close()
                     return tui.Action.Redraw
                 }
-                s.session_switch = true
-                s.session_target = s.session_name.clone()
-                s.session_target_resume = true
-                s.session_target_leaf = leaf
-                return tui.Action.Quit
+                match tree_navigation_target(s.session_name.clone(), leaf) {
+                    .Some((new_leaf, editor_text, already)) => {
+                        if already {
+                            s.menu.close()
+                            s.notice = "Already at this point"
+                            return tui.Action.Redraw
+                        }
+                        open_tree_summary_menu(mut s, new_leaf, editor_text)
+                        return tui.Action.Redraw
+                    },
+                    .None => {
+                        s.menu.close()
+                        s.notice = "tree entry is no longer available"
+                        return tui.Action.Redraw
+                    },
+                }
             }
             s.menu.close()
             return tui.Action.Redraw
@@ -2086,12 +2385,179 @@ priv fn menu_activate(mut s: ViewState, commands: std.sync.Channel<Command>, wak
     tui.Action.Redraw
 }
 
+priv fn menu_rebuild_kind(mut s: ViewState) needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    if s.menu.kind is .Sessions { menu_rebuild_resume(mut s) }
+    else if s.menu.kind is .Tree { menu_rebuild_tree(mut s) }
+    else if s.menu.kind is .Scoped { menu_rebuild_scoped(mut s) }
+    else if s.menu.kind is .Thinking { menu_rebuild_thinking(mut s) }
+    else if s.menu.kind is .Themes { menu_rebuild_themes(mut s) }
+}
+
+priv fn menu_recompute_select(mut s: ViewState, id: str) {
+    s.menu.recompute()
+    if !id.is_empty() { menu_select_id(mut s, id) }
+}
+
+priv fn menu_delete_selected(mut s: ViewState, immediate: bool) -> bool needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let item_opt = s.menu.selected_item()
+    let .Some(item) = item_opt else { return false }
+    if !item.id.starts_with("session:") {
+        s.notice = "select a session row to delete"
+        return false
+    }
+    let name = item.id[8u64..].clone()
+    if name == s.session_name {
+        s.menu.original_theme = ""
+        s.notice = "cannot delete the current session; switch sessions first"
+        return false
+    }
+    if !immediate && s.menu.original_theme != item.id {
+        s.menu.original_theme = item.id.clone()
+        s.notice = "press delete again to remove session ${name}"
+        return false
+    }
+    s.menu.original_theme = ""
+    if delete_session(name.clone(), s.session_name.clone()) {
+        s.notice = "deleted session ${name}"
+        menu_rebuild_kind(mut s)
+        s.menu.recompute()
+        return true
+    }
+    s.notice = "session delete failed"
+    false
+}
+
+priv fn menu_commit_rename(mut s: ViewState, commands: std.sync.Channel<Command>, waker: terminal.Waker) -> tui.Action needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, terminal.TermWakeSys, std.os.Libc } {
+    let target = s.menu.rename_target.clone()
+    let label_mode = s.menu.rename_label
+    let typed = s.menu.query.trim().clone()
+    if label_mode {
+        if !typed.is_empty() && !valid_tree_label(typed.clone()) {
+            s.notice = "tree label must be 1..64 of letters, digits, ., _, -, :, /"
+            return tui.Action.Redraw
+        }
+        if persist_tree_label(s.session_name.clone(), target.clone(), typed.clone()) {
+            s.menu.rename_active = false
+            s.menu.rename_label = false
+            s.menu.rename_target = ""
+            s.menu.query = ""
+            s.notice = if typed.is_empty() { "tree label removed" } else { "tree label set: ${typed}" }
+            menu_rebuild_kind(mut s)
+            menu_recompute_select(mut s, "leaf:${target}")
+        } else {
+            s.notice = "tree label update failed"
+        }
+        return tui.Action.Redraw
+    }
+    if !valid_session_name(typed.clone()) {
+        s.notice = "session name must be 1..64 letters, digits, '-' or '_'"
+        return tui.Action.Redraw
+    }
+    if typed == target {
+        s.menu.rename_active = false
+        s.menu.rename_target = ""
+        s.menu.query = ""
+        return tui.Action.Redraw
+    }
+    if session_name_exists(typed.clone()) {
+        s.notice = "session already exists: ${typed}"
+        return tui.Action.Redraw
+    }
+    let is_current = target == s.session_name
+    if !rename_session_dir(target.clone(), typed.clone()) {
+        s.notice = "session rename failed"
+        return tui.Action.Redraw
+    }
+    s.menu.rename_active = false
+    s.menu.rename_target = ""
+    s.menu.query = ""
+    s.notice = "renamed session ${target} to ${typed}"
+    if is_current {
+        s.menu.close()
+        return request_session_switch(mut s, typed, true, commands, waker)
+    }
+    menu_rebuild_kind(mut s)
+    menu_recompute_select(mut s, "session:${typed}")
+    tui.Action.Redraw
+}
+
+priv fn menu_scoped_toggle_all(mut s: ViewState, enable: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let candidates = scoped_candidates(s)
+    let changed = false
+    for name in candidates.view_of() {
+        let present = s.scoped_models.contains(name.clone())
+        if enable && !present && s.scoped_models.len() < 32u64 {
+            s.scoped_models.push(name.clone())
+            changed = true
+        } else if !enable && present {
+            let kept = Vec.new<str>()
+            for existing in s.scoped_models.view_of() {
+                if existing != name { kept.push(existing.clone()) }
+            }
+            s.scoped_models = kept
+            changed = true
+        }
+    }
+    if changed { let _ = persist_tui_settings(mut s) }
+}
+
+priv fn menu_scoped_reorder(mut s: ViewState, up: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let item_opt = s.menu.selected_item()
+    let .Some(item) = item_opt else { s.notice = "no model selected"; return }
+    if !item.id.starts_with("scoped:") { s.notice = "no model selected"; return }
+    let name = item.id[7u64..].clone()
+    let at = 0u64
+    let found = false
+    for i in 0..s.scoped_models.len() {
+        if s.scoped_models[i] == name {
+            at = i
+            found = true
+            break
+        }
+    }
+    if !found {
+        s.notice = "enable this model before reordering"
+        return
+    }
+    if up {
+        if at == 0u64 { return }
+        let prev = s.scoped_models[at - 1u64].clone()
+        s.scoped_models[at - 1u64] = name.clone()
+        s.scoped_models[at] = prev
+    } else {
+        if at + 1u64 >= s.scoped_models.len() { return }
+        let next = s.scoped_models[at + 1u64].clone()
+        s.scoped_models[at + 1u64] = name.clone()
+        s.scoped_models[at] = next
+    }
+    let _ = persist_tui_settings(mut s)
+    menu_rebuild_scoped(mut s)
+    menu_recompute_select(mut s, "scoped:${name}")
+    s.notice = if up { "moved model up" } else { "moved model down" }
+}
+
+priv fn menu_tree_filter_set(mut s: ViewState, mode: u8, label: str) needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    s.menu.tree_filter = mode
+    s.menu.tree_collapsed.clear()
+    let selected = match s.menu.selected_item() {
+        .Some(item) => item.id.clone(),
+        .None => "",
+    }
+    menu_rebuild_tree(mut s)
+    menu_recompute_select(mut s, selected)
+    s.notice = "tree filter: ${label}"
+}
+
 priv fn menu_key(mut s: ViewState, code: u32, mods: u8, kind: u8, commands: std.sync.Channel<Command>, waker: terminal.Waker) -> tui.Action needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, terminal.TermWakeSys, std.os.Libc } {
     if kind == terminal.KEY_RELEASE { return tui.Action.None }
-    let ctrl = (mods & terminal.MOD_CTRL) != 0u8
+    let chord = match key_chord_from_event(code, mods) {
+        .Some(value) => value,
+        .None => "",
+    }
     if s.menu.kind is .McpAuth {
         let server = s.menu.mcp_auth_server.clone()
-        if cancel_key(code, mods) {
+        if s.keybindings.bound_chord(.SelectCancel, chord) || code == 3u32 {
+            mcp_loopback_stop(mut s)
             let cancelled = if tui_mcp_is_tty() { mcp_oauth_cancel(s.workspace, server) } else { false }
             s.menu.close()
             if cancelled {
@@ -2101,9 +2567,10 @@ priv fn menu_key(mut s: ViewState, code: u32, mods: u8, kind: u8, commands: std.
             }
             return tui.Action.Redraw
         }
-        if code == terminal.KEY_ENTER {
+        if s.keybindings.bound_chord(.SelectConfirm, chord) {
             let value = s.menu.query.trim().clone()
             if value.is_empty() { return notice_redraw(mut s, "paste the redirect URL or authorization code; esc cancels") }
+            mcp_loopback_stop(mut s)
             match mcp_oauth_complete(s.workspace, server, value) {
                 .Ok(info) => {
                     s.menu.close()
@@ -2117,89 +2584,292 @@ priv fn menu_key(mut s: ViewState, code: u32, mods: u8, kind: u8, commands: std.
             }
             return tui.Action.Redraw
         }
-        if ctrl && code == 'u' {
+        if s.keybindings.bound_chord(.DeleteToLineStart, chord) {
             s.menu.query = ""
             return tui.Action.Redraw
         }
-        if code == terminal.KEY_BACKSPACE || code == 127u32 {
+        if s.keybindings.bound_chord(.DeleteCharBackward, chord) {
             menu_backspace_query(mut s)
             return tui.Action.Redraw
         }
-        if (mods & (terminal.MOD_CTRL | terminal.MOD_ALT)) == 0u8 && code >= 32u32 && code <= 126u32 {
+        let plain_mods = mods & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER)
+        if plain_mods == 0u8 && code >= 32u32 && code <= 126u32 {
             if s.menu.query.len() < 4096u64 { s.menu.query.push(std.text.from_scalar(code)) }
         }
         return tui.Action.Redraw
     }
-    if cancel_key(code, mods) {
-    let back = s.menu.return_to_settings
-    if s.menu.kind is .Themes { menu_restore_theme(mut s) }
-    if s.menu.kind is .ShareConfirm {
-        open_share_menu(mut s)
-    } else if back {
-        open_settings_menu(mut s)
-    } else {
-        s.menu.close()
-    }
-        return tui.Action.Redraw
-    }
-    if mods == 0u8 && code == terminal.KEY_UP { return preview_menu_move(mut s, -1i64) }
-    if mods == 0u8 && code == terminal.KEY_DOWN { return preview_menu_move(mut s, 1i64) }
-    if code == terminal.KEY_PAGE_UP { return preview_menu_move(mut s, -5i64) }
-    if code == terminal.KEY_PAGE_DOWN { return preview_menu_move(mut s, 5i64) }
-    if (s.menu.kind is .Sessions || s.menu.kind is .Tree) {
-        if ctrl && code == 's' {
-            s.menu.return_to_settings = !s.menu.return_to_settings
-            s.menu.original_theme = ""
-            if s.menu.kind is .Sessions { menu_rebuild_resume(mut s) } else { menu_rebuild_tree(mut s) }
-            s.menu.recompute()
-            s.notice = if s.menu.return_to_settings { "sessions sorted by name descending" } else { "sessions sorted by name ascending" }
+    if s.menu.kind is .TreeSummaryCustom {
+        if s.keybindings.bound_chord(.SelectCancel, chord) || code == 3u32 {
+            let leaf = s.menu.tree_pending_leaf.clone()
+            let editor_text = s.menu.tree_pending_text.clone()
+            open_tree_summary_menu(mut s, leaf, editor_text)
             return tui.Action.Redraw
         }
-        if (ctrl && code == 'd') || code == terminal.KEY_DELETE {
+        if s.keybindings.bound_chord(.SelectConfirm, chord) {
+            return menu_activate(mut s, commands, waker)
+        }
+        if s.keybindings.bound_chord(.DeleteToLineStart, chord) {
+            s.menu.query = ""
+            return tui.Action.Redraw
+        }
+        if s.keybindings.bound_chord(.DeleteCharBackward, chord) {
+            menu_backspace_query(mut s)
+            return tui.Action.Redraw
+        }
+        let plain_mods = mods & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER)
+        if plain_mods == 0u8 && code >= 32u32 && code <= 126u32 && s.menu.query.len() < 4096u64 {
+            s.menu.query.push(std.text.from_scalar(code))
+        }
+        return tui.Action.Redraw
+    }
+    if s.menu.rename_active {
+        if s.keybindings.bound_chord(.SelectCancel, chord) || code == 3u32 {
+            s.menu.rename_active = false
+            s.menu.rename_label = false
+            s.menu.rename_target = ""
+            s.menu.query = ""
+            s.notice = ""
+            return tui.Action.Redraw
+        }
+        if s.keybindings.bound_chord(.SelectConfirm, chord) {
+            return menu_commit_rename(mut s, commands, waker)
+        }
+        if s.keybindings.bound_chord(.DeleteToLineStart, chord) {
+            s.menu.query = ""
+            return tui.Action.Redraw
+        }
+        if s.keybindings.bound_chord(.DeleteCharBackward, chord) {
+            menu_backspace_query(mut s)
+            return tui.Action.Redraw
+        }
+        let plain_mods = mods & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER)
+        let printable = plain_mods == 0u8 && code >= 32u32 && code <= 0x10FFFFu32
+            && !(code >= 0x80u32 && code <= 0x9Fu32)
+            && !(code >= 0xD800u32 && code <= 0xDFFFu32)
+            && !(code >= 0xE000u32 && code <= 0xF8FFu32)
+            && !terminal.is_term_hazard(code)
+        if printable && s.menu.query.len() < 64u64 {
+            s.menu.query.push(std.text.from_scalar(code))
+        }
+        return tui.Action.Redraw
+    }
+    if s.keybindings.bound_chord(.SelectCancel, chord) || code == 3u32 {
+        let back = s.menu.return_to_settings
+        if s.menu.kind is .Themes { menu_restore_theme(mut s) }
+        if s.menu.kind is .ShareConfirm {
+            open_share_menu(mut s)
+        } else if back {
+            open_settings_menu(mut s)
+        } else {
+            s.menu.close()
+        }
+        return tui.Action.Redraw
+    }
+    if s.keybindings.bound_chord(.SelectUp, chord) { return preview_menu_move(mut s, -1i64) }
+    if s.keybindings.bound_chord(.SelectDown, chord) { return preview_menu_move(mut s, 1i64) }
+    if s.keybindings.bound_chord(.SelectPageUp, chord) { return preview_menu_move(mut s, -5i64) }
+    if s.keybindings.bound_chord(.SelectPageDown, chord) { return preview_menu_move(mut s, 5i64) }
+    if s.menu.kind is .Tree {
+        if s.keybindings.bound_chord(.CursorLeft, chord) || s.keybindings.bound_chord(.EditorPageUp, chord) {
+            return preview_menu_move(mut s, -5i64)
+        }
+        if s.keybindings.bound_chord(.CursorRight, chord) || s.keybindings.bound_chord(.EditorPageDown, chord) {
+            return preview_menu_move(mut s, 5i64)
+        }
+        if s.keybindings.bound_chord(.TreeFoldOrUp, chord) {
+            tree_toggle_fold(mut s, true)
+            return tui.Action.Redraw
+        }
+        if s.keybindings.bound_chord(.TreeUnfoldOrDown, chord) {
+            tree_toggle_fold(mut s, false)
+            return tui.Action.Redraw
+        }
+        if s.keybindings.bound_chord(.TreeToggleLabelTimestamp, chord) {
+            s.menu.tree_show_timestamps = !s.menu.tree_show_timestamps
+            let selected = match s.menu.selected_item() { .Some(item) => item.id.clone(), .None => "" }
+            menu_rebuild_tree(mut s)
+            menu_recompute_select(mut s, selected)
+            s.notice = if s.menu.tree_show_timestamps { "label ordinals shown" } else { "label ordinals hidden" }
+            return tui.Action.Redraw
+        }
+        if s.keybindings.bound_chord(.TreeEditLabel, chord) {
             let selected = s.menu.selected_item()
-            match selected {
-                .Some(item) => {
-                    if item.id.starts_with("session:") {
-                        let name = item.id[8u64..].clone()
-                        if name == s.session_name {
-                            s.menu.original_theme = ""
-                            s.notice = "cannot delete the current session; switch sessions first"
-                        } else if s.menu.original_theme == item.id {
-                            s.menu.original_theme = ""
-                            if delete_session(name.clone(), s.session_name) {
-                                s.notice = "deleted session ${name}"
-                                if s.menu.kind is .Sessions { menu_rebuild_resume(mut s) } else { menu_rebuild_tree(mut s) }
-                                s.menu.recompute()
-                            } else {
-                                s.notice = "session delete failed"
-                            }
-                        } else {
-                            s.menu.original_theme = item.id.clone()
-                            s.notice = "press delete again to remove session ${name}"
-                        }
-                    }
-                },
-                .None => (),
+            let .Some(item) = selected else { return tui.Action.Redraw }
+            if !item.id.starts_with("leaf:") {
+                s.notice = "select a tree entry to edit its label"
+                return tui.Action.Redraw
+            }
+            s.menu.rename_active = true
+            s.menu.rename_label = true
+            s.menu.rename_target = item.id[5u64..].clone()
+            s.menu.query = ""
+            s.notice = "type a label and press enter (empty removes it)"
+            return tui.Action.Redraw
+        }
+        if s.keybindings.bound_chord(.TreeFilterDefault, chord) {
+            menu_tree_filter_set(mut s, 0u8, "default")
+            return tui.Action.Redraw
+        }
+        if s.keybindings.bound_chord(.TreeFilterNoTools, chord) {
+            let mode = if s.menu.tree_filter == 1u8 { 0u8 } else { 1u8 }
+            menu_tree_filter_set(mut s, mode, if mode == 1u8 { "no-tools" } else { "default" })
+            return tui.Action.Redraw
+        }
+        if s.keybindings.bound_chord(.TreeFilterUserOnly, chord) {
+            let mode = if s.menu.tree_filter == 2u8 { 0u8 } else { 2u8 }
+            menu_tree_filter_set(mut s, mode, if mode == 2u8 { "user-only" } else { "default" })
+            return tui.Action.Redraw
+        }
+        if s.keybindings.bound_chord(.TreeFilterLabeledOnly, chord) {
+            let mode = if s.menu.tree_filter == 3u8 { 0u8 } else { 3u8 }
+            menu_tree_filter_set(mut s, mode, if mode == 3u8 { "labeled-only" } else { "default" })
+            return tui.Action.Redraw
+        }
+        if s.keybindings.bound_chord(.TreeFilterAll, chord) {
+            let mode = if s.menu.tree_filter == 4u8 { 0u8 } else { 4u8 }
+            menu_tree_filter_set(mut s, mode, if mode == 4u8 { "all" } else { "default" })
+            return tui.Action.Redraw
+        }
+        if s.keybindings.bound_chord(.TreeFilterCycleForward, chord) {
+            let mode = (s.menu.tree_filter.to_u64() + 1u64) % 5u64
+            let label = if mode == 0u64 { "default" } else if mode == 1u64 { "no-tools" } else if mode == 2u64 { "user-only" } else if mode == 3u64 { "labeled-only" } else { "all" }
+            menu_tree_filter_set(mut s, mode.to_u8(), label)
+            return tui.Action.Redraw
+        }
+        if s.keybindings.bound_chord(.TreeFilterCycleBackward, chord) {
+            let mode = (s.menu.tree_filter.to_u64() + 4u64) % 5u64
+            let label = if mode == 0u64 { "default" } else if mode == 1u64 { "no-tools" } else if mode == 2u64 { "user-only" } else if mode == 3u64 { "labeled-only" } else { "all" }
+            menu_tree_filter_set(mut s, mode.to_u8(), label)
+            return tui.Action.Redraw
+        }
+    }
+    if s.menu.kind is .Sessions || s.menu.kind is .Tree {
+        if s.keybindings.bound_chord(.SessionToggleSort, chord) {
+            s.menu.session_sort_desc = !s.menu.session_sort_desc
+            s.menu.original_theme = ""
+            let selected = match s.menu.selected_item() { .Some(item) => item.id.clone(), .None => "" }
+            menu_rebuild_kind(mut s)
+            menu_recompute_select(mut s, selected)
+            s.notice = if s.menu.session_sort_desc { "sessions sorted descending" } else { "sessions sorted ascending" }
+            return tui.Action.Redraw
+        }
+        if s.keybindings.bound_chord(.SessionToggleNamedFilter, chord) {
+            s.menu.session_named_only = !s.menu.session_named_only
+            let selected = match s.menu.selected_item() { .Some(item) => item.id.clone(), .None => "" }
+            menu_rebuild_kind(mut s)
+            menu_recompute_select(mut s, selected)
+            s.notice = if s.menu.session_named_only { "showing named sessions only" } else { "showing all sessions" }
+            return tui.Action.Redraw
+        }
+        if s.keybindings.bound_chord(.SessionTogglePath, chord) {
+            s.menu.session_show_path = !s.menu.session_show_path
+            let selected = match s.menu.selected_item() { .Some(item) => item.id.clone(), .None => "" }
+            menu_rebuild_kind(mut s)
+            menu_recompute_select(mut s, selected)
+            s.notice = if s.menu.session_show_path { "session paths shown" } else { "session paths hidden" }
+            return tui.Action.Redraw
+        }
+        if s.keybindings.bound_chord(.SessionRename, chord) {
+            let selected = s.menu.selected_item()
+            let .Some(item) = selected else { return tui.Action.Redraw }
+            if !item.id.starts_with("session:") {
+                s.notice = "select a session row to rename"
+                return tui.Action.Redraw
+            }
+            s.menu.rename_active = true
+            s.menu.rename_label = false
+            s.menu.rename_target = item.id[8u64..].clone()
+            s.menu.query = ""
+            s.notice = "type the new session name and press enter"
+            return tui.Action.Redraw
+        }
+        if s.keybindings.bound_chord(.SessionDelete, chord) {
+            let _ = menu_delete_selected(mut s, false)
+            return tui.Action.Redraw
+        }
+        if s.keybindings.bound_chord(.SessionDeleteNoninvasive, chord) {
+            if s.menu.query.is_empty() {
+                let _ = menu_delete_selected(mut s, true)
+            } else {
+                s.notice = "clear the session filter before non-invasive delete"
             }
             return tui.Action.Redraw
         }
     }
-    if code == terminal.KEY_ENTER {
+    if s.menu.kind is .Scoped {
+        if s.keybindings.bound_chord(.ModelsEnableAll, chord) {
+            menu_scoped_toggle_all(mut s, true)
+            let selected = match s.menu.selected_item() { .Some(item) => item.id.clone(), .None => "" }
+            menu_rebuild_scoped(mut s)
+            menu_recompute_select(mut s, selected)
+            s.notice = "enabled all scoped models"
+            return tui.Action.Redraw
+        }
+        if s.keybindings.bound_chord(.ModelsClearAll, chord) {
+            menu_scoped_toggle_all(mut s, false)
+            let selected = match s.menu.selected_item() { .Some(item) => item.id.clone(), .None => "" }
+            menu_rebuild_scoped(mut s)
+            menu_recompute_select(mut s, selected)
+            s.notice = "cleared scoped models"
+            return tui.Action.Redraw
+        }
+        if s.keybindings.bound_chord(.ModelsToggleProvider, chord) {
+            let candidates = scoped_candidates(s)
+            let all_enabled = !candidates.is_empty() && candidates.view_of().len() == s.scoped_models.len()
+            if all_enabled {
+                s.scoped_models = Vec.new<str>()
+                let _ = persist_tui_settings(mut s)
+                s.notice = "disabled provider models"
+            } else {
+                s.scoped_models = candidates
+                let _ = persist_tui_settings(mut s)
+                s.notice = "enabled provider models"
+            }
+            menu_rebuild_scoped(mut s)
+            s.menu.recompute()
+            return tui.Action.Redraw
+        }
+        if s.keybindings.bound_chord(.ModelsReorderUp, chord) {
+            menu_scoped_reorder(mut s, true)
+            return tui.Action.Redraw
+        }
+        if s.keybindings.bound_chord(.ModelsReorderDown, chord) {
+            menu_scoped_reorder(mut s, false)
+            return tui.Action.Redraw
+        }
+        if s.keybindings.bound_chord(.ModelsSave, chord) {
+            let saved = persist_tui_settings(mut s)
+            s.notice = if saved { "scoped models saved" } else { "settings saved for this session only" }
+            return tui.Action.Redraw
+        }
+    }
+    if s.menu.kind is .Thinking && s.keybindings.bound_chord(.ThinkingSave, chord) {
+        let saved = persist_tui_settings(mut s)
+        s.notice = if saved { "thinking level saved" } else { "settings saved for this session only" }
+        return tui.Action.Redraw
+    }
+    if s.menu.kind is .Settings && s.keybindings.bound_chord(.ThinkingSave, chord) {
+        let saved = persist_tui_settings(mut s)
+        s.notice = if saved { "settings saved" } else { "settings saved for this session only" }
+        return tui.Action.Redraw
+    }
+    if s.keybindings.bound_chord(.SelectConfirm, chord) {
         return menu_activate(mut s, commands, waker)
     }
     if code == ' ' && mods == 0u8 && s.menu.kind is .Settings && s.menu.query.is_empty() {
         return menu_activate(mut s, commands, waker)
     }
     if s.menu.search {
-        if ctrl && code == 'u' {
+        if s.keybindings.bound_chord(.DeleteToLineStart, chord) {
             s.menu.query = ""
             return menu_query_changed(mut s)
         }
-        if code == terminal.KEY_BACKSPACE {
+        if s.keybindings.bound_chord(.DeleteCharBackward, chord) {
             menu_backspace_query(mut s)
             return menu_query_changed(mut s)
         }
-        let printable = (mods & (terminal.MOD_CTRL | terminal.MOD_ALT)) == 0u8
+        let plain_mods = mods & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER)
+        let printable = plain_mods == 0u8
             && code >= 32u32 && code <= 0x10FFFFu32
             && !(code >= 0x80u32 && code <= 0x9Fu32)
             && !(code >= 0xD800u32 && code <= 0xDFFFu32)
@@ -2222,10 +2892,19 @@ priv fn close_search(mut s: ViewState) -> tui.Action {
 
 priv fn search_key(mut s: ViewState, code: u32, mods: u8, kind: u8) -> tui.Action {
     if kind == terminal.KEY_RELEASE { return tui.Action.None }
-    if cancel_key(code, mods) { return close_search(mut s) }
-    if code == terminal.KEY_ENTER {
-        if (mods & terminal.MOD_SHIFT) != 0u8 { let _ = search_step(mut s, false) }
-        else { let _ = search_step(mut s, true) }
+    let chord = match key_chord_from_event(code, mods) {
+        .Some(value) => value,
+        .None => "",
+    }
+    if s.keybindings.bound_chord(.SearchClose, chord) || s.keybindings.bound_chord(.SelectCancel, chord) || code == 3u32 {
+        return close_search(mut s)
+    }
+    if s.keybindings.bound_chord(.SearchNext, chord) {
+        let _ = search_step(mut s, true)
+        return tui.Action.Redraw
+    }
+    if s.keybindings.bound_chord(.SearchPrevious, chord) {
+        let _ = search_step(mut s, false)
         return tui.Action.Redraw
     }
     let action = s.search_input.handle_key(tui.KeyEvent { code, mods, kind })
@@ -2255,31 +2934,404 @@ priv fn permission_decision(mut s: ViewState, approve: bool, commands: std.sync.
     tui.Action.Redraw
 }
 
-priv fn interrupt_action(mut s: ViewState, commands: std.sync.Channel<Command>, waker: terminal.Waker) -> tui.Action needs { terminal.TermWakeSys } {
+priv fn apply_permission_mode(mut s: ViewState, mode: harness.tools.PermissionMode, commands: std.sync.Channel<Command>, waker: terminal.Waker) -> bool needs { terminal.TermWakeSys } {
+    let sent = send_command(commands, waker, .PermissionMode { mode: mode.label() })
+    if sent {
+        s.permission_mode = mode
+        s.notice = "permission mode: ${mode.label()}"
+    } else {
+        push_row(mut s, .Error, "worker unavailable; permission mode unchanged")
+    }
+    sent
+}
+
+priv fn interrupt_action(mut s: ViewState, commands: std.sync.Channel<Command>, waker: terminal.Waker) -> tui.Action needs { terminal.TermWakeSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    s.ctrl_c_armed = false
+    s.ctrl_c_armed_ns = 0u64
     if s.busy {
-        s.input.clear()
+        match take_queued_text(mut s) {
+            .Some(text) => {
+                let current = s.input.text()
+                if current.is_empty() { s.input.set_text(text) } else { s.input.set_text("${text}\n${current}") }
+            },
+            .None => (),
+        }
         let _ = send_command(commands, waker, .Cancel)
+        s.escape_armed = false
+        s.escape_armed_ns = 0u64
         return tui.Action.Redraw
     }
     if s.pending.is_some() {
-        s.input.clear()
         let .Some(pending) = s.pending else { return tui.Action.Redraw }
         let _ = send_command(commands, waker, .CancelPending { request_id: pending.id })
+        s.escape_armed = false
+        s.escape_armed_ns = 0u64
         return tui.Action.Redraw
     }
-    if !s.input.is_empty() {
+    if s.input.text().starts_with("!") {
         s.input.clear()
-        s.ctrl_c_armed = false
-        s.notice = "cleared"
+        s.pastes.clear()
+        s.paste_counter = 0u64
+        s.notice = ""
+        s.escape_armed = false
+        s.escape_armed_ns = 0u64
         return tui.Action.Redraw
     }
-    if s.ctrl_c_armed {
+    if !s.input.text().trim().is_empty() {
+        s.escape_armed = false
+        s.escape_armed_ns = 0u64
+        return tui.Action.Redraw
+    }
+    let action = s.view.double_escape_action
+    if action == .None { return tui.Action.Redraw }
+    let now = std.perf.now_ns()
+    if s.escape_armed && now >= s.escape_armed_ns && now - s.escape_armed_ns < 500_000_000u64 {
+        s.escape_armed = false
+        s.escape_armed_ns = 0u64
+        if action == .Fork {
+            open_fork_menu(mut s)
+        } else {
+            open_tree_menu(mut s)
+        }
+        return tui.Action.Redraw
+    }
+    s.escape_armed = true
+    s.escape_armed_ns = now
+    tui.Action.Redraw
+}
+
+priv fn clear_action(mut s: ViewState, commands: std.sync.Channel<Command>, waker: terminal.Waker) -> tui.Action needs { terminal.TermWakeSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    s.escape_armed = false
+    s.escape_armed_ns = 0u64
+    let now = std.perf.now_ns()
+    if s.ctrl_c_armed && now >= s.ctrl_c_armed_ns && now - s.ctrl_c_armed_ns < 500_000_000u64 {
         let _ = send_command(commands, waker, .Quit)
         return tui.Action.Quit
     }
+    s.input.clear()
+    s.pastes.clear()
+    s.paste_counter = 0u64
+    s.notice = ""
     s.ctrl_c_armed = true
-    s.notice = "press ctrl+c again to exit"
+    s.ctrl_c_armed_ns = now
     tui.Action.Redraw
+}
+
+priv fn ui_text_line_start(text: str, at: u64) -> u64 {
+    let p = if at > text.len() { text.len() } else { at }
+    let res: u64 = loop (i: u64 = p) {
+        if i == 0u64 {
+            break 0u64
+        } else if text.byte(i - 1u64) == 10u8 {
+            break i
+        } else {
+            continue(i - 1u64)
+        }
+    }
+    res
+}
+
+/// Returns (content_end, newline_pos) for the line containing `at`.
+priv fn ui_text_line_bounds(text: str, at: u64) -> (u64, u64) {
+    let p = if at > text.len() { text.len() } else { at }
+    let start = ui_text_line_start(text, p)
+    let ce: u64 = loop (i: u64 = start) {
+        if i >= text.len() {
+            break text.len()
+        } else if text.byte(i) == 10u8 {
+            break i
+        } else {
+            continue(i + 1u64)
+        }
+    }
+    let nl = if ce < text.len() && text.byte(ce) == 10u8 { ce } else { text.len() }
+    (ce, nl)
+}
+
+priv fn ui_word_class(text: str, at: u64) -> u8 {
+    let b = text.byte(at)
+    if b == ' ' || b == '\t' || b == '\n' || b == '\r' { return 1u8 }
+    if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' { return 2u8 }
+    3u8
+}
+
+priv fn ui_prev_word(text: str, at: u64) -> u64 {
+    let p = if at > text.len() { text.len() } else { at }
+    while p > 0u64 {
+        let q = std.text.prev_grapheme(text, p)
+        if ui_word_class(text, q) != 1u8 { break }
+        p = q
+    }
+    if p == 0u64 { return 0u64 }
+    let q0 = std.text.prev_grapheme(text, p)
+    let cls = ui_word_class(text, q0)
+    while p > 0u64 {
+        let q = std.text.prev_grapheme(text, p)
+        if ui_word_class(text, q) != cls { break }
+        p = q
+    }
+    p
+}
+
+priv fn ui_next_word(text: str, at: u64) -> u64 {
+    let n = text.len()
+    let p = if at > n { n } else { at }
+    let mut_p = p
+    while mut_p < n {
+        if ui_word_class(text, mut_p) != 1u8 { break }
+        mut_p = std.text.next_grapheme(text, mut_p)
+    }
+    if mut_p >= n { return n }
+    let cls = ui_word_class(text, mut_p)
+    while mut_p < n {
+        if ui_word_class(text, mut_p) != cls { break }
+        mut_p = std.text.next_grapheme(text, mut_p)
+    }
+    mut_p
+}
+
+priv fn input_key(mut s: ViewState, code: u32, mods: u8) {
+    let _ = s.input.handle_key(tui.KeyEvent { code, mods, kind: terminal.KEY_PRESS })
+}
+
+priv fn input_move_to(mut s: ViewState, target: u64) {
+    let text = s.input.text()
+    let limit = if target > text.len() { text.len() } else { target }
+    let guard = 0u64
+    let max_steps = text.len() + 2u64
+    while s.input.caret() < limit && guard <= max_steps {
+        let before = s.input.caret()
+        input_key(mut s, terminal.KEY_RIGHT, 0u8)
+        guard += 1u64
+        if s.input.caret() <= before { break }
+    }
+    while s.input.caret() > limit && guard <= max_steps {
+        let before = s.input.caret()
+        input_key(mut s, terminal.KEY_LEFT, 0u8)
+        guard += 1u64
+        if s.input.caret() >= before { break }
+    }
+}
+
+priv fn input_jump_to(mut s: ViewState, ch: str, forward: bool) {
+    let text = s.input.text()
+    let caret = s.input.caret()
+    if forward {
+        if caret >= text.len() { return }
+        let start = std.text.next_grapheme(text, caret)
+        if start > text.len() { return }
+        let tail = text[start..].clone()
+        let found: Option<u64> = try { .Some(tail.find(ch.clone())?) } catch { std.NotFound { .. } => .None }
+        if found is .Some(offset) {
+            input_move_to(mut s, start + offset)
+        }
+    } else {
+        if caret == 0u64 { return }
+        let prefix = text[0..caret].clone()
+        let scan = 0u64
+        let last: Option<u64> = .None
+        while scan < prefix.len() {
+            let rest = prefix[scan..].clone()
+            let found: Option<u64> = try { .Some(rest.find(ch.clone())?) } catch { std.NotFound { .. } => .None }
+            let .Some(offset) = found else { break }
+            let at = scan + offset
+            last = .Some(at)
+            scan = at + ch.len()
+            if scan >= prefix.len() { break }
+        }
+        if last is .Some(target) {
+            input_move_to(mut s, target)
+        }
+    }
+}
+
+priv fn input_record_kill(mut s: ViewState, move text: str) {
+    if text.is_empty() { return }
+    if s.kill_ring.len() >= 64u64 { s.kill_ring = s.kill_ring.slice(1u64, s.kill_ring.len()) }
+    s.kill_ring.push(move text)
+    s.yank_pop_index = 0u64
+}
+
+priv fn input_replace_and_record(mut s: ViewState, start: u64, end: u64, text: str) -> bool {
+    let current = s.input.text()
+    if start > end || end > current.len() { return false }
+    let deleted = current[start..end].clone()
+    if !s.input.replace_range(start, end, text.clone()) { return false }
+    input_record_kill(mut s, move deleted)
+    true
+}
+
+/// Apply one editor-scoped keybinding action to the composer. Returns true
+/// when the action was recognized (including no-op boundary cases).
+priv fn editor_apply_action(mut s: ViewState, action: KeyAction) -> bool needs { std.sys.Fs } {
+    let changed = false
+    if action == .CursorUp {
+        let text = s.input.text()
+        let caret = s.input.caret()
+        if text[0..caret].contains("\n") {
+            input_key(mut s, terminal.KEY_UP, 0u8)
+        } else {
+            let _ = history_previous(mut s)
+            changed = true
+        }
+        if changed { update_completion_from_input(mut s) }
+        return true
+    }
+    if action == .CursorDown {
+        let text = s.input.text()
+        let caret = s.input.caret()
+        if text[caret..].contains("\n") {
+            input_key(mut s, terminal.KEY_DOWN, 0u8)
+        } else {
+            let _ = history_next(mut s)
+            changed = true
+        }
+        if changed { update_completion_from_input(mut s) }
+        return true
+    }
+    if action == .HistoryPrevious {
+        if history_previous(mut s) {
+            s.history_at = if s.history_at >= s.history.len() { s.history.len() } else { s.history_at }
+            update_completion_from_input(mut s)
+        }
+        return true
+    }
+    if action == .HistoryNext {
+        if history_next(mut s) { update_completion_from_input(mut s) }
+        return true
+    }
+    if action == .CursorLeft { input_key(mut s, terminal.KEY_LEFT, 0u8); return true }
+    if action == .CursorRight { input_key(mut s, terminal.KEY_RIGHT, 0u8); return true }
+    if action == .CursorWordLeft { input_key(mut s, terminal.KEY_LEFT, terminal.MOD_ALT); return true }
+    if action == .CursorWordRight { input_key(mut s, terminal.KEY_RIGHT, terminal.MOD_ALT); return true }
+    if action == .CursorLineStart { input_key(mut s, terminal.KEY_HOME, 0u8); return true }
+    if action == .CursorLineEnd { input_key(mut s, terminal.KEY_END, 0u8); return true }
+    if action == .JumpForward { s.jump_mode = 1i8; return true }
+    if action == .JumpBackward { s.jump_mode = -1i8; return true }
+    if action == .EditorPageUp {
+        let steps = if page_rows(s) > 1i64 { page_rows(s) } else { 1i64 }
+        for _i in 0..steps.to_u64() { input_key(mut s, terminal.KEY_UP, 0u8) }
+        return true
+    }
+    if action == .EditorPageDown {
+        let steps = if page_rows(s) > 1i64 { page_rows(s) } else { 1i64 }
+        for _i in 0..steps.to_u64() { input_key(mut s, terminal.KEY_DOWN, 0u8) }
+        return true
+    }
+    if action == .DeleteCharBackward {
+        let text = s.input.text()
+        let caret = s.input.caret()
+        if caret > 0u64 {
+            let start = std.text.prev_grapheme(text, caret)
+            changed = input_replace_and_record(mut s, start, caret, "")
+        }
+    } else if action == .DeleteCharForward {
+        let text = s.input.text()
+        let caret = s.input.caret()
+        if caret < text.len() {
+            let end = std.text.next_grapheme(text, caret)
+            changed = input_replace_and_record(mut s, caret, end, "")
+        }
+    } else if action == .DeleteWordBackward {
+        let text = s.input.text()
+        let caret = s.input.caret()
+        if caret > 0u64 {
+            let start = ui_prev_word(text, caret)
+            if start < caret { changed = input_replace_and_record(mut s, start, caret, "") }
+        }
+    } else if action == .DeleteWordForward {
+        let text = s.input.text()
+        let caret = s.input.caret()
+        if caret < text.len() {
+            let end = ui_next_word(text, caret)
+            if end > caret { changed = input_replace_and_record(mut s, caret, end, "") }
+        }
+    } else if action == .DeleteToLineStart {
+        let text = s.input.text()
+        let caret = s.input.caret()
+        let start = ui_text_line_start(text, caret)
+        if start < caret { changed = input_replace_and_record(mut s, start, caret, "") }
+    } else if action == .DeleteToLineEnd {
+        let text = s.input.text()
+        let caret = s.input.caret()
+        let (ce, nl) = ui_text_line_bounds(text, caret)
+        let end = if caret < ce { ce } else if nl < text.len() { nl + 1u64 } else { ce }
+        if end > caret { changed = input_replace_and_record(mut s, caret, end, "") }
+    } else if action == .Yank {
+        if !s.kill_ring.is_empty() {
+            let last = s.kill_ring[s.kill_ring.len() - 1u64].clone()
+            if s.input.insert(last.clone()) {
+                s.last_yank = last
+                s.yank_pop_index = 0u64
+                changed = true
+            }
+        }
+    } else if action == .YankPop {
+        let ring = s.kill_ring.len()
+        if ring > 1u64 && !s.last_yank.is_empty() {
+            let len = s.last_yank.len()
+            let caret = s.input.caret()
+            if caret >= len {
+                let text = s.input.text()
+                if text[caret - len..caret] == s.last_yank {
+                    s.yank_pop_index = (s.yank_pop_index + 1u64) % ring
+                    let next = s.kill_ring[ring - 1u64 - s.yank_pop_index].clone()
+                    if s.input.replace_range(caret - len, caret, next.clone()) {
+                        s.last_yank = next
+                        changed = true
+                    }
+                }
+            }
+        }
+    } else if action == .Undo {
+        let before = s.input.text()
+        let _ = s.input.handle_key(tui.KeyEvent { code: 'z', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS })
+        changed = s.input.text() != before
+    } else if action == .Redo {
+        let before = s.input.text()
+        let _ = s.input.handle_key(tui.KeyEvent { code: 'z', mods: terminal.MOD_CTRL | terminal.MOD_SHIFT, kind: terminal.KEY_PRESS })
+        changed = s.input.text() != before
+    } else {
+        return false
+    }
+    if changed {
+        s.notice = ""
+        s.ctrl_c_armed = false
+        s.escape_armed = false
+        update_completion_from_input(mut s)
+    }
+    true
+}
+
+priv fn scroll_previous_prompt(mut s: ViewState) -> bool {
+    let first = s.list.visible_range(viewport(s), 0u64).first
+    let i = first
+    let found: Option<u64> = .None
+    while i > 0u64 {
+        i -= 1u64
+        if i < s.rows.len() && s.rows[i].kind is .User {
+            found = .Some(i)
+            break
+        }
+    }
+    if found is .Some(row) { return scroll_to_row(mut s, row) }
+    let j = 0u64
+    while j < s.rows.len() {
+        if s.rows[j].kind is .User { return scroll_to_row(mut s, j) }
+        j += 1u64
+    }
+    false
+}
+
+priv fn scroll_next_prompt(mut s: ViewState) -> bool {
+    let first = s.list.visible_range(viewport(s), 0u64).first
+    let i = first + 1u64
+    while i < s.rows.len() {
+        if s.rows[i].kind is .User { return scroll_to_row(mut s, i) }
+        i += 1u64
+    }
+    scroll_to_end(mut s)
+    true
 }
 
 priv fn elicitation_answer(mut s: ViewState, action: str, content: str) -> tui.Action needs { std.sys.Fs, std.os.Libc } {
@@ -2333,6 +3385,220 @@ priv fn elicitation_key(mut s: ViewState, code: u32, mods: u8, kind: u8) -> tui.
     tui.Action.Redraw
 }
 
+priv fn apply_pasted_text(mut s: ViewState, text: str, commands: std.sync.Channel<Command>, waker: terminal.Waker) -> tui.Action needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, terminal.TermWakeSys, std.os.Libc } {
+    let _ = commands
+    let _ = waker
+    if s.menu.active {
+        if s.menu.rename_active {
+            let clean = sanitize_rendered_text(text)
+                .replace("\n", " ").replace("\r", " ")
+            let room = if s.menu.query.len() < 64u64 { 64u64 - s.menu.query.len() } else { 0u64 }
+            if room > 0u64 {
+                let cut = if clean.len() <= room { clean.len() } else { clean.floor_char_boundary(room) }
+                s.menu.query.push(clean[0..cut].clone())
+            }
+            return tui.Action.Redraw
+        }
+        if s.menu.search {
+            if s.menu.kind is .McpAuth {
+                let clean = sanitize_rendered_text(text)
+                let room = if s.menu.query.len() < 4096u64 { 4096u64 - s.menu.query.len() } else { 0u64 }
+                if room > 0u64 {
+                    let cut = if clean.len() <= room { clean.len() } else { clean.floor_char_boundary(room) }
+                    s.menu.query.push(clean[0..cut].clone())
+                }
+            } else {
+                s.menu.query.push(sanitize_rendered_text(text))
+                return menu_query_changed(mut s)
+            }
+        }
+        return tui.Action.Redraw
+    }
+    if s.search_editing {
+        let _ = s.search_input.paste(text)
+        let query = s.search_input.text()
+        if query.is_empty() { clear_search(mut s) } else { let _ = search_transcript(mut s, query) }
+        return tui.Action.Redraw
+    }
+    let pasted_images = paste_image_tokens(text)
+    if !pasted_images.is_empty() && !(s.picker.active && !s.picker.inline) {
+        if s.pending_images.len() + pasted_images.len() > harness.provider.MAX_IMAGES_PER_MESSAGE {
+            s.notice = "image attachment limit reached (maximum 16 per message)"
+        } else {
+            let first = pasted_images[0].clone()
+            let count = pasted_images.len()
+            for token in pasted_images.view_of() { s.pending_images.push(token.clone()) }
+            let label = short_image_label(first)
+            if count == 1u64 {
+                s.notice = "image attached: ${label}"
+            } else {
+                s.notice = "${count} images attached: ${label} and ${count - 1u64} more"
+            }
+            let _ = image_preview_submission(mut s, first)
+        }
+    } else {
+        let _ = paste_text_into_editor(mut s, text)
+    }
+    if s.picker.active {
+        if s.picker.inline { update_completion_from_input(mut s) } else { let _ = picker_filter(mut s) }
+    } else {
+        update_completion_from_input(mut s)
+    }
+    tui.Action.Redraw
+}
+
+priv fn dnd_write(reply: str) needs { std.sys.Stdio } {
+    if reply.is_empty() { return }
+    let bytes = std.bytes.of_str(reply)
+    let outcome: Option<()> = try {
+        let _ = std.sys.Stdio.write_out(bytes.view_of())?
+        .Some(())
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+priv fn dnd_reset(mut s: ViewState) {
+    s.dnd_mime = ""
+    s.dnd_idx = 0u64
+    s.dnd_subidx = 0u64
+    s.dnd_receiving = false
+    s.dnd_chunks.clear()
+    s.dnd_drop_active = false
+}
+
+priv fn dnd_attach_images(mut s: ViewState, images: [str]) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if images.len() == 0u64 { return false }
+    if s.pending_images.len() + images.len() > harness.provider.MAX_IMAGES_PER_MESSAGE {
+        s.notice = "image attachment limit reached (maximum 16 per message)"
+        return true
+    }
+    let first = images[0u64].clone()
+    let count = images.len()
+    for token in images { s.pending_images.push(token.clone()) }
+    if count == 1u64 {
+        s.notice = "image attached: ${short_image_label(first)}"
+    } else {
+        s.notice = "${count} images attached: ${short_image_label(first)} and ${count - 1u64} more"
+    }
+    let _ = image_preview_submission(mut s, first)
+    true
+}
+
+priv fn dnd_finish_data(mut s: ViewState, commands: std.sync.Channel<Command>, waker: terminal.Waker) -> tui.Action needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, terminal.TermWakeSys, std.os.Libc } {
+    let decoded_opt: Option<Vec<u8>> = try std.enc.base64_decode_vec(s.dnd_chunks.view_of(), .Standard)
+    s.dnd_receiving = false
+    s.dnd_chunks.clear()
+    let .Some(decoded) = decoded_opt else {
+        s.notice = "dropped data was not valid base64"
+        dnd_write(encode_drop_complete(0u64))
+        dnd_reset(mut s)
+        return tui.Action.Redraw
+    }
+    let text = std.text.from_utf8_lossy(decoded.view_of())
+    let mime = s.dnd_mime.clone()
+    if mime == "text/uri-list" {
+        let images = dnd_uri_list_image_tokens(text.clone())
+        if !images.is_empty() {
+            let _ = dnd_attach_images(mut s, images.view_of())
+            dnd_write(encode_drop_complete(1u64))
+            dnd_reset(mut s)
+            return tui.Action.Redraw
+        }
+        let paths = dnd_uri_list_paths(text)
+        if paths.is_empty() {
+            s.notice = "dropped files are not supported"
+            dnd_write(encode_drop_complete(0u64))
+            dnd_reset(mut s)
+            return tui.Action.Redraw
+        }
+        let joined = std.text.join(paths, "\n")
+        let act = apply_pasted_text(mut s, joined, commands, waker)
+        dnd_write(encode_drop_complete(1u64))
+        dnd_reset(mut s)
+        return act
+    }
+    if mime == "text/plain" {
+        let act = apply_pasted_text(mut s, text, commands, waker)
+        dnd_write(encode_drop_complete(1u64))
+        dnd_reset(mut s)
+        return act
+    }
+    s.notice = "dropped data type is not supported"
+    dnd_write(encode_drop_complete(0u64))
+    dnd_reset(mut s)
+    tui.Action.Redraw
+}
+
+priv fn handle_osc72(mut s: ViewState, span: std.bytes.Span, rx: [u8], commands: std.sync.Channel<Command>, waker: terminal.Waker) -> tui.Action needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, terminal.TermWakeSys, std.os.Libc } {
+    let off = span.off.to_u64()
+    let len = span.len.to_u64()
+    if off > rx.len() || len > rx.len() - off { return tui.Action.None }
+    let raw = std.text.from_utf8_lossy(rx[off..off + len])
+    let msg = parse_osc72(raw)
+    if msg.kind is .Move {
+        if msg.x < 0i32 || msg.y < 0i32 {
+            s.dnd_drop_active = false
+            s.dnd_mimes.clear()
+            return tui.Action.None
+        }
+        if !msg.mimes.is_empty() { s.dnd_mimes = msg.mimes.clone() }
+        let choice = choose_dnd_mime(s.dnd_mimes.view_of())
+        match choice {
+            .Some(pick) => {
+                s.dnd_idx = pick.0
+                s.dnd_mime = pick.1.clone()
+                dnd_write(encode_move_reply(1u64, .Some(pick.1)))
+            },
+            .None => dnd_write(encode_move_reply(0u64, .None)),
+        }
+        return tui.Action.None
+    }
+    if msg.kind is .Drop {
+        s.dnd_drop_active = true
+        if !msg.mimes.is_empty() { s.dnd_mimes = msg.mimes.clone() }
+        s.dnd_chunks.clear()
+        s.dnd_receiving = false
+        match choose_dnd_mime(s.dnd_mimes.view_of()) {
+            .Some(pick) => {
+                s.dnd_idx = pick.0
+                s.dnd_mime = pick.1
+                s.dnd_receiving = true
+                dnd_write(encode_data_request(pick.0, 0u64))
+            },
+            .None => {
+                s.notice = "dropped data type is not supported"
+                dnd_write(encode_drop_complete(0u64))
+                dnd_reset(mut s)
+                return tui.Action.Redraw
+            },
+        }
+        return tui.Action.None
+    }
+    if msg.kind is .Error {
+        s.notice = "drop failed: ${msg.error_name}"
+        dnd_write(encode_drop_complete(0u64))
+        dnd_reset(mut s)
+        return tui.Action.Redraw
+    }
+    let is_data_chunk = msg.kind is .Data || (s.dnd_receiving && msg.kind is .Unknown && msg.has_m)
+    if is_data_chunk {
+        if msg.kind is .Data && msg.idx != 0u64 {
+            if s.dnd_idx != 0u64 && msg.idx != s.dnd_idx { return tui.Action.None }
+            s.dnd_idx = msg.idx
+            s.dnd_subidx = msg.subidx
+            s.dnd_receiving = true
+        }
+        if !s.dnd_receiving { return tui.Action.None }
+        for i in 0..msg.payload.len() { s.dnd_chunks.push(msg.payload.byte(i)) }
+        if !msg.has_m || !msg.m_more {
+            return dnd_finish_data(mut s, commands, waker)
+        }
+        return tui.Action.None
+    }
+    tui.Action.None
+}
+
 priv fn on_event(mut s: ViewState, ev: terminal.Event, rx: [u8], commands: std.sync.Channel<Command>, waker: terminal.Waker) -> tui.Action needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, terminal.TermWakeSys, std.os.Libc } {
     apply_caps_event(mut s, ev, rx)
     match ev {
@@ -2341,49 +3607,130 @@ priv fn on_event(mut s: ViewState, ev: terminal.Event, rx: [u8], commands: std.s
             if s.elicitation_active { return elicitation_key(mut s, code, mods, kind) }
             if s.extension_ui.active_modal_index() is .Some(_) {
                 match route_extension_modal_key(mut s, code, mods, kind) {
-                    .Some(_) => return tui.Action.Redraw,
+                    .Some(_) => {
+                        if s.extension_ui.active_modal_index() is .None {
+                            flush_extension_ui_bridge_response(mut s)
+                        }
+                        return tui.Action.Redraw
+                    },
                     .None => (),
                 }
             }
             if s.menu.active { return menu_key(mut s, code, mods, kind, commands, waker) }
             if s.search_editing { return search_key(mut s, code, mods, kind) }
             if s.picker.active { return picker_key(mut s, code, mods, kind, commands, waker) }
-            let key_action = s.keybindings.event_action(code, mods)
-            if key_action_is(key_action, .ToggleSearch) {
+            if s.jump_mode != 0i8 {
+                let forward = s.jump_mode > 0i8
+                s.jump_mode = 0i8
+                let modifiers = mods & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER)
+                if modifiers == 0u8 && code >= 0x21u32 && code <= 0x7eu32 && kind != terminal.KEY_RELEASE {
+                    let ch = std.text.from_scalar(code)
+                    input_jump_to(mut s, ch, forward)
+                }
+                return tui.Action.Redraw
+            }
+            let chord = match key_chord_from_event(code, mods) {
+                .Some(value) => value,
+                .None => "",
+            }
+            let is_clear = s.keybindings.bound_chord(.Clear, chord) || code == 3u32
+            let is_interrupt = s.keybindings.bound_chord(.Interrupt, chord)
+            let copy_selection_chord = s.keybindings.bound_chord(.InputCopy, chord) || s.keybindings.bound_chord(.CopyAssistant, chord)
+            if s.selection_active {
+                if copy_selection_chord {
+                    let copied = copy_active_selection(mut s)
+                    if !copied { s.notice = "no transcript selection to copy" }
+                    return tui.Action.Redraw
+                }
+                if is_interrupt {
+                    selection_clear(mut s)
+                    s.escape_armed = false
+                    s.escape_armed_ns = 0u64
+                    return tui.Action.Redraw
+                }
+                selection_clear(mut s)
+            }
+            if !is_clear { s.ctrl_c_armed = false }
+            if !is_interrupt { s.escape_armed = false }
+            if s.keybindings.bound_chord(.ToggleSearch, chord) {
                 s.search_editing = true
                 s.search_input.clear()
                 s.notice = ""
                 return tui.Action.Redraw
             }
-            if key_action_is(key_action, .Interrupt) || code == 3u32 {
-                return interrupt_action(mut s, commands, waker)
-            }
-            s.ctrl_c_armed = false
-            if key_action_is(key_action, .Exit) && s.input.is_empty() {
+            if is_interrupt { return interrupt_action(mut s, commands, waker) }
+            if is_clear { return clear_action(mut s, commands, waker) }
+            if s.keybindings.bound_chord(.Exit, chord) && s.input.is_empty() && kind == terminal.KEY_PRESS {
                 let _ = send_command(commands, waker, .Quit)
                 return tui.Action.Quit
             }
-            if key_action_is(key_action, .Submit) && kind == terminal.KEY_PRESS && !s.permission {
+            if s.permission && mods == 0u8 && (code == 'y' || code == 'n') {
+                return permission_decision(mut s, code == 'y', commands, waker)
+            }
+            if kind == terminal.KEY_PRESS && s.keybindings.bound_chord(.Submit, chord) {
                 return submit_or_queue(mut s, false, commands, waker)
             }
-            if key_action_is(key_action, .NewLine) && kind == terminal.KEY_PRESS && !s.permission {
+            if kind == terminal.KEY_PRESS && !s.permission && s.keybindings.bound_chord(.NewLine, chord) {
                 let _ = s.input.insert("\n")
                 s.notice = ""
                 update_completion_from_input(mut s)
                 return tui.Action.Redraw
             }
-            if key_action_is(key_action, .ScrollTop) {
+    if s.keybindings.bound_chord(.SessionNew, chord) { return builtin_submission(mut s, "new", "", commands, waker) }
+    if s.keybindings.bound_chord(.SessionTree, chord) { return builtin_submission(mut s, "tree", "", commands, waker) }
+    if s.keybindings.bound_chord(.SessionFork, chord) { open_fork_menu(mut s); return tui.Action.Redraw }
+            if s.keybindings.bound_chord(.SessionResume, chord) { return builtin_submission(mut s, "resume", "", commands, waker) }
+            if s.keybindings.bound_chord(.AltScreenPageUp, chord) {
+                scroll_by(mut s, -page_rows(s))
+                return tui.Action.Redraw
+            }
+            if s.keybindings.bound_chord(.AltScreenPageDown, chord) {
+                scroll_by(mut s, page_rows(s))
+                return tui.Action.Redraw
+            }
+            if s.keybindings.bound_chord(.AltScreenHalfPageUp, chord) {
+                let rows = page_rows(s)
+                scroll_by(mut s, -(if rows > 1i64 { rows / 2i64 } else { 1i64 }))
+                return tui.Action.Redraw
+            }
+            if s.keybindings.bound_chord(.AltScreenHalfPageDown, chord) {
+                let rows = page_rows(s)
+                scroll_by(mut s, if rows > 1i64 { rows / 2i64 } else { 1i64 })
+                return tui.Action.Redraw
+            }
+            if s.keybindings.bound_chord(.AltScreenLineUp, chord) {
+                scroll_by(mut s, -1i64)
+                return tui.Action.Redraw
+            }
+            if s.keybindings.bound_chord(.AltScreenLineDown, chord) {
+                scroll_by(mut s, 1i64)
+                return tui.Action.Redraw
+            }
+            if s.keybindings.bound_chord(.AltScreenPreviousPrompt, chord) {
+                let _ = scroll_previous_prompt(mut s)
+                return tui.Action.Redraw
+            }
+            if s.keybindings.bound_chord(.AltScreenNextPrompt, chord) {
+                let _ = scroll_next_prompt(mut s)
+                return tui.Action.Redraw
+            }
+            if s.keybindings.bound_chord(.AltScreenTop, chord) {
                 let _ = scroll_to_row(mut s, 0u64)
                 return tui.Action.Redraw
             }
-            if key_action_is(key_action, .SessionNew) { return builtin_submission(mut s, "new", "", commands, waker) }
-            if key_action_is(key_action, .SessionTree) { return builtin_submission(mut s, "tree", "", commands, waker) }
-            if key_action_is(key_action, .SessionFork) { return builtin_submission(mut s, "fork", "", commands, waker) }
-            if key_action_is(key_action, .SessionResume) { return builtin_submission(mut s, "resume", "", commands, waker) }
-            if s.permission && mods == 0u8 && (code == 'y' || code == 'n') {
-                return permission_decision(mut s, code == 'y', commands, waker)
+            if s.keybindings.bound_chord(.AltScreenBottom, chord) {
+                scroll_to_end(mut s)
+                return tui.Action.Redraw
             }
-            if key_action_is(key_action, .EditQueued) {
+            if s.keybindings.bound_chord(.SearchNext, chord) && s.searching {
+                let _ = search_step(mut s, true)
+                return tui.Action.Redraw
+            }
+            if s.keybindings.bound_chord(.SearchPrevious, chord) && s.searching {
+                let _ = search_step(mut s, false)
+                return tui.Action.Redraw
+            }
+            if s.keybindings.bound_chord(.EditQueued, chord) {
                 match take_queued_text(mut s) {
                     .Some(text) => {
                         s.input.set_text(text)
@@ -2393,65 +3740,30 @@ priv fn on_event(mut s: ViewState, ev: terminal.Event, rx: [u8], commands: std.s
                 }
                 return tui.Action.Redraw
             }
-            if key_action_is(key_action, .QueueFollowUp) { return submit_or_queue(mut s, true, commands, waker) }
-            if key_action_is(key_action, .ToggleTools) {
+            if s.keybindings.bound_chord(.QueueFollowUp, chord) { return submit_or_queue(mut s, true, commands, waker) }
+            if s.keybindings.bound_chord(.ToggleTools, chord) {
                 s.tools_expanded = !s.tools_expanded
                 s.startup_expanded = s.tools_expanded
                 if s.startup_expanded { refresh_resources(mut s) }
                 invalidate_render(mut s)
                 return tui.Action.Redraw
             }
-            if key_action_is(key_action, .ToggleThinking) {
+            if s.keybindings.bound_chord(.ToggleThinking, chord) {
                 s.view.hide_thinking = !s.view.hide_thinking
                 invalidate_render(mut s)
                 let _ = persist_tui_settings(mut s)
                 return tui.Action.Redraw
             }
-            if key_action_is(key_action, .ExternalEditor) { return durable_exit_action(mut s, "external editor", false) }
-            if key_action_is(key_action, .Suspend) { return durable_exit_action(mut s, "suspend", true) }
-            if key_action_is(key_action, .KillLine) {
-                let text = s.input.text()
-                let caret = s.input.caret()
-                if caret < text.len() {
-                    let end = text.len()
-                    let at = caret
-                    while at < text.len() {
-                        if text.byte(at) == 10u8 {
-                            end = at
-                            break
-                        }
-                        at += 1u64
-                    }
-                    let _ = s.input.replace_range(caret, end, "")
-                    s.notice = ""
-                    if s.picker.active && s.picker.inline { update_completion_from_input(mut s) }
-                }
-                return tui.Action.Redraw
+            if s.keybindings.bound_chord(.ExternalEditor, chord) { return durable_exit_action(mut s, "external editor", false) }
+            if s.keybindings.bound_chord(.Suspend, chord) { return durable_exit_action(mut s, "suspend", true) }
+            if s.keybindings.bound_chord(.PasteImage, chord) {
+                return paste_clipboard_into_editor(mut s)
             }
-            if key_action_is(key_action, .PasteClipboard) {
-                let text = s.clipboard_text.clone()
-                if text.is_empty() {
-                    match native_clipboard_paste(MAX_COPY_BYTES) {
-                        .Some(pasted) => if !pasted.is_empty() {
-                            let _ = s.input.insert(pasted)
-                            s.notice = ""
-                            update_completion_from_input(mut s)
-                        } else {
-                            s.notice = "clipboard is empty"
-                        },
-                        .None => s.notice = "clipboard is empty; /copy copies a transcript row",
-                    }
-                } else {
-                    let _ = s.input.insert(text)
-                    s.notice = ""
-                    update_completion_from_input(mut s)
-                }
-                return tui.Action.Redraw
-            }
-            if key_action_is(key_action, .CycleModel) {
+            if s.keybindings.bound_chord(.CycleModelForward, chord) || s.keybindings.bound_chord(.CycleModelBackward, chord) {
                 if reject_decision_pending(mut s) { return tui.Action.Redraw }
+                let forward = s.keybindings.bound_chord(.CycleModelForward, chord)
                 if !s.scoped_models.is_empty() {
-                    let next = previous_scoped_model(s)
+                    let next = if forward { next_scoped_model(s) } else { previous_scoped_model(s) }
                     match next {
                         .Some(name) => { let _ = apply_model_selection(mut s, name, commands, waker) },
                         .None => s.notice = "no scoped model to cycle",
@@ -2466,142 +3778,139 @@ priv fn on_event(mut s: ViewState, ev: terminal.Event, rx: [u8], commands: std.s
                 }
                 return tui.Action.Redraw
             }
-            if key_action_is(key_action, .OpenModel) {
+            if s.keybindings.bound_chord(.OpenModel, chord) {
                 if !reject_decision_pending(mut s) { open_model_menu(mut s) }
                 return tui.Action.Redraw
             }
-            if key_action_is(key_action, .CopyAssistant) {
+            if s.keybindings.bound_chord(.CopyAssistant, chord) {
                 match last_assistant_row(s) {
                     .Some(row) => copy_selection(mut s, .Some(row)),
                     .None => s.notice = "no assistant message to copy",
                 }
                 return tui.Action.Redraw
             }
-            if key_action_is(key_action, .NextThinking) {
+            if s.keybindings.bound_chord(.InputCopy, chord) {
+                // Composer selection is not modeled separately; this copies the
+                // input text when present and otherwise falls back to transcript copy.
+                let text = s.input.text()
+                if !text.is_empty() {
+                    copy_plain_text(mut s, text)
+                } else {
+                    match last_assistant_row(s) {
+                        .Some(row) => copy_selection(mut s, .Some(row)),
+                        .None => s.notice = "nothing to copy",
+                    }
+                }
+                return tui.Action.Redraw
+            }
+            if s.keybindings.bound_chord(.NextThinking, chord) {
                 let next = ThinkingLevel.next(s.thinking)
                 set_thinking_level(mut s, next)
                 let _ = send_command(commands, waker, .Thinking { level: next.label().clone() })
                 return tui.Action.Redraw
             }
-            if key_action_is(key_action, .Complete) && mods == 0u8 {
+            if s.keybindings.bound_chord(.CyclePermissions, chord) {
+                if reject_decision_pending(mut s) { return tui.Action.Redraw }
+                if s.pending.is_some() {
+                    s.notice = "permission mode unavailable while a request is pending"
+                    return tui.Action.Redraw
+                }
+                let next_mode = harness.tools.PermissionMode.next(s.permission_mode)
+                let _ = apply_permission_mode(mut s, next_mode, commands, waker)
+                return tui.Action.Redraw
+            }
+            if s.keybindings.bound_chord(.Complete, chord)
+                && !(s.keybindings.bound_chord(.NextThinking, chord)) && (kind == terminal.KEY_PRESS || kind == terminal.KEY_REPEAT) {
                 complete_input(mut s)
                 let _ = picker_insert_selected(mut s)
                 return tui.Action.Redraw
             }
-            if key_action_is(key_action, .PageUp) {
-                scroll_by(mut s, -page_rows(s))
-                return tui.Action.Redraw
-            }
-            if key_action_is(key_action, .PageDown) {
-                scroll_by(mut s, page_rows(s))
-                return tui.Action.Redraw
-            }
-            if key_action_is(key_action, .ScrollBottom) {
-                scroll_to_end(mut s)
-                return tui.Action.Redraw
-            }
-            if key_action_is(key_action, .HistoryPrevious) && mods == 0u8 && s.input.is_empty() {
-                let _ = history_previous(mut s)
-                return tui.Action.Redraw
-            }
-            if key_action_is(key_action, .HistoryNext) && mods == 0u8 && s.input.is_empty() {
-                let _ = history_next(mut s)
-                return tui.Action.Redraw
-            }
-            if key_action_is(key_action, .Undo) { return editor_replay(mut s, terminal.MOD_CTRL) }
-            if key_action_is(key_action, .Redo) { return editor_replay(mut s, terminal.MOD_CTRL | terminal.MOD_SHIFT) }
-            if key_action_is(key_action, .Help) {
+            if s.keybindings.bound_chord(.Help, chord) {
                 open_hotkeys_menu(mut s)
                 return tui.Action.Redraw
             }
             if kind == terminal.KEY_PRESS && !s.permission {
-                if shortcut_chord_from_event(code, mods) is .Some(chord) {
-                    if extension_shortcut_target(s, chord) is .Some(shortcut) {
+                if shortcut_chord_from_event(code, mods) is .Some(shortcut_chord) {
+                    if extension_shortcut_target(s, shortcut_chord) is .Some(shortcut) {
                         let text = "/${shortcut.target}"
                         return submission(mut s, move text, commands, waker)
                     }
                 }
             }
-            let action = s.input.handle_key(tui.KeyEvent { code, mods, kind })
-            match action {
-                .None => tui.Action.Redraw,
-                .Changed => {
-                    s.notice = ""
-                    s.ctrl_c_armed = false
-                    update_completion_from_input(mut s)
-                    tui.Action.Redraw
-                },
-                .Cancel => {
-                    if s.pending.is_some() {
-                        let .Some(pending) = s.pending else { return tui.Action.Redraw }
-                        let _ = send_command(commands, waker, .CancelPending { request_id: pending.id })
-                    } else if s.busy {
-                        let _ = send_command(commands, waker, .Cancel)
-                    } else {
-                        s.input.clear()
-                    }
-                    tui.Action.Redraw
-                },
-                .Submit => submit_or_queue(mut s, false, commands, waker),
-            }
-        },
-        terminal.Event.Paste { span } => {
-            let off = span.off.to_u64()
-            let len = span.len.to_u64()
-            if s.menu.active {
-                if s.menu.search && off <= rx.len() && len <= rx.len() - off {
-                    let text = std.text.from_utf8_lossy(rx[off..off + len])
-                    if s.menu.kind is .McpAuth {
-                        let clean = sanitize_rendered_text(text)
-                        let room = if s.menu.query.len() < 4096u64 { 4096u64 - s.menu.query.len() } else { 0u64 }
-                        if room > 0u64 {
-                            let cut = if clean.len() <= room { clean.len() } else { clean.floor_char_boundary(room) }
-                            s.menu.query.push(clean[0..cut].clone())
-                        }
-                    } else {
-                        s.menu.query.push(sanitize_rendered_text(text))
-                        return menu_query_changed(mut s)
-                    }
-                }
-                return tui.Action.Redraw
-            }
-            if s.search_editing {
-                if off <= rx.len() && len <= rx.len() - off {
-                    let text = std.text.from_utf8_lossy(rx[off..off + len])
-                    let _ = s.search_input.paste(text)
-                    let query = s.search_input.text()
-                    if query.is_empty() { clear_search(mut s) } else { let _ = search_transcript(mut s, query) }
-                }
-                return tui.Action.Redraw
-            }
-            if off <= rx.len() && len <= rx.len() - off {
-                let text = std.text.from_utf8_lossy(rx[off..off + len])
-                let pasted_images = paste_image_tokens(text)
-                if !pasted_images.is_empty() && !(s.picker.active && !s.picker.inline) {
-                    if s.pending_images.len() + pasted_images.len() > harness.provider.MAX_IMAGES_PER_MESSAGE {
-                        s.notice = "image attachment limit reached (maximum 16 per message)"
-                    } else {
-                        let first = pasted_images[0].clone()
-                        let count = pasted_images.len()
-                        for token in pasted_images.view_of() { s.pending_images.push(token.clone()) }
-                        let label = short_image_label(first)
-                        if count == 1u64 {
-                            s.notice = "image attached: ${label}"
-                        } else {
-                            s.notice = "${count} images attached: ${label} and ${count - 1u64} more"
-                        }
-                        let _ = image_preview_submission(mut s, first)
-                    }
+            let editor_actions: [KeyAction; 23] = [
+                .CursorUp, .CursorDown, .HistoryPrevious, .HistoryNext,
+                .CursorLeft, .CursorRight, .CursorWordLeft, .CursorWordRight,
+                .CursorLineStart, .CursorLineEnd, .JumpForward, .JumpBackward,
+                .EditorPageUp, .EditorPageDown, .DeleteCharBackward, .DeleteCharForward,
+                .DeleteWordBackward, .DeleteWordForward, .DeleteToLineStart, .DeleteToLineEnd,
+                .Yank, .YankPop, .Undo,
+            ]
+            for candidate in editor_actions {
+                if s.keybindings.bound_chord(candidate, chord.clone()) {
+                    let _ = editor_apply_action(mut s, candidate)
                     return tui.Action.Redraw
                 }
-                let _ = s.input.paste(text)
             }
-            if s.picker.active {
-                if s.picker.inline { update_completion_from_input(mut s) } else { let _ = picker_filter(mut s) }
+            if s.keybindings.bound_chord(.Redo, chord) {
+                let _ = editor_apply_action(mut s, .Redo)
+                return tui.Action.Redraw
+            }
+            // Plain printable input that is not bound to an action inserts into
+            // the composer. Named/control keys without a binding never fall
+            // through to hard-coded widget handling.
+            let plain_mods = mods & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER)
+            let printable = plain_mods == 0u8 && (kind == terminal.KEY_PRESS || kind == terminal.KEY_REPEAT)
+                && code >= 32u32 && code != 127u32 && code <= 0x10FFFFu32
+                && !(code >= 0x80u32 && code <= 0x9Fu32)
+                && !(code >= 0xD800u32 && code <= 0xDFFFu32)
+                && !(code >= 0xE000u32 && code <= 0xF8FFu32)
+                && !terminal.is_term_hazard(code)
+            if printable && !s.permission {
+                let action = s.input.handle_key(tui.KeyEvent { code, mods, kind })
+                match action {
+                    .None => tui.Action.Redraw,
+                    .Changed => {
+                        s.notice = ""
+                        s.ctrl_c_armed = false
+                        s.escape_armed = false
+                        update_completion_from_input(mut s)
+                        tui.Action.Redraw
+                    },
+                    .Cancel => tui.Action.Redraw,
+                    .Submit => submit_or_queue(mut s, false, commands, waker),
+                }
             } else {
-                update_completion_from_input(mut s)
+                tui.Action.Redraw
             }
-            tui.Action.Redraw
+        },
+        terminal.Event.Paste { span, flags } => {
+            let off = span.off.to_u64()
+            let len = span.len.to_u64()
+            if flags == 0u8 {
+                if off <= rx.len() && len <= rx.len() - off {
+                    let text = std.text.from_utf8_lossy(rx[off..off + len])
+                    return apply_pasted_text(mut s, text, commands, waker)
+                }
+                return tui.Action.Redraw
+            }
+            if (flags & terminal.PASTE_START) != 0u8 {
+                s.paste_stream.clear()
+                s.paste_stream_active = true
+            }
+            if s.paste_stream_active && off <= rx.len() && len <= rx.len() - off {
+                for i in off..off + len { s.paste_stream.push(rx[i]) }
+            }
+            if (flags & terminal.PASTE_END) != 0u8 {
+                s.paste_stream_active = false
+                let text = std.text.from_utf8_lossy(s.paste_stream.view_of())
+                let act = apply_pasted_text(mut s, text, commands, waker)
+                s.paste_stream.clear()
+                return act
+            }
+            tui.Action.None
+        },
+        terminal.Event.Osc72 { span } => {
+            return handle_osc72(mut s, span, rx, commands, waker)
         },
         terminal.Event.Resize { .. } => tui.Action.Redraw,
         terminal.Event.Background { light, rgb } => {
@@ -2631,10 +3940,41 @@ priv fn on_event(mut s: ViewState, ev: terminal.Event, rx: [u8], commands: std.s
                 s.terminal_mouse_col = col
                 s.terminal_mouse_row = row
                 update_mouse_pointer(mut s, col, row)
+                if s.selection_dragging {
+                    if selection_mouse_position(s, col, row) is .Some(pos) {
+                        s.selection_focus_row = pos.row
+                        s.selection_focus_line = pos.line
+                        s.selection_focus_byte = pos.byte
+                        return tui.Action.Redraw
+                    }
+                }
+                return tui.Action.None
+            }
+            if kind == terminal.MOUSE_DRAG && button == 0u8 && s.selection_dragging {
+                if selection_mouse_position(s, col, row) is .Some(pos) {
+                    s.selection_focus_row = pos.row
+                    s.selection_focus_line = pos.line
+                    s.selection_focus_byte = pos.byte
+                }
+                return tui.Action.Redraw
+            }
+            if kind == terminal.MOUSE_RELEASE && button == 0u8 {
+                if s.selection_dragging {
+                    s.selection_dragging = false
+                    let selected = selection_text(s)
+                    if selected is .Some(_) {
+                        if s.view.copy_on_select { let _ = copy_active_selection(mut s) }
+                    } else {
+                        selection_clear(mut s)
+                    }
+                    return tui.Action.Redraw
+                }
                 return tui.Action.None
             }
             if kind == terminal.MOUSE_PRESS && mouse_button_left(button) {
-                match hit_mouse_region_rel(s.mouse_regions.view_of(), col, row) {
+                let region_hit = hit_mouse_region_rel(s.mouse_regions.view_of(), col, row)
+                if region_hit is .Some(_) { selection_clear(mut s) }
+                match region_hit {
                     .Some((target, rel_row)) => {
                         match target {
                             .MenuRow { pos } => {
@@ -2669,7 +4009,23 @@ priv fn on_event(mut s: ViewState, ev: terminal.Event, rx: [u8], commands: std.s
                             },
                         }
                     },
-                    .None => (),
+                    .None => {
+                        if !s.menu.active && !s.picker.active && !s.search_editing
+                            && s.extension_ui.active_modal_index() is .None
+                            && selection_mouse_position(s, col, row) is .Some(pos) {
+                            selection_clear(mut s)
+                            s.selection_active = true
+                            s.selection_dragging = true
+                            s.selection_anchor_row = pos.row
+                            s.selection_anchor_line = pos.line
+                            s.selection_anchor_byte = pos.byte
+                            s.selection_focus_row = pos.row
+                            s.selection_focus_line = pos.line
+                            s.selection_focus_byte = pos.byte
+                            return tui.Action.Redraw
+                        }
+                        selection_clear(mut s)
+                    },
                 }
                 return tui.Action.None
             }
@@ -2758,7 +4114,7 @@ priv fn reject_busy_command(command: Command, events: std.sync.Channel<UiEvent>,
 /// Execute a `!` bash-mode command through the same permission gate as model
 /// tool calls. Output is rendered as a transcript tool block; it is not added
 /// to the model conversation.
-priv fn handle_shell(request_id: u64, raw: str, include_context: bool, workspace: str, secrets: [str], commands: std.sync.Channel<Command>, events: std.sync.Channel<UiEvent>, waker: terminal.Waker) -> bool needs { std.sys.Process, std.sys.Fs, terminal.TermWakeSys, std.os.Libc } {
+priv fn handle_shell(request_id: u64, raw: str, include_context: bool, workspace: str, secrets: [str], mode: harness.tools.PermissionMode, commands: std.sync.Channel<Command>, events: std.sync.Channel<UiEvent>, waker: terminal.Waker) -> bool needs { std.sys.Process, std.sys.Fs, terminal.TermWakeSys, std.os.Libc } {
     let _ = include_context
     let display = harness.session.redact_text("!${raw}", secrets)
     if !emit(events, waker, .Prompt { request_id, outcome: .User { text: display } }) { return false }
@@ -2769,34 +4125,42 @@ priv fn handle_shell(request_id: u64, raw: str, include_context: bool, workspace
         return true
     }
     let exact = harness.session.redact_text(action.exact.clone(), secrets)
-    if !emit(events, waker, .Agent(.Permission { id: "bash", action: exact })) { return false }
-    let decision: Option<bool> = .None
-    while decision.is_none() {
-        let command = try {
-            commands.recv()?
-        } catch {
-            std.sync.ChannelClosed {} => return false,
-        }
-        let busy = busy_event(command)
-        if busy is .Some(event) {
-            if !emit(events, waker, move event) { return false }
-            continue
-        }
-        match move command {
-            .Decision { approve } => decision = .Some(approve),
-            .Cancel | .CancelPending => {
-                let _ = emit(events, waker, .Agent(.Cancelled))
-                return true
-            },
-            .Quit => return false,
-            _ => (),
-        }
-    }
-    let .Some(approved) = decision else { return true }
-    if !approved {
+    let permission = harness.tools.permission_decision(mode, action)
+    if permission is .Deny {
         if !emit(events, waker, .Agent(.ToolResult { name: "bash", content: "ERROR permission denied" })) { return false }
         let _ = emit(events, waker, .Agent(.Done { text: "" }))
         return true
+    }
+    if permission is .Ask {
+        if !emit(events, waker, .Agent(.Permission { id: "bash", action: exact })) { return false }
+        let decision: Option<bool> = .None
+        while decision.is_none() {
+            let command = try {
+                commands.recv()?
+            } catch {
+                std.sync.ChannelClosed {} => return false,
+            }
+            let busy = busy_event(command)
+            if busy is .Some(event) {
+                if !emit(events, waker, move event) { return false }
+                continue
+            }
+            match move command {
+                .Decision { approve } => decision = .Some(approve),
+                .Cancel | .CancelPending => {
+                    let _ = emit(events, waker, .Agent(.Cancelled))
+                    return true
+                },
+                .Quit => return false,
+                _ => (),
+            }
+        }
+        let .Some(approved) = decision else { return true }
+        if !approved {
+            if !emit(events, waker, .Agent(.ToolResult { name: "bash", content: "ERROR permission denied" })) { return false }
+            let _ = emit(events, waker, .Agent(.Done { text: "" }))
+            return true
+        }
     }
     let started = harness.tools.start_action(workspace, move action, true)
     let output = ""
@@ -2884,6 +4248,12 @@ priv fn run_agent(move agent: harness.agent.Agent, move session: harness.provide
                     agent = harness.agent.Agent.with_thinking(move agent, move level)
                 }
             },
+            .Ok(.PermissionMode { mode }) => {
+                match harness.tools.PermissionMode.parse(mode) {
+                    .Some(parsed_mode) => agent = harness.agent.Agent.with_permission_mode(move agent, parsed_mode),
+                    .None => (),
+                }
+            },
             .Ok(.Decision { approve }) => agent = harness.agent.Agent.decide(move agent, approve),
             .Ok(command) => {
                 // Busy commands are rejected without manager calls; exactly
@@ -2899,7 +4269,8 @@ priv fn run_agent(move agent: harness.agent.Agent, move session: harness.provide
                 quit = true
             },
         }
-        let (next_agent, next_session, event) = harness.agent.Agent.next_with_hooks(move agent, move session, { event, payload => harness.app.extension_hook_decision(event, payload, false) })
+        let hooks_approved = agent.config.permission_mode is .Auto
+        let (next_agent, next_session, event) = harness.agent.Agent.next_with_hooks(move agent, move session, { event, payload => harness.app.extension_hook_decision(event, payload, hooks_approved) })
         agent = next_agent
         session = next_session
         store = store.record(agent)
@@ -3086,6 +4457,69 @@ priv fn handle_content_mutation(workspace: str, content_id: str, select: bool, s
     }
 }
 
+priv fn run_extension_command(request_id: u64, name: str, arguments: str, config: harness.provider.ProviderConfig, workspace: str, session_name: str, secrets: [str], commands: std.sync.Channel<Command>, events: std.sync.Channel<UiEvent>, waker: terminal.Waker) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, terminal.TermWakeSys, std.os.Libc } {
+    let extension_id = ""
+    if harness.app.load_lock_option() is .Some(lock) {
+        for row in harness.app.extension_command_rows(lock).view_of() {
+            if row.name == name { extension_id = row.extension.clone(); break }
+        }
+    }
+    if extension_id.is_empty() {
+        let _ = emit(events, waker, .ExtensionDone { request_id, text: "unknown extension command", error: true })
+        return
+    }
+    let payload = "{\"name\":${std.json.encode<str>(name.clone())},\"arguments\":${std.json.encode<str>(arguments.clone())}}"
+    let host_context = harness.app.ExtensionHostContext {
+        cwd: workspace.clone(),
+        workspace: workspace.clone(),
+        sessionName: session_name.clone(),
+        sessionFile: "",
+        provider: config.provider_id.clone(),
+        model: harness.provider.ProviderConfig.model(config),
+        thinking: config.thinking.clone(),
+        hasUI: true,
+        tools: Vec.new<str>(),
+    }
+    let (resident_opt, response_opt, error_opt) = harness.app.call_extension_with_host(extension_id, "commands", "call", payload, 30_000_000_000u64, host_context)
+    match move resident_opt {
+        .Some(resident) => harness.app.Resident.abort(move resident),
+        .None => (),
+    }
+    if error_opt is .Some(failure) {
+        let _ = emit(events, waker, .ExtensionDone { request_id, text: "extension command failed: ${failure.message}", error: true })
+        return
+    }
+    let .Some(response) = response_opt else {
+        let _ = emit(events, waker, .ExtensionDone { request_id, text: "extension command returned no response", error: true })
+        return
+    }
+    if !response.ok {
+        let message = if response.error.is_empty() { "extension command failed" } else { response.error.clone() }
+        let _ = emit(events, waker, .ExtensionDone { request_id, text: message, error: true })
+        return
+    }
+    match harness.app.decode_extension_command_response(response.payload) {
+        .Prompt { text } => {
+            if !send_command(commands, waker, .Prompt { request_id, raw_text: text, images: Vec.new<str>() }) {
+                let _ = emit(events, waker, .ExtensionDone { request_id, text: "worker unavailable", error: true })
+            }
+        },
+        .Message { text } => {
+            let display = harness.session.redact_text(text, secrets)
+            let _ = emit(events, waker, .ExtensionDone { request_id, text: display, error: false })
+        },
+        .Unknown => {
+            let _ = emit(events, waker, .ExtensionDone { request_id, text: "unknown extension command", error: true })
+        },
+        .Invalid => {
+            let _ = emit(events, waker, .ExtensionDone { request_id, text: "extension command returned invalid output", error: true })
+        },
+        .Unavailable => {
+            let _ = emit(events, waker, .ExtensionDone { request_id, text: "extension command unavailable", error: true })
+        },
+    }
+}
+
 priv fn worker_turns(move agent: harness.agent.Agent, move store: harness.app.SessionStore, commands: std.sync.Channel<Command>, events: std.sync.Channel<UiEvent>, waker: terminal.Waker, workspace: str, config: harness.provider.ProviderConfig, include_context_files: bool, session_name: str, theme_name: str, explicit: harness.app.ExplicitResources) -> () needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Stdio, terminal.TermWakeSys, std.os.Libc } {
     let active_config = config.clone()
     loop {
@@ -3098,6 +4532,9 @@ priv fn worker_turns(move agent: harness.agent.Agent, move store: harness.app.Se
             },
         }
         match move command {
+            .ExtensionCommand { request_id, name, arguments } => {
+                run_extension_command(request_id, name, arguments, active_config.clone(), workspace.clone(), session_name.clone(), store.secrets(), commands, events, waker)
+            },
             .Prompt { request_id, raw_text, images } => {
                 let (routed_config, routed_store, route_ok) = route_virtual_turn(active_config, workspace, store)
                 if !route_ok {
@@ -3180,6 +4617,7 @@ priv fn worker_turns(move agent: harness.agent.Agent, move store: harness.app.Se
                             harness.agent.Agent.close(move agent)
                             return
                         }
+                        active_config = harness.provider.ProviderConfig.with_permission_mode(active_config, agent.config.permission_mode)
                     },
                 }
             },
@@ -3197,12 +4635,12 @@ priv fn worker_turns(move agent: harness.agent.Agent, move store: harness.app.Se
             },
             .Shell { request_id, raw, include_context } => {
                 let shell_payload = std.json.encode(harness.extension.HookUserShell { command: raw.clone(), cwd: workspace.clone() })
-                let shell_hook = harness.app.run_extension_hooks("user_shell", shell_payload, false)
+                let shell_hook = harness.app.run_extension_hooks("user_shell", shell_payload, active_config.permission_mode is .Auto)
                 if shell_hook.decision == "deny" {
                     if !emit(events, waker, .Prompt { request_id, outcome: .User { text: harness.session.redact_text("!${raw}", store.secrets()) } }) { harness.agent.Agent.close(move agent); return }
                     if !emit(events, waker, .Agent(.ToolResult { name: "bash", content: harness.session.redact_text("ERROR extension hook denied: ${shell_hook.message}", store.secrets()) })) { harness.agent.Agent.close(move agent); return }
                     let _ = emit(events, waker, .Agent(.Done { text: "" }))
-                } else if !handle_shell(request_id, raw, include_context, workspace, store.secrets(), commands, events, waker) {
+                } else if !handle_shell(request_id, raw, include_context, workspace, store.secrets(), active_config.permission_mode, commands, events, waker) {
                     harness.agent.Agent.close(move agent)
                     return
                 }
@@ -3224,6 +4662,15 @@ priv fn worker_turns(move agent: harness.agent.Agent, move store: harness.app.Se
                 if harness.provider.ProviderConfig.valid_thinking(level) {
                     active_config = harness.provider.ProviderConfig.with_thinking(active_config, level.clone())
                     agent = harness.agent.Agent.with_thinking(move agent, move level)
+                }
+            },
+            .PermissionMode { mode } => {
+                match harness.tools.PermissionMode.parse(mode) {
+                    .Some(parsed_mode) => {
+                        active_config = harness.provider.ProviderConfig.with_permission_mode(active_config, parsed_mode)
+                        agent = harness.agent.Agent.with_permission_mode(move agent, parsed_mode)
+                    },
+                    .None => (),
                 }
             },
             .Compact { instructions } => {
@@ -3348,10 +4795,14 @@ priv fn worker(commands: std.sync.Channel<Command>, events: std.sync.Channel<UiE
                             harness.agent.Agent.close(move agent)
                             return
                         }
+                        current_config = harness.provider.ProviderConfig.with_permission_mode(current_config, agent.config.permission_mode)
                         worker_turns(agent, next_store, commands, events, waker, workspace, current_config.clone(), include_context_files, session_name.clone(), theme_name.clone(), explicit)
                         return
                     },
                 }
+            },
+            .ExtensionCommand { request_id, name, arguments } => {
+                run_extension_command(request_id, name, arguments, current_config.clone(), workspace.clone(), session_name.clone(), working_store.secrets(), commands, events, waker)
             },
             .ContentList { request_id } => {
                 if !handle_content_list(workspace, working_store.secrets(), commands, events, waker, request_id) { return }
@@ -3361,12 +4812,12 @@ priv fn worker(commands: std.sync.Channel<Command>, events: std.sync.Channel<UiE
             },
             .Shell { request_id, raw, include_context } => {
                 let shell_payload = std.json.encode(harness.extension.HookUserShell { command: raw.clone(), cwd: workspace.clone() })
-                let shell_hook = harness.app.run_extension_hooks("user_shell", shell_payload, false)
+                let shell_hook = harness.app.run_extension_hooks("user_shell", shell_payload, current_config.permission_mode is .Auto)
                 if shell_hook.decision == "deny" {
                     if !emit(events, waker, .Prompt { request_id, outcome: .User { text: harness.session.redact_text("!${raw}", working_store.secrets()) } }) { return }
                     if !emit(events, waker, .Agent(.ToolResult { name: "bash", content: harness.session.redact_text("ERROR extension hook denied: ${shell_hook.message}", working_store.secrets()) })) { return }
                     let _ = emit(events, waker, .Agent(.Done { text: "" }))
-                } else if !handle_shell(request_id, raw, include_context, workspace, working_store.secrets(), commands, events, waker) { return }
+                } else if !handle_shell(request_id, raw, include_context, workspace, working_store.secrets(), current_config.permission_mode, commands, events, waker) { return }
             },
             .CancelPending => (), // No in-flight request before the first turn.
             .Model { name } => {
@@ -3377,6 +4828,12 @@ priv fn worker(commands: std.sync.Channel<Command>, events: std.sync.Channel<UiE
             .Thinking { level } => {
                 if harness.provider.ProviderConfig.valid_thinking(level) {
                     current_config = harness.provider.ProviderConfig.with_thinking(current_config, move level)
+                }
+            },
+            .PermissionMode { mode } => {
+                match harness.tools.PermissionMode.parse(mode) {
+                    .Some(parsed_mode) => current_config = harness.provider.ProviderConfig.with_permission_mode(current_config, parsed_mode),
+                    .None => (),
                 }
             },
             .Compact { instructions } => {
@@ -3404,7 +4861,7 @@ priv fn worker(commands: std.sync.Channel<Command>, events: std.sync.Channel<UiE
 }
 
 priv fn tui_usage() -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("usage: harness tui [--fake] [--session NAME] [--resume] [--models PATTERNS] [--skill PATH] [--prompt-template PATH] [--system-prompt TEXT] [--append-system-prompt TEXT] [--no-context-files] [--regular|--fullscreen]")
+    std.sys.Stdio.eprintln("usage: harness tui [--fake] [--session NAME] [--resume] [--models PATTERNS] [--permission-mode MODE] [--skill PATH] [--prompt-template PATH] [--system-prompt TEXT] [--append-system-prompt TEXT] [--no-context-files] [--regular|--fullscreen]")
     2u8
 }
 
@@ -3432,6 +4889,7 @@ pub fn tui_command(args: [str], delegated: bool) -> u8 needs { std.sys.Env, std.
     let theme_override: Option<str> = .None
     let resources = harness.app.CliResourceOptions {}
     let tool_filters = harness.app.CliToolFilterOptions {}
+    let permission_options = harness.app.CliPermissionOptions {}
     let index = 1u64
     loop {
         if index >= args.len() { break }
@@ -3441,6 +4899,9 @@ pub fn tui_command(args: [str], delegated: bool) -> u8 needs { std.sys.Env, std.
         } else if args[index] == "--resume" || args[index] == "-r" {
             resume = true
             index += 1u64
+        } else if harness.app.is_permission_mode_option(args[index]) {
+            let .Some(next_index) = harness.app.parse_permission_mode_option(mut permission_options, args, index, true) else { return tui_usage() }
+            index = next_index
         } else if harness.app.is_tool_filter_option(args[index]) {
             let .Some(next_index) = harness.app.parse_tool_filter_option(mut tool_filters, args, index) else { return tui_usage() }
             index = next_index
@@ -3561,6 +5022,7 @@ pub fn tui_command(args: [str], delegated: bool) -> u8 needs { std.sys.Env, std.
         .None => (),
     }
     if resources.no_context_files { config = harness.provider.ProviderConfig.with_no_context_files(config, true) }
+    config = harness.app.apply_permission_mode_override(config, permission_options, false)
     config.no_mcp = resources.no_mcp
     config.no_skills = resources.no_skills
     config.no_prompts = resources.no_prompt_templates
@@ -3755,10 +5217,14 @@ priv struct CycleOutcome {
     pub target: str
     pub target_resume: bool
     pub target_leaf: str
+    pub target_prefill: str
+    pub target_summarize: bool
+    pub target_summary_instructions: str
     pub model: str
     pub theme_name: str
     pub view: UiSettings
     pub thinking: ThinkingLevel
+    pub permission_mode: harness.tools.PermissionMode
     pub provider_reload: bool
     pub editor_request: bool
     pub editor_text: str
@@ -3780,7 +5246,8 @@ priv fn route_virtual_turn(config: harness.provider.ProviderConfig, workspace: s
     let keep_store = store.clone()
     let (next_store, stored) = store.clone().set_router_state(pair.1)
     if !stored { return (config.clone(), keep_store, false) }
-    (pair.0, next_store, true)
+    let routed = harness.provider.ProviderConfig.with_permission_mode(pair.0, config.permission_mode)
+    (routed, next_store, true)
 }
 
 priv fn image_preview_submission(mut s: ViewState, args_text: str) -> tui.Action needs { std.sys.Env, std.sys.Fs } {
@@ -3917,6 +5384,8 @@ priv fn run_tui_host(mut rt: tui.Runtime<UiEvent>, mut state: ViewState, run_con
         da1: false,
     })
     let _ = host.write(caps_probe.view_of())
+    let drop_accept = std.bytes.of_str(encode_drop_accept())
+    let _ = host.write(drop_accept.view_of())
     while !quit {
         let dirty_rx = false
         let drained = 0u64
@@ -3936,6 +5405,8 @@ priv fn run_tui_host(mut rt: tui.Runtime<UiEvent>, mut state: ViewState, run_con
         }
         if dirty_rx { rt.mark_dirty() }
         if poll_elicitation(mut state) { rt.mark_dirty() }
+        if poll_extension_ui_bridge(mut state) { rt.mark_dirty() }
+        if poll_mcp_oauth_loopback(mut state) { rt.mark_dirty() }
         if quit { break }
         sync_terminal_integration(mut state, mut host)
         if rt.modes.want != 0u8 {
@@ -3964,7 +5435,7 @@ priv fn run_tui_host(mut rt: tui.Runtime<UiEvent>, mut state: ViewState, run_con
         }
         let now = host.now()
         let deadline = rt.keys.wait_deadline(0u64)
-        if state.busy && !state.elicitation_active {
+        if (state.busy || state.pending.is_some() || state.mcp_oauth_listener_raw >= 0i32 || state.extension_host_active) && !state.elicitation_active {
             let target = now + 50_000_000u64
             if deadline == 0u64 || deadline > target { deadline = target }
         }
@@ -4019,6 +5490,8 @@ priv fn run_tui_host(mut rt: tui.Runtime<UiEvent>, mut state: ViewState, run_con
             }
         }
     }
+    let drop_stop = std.bytes.of_str(encode_drop_stop())
+    let _ = host.write(drop_stop.view_of())
     resync_terminal_pointer(mut state, mut host)
     if state.caps.program_status {
         let clear_status = std.bytes.Bytes.new()
@@ -4039,17 +5512,21 @@ priv fn run_tui_cycle(config: harness.provider.ProviderConfig, workspace: str, c
         std.sys.Stdio.eprintln("harness: could not open terminal wake channel")
         std.sync.Channel.release<Command>(move commands)
         std.sync.Channel.release<UiEvent>(move events)
-        terminal.WakeChannel.close(move wch)
+    terminal.WakeChannel.close(move wch)
         return CycleOutcome {
             rc: 1i32,
             switch: false,
             target: "",
             target_resume: false,
             target_leaf: "",
+            target_prefill: "",
+            target_summarize: false,
+            target_summary_instructions: "",
             model: model.clone(),
             theme_name: theme_name.clone(),
             view,
             thinking,
+            permission_mode: config.permission_mode,
             provider_reload: false,
             editor_request: false,
             editor_text: "",
@@ -4087,6 +5564,7 @@ priv fn run_tui_cycle(config: harness.provider.ProviderConfig, workspace: str, c
     state.theme_name = theme_name.clone()
     state.view = view
     state.thinking = thinking
+    state.permission_mode = config.permission_mode
     let (loaded_bindings, binding_error) = load_keybindings(workspace)
     state.keybindings = loaded_bindings
     state.scoped_models = load_tui_settings_for(workspace).scoped_models
@@ -4117,6 +5595,13 @@ priv fn run_tui_cycle(config: harness.provider.ProviderConfig, workspace: str, c
     }
     let rc = 1i32
     let session_thinking = state.thinking
+    let tui_pid = std.os.current_pid().to_u64()
+    if !config.no_extensions && harness.app.ui_bridge_prepare() is .Some(bridge_root) {
+        harness.app.ui_bridge_cleanup_requests(bridge_root.clone())
+        if harness.app.start_extension_hosts(workspace.clone(), tui_pid, bridge_root) {
+            state.extension_host_active = true
+        }
+    }
     scope {
         let task = fork {
             let session_config = harness.provider.ProviderConfig.with_thinking(
@@ -4140,6 +5625,7 @@ priv fn run_tui_cycle(config: harness.provider.ProviderConfig, workspace: str, c
         events.close()
         std.tasks.Task.join_ok(move task)
     }
+    harness.app.stop_extension_hosts(workspace.clone(), tui_pid)
     terminal.WakeChannel.close(move wch)
     std.sync.Channel.release<Command>(move commands)
     std.sync.Channel.release<UiEvent>(move events)
@@ -4149,10 +5635,14 @@ priv fn run_tui_cycle(config: harness.provider.ProviderConfig, workspace: str, c
         target: state.session_target.clone(),
         target_resume: state.session_target_resume,
         target_leaf: state.session_target_leaf.clone(),
+        target_prefill: state.session_target_prefill.clone(),
+        target_summarize: state.session_target_summarize,
+        target_summary_instructions: state.session_target_summary_instructions.clone(),
         model: state.model.clone(),
         theme_name: state.theme_name.clone(),
         view: state.view,
         thinking: state.thinking,
+        permission_mode: state.permission_mode,
         provider_reload: state.provider_reload,
         editor_request: state.editor_request,
         editor_text: state.input.text(),
@@ -4262,6 +5752,7 @@ pub fn tui_main_mode(move config: harness.provider.ProviderConfig, move workspac
     let cycle_notice = ""
     let daemon_notice = maybe_start_mcp_daemon(workspace.clone())
     if daemon_notice is .Some(message) { cycle_notice = message.clone() }
+    let cycle_permission_mode = config.permission_mode
     let cycle_config = config
     let cycle_input = ""
     let cycle_scope = scope_patterns
@@ -4290,6 +5781,7 @@ pub fn tui_main_mode(move config: harness.provider.ProviderConfig, move workspac
                 cycle_seed = .None
                 let given_input = cycle_input.clone()
                 cycle_input = ""
+                cycle_config = harness.provider.ProviderConfig.with_permission_mode(cycle_config, cycle_permission_mode)
                 let outcome = run_tui_cycle(
                     cycle_config,
                     cycle_workspace.clone(),
@@ -4308,6 +5800,7 @@ pub fn tui_main_mode(move config: harness.provider.ProviderConfig, move workspac
                     harness.app.ExplicitResources { skill_paths: explicit.skill_paths.clone(), prompt_template_paths: explicit.prompt_template_paths.clone() },
                 )
                 rc = outcome.rc
+                cycle_permission_mode = outcome.permission_mode
                 if rc == 0i32 && !outcome.auth_login_provider.is_empty() {
                     let signed_in = run_auth_oauth_login(outcome.auth_login_provider.clone())
                     let reloaded: Option<harness.provider.ProviderConfig> = try {
@@ -4316,7 +5809,7 @@ pub fn tui_main_mode(move config: harness.provider.ProviderConfig, move workspac
                         std.sys.IoError { .. } => Option.None,
                     }
                     if reloaded is .Some(next_config) {
-                        cycle_config = next_config
+                        cycle_config = harness.provider.ProviderConfig.with_permission_mode(next_config, cycle_permission_mode)
                         cycle_model = harness.provider.ProviderConfig.model(cycle_config)
                     }
                     let (next_store, next_resume, next_session) = reopen_cycle_session(cycle_session.clone(), secrets.clone())
@@ -4359,7 +5852,7 @@ pub fn tui_main_mode(move config: harness.provider.ProviderConfig, move workspac
                         std.sys.IoError { .. } => Option.None,
                     }
                     if reloaded is .Some(next_config) {
-                        cycle_config = next_config
+                        cycle_config = harness.provider.ProviderConfig.with_permission_mode(next_config, cycle_permission_mode)
                         cycle_model = harness.provider.ProviderConfig.model(cycle_config)
                         let (next_store, next_resume, next_session) = reopen_cycle_session(cycle_session.clone(), secrets.clone())
                         cycle_store = next_store
@@ -4383,6 +5876,7 @@ pub fn tui_main_mode(move config: harness.provider.ProviderConfig, move workspac
                 let target = outcome.target.clone()
                 let want_resume = outcome.target_resume
                 let target_leaf = outcome.target_leaf.clone()
+                cycle_input = outcome.target_prefill.clone()
                 let opened = harness.app.open_session(.Some(target.clone()), want_resume, secrets.clone())
                 match opened {
                     .Some((next_store, next_resume)) => {
@@ -4402,10 +5896,20 @@ pub fn tui_main_mode(move config: harness.provider.ProviderConfig, move workspac
                                             cycle_notice = "branch switch denied: ${branch_hook.message}"
                                             continue
                                         }
-                                        if state.leaf != target_leaf && !state.messages.is_empty() {
-                                            let result = harness.agent.summarize_branch(cycle_config.clone(), state.messages.view_of(), state.branch_files.view_of(), state.branch_summary.clone())
-                                            branch.branch_summary = result.summary
-                                            branch.branch_files = result.files
+                                        branch.branch_summary = ""
+                                        branch.branch_files.clear()
+                                        if outcome.target_summarize && state.leaf != target_leaf {
+                                            let abandoned = branch_summary_messages(state.tree.view_of(), state.leaf.clone(), target_leaf.clone())
+                                            if !abandoned.is_empty() {
+                                                let custom = outcome.target_summary_instructions.trim().clone()
+                                                let result = if custom.is_empty() {
+                                                    harness.agent.summarize_branch(cycle_config.clone(), abandoned.view_of(), state.branch_files.view_of(), state.branch_summary.clone())
+                                                } else {
+                                                    harness.agent.summarize_branch_with_instructions(cycle_config.clone(), abandoned.view_of(), state.branch_files.view_of(), state.branch_summary.clone(), custom)
+                                                }
+                                                branch.branch_summary = result.summary
+                                                branch.branch_files = result.files
+                                            }
                                         }
                                         let (selected_store, switched) = cycle_store.select_leaf(target_leaf.clone())
                                         cycle_store = selected_store

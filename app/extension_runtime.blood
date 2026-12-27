@@ -73,6 +73,36 @@ pub fn extension_reply_result(move response: Option<harness.extension.Response>,
     (.Some(reply), .None)
 }
 
+/// Validate one capability request without spawning a resident. Persistent
+/// extension hosts call this before routing a request to an already running
+/// sidecar so enable/trust/capability/network checks stay identical to the
+/// request-scoped path.
+pub fn extension_call_allowed(id: str, capability: str, approved: bool) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let loaded = load_lock_option() ?? return .Some("extension lock is invalid")
+    let .Some(locked) = locked_extension(loaded, id) else { return .Some("extension is not installed") }
+    if !locked.enabled || !locked.trusted { return .Some("extension is disabled or untrusted") }
+    let manifest = locked.manifest
+    if !manifest_declares_capability(manifest, capability) { return .Some("extension capability is not provided") }
+    let network = permissions_require_network(manifest.permissions.view_of()) || capability_is_web_search(capability)
+    if network && !approved { return .Some(NETWORK_PERMISSION_DENIED) }
+    .None
+}
+
+/// First declared capability safe to open without prior user approval. Used
+/// by the persistent host to prewarm residents and deliver background timers
+/// before the first user request. Network-permission extensions are skipped.
+pub fn extension_prewarm_capability(id: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let loaded = load_lock_option() ?? return .None
+    let .Some(locked) = locked_extension(loaded, id) else { return .None }
+    if !locked.enabled || !locked.trusted { return .None }
+    let manifest = locked.manifest
+    if permissions_require_network(manifest.permissions.view_of()) { return .None }
+    for capability in manifest.capabilities.view_of() {
+        if !capability_is_web_search(capability.clone()) { return .Some(capability.clone()) }
+    }
+    .None
+}
+
 pub fn open_extension_resident_error(id: str, capability: str, approved: bool, move fallback: str) -> (Option<Resident>, Option<str>) needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process } {
     let (resident_opt, open_error) = open_extension_resident(id, capability, approved)
     let .Some(resident) = resident_opt else {
@@ -82,7 +112,7 @@ pub fn open_extension_resident_error(id: str, capability: str, approved: bool, m
     (.Some(resident), .None)
 }
 
-pub fn extension_resident_call(move resident: Resident, move capability: str, move operation: str, move payload: str, timeout_ns: u64, move no_response: str) -> (Option<harness.extension.Response>, Option<str>) needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Fs } {
+pub fn extension_resident_call(move resident: Resident, move capability: str, move operation: str, move payload: str, timeout_ns: u64, move no_response: str) -> (Option<harness.extension.Response>, Option<str>) needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Fs, std.os.Libc } {
     let host_context = extension_host_context_from_payload(std.sys.Env.var("PWD") ?? ".", payload.clone())
     let host_json = std.json.encode<ExtensionHostContext>(host_context)
     let outcome = Resident.call_host(move resident, capability, operation, payload, timeout_ns, host_json)
@@ -93,6 +123,11 @@ pub fn extension_resident_call(move resident: Resident, move capability: str, mo
 
 /// Open, call, abort, and interpret one reply; any failure is `.None`.
 pub fn extension_try_call(extension: str, capability: str, approved: bool, operation: str, payload: str, timeout_ns: u64) -> Option<harness.extension.Response> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let host_context = extension_host_context_from_payload(std.sys.Env.var("PWD") ?? ".", payload.clone())
+    let host_json = std.json.encode<ExtensionHostContext>(host_context)
+    if extension_host_call(extension.clone(), capability.clone(), operation.clone(), payload.clone(), timeout_ns, approved, host_json) is .Some(result) {
+        return result.response
+    }
     let (resident_opt, open_error) = open_extension_resident(extension, capability.clone(), approved)
     let _ = open_error
     let .Some(resident) = resident_opt else { return .None }
@@ -180,11 +215,26 @@ pub fn open_extension_resident(id: str, capability: str, approved: bool) -> (Opt
     }
 }
 
-pub fn call_extension_with_permission(id: str, capability: str, operation: str, payload: str, timeout_ns: u64, approved: bool) -> (Option<Resident>, Option<harness.extension.Response>, Option<harness.extension.ClientError>) needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock } {
-    let (resident_opt, open_error) = open_extension_resident(id, capability.clone(), approved)
+pub fn call_extension_with_host(id: str, capability: str, operation: str, payload: str, timeout_ns: u64, host_context: ExtensionHostContext) -> (Option<Resident>, Option<harness.extension.Response>, Option<harness.extension.ClientError>) needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock } {
+    let host_json = std.json.encode<ExtensionHostContext>(host_context)
+    if extension_host_call(id.clone(), capability.clone(), operation.clone(), payload.clone(), timeout_ns, false, host_json.clone()) is .Some(result) {
+        return (.None, result.response, result.error)
+    }
+    let (resident_opt, open_error) = open_extension_resident(id, capability.clone(), false)
     let .Some(resident) = resident_opt else { return (.None, .None, open_error) }
+    let outcome = Resident.call_host(move resident, capability.clone(), operation.clone(), payload.clone(), timeout_ns, host_json)
+    let ResidentOutcome { resident, response, error } = move outcome
+    (.Some(resident), response, error)
+}
+
+pub fn call_extension_with_permission(id: str, capability: str, operation: str, payload: str, timeout_ns: u64, approved: bool) -> (Option<Resident>, Option<harness.extension.Response>, Option<harness.extension.ClientError>) needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock } {
     let host_context = extension_host_context_from_payload(std.sys.Env.var("PWD") ?? ".", payload.clone())
     let host_json = std.json.encode<ExtensionHostContext>(host_context)
+    if extension_host_call(id.clone(), capability.clone(), operation.clone(), payload.clone(), timeout_ns, approved, host_json.clone()) is .Some(result) {
+        return (.None, result.response, result.error)
+    }
+    let (resident_opt, open_error) = open_extension_resident(id, capability.clone(), approved)
+    let .Some(resident) = resident_opt else { return (.None, .None, open_error) }
     let outcome = Resident.call_host(move resident, capability.clone(), operation.clone(), payload.clone(), timeout_ns, host_json)
     let ResidentOutcome { resident, response, error } = move outcome
     (.Some(resident), response, error)

@@ -47,6 +47,10 @@ priv fn expect_thinking_command(commands: std.sync.Channel<Command>, expected: s
     match commands.try_recv() { .Ok(.Thinking { level }) => assert level == expected, _ => assert false }
 }
 
+priv fn expect_permission_mode_command(commands: std.sync.Channel<Command>, expected: str) {
+    match commands.try_recv() { .Ok(.PermissionMode { mode }) => assert mode == expected, _ => assert false }
+}
+
 priv fn expect_prompt_command(commands: std.sync.Channel<Command>, expected: str) {
     match commands.try_recv() { .Ok(.Prompt { raw_text, .. }) => assert raw_text == expected, _ => assert false }
 }
@@ -143,12 +147,138 @@ test "permission keys emit explicit approve and reject decisions" {
     }
 }
 
+test "permission command keybinding and settings cycle modes" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { std.sys.Host, terminal.TermWakeSys, terminal.TermWakeCtlSys, std.os.Libc } {
+        let (s, commands, wch, waker) = new_ui_case(8u64)
+        assert s.permission_mode is .Ask
+        let _ = builtin_submission(mut s, "permissions", "", commands, waker)
+        assert s.rows[s.rows.len() - 1u64].text.contains("permission mode: ask")
+        let _ = builtin_submission(mut s, "permissions", "auto-edit", commands, waker)
+        expect_permission_mode_command(commands, "auto-edit")
+        assert s.permission_mode is .AutoEdit && s.notice.contains("auto-edit")
+        let _ = builtin_submission(mut s, "permissions", "bogus", commands, waker)
+        assert s.rows[s.rows.len() - 1u64].text.contains("usage: /permissions")
+        expect_no_command(commands)
+        s.permission = true
+        let _ = builtin_submission(mut s, "permissions", "auto", commands, waker)
+        assert s.permission_mode is .AutoEdit
+        expect_no_command(commands)
+        s.permission = false
+        let _ = on_event(mut s, .Key { code: 'p', mods: terminal.MOD_ALT, kind: terminal.KEY_PRESS }, b"", commands, waker)
+        expect_permission_mode_command(commands, "auto")
+        assert s.permission_mode is .Auto
+        open_settings_menu(mut s)
+        menu_select_id(mut s, "permission-mode")
+        let _ = menu_key(mut s, terminal.KEY_ENTER, 0u8, terminal.KEY_PRESS, commands, waker)
+        expect_permission_mode_command(commands, "read-only")
+        assert s.permission_mode is .ReadOnly
+        s.pending = .Some(PendingRequest { id: 1u64, kind: .Prompt })
+        let _ = builtin_submission(mut s, "permissions", "ask", commands, waker)
+        assert s.permission_mode is .ReadOnly
+        expect_no_command(commands)
+        commands.close()
+        close_ui_case(move commands, move wch)
+    }
+}
+
+test "double escape follows configured action only within the time window" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { std.sys.Host, terminal.TermWakeSys, terminal.TermWakeCtlSys, std.os.Libc } {
+        let (s, commands, wch, waker) = new_ui_case(4u64)
+        s.input.set_text("draft")
+        let _ = on_event(mut s, .Key { code: terminal.KEY_ESCAPE, mods: 0u8, kind: terminal.KEY_PRESS }, b"", commands, waker)
+        assert !s.menu.active && !s.escape_armed
+        s.input.clear()
+        let first = on_event(mut s, .Key { code: terminal.KEY_ESCAPE, mods: 0u8, kind: terminal.KEY_PRESS }, b"", commands, waker)
+        assert first is .Redraw && s.escape_armed && !s.menu.active && s.notice.is_empty()
+        let second = on_event(mut s, .Key { code: terminal.KEY_ESCAPE, mods: 0u8, kind: terminal.KEY_PRESS }, b"", commands, waker)
+        assert second is .Redraw && s.menu.active && s.menu.kind is .Tree
+        s.menu.close()
+        s.view.double_escape_action = .None
+        let _ = on_event(mut s, .Key { code: terminal.KEY_ESCAPE, mods: 0u8, kind: terminal.KEY_PRESS }, b"", commands, waker)
+        let _ = on_event(mut s, .Key { code: terminal.KEY_ESCAPE, mods: 0u8, kind: terminal.KEY_PRESS }, b"", commands, waker)
+        assert !s.menu.active
+        s.view.double_escape_action = .Fork
+        let _ = on_event(mut s, .Key { code: terminal.KEY_ESCAPE, mods: 0u8, kind: terminal.KEY_PRESS }, b"", commands, waker)
+        let _ = on_event(mut s, .Key { code: terminal.KEY_ESCAPE, mods: 0u8, kind: terminal.KEY_PRESS }, b"", commands, waker)
+        assert !s.menu.active && s.notice == "No messages to fork from"
+        close_ui_case(move commands, move wch)
+    }
+}
+
+test "extension slash commands dispatch to the worker and clear pending on result" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { std.sys.Host, terminal.TermWakeSys, terminal.TermWakeCtlSys, std.os.Libc } {
+        let (s, commands, wch, waker) = new_ui_case(4u64)
+        s.extension_commands.push(harness.app.ExtensionCommandRow {
+            extension: "demo.ext",
+            name: "echo",
+            description: "Echo",
+            argument_hint: "[text]",
+            completions: [],
+        })
+        let act = submission(mut s, "/echo hello world", commands, waker)
+        assert act is .Redraw
+        let .Some(pending) = s.pending else { assert false; return }
+        assert pending.kind is .Prompt
+        assert s.notice == "running extension command: /echo"
+        match commands.try_recv() {
+            .Ok(.ExtensionCommand { request_id, name, arguments }) => {
+                assert request_id == pending.id && name == "echo" && arguments == "hello world"
+                assert apply_ui_event(mut s, .ExtensionDone { request_id, text: "echoed", error: false })
+                assert s.pending is .None && s.notice.is_empty()
+                assert s.rows[s.rows.len() - 1u64].text == "echoed"
+            },
+            _ => assert false,
+        }
+        close_ui_case(move commands, move wch)
+    }
+}
+
+test "OSC 72 move drop and data complete a text drop into the editor" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { std.sys.Host, terminal.TermWakeSys, terminal.TermWakeCtlSys, std.os.Libc } {
+        let (s, commands, wch, waker) = new_ui_case(4u64)
+        let mv = b"t=m:x=2:y=3:o=1;text/plain"
+        let a = handle_osc72(mut s, std.bytes.Span { off: 0u32, len: mv.len().to_u32() }, mv, commands, waker)
+        assert a is .None && s.dnd_mimes.len() == 1u64 && s.dnd_mime == "text/plain"
+        let drop = b"t=M:x=2:y=3:o=1;text/plain"
+        let b = handle_osc72(mut s, std.bytes.Span { off: 0u32, len: drop.len().to_u32() }, drop, commands, waker)
+        assert b is .None && s.dnd_drop_active && s.dnd_receiving
+        let data = b"t=r:x=1;SGVsbG8="
+        let c = handle_osc72(mut s, std.bytes.Span { off: 0u32, len: data.len().to_u32() }, data, commands, waker)
+        assert c is .Redraw && s.input.text() == "Hello" && !s.dnd_drop_active && !s.dnd_receiving
+        close_ui_case(move commands, move wch)
+    }
+}
+
+test "streaming paste above 1 MiB assembles across chunks before insertion" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { std.sys.Host, terminal.TermWakeSys, terminal.TermWakeCtlSys, std.os.Libc } {
+        let (s, commands, wch, waker) = new_ui_case(4u64)
+        let first = std.bytes.Bytes.with_capacity(524288u64)
+        for _ in 0..524288u64 { first.push_byte('a') }
+        let second = std.bytes.Bytes.with_capacity(524312u64)
+        for _ in 0..524312u64 { second.push_byte('b') }
+        let total = first.len() + second.len()
+        assert total > 1048576u64
+        let a = on_event(mut s, .Paste { span: std.bytes.Span { off: 0u32, len: first.len().to_u32() }, flags: terminal.PASTE_START }, first.view_of(), commands, waker)
+        assert a is .None && s.input.is_empty()
+        let b = on_event(mut s, .Paste { span: std.bytes.Span { off: 0u32, len: second.len().to_u32() }, flags: terminal.PASTE_END }, second.view_of(), commands, waker)
+        assert b is .Redraw
+        assert s.input.text() == "[paste #1 ${total} chars]"
+        assert s.pastes.len() == 1u64 && s.pastes[0u64].1.len() == total
+        close_ui_case(move commands, move wch)
+    }
+}
+
 test "paste scrolling cancellation and quit use the production event callback" {
     if std.os.target_os() >= 2u8 { return }
     provide { std.sys.Host, terminal.TermWakeSys, terminal.TermWakeCtlSys, std.os.Libc } {
         let (s, commands, wch, waker) = new_ui_case(4u64)
         let paste = b"one\ntwo"
-        let pasted = on_event(mut s, .Paste { span: std.bytes.Span { off: 0u32, len: paste.len().to_u32() } }, paste, commands, waker)
+        let pasted = on_event(mut s, .Paste { span: std.bytes.Span { off: 0u32, len: paste.len().to_u32() }, flags: 0u8 }, paste, commands, waker)
         assert pasted is .Redraw && s.input.text() == "one\ntwo"
         resize(mut s, 20u16, 10u16)
         for i in 0..100u64 { push_row(mut s, .Status, "row ${i}") }
@@ -161,10 +291,7 @@ test "paste scrolling cancellation and quit use the production event callback" {
         match commands.try_recv() { .Ok(.Cancel) => (), _ => assert false }
         s.busy = false
         let cleared = on_event(mut s, .Key { code: 'c', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }, b"", commands, waker)
-        assert cleared is .Redraw && s.input.is_empty() && s.notice == "cleared"
-        match commands.try_recv() { .Err(.Empty) => (), _ => assert false }
-        let armed = on_event(mut s, .Key { code: 'c', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }, b"", commands, waker)
-        assert armed is .Redraw && s.ctrl_c_armed && s.notice.contains("again to exit")
+        assert cleared is .Redraw && s.input.is_empty() && s.ctrl_c_armed && s.notice == ""
         match commands.try_recv() { .Err(.Empty) => (), _ => assert false }
         let quit = on_event(mut s, .Key { code: 'c', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }, b"", commands, waker)
         assert quit is .Quit
@@ -1175,7 +1302,7 @@ test "settings panels cycle values preview themes and return" {
         assert s.menu.matches.len() == 3u64 + key_actions().len() + 2u64
         let _ = menu_key(mut s, terminal.KEY_ESCAPE, 0u8, terminal.KEY_PRESS, commands, waker)
         open_session_menu(mut s)
-        assert s.menu.matches.len() == 10u64
+        assert s.menu.matches.len() == 11u64
         let _ = menu_key(mut s, terminal.KEY_ESCAPE, 0u8, terminal.KEY_PRESS, commands, waker)
         assert !s.menu.active
         let saved = load_tui_settings()
@@ -1527,7 +1654,7 @@ test "session picker sorts and deletes with confirmation" {
         open_resume_menu(mut s)
         assert s.menu.items[0u64].label == "alpha"
         let _ = menu_key(mut s, 's', terminal.MOD_CTRL, terminal.KEY_PRESS, commands, waker)
-        assert s.menu.return_to_settings && s.menu.items[0u64].label == "keep"
+        assert s.menu.session_sort_desc && s.menu.items[0u64].label == "keep"
         let _ = menu_key(mut s, terminal.KEY_DOWN, 0u8, terminal.KEY_PRESS, commands, waker)
         assert s.menu.selected_item() is .Some(item) && item.label == "beta"
         let _ = menu_key(mut s, 'd', terminal.MOD_CTRL, terminal.KEY_PRESS, commands, waker)
@@ -1551,7 +1678,7 @@ test "extension shortcuts map key events and dispatch through submission" {
         assert shortcut_chord_from_event('e', terminal.MOD_CTRL | terminal.MOD_SHIFT) is .Some("ctrl+shift+e")
         assert shortcut_chord_from_event(5u32, terminal.MOD_CTRL) is .Some("ctrl+e")
         assert shortcut_chord_from_event(terminal.KEY_F1 + 11u32, 0u8) is .Some("f12")
-        assert shortcut_chord_from_event('e', terminal.MOD_ALT | terminal.MOD_SUPER) is .None
+        assert shortcut_chord_from_event('e', terminal.MOD_ALT | terminal.MOD_SUPER) is .Some("alt+super+e")
 
         let (s, commands, wch, waker) = new_ui_case(4u64)
         s.extension_shortcuts.push(harness.app.ExtensionShortcutRow { extension: "cmd-ext", chord: "alt+e", kind: "command", target: "echo", active: true, conflict: "" })
@@ -1573,9 +1700,9 @@ test "extension shortcuts map key events and dispatch through submission" {
         match commands.try_recv() { .Err(.Empty) => (), _ => assert false }
 
         let reserved = ViewState.new()
-        reserved.extension_shortcuts.push(harness.app.ExtensionShortcutRow { extension: "cmd-ext", chord: "ctrl+o", kind: "command", target: "echo", active: true, conflict: "" })
+        reserved.extension_shortcuts.push(harness.app.ExtensionShortcutRow { extension: "cmd-ext", chord: "alt+t", kind: "command", target: "echo", active: true, conflict: "" })
         reserved.tools_expanded = true
-        let _ = on_event(mut reserved, .Key { code: 'o', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }, b"", commands, waker)
+        let _ = on_event(mut reserved, .Key { code: 't', mods: terminal.MOD_ALT, kind: terminal.KEY_PRESS }, b"", commands, waker)
         assert !reserved.tools_expanded && reserved.pending.is_none()
         match commands.try_recv() { .Err(.Empty) => (), _ => assert false }
 
@@ -1652,6 +1779,29 @@ test "tree leaf menu selection requests in-file branch switch" {
         std.sys.Env.Test.set("XDG_STATE_HOME", temp.path())
         std.sys.Env.Test.set("XDG_CONFIG_HOME", temp.path())
         std.sys.Env.Test.set("HOME", temp.path())
+        let .Some(paths) = harness.app.resolve_session_paths("current", .None) else { assert false; return }
+        let tree = Vec.new<harness.session.TreeEntry>()
+        let first = harness.provider.Message.new(.Assistant, "hello")
+        let second = harness.provider.Message.new(.User, "next")
+        let n1 = harness.session.tree_node_for(tree.view_of(), "", first.clone())
+        tree.push(n1.clone())
+        let n2 = harness.session.tree_node_for(tree.view_of(), "n1", second.clone())
+        tree.push(n2.clone())
+        let state = harness.session.AgentState {
+            messages: [first.clone(), second.clone()],
+            turn: 2u64,
+            provider_turn: 0u64,
+            status: harness.session.StoredAgentStatus.Ready,
+            current: "",
+            pending: [],
+            uncertain: [],
+            model: "model-a",
+            thinking: "high",
+            cwd: temp.path().clone(),
+            tree,
+            leaf: "n2",
+        }
+        assert harness.app.write_initial_session_state(paths.log, paths.snapshot, state)
         let s = ViewState.new()
         s.workspace = temp.path().clone()
         s.session_name = "current"
@@ -1660,9 +1810,12 @@ test "tree leaf menu selection requests in-file branch switch" {
         s.menu.items = [MenuItem { id: "leaf:n1", label: "n1 hello", value: "", description: "Switch to this branch" }]
         s.menu.recompute()
         let (commands, wch, waker) = new_ui_channels(2u64)
+        let prompted = menu_activate(mut s, commands, waker)
+        assert prompted is .Redraw && s.menu.active && s.menu.kind is .TreeSummary
+        assert s.menu.tree_pending_leaf == "n1" && s.menu.tree_pending_text.is_empty()
         let action = menu_activate(mut s, commands, waker)
         assert action is .Quit && s.session_switch && s.session_target == "current"
-        assert s.session_target_resume && s.session_target_leaf == "n1"
+        assert s.session_target_resume && s.session_target_leaf == "n1" && !s.session_target_summarize
         match commands.try_recv() { .Err(.Empty) => (), _ => assert false }
         commands.close()
         close_ui_case(move commands, move wch)

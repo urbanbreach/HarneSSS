@@ -1,0 +1,798 @@
+namespace harness.app
+
+// Persistent per-extension host daemons.
+//
+// A TUI session starts one detached daemon per enabled, trusted extension.
+// The daemon owns one verified sidecar resident for the entire session,
+// serves extension calls over a Unix socket discoverable through process
+// ancestry, and drives `runtime.tick` requests so extensions can update UI
+// or run timers while the TUI is idle. Each extension gets its own daemon,
+// so a long-running call in one extension does not pause timers in another.
+
+pub const EXTENSION_HOST_MAX_LINE_BYTES: u64 = 16u64 * 1024u64 * 1024u64;
+const EXTENSION_HOST_DEFAULT_TICK_MS: u64 = 100u64;
+const EXTENSION_HOST_MIN_TICK_MS: u64 = 20u64;
+const EXTENSION_HOST_MAX_TICK_MS: u64 = 5000u64;
+const EXTENSION_HOST_TICK_TIMEOUT_NS: u64 = 300_000_000_000u64;
+const EXTENSION_HOST_CALL_TIMEOUT_NS: u64 = 30_000_000_000u64;
+const EXTENSION_HOST_MAX_TIMEOUT_MS: u64 = 600_000u64;
+const EXTENSION_HOST_PREWARM_TIMEOUT_NS: u64 = 3_000_000_000u64;
+const EXTENSION_HOST_CLIENT_MARGIN_MS: u64 = 5_000u64;
+
+@derive(std.Json)
+struct ExtensionHostRequest {
+    pub op: str
+    pub extension: str = ""
+    pub capability: str = ""
+    pub operation: str = ""
+    pub payload: str = ""
+    pub timeout_ms: u64 = 30_000u64
+    pub approved: bool = false
+    pub stream: bool = false
+    pub context: str = ""
+}
+
+@derive(std.Json, Eq)
+struct ExtensionHostReply {
+    pub ok: bool = true
+    pub error: str = ""
+    pub error_kind: str = ""
+    pub response_ok: bool = false
+    pub response_payload: str = ""
+    pub response_error: str = ""
+    pub response_protocol: u64 = 2u64
+    pub chunks: u64 = 0u64
+    pub extension: str = ""
+    pub pid: u64 = 0u64
+    pub runtime: bool = false
+    pub notifications: Vec<harness.extension.Notification> = []
+}
+
+@derive(Eq)
+enum ExtensionHostTransport {
+    Unavailable
+    Failed
+    Line { text: str }
+}
+
+pub struct ExtensionHostCallResult {
+    pub response: Option<harness.extension.Response>
+    pub error: Option<harness.extension.ClientError>
+    pub payload: str
+    pub chunks: u64
+    pub notifications: Vec<harness.extension.Notification> = []
+}
+
+fn extension_host_state_base() -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var("HARNESS_AGENT_DIR") {
+        .Some(path) if path.starts_with("/") && path.len() > 1u64 => return .Some(std.path.join(path, "ext")),
+        _ => (),
+    }
+    let state = match std.sys.Env.var("XDG_STATE_HOME") {
+        .Some(path) if path.starts_with("/") && path.len() > 1u64 => path,
+        _ => match std.sys.Env.var("HOME") {
+            .Some(home) if home.starts_with("/") && home.len() > 1u64 => std.path.join(home, ".local/state"),
+            _ => return .None,
+        },
+    }
+    .Some(std.path.join(state, "harness/ext"))
+}
+
+fn extension_host_socket_path(extension: str, host_pid: u64) -> Option<str> needs { std.sys.Env } {
+    let base = extension_host_state_base() ?? return .None
+    let digest = harness.crypto.sha256_hex(extension)
+    let path = std.path.join(base, "eh-${std.text.show(host_pid)}-${digest[0..12u64]}.sock")
+    if path.len() > 100u64 { return .None }
+    .Some(path)
+}
+
+priv fn extension_host_ppid(pid: u64) -> Option<u64> needs { std.sys.Fs } {
+    let text: Option<str> = try { .Some(std.sys.Fs.read_text("/proc/${std.text.show(pid)}/status")?) } catch { _ => .None }
+    let .Some(content) = text else { return .None }
+    for line in content.lines() {
+        if line.starts_with("PPid:") {
+            let rest = line[5u64..].trim()
+            let parsed = std.num.parse_u64(rest) ?? return .None
+            if parsed == 0u64 { return .None }
+            return .Some(parsed)
+        }
+    }
+    .None
+}
+
+priv fn extension_host_stat_socket(path: str) -> bool needs { std.sys.Fs } {
+    let stat_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(path)?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(stat) = stat_opt else { return false }
+    stat.kind is std.sys.FileKind.Other
+}
+
+/// Finds the session daemon socket for `extension` by walking this process's
+/// ancestry. The TUI host owns `host_pid`; manager and tool subprocesses find
+/// the session daemon through their parent chain without extra environment.
+pub fn extension_host_socket_for(extension: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let pid = std.os.current_pid().to_u64()
+    for _ in 0..8u64 {
+        if extension_host_socket_path(extension.clone(), pid) is .Some(path) {
+            if extension_host_stat_socket(path.clone()) { return .Some(path) }
+        }
+        match extension_host_ppid(pid) {
+            .Some(parent) => pid = parent,
+            .None => break,
+        }
+    }
+    .None
+}
+
+priv fn extension_host_set_nonblocking(fd: std.os.Fd) -> bool needs { std.os.Libc } {
+    let done: Option<()> = try { std.os.set_nonblocking(fd)?; .Some(()) } catch { std.os.Errno { .. } => .None }
+    done.is_some()
+}
+
+priv fn extension_host_send_all(fd: std.os.Fd, bytes: [u8], deadline: u64) -> bool needs { std.os.Libc, std.sys.Clock } {
+    let sent = 0u64
+    while sent < bytes.len() {
+        if std.sys.Clock.now() >= deadline { return false }
+        let outcome: Option<u64> = try {
+            .Some(std.os.send(fd, bytes[sent..bytes.len()])?)
+        } catch {
+            std.os.Errno { code } => if code == std.os.EAGAIN || code == std.os.EINTR { .Some(0u64) } else { .None },
+        }
+        let .Some(count) = outcome else { return false }
+        if count == 0u64 {
+            std.sys.Clock.sleep(std.time.millis(2i64))
+            continue
+        }
+        sent += count
+    }
+    true
+}
+
+priv fn extension_host_utf8(bytes: [u8]) -> Option<str> needs { std.os.Libc } {
+    let text: Option<str> = try std.text.from_utf8_slice(bytes)
+    text
+}
+
+priv fn extension_host_read_line(fd: std.os.Fd, deadline: u64) -> Option<str> needs { std.os.Libc, std.sys.Clock } {
+    let rx = std.bytes.Bytes.with_capacity(1024u64)
+    while rx.len() <= EXTENSION_HOST_MAX_LINE_BYTES {
+        let outcome: Option<u64> = try {
+            .Some(rx.read_from_fd(fd, 4096u64)?)
+        } catch {
+            std.os.Errno { code } => if code == std.os.EAGAIN || code == std.os.EINTR { .Some(0u64) } else { .None },
+        }
+        let .Some(count) = outcome else { return .None }
+        if rx.len() > 0u64 {
+            let .Some(text) = extension_host_utf8(rx.view_of()) else { return .None }
+            let nl = text.find("\n") ?? u64.MAX
+            if nl != u64.MAX { return .Some(text[0..nl].trim_end().clone()) }
+        }
+        if count > 0u64 && rx.len() > EXTENSION_HOST_MAX_LINE_BYTES { return .None }
+        if std.sys.Clock.now() >= deadline { return .None }
+        std.sys.Clock.sleep(std.time.millis(2i64))
+    }
+    .None
+}
+
+priv fn extension_host_exchange(path: str, request_line: str, timeout_ms: u64) -> ExtensionHostTransport needs { std.os.Libc, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    let fd_opt: Option<std.os.Fd> = try { .Some(std.os.unix_connect(path)?) } catch { std.os.Errno { .. } => .None }
+    let .Some(fd) = fd_opt else { return .Unavailable }
+    if !extension_host_set_nonblocking(fd) {
+        std.os.close_quiet(move fd)
+        return .Failed
+    }
+    let line = "${request_line}\n"
+    if !extension_host_send_all(fd, line, deadline) {
+        std.os.close_quiet(move fd)
+        return .Failed
+    }
+    let reply = extension_host_read_line(fd, deadline)
+    std.os.close_quiet(move fd)
+    match reply {
+        .Some(text) => .Line { text },
+        .None => .Failed,
+    }
+}
+
+priv fn extension_host_client_kind_label(kind: harness.extension.ClientErrorKind) -> str {
+    match kind {
+        .Timeout => "timeout",
+        .Protocol => "protocol",
+        .Remote => "remote",
+        .Transport => "transport",
+    }
+}
+
+priv fn extension_host_error_kind(kind: str) -> harness.extension.ClientErrorKind {
+    if kind == "timeout" { return .Timeout }
+    if kind == "protocol" { return .Protocol }
+    if kind == "remote" { return .Remote }
+    .Transport
+}
+
+priv fn extension_host_client_call(extension: str, capability: str, operation: str, payload: str, timeout_ns: u64, approved: bool, context_json: str, stream: bool) -> Option<ExtensionHostCallResult> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    let socket = extension_host_socket_for(extension.clone()) ?? return .None
+    let timeout_ms = if timeout_ns == 0u64 { 30_000u64 } else { std.num.min<u64>((timeout_ns + 999_999u64) / 1_000_000u64, EXTENSION_HOST_MAX_TIMEOUT_MS) }
+    let request = ExtensionHostRequest {
+        op: "call",
+        extension: extension.clone(),
+        capability: capability.clone(),
+        operation: operation.clone(),
+        payload: payload.clone(),
+        timeout_ms,
+        approved,
+        stream,
+        context: context_json.clone(),
+    }
+    let encoded = std.json.encode<ExtensionHostRequest>(request)
+    let transport = extension_host_exchange(socket, encoded, timeout_ms + EXTENSION_HOST_CLIENT_MARGIN_MS)
+    let line = match transport {
+        .Unavailable => return .None,
+        .Failed => return .Some(ExtensionHostCallResult { response: .None, error: .Some(harness.extension.ClientError { kind: .Transport, message: "extension host request failed" }), payload: "", chunks: 0u64 }),
+        .Line { text } => text,
+    }
+    let decoded: Option<ExtensionHostReply> = try { .Some(std.json.decode<ExtensionHostReply>(line)?) } catch { _ => .None }
+    let .Some(reply) = decoded else {
+        return .Some(ExtensionHostCallResult { response: .None, error: .Some(harness.extension.ClientError { kind: .Protocol, message: "extension host reply is invalid" }), payload: "", chunks: 0u64 })
+    }
+    if !reply.ok {
+        return .Some(ExtensionHostCallResult {
+            response: .None,
+            error: .Some(harness.extension.ClientError { kind: extension_host_error_kind(reply.error_kind.clone()), message: if reply.error.is_empty() { "extension host call failed".clone() } else { reply.error } }),
+            payload: "",
+            chunks: 0u64,
+        })
+    }
+    if stream {
+        let notifications = reply.notifications.clone()
+        return .Some(ExtensionHostCallResult { response: .None, error: .None, payload: reply.response_payload, chunks: reply.chunks, notifications })
+    }
+    let response = harness.extension.Response {
+        version: reply.response_protocol,
+        id: 0u64,
+        ok: reply.response_ok,
+        payload: reply.response_payload,
+        error: reply.response_error,
+        protocol: reply.response_protocol,
+    }
+    let notifications = reply.notifications.clone()
+    .Some(ExtensionHostCallResult { response: .Some(response), error: .None, payload: "", chunks: reply.chunks, notifications })
+}
+
+/// Route one capability request through the session's persistent host when
+/// present. `.None` means no daemon socket exists and callers should use the
+/// request-scoped resident path instead.
+pub fn extension_host_call(extension: str, capability: str, operation: str, payload: str, timeout_ns: u64, approved: bool, context_json: str) -> Option<ExtensionHostCallResult> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    extension_host_client_call(extension, capability, operation, payload, timeout_ns, approved, context_json, false)
+}
+
+pub fn extension_host_stream(extension: str, capability: str, operation: str, payload: str, timeout_ns: u64, approved: bool, context_json: str) -> Option<ExtensionHostCallResult> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    extension_host_client_call(extension, capability, operation, payload, timeout_ns, approved, context_json, true)
+}
+
+// ---------- daemon implementation ----------
+
+struct ExtensionHostDaemonState {
+    extension: str
+    workspace: str
+    bridge_root: str
+    host_pid: u64
+    tick_ms: u64
+    resident: Option<Resident>
+    runtime: bool
+    prewarmed: bool
+    last_context: str
+    next_tick_ns: u64
+}
+
+priv fn extension_host_default_context(workspace: str) -> str {
+    let ctx = ExtensionHostContext { cwd: workspace.clone(), workspace: workspace.clone(), sessionName: "", sessionFile: "", provider: "", model: "", thinking: "", hasUI: true, tools: Vec.new<str>() }
+    std.json.encode<ExtensionHostContext>(ctx)
+}
+
+priv fn extension_host_context_for_daemon(state: ExtensionHostDaemonState, context_json: str, payload: str) -> str {
+    let raw = if !context_json.is_empty() && context_json.len() <= 262_144u64 {
+        context_json.clone()
+    } else {
+        let derived = extension_host_context_from_payload(state.workspace.clone(), payload)
+        std.json.encode<ExtensionHostContext>(derived)
+    }
+    let parsed: Option<ExtensionHostContext> = try { .Some(std.json.decode<ExtensionHostContext>(raw)?) } catch { _ => .None }
+    let .Some(ctx) = parsed else {
+        return extension_host_default_context(state.workspace.clone())
+    }
+    let updated = ctx
+    updated.hasUI = !state.bridge_root.is_empty()
+    std.json.encode<ExtensionHostContext>(updated)
+}
+
+priv fn extension_host_forward_notifications(notifications: [harness.extension.Notification], bridge_root: str) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    for notification in notifications {
+        if notification.version != harness.extension.PROTOCOL_V2 { continue }
+        if !notification.topic.starts_with("ui.") || notification.payload.len() > 65_536u64 { continue }
+        let operation = notification.topic[3u64..].clone()
+        let allowed = operation == "notify" || operation == "setStatus" || operation == "setWidget"
+            || operation == "setHeader" || operation == "setFooter" || operation == "setTitle"
+            || operation == "set_editor_text" || operation == "setEditorText" || operation == "pasteToEditor"
+        if !allowed { continue }
+        let request = harness.extension.CallbackRequest {
+            version: harness.extension.PROTOCOL_V2,
+            kind: "callback",
+            id: if notification.id == 0u64 { 1u64 } else { notification.id },
+            capability: "ui",
+            operation,
+            payload: notification.payload.clone(),
+        }
+        let _ = extension_ui_bridge_callback_at(bridge_root.clone(), request)
+    }
+}
+
+priv fn extension_host_take_resident(mut state: ExtensionHostDaemonState) -> Option<Resident> {
+    std.mem.replace<Option<Resident>>(mut state.resident, .None)
+}
+
+priv fn extension_host_put_resident(mut state: ExtensionHostDaemonState, move resident: Resident) needs { std.sys.Process, std.sys.Fs } {
+    let old = move state.resident
+    match move old {
+        .Some(value) => Resident.abort(move value),
+        .None => (),
+    }
+    state.resident = .Some(move resident)
+}
+
+priv fn extension_host_unlock_resident(move resident: Resident) -> Resident needs { std.sys.Fs } {
+    let (unlocked, guard) = Resident.take_guard(move resident)
+    release_extension_guard_option(move guard)
+    unlocked
+}
+
+priv fn extension_host_lock_resident(move resident: Resident) -> (Option<Resident>, Option<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
+    let unlocked = extension_host_unlock_resident(move resident)
+    let guard_opt: Option<std.os.Fd> = try { .Some(acquire_extension_guard(std.os.FlockMode.Shared)?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(guard) = guard_opt else {
+        Resident.abort(move unlocked)
+        return (.None, .Some("extension guard is unavailable"))
+    }
+    (.Some(Resident.put_guard(move unlocked, move guard)), .None)
+}
+
+priv fn extension_host_prewarm(mut state: ExtensionHostDaemonState) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    if state.prewarmed { return }
+    state.prewarmed = true
+    if state.resident is .Some(_) { return }
+    let capability = extension_prewarm_capability(state.extension.clone()) ?? return
+    let (opened, _) = open_extension_resident(state.extension.clone(), capability, false)
+    let .Some(resident) = opened else { return }
+    let (resident, error) = Resident.handshake(move resident, EXTENSION_HOST_PREWARM_TIMEOUT_NS)
+    if error is .Some(_) {
+        let failed = move resident
+        Resident.abort(move failed)
+        return
+    }
+    state.runtime = Resident.supports_capability(resident, "runtime")
+    state.next_tick_ns = std.sys.Clock.now()
+    let unlocked = extension_host_unlock_resident(move resident)
+    extension_host_put_resident(mut state, move unlocked)
+}
+
+priv fn extension_host_reply_text(reply: ExtensionHostReply) -> str {
+    std.json.encode<ExtensionHostReply>(reply)
+}
+
+priv fn extension_host_print(text: str) needs { std.sys.Stdio } {
+    let bytes = std.bytes.of_str(text)
+    let _: Option<()> = try { std.sys.Stdio.write_out(bytes.view_of())?; .Some(()) } catch { std.sys.IoError { .. } => .None }
+}
+
+priv fn extension_host_tick(mut state: ExtensionHostDaemonState) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    if !state.runtime { return }
+    let resident_opt = std.mem.replace<Option<Resident>>(mut state.resident, .None)
+    let .Some(resident) = resident_opt else { return }
+    let (locked_opt, lock_error) = extension_host_lock_resident(move resident)
+    let .Some(locked_resident) = locked_opt else {
+        let _ = lock_error
+        state.runtime = false
+        state.next_tick_ns = std.sys.Clock.now() + 1_000_000_000u64
+        return
+    }
+    let now_ms = std.sys.Clock.now()
+    let payload = "{\"nowMs\":${std.text.show(now_ms)},\"intervalMs\":${std.text.show(state.tick_ms)}}"
+    let outcome = Resident.call_capture_host_at(move locked_resident, "runtime", "tick", payload, EXTENSION_HOST_TICK_TIMEOUT_NS, state.last_context.clone(), state.bridge_root.clone())
+    let ResidentCaptureOutcome { resident, response, error, notifications } = move outcome
+    let failed = error.is_some() || (match response { .Some(reply) => !reply.ok, .None => true })
+    extension_host_forward_notifications(notifications.view_of(), state.bridge_root.clone())
+    state.runtime = Resident.supports_capability(resident, "runtime")
+    let unlocked = extension_host_unlock_resident(move resident)
+    extension_host_put_resident(mut state, move unlocked)
+    let interval = state.tick_ms * 1_000_000u64
+    state.next_tick_ns = if failed { std.sys.Clock.now() + 1_000_000_000u64 } else { std.sys.Clock.now() + interval }
+}
+
+priv fn extension_host_handle_call(mut state: ExtensionHostDaemonState, request: ExtensionHostRequest) -> ExtensionHostReply needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    if !request.extension.is_empty() && request.extension != state.extension {
+        return ExtensionHostReply { ok: false, error: "extension host extension mismatch", error_kind: "remote", extension: state.extension.clone() }
+    }
+    if extension_call_allowed(state.extension.clone(), request.capability.clone(), request.approved) is .Some(denied) {
+        return ExtensionHostReply { ok: false, error: denied, error_kind: "remote", extension: state.extension.clone() }
+    }
+    let timeout_ms = if request.timeout_ms == 0u64 { 30_000u64 } else { std.num.min<u64>(request.timeout_ms, EXTENSION_HOST_MAX_TIMEOUT_MS) }
+    let context = extension_host_context_for_daemon(state, request.context.clone(), request.payload.clone())
+    state.last_context = context.clone()
+    if state.resident is .None {
+        let (opened, open_error) = open_extension_resident(state.extension.clone(), request.capability.clone(), request.approved)
+        let .Some(resident) = opened else {
+            let failure: (str, harness.extension.ClientErrorKind) = match open_error {
+                .Some(value) => (value.message, value.kind),
+                .None => ("extension resident failed to open".clone(), .Transport),
+            }
+            let kind = extension_host_client_kind_label(failure.1)
+            return ExtensionHostReply { ok: false, error: failure.0, error_kind: kind, extension: state.extension.clone() }
+        }
+        extension_host_put_resident(mut state, move resident)
+    }
+    let taken = std.mem.replace<Option<Resident>>(mut state.resident, .None)
+    let .Some(resident) = taken else {
+        return ExtensionHostReply { ok: false, error: "extension resident is unavailable", error_kind: "transport", extension: state.extension.clone() }
+    }
+    let (locked_opt, lock_error) = extension_host_lock_resident(move resident)
+    let .Some(locked_resident) = locked_opt else {
+        let message = lock_error ?? "extension guard is unavailable"
+        return ExtensionHostReply { ok: false, error: message, error_kind: "remote", extension: state.extension.clone() }
+    }
+    if request.stream {
+        let outcome = Resident.call_stream_capture_host_at(move locked_resident, request.capability.clone(), request.operation.clone(), request.payload.clone(), timeout_ms * 1_000_000u64, context, state.bridge_root.clone())
+        let ResidentStreamCaptureOutcome { resident, payload, chunks, error, notifications } = move outcome
+        extension_host_forward_notifications(notifications.view_of(), state.bridge_root.clone())
+        state.runtime = Resident.supports_capability(resident, "runtime")
+        let protocol = Resident.protocol(resident)
+        let unlocked = extension_host_unlock_resident(move resident)
+        extension_host_put_resident(mut state, move unlocked)
+        if error is .Some(failure) {
+            let kind = extension_host_client_kind_label(failure.kind)
+            return ExtensionHostReply { ok: false, error: failure.message, error_kind: kind, extension: state.extension.clone() }
+        }
+        state.next_tick_ns = std.sys.Clock.now() + state.tick_ms * 1_000_000u64
+        return ExtensionHostReply { ok: true, response_ok: true, response_payload: payload, response_protocol: protocol, chunks, extension: state.extension.clone(), runtime: state.runtime, notifications: notifications.clone() }
+    }
+    let outcome = Resident.call_capture_host_at(move locked_resident, request.capability.clone(), request.operation.clone(), request.payload.clone(), timeout_ms * 1_000_000u64, context, state.bridge_root.clone())
+    let ResidentCaptureOutcome { resident, response, error, notifications } = move outcome
+    extension_host_forward_notifications(notifications.view_of(), state.bridge_root.clone())
+    state.runtime = Resident.supports_capability(resident, "runtime")
+    let protocol = Resident.protocol(resident)
+    let unlocked = extension_host_unlock_resident(move resident)
+    extension_host_put_resident(mut state, move unlocked)
+    state.next_tick_ns = std.sys.Clock.now() + state.tick_ms * 1_000_000u64
+    if error is .Some(failure) {
+        let kind = extension_host_client_kind_label(failure.kind)
+        return ExtensionHostReply { ok: false, error: failure.message, error_kind: kind, extension: state.extension.clone() }
+    }
+    let .Some(reply) = response else {
+        return ExtensionHostReply { ok: false, error: "extension returned no response", error_kind: "protocol", extension: state.extension.clone() }
+    }
+    ExtensionHostReply {
+        ok: true,
+        response_ok: reply.ok,
+        response_payload: reply.payload,
+        response_error: reply.error,
+        response_protocol: reply.protocol,
+        extension: state.extension.clone(),
+        runtime: state.runtime,
+        notifications: notifications.clone(),
+    }
+}
+
+priv fn extension_host_handle_client(mut state: ExtensionHostDaemonState, client: std.os.Fd) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    if !extension_host_set_nonblocking(client) { return false }
+    let deadline = std.sys.Clock.now() + 5_000_000_000u64
+    let line_opt = extension_host_read_line(client, deadline)
+    let .Some(line) = line_opt else {
+        let reply = ExtensionHostReply { ok: false, error: "invalid request", error_kind: "protocol", pid: std.os.current_pid().to_u64(), extension: state.extension.clone() }
+        let text = "${extension_host_reply_text(reply)}\n"
+        let _ = extension_host_send_all(client, text, std.sys.Clock.now() + 2_000_000_000u64)
+        return false
+    }
+    let parsed: Option<ExtensionHostRequest> = try { .Some(std.json.decode<ExtensionHostRequest>(line)?) } catch { _ => .None }
+    let .Some(request) = parsed else {
+        let reply = ExtensionHostReply { ok: false, error: "invalid request", error_kind: "protocol", pid: std.os.current_pid().to_u64(), extension: state.extension.clone() }
+        let text = "${extension_host_reply_text(reply)}\n"
+        let _ = extension_host_send_all(client, text, std.sys.Clock.now() + 2_000_000_000u64)
+        return false
+    }
+    let reply = if request.op == "ping" {
+        ExtensionHostReply { ok: true, extension: state.extension.clone(), pid: std.os.current_pid().to_u64(), runtime: state.runtime }
+    } else if request.op == "stop" {
+        let stop_reply = ExtensionHostReply { ok: true, extension: state.extension.clone(), pid: std.os.current_pid().to_u64(), runtime: state.runtime }
+        let text = "${extension_host_reply_text(stop_reply)}\n"
+        let _ = extension_host_send_all(client, text, std.sys.Clock.now() + 2_000_000_000u64)
+        return true
+    } else if request.op == "call" {
+        extension_host_handle_call(mut state, request)
+    } else {
+        ExtensionHostReply { ok: false, error: "unsupported request", error_kind: "protocol", extension: state.extension.clone() }
+    }
+    let text = "${extension_host_reply_text(reply)}\n"
+    let sent = extension_host_send_all(client, text, std.sys.Clock.now() + 2_000_000_000u64)
+    let _ = sent
+    false
+}
+
+priv fn extension_host_host_alive(host_pid: u64) -> bool needs { std.sys.Fs } {
+    if host_pid == 0u64 { return true }
+    let exists: Option<bool> = try { .Some(std.sys.Fs.exists("/proc/${std.text.show(host_pid)}")?) } catch { std.sys.IoError { .. } => .None }
+    match exists { .Some(value) => value, .None => true }
+}
+
+priv fn extension_host_make_dirs(path: str) -> bool needs { std.sys.Fs } {
+    let made: Option<()> = try { std.sys.Fs.make_dir_all(path)?; .Some(()) } catch { std.sys.IoError { .. } => .None }
+    made.is_some()
+}
+
+priv fn extension_host_remove_quiet(path: str) needs { std.sys.Fs } {
+    let _: Option<()> = try { std.sys.Fs.remove(path.clone())?; .Some(()) } catch { std.sys.IoError { .. } => .None }
+}
+
+priv fn extension_host_serve_command(socket_path: str, workspace: str, extension: str, host_pid: u64, bridge_root: str, tick_ms: u64) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let base = extension_host_state_base() ?? return 1u8
+    if !socket_path.starts_with("/") || socket_path.len() > 100u64 || !socket_path.starts_with("${base}/") { return 1u8 }
+    if !workspace.starts_with("/") || extension.is_empty() || extension.len() > 128u64 || host_pid == 0u64 { return 1u8 }
+    if tick_ms < EXTENSION_HOST_MIN_TICK_MS || tick_ms > EXTENSION_HOST_MAX_TICK_MS { return 2u8 }
+    let socket_dir = std.path.parent(socket_path.clone()) ?? return 1u8
+    if !extension_host_make_dirs(socket_dir) { return 1u8 }
+    let exists: Option<bool> = try { .Some(std.sys.Fs.exists(socket_path.clone())?) } catch { std.sys.IoError { .. } => .None }
+    let exists_now = exists ?? return 1u8
+    if exists_now {
+        let probe_opt: Option<std.os.Fd> = try { .Some(std.os.unix_connect(socket_path.clone())?) } catch { std.os.Errno { .. } => .None }
+        match probe_opt {
+            .Some(probe) => {
+                std.os.close_quiet(move probe)
+                return 0u8
+            },
+            .None => {
+                if !extension_host_stat_socket(socket_path.clone()) { return 1u8 }
+                extension_host_remove_quiet(socket_path.clone())
+                let still: Option<bool> = try { .Some(std.sys.Fs.exists(socket_path.clone())?) } catch { std.sys.IoError { .. } => .Some(true) }
+                if still ?? true { return 1u8 }
+            },
+        }
+    }
+    let listener_opt: Option<std.os.Fd> = try { .Some(std.os.unix_listen_with_mode(socket_path.clone(), 16i32, 384u32)?) } catch { std.os.Errno { .. } => .None }
+    let .Some(listener) = listener_opt else { return 1u8 }
+    if !extension_host_set_nonblocking(listener) {
+        std.os.close_quiet(move listener)
+        extension_host_remove_quiet(socket_path.clone())
+        return 1u8
+    }
+    let state = ExtensionHostDaemonState {
+        extension: extension.clone(),
+        workspace: workspace.clone(),
+        bridge_root: bridge_root.clone(),
+        host_pid,
+        tick_ms,
+        resident: .None,
+        runtime: false,
+        prewarmed: false,
+        last_context: extension_host_default_context(workspace.clone()),
+        next_tick_ns: 0u64,
+    }
+    extension_host_prewarm(mut state)
+    let stop = false
+    while !stop {
+        if !extension_host_host_alive(host_pid) { break }
+        let client_opt: Option<std.os.Fd> = try { .Some(std.os.accept_nonblocking(listener)?) } catch { std.os.Errno { code } => if code == std.os.EAGAIN || code == std.os.EINTR { .None } else { .None } }
+        match client_opt {
+            .Some(client) => {
+                let stop_now = extension_host_handle_client(mut state, client)
+                std.os.close_quiet(move client)
+                if stop_now { break }
+            },
+            .None => {
+                let now = std.sys.Clock.now()
+                if state.runtime && now >= state.next_tick_ns {
+                    extension_host_tick(mut state)
+                } else {
+                    std.sys.Clock.sleep(std.time.millis(5i64))
+                }
+            },
+        }
+    }
+    let ExtensionHostDaemonState { resident: final_resident, .. } = state
+    let final_value = final_resident
+    match final_value {
+        .Some(resident) => Resident.abort(move resident),
+        .None => (),
+    }
+    std.os.close_quiet(move listener)
+    extension_host_remove_quiet(socket_path.clone())
+    0u8
+}
+
+priv fn extension_host_spawn_daemon(self_path: str, socket_path: str, workspace: str, extension: str, host_pid: u64, bridge_root: str, tick_ms: u64) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
+    if !self_path.starts_with("/") { return false }
+    let env_args = Vec.new<str>()
+    for value in ["-i", "PATH=/usr/local/bin:/usr/bin:/bin", "LANG=C.UTF-8", "LC_ALL=C.UTF-8", "TZ=UTC"] {
+        env_args.push(value.clone())
+    }
+    for name in ["HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "HARNESS_AGENT_DIR"] {
+        match std.sys.Env.var(name) {
+            .Some(value) => {
+                if !value.starts_with("/") || value.contains("\0") || value.contains("\n") || value.contains("\r") { return false }
+                env_args.push("${name}=${value}")
+            },
+            .None => (),
+        }
+    }
+    env_args.push(self_path.clone())
+    for value in ["extension-host", "serve", "--socket", socket_path.clone(), "--workspace", workspace.clone(), "--extension", extension.clone(), "--host-pid", std.text.show(host_pid), "--bridge-root", bridge_root.clone(), "--tick-ms", std.text.show(tick_ms)] {
+        env_args.push(value.clone())
+    }
+    let command = harness.process.command("/usr/bin/env", env_args.view_of())
+    let options = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: true,
+    }
+    let spawned: Option<std.sys.IoChild> = try { .Some(std.sys.spawn_io(command, options)?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(child) = spawned else { return false }
+    let detached = child.detach()
+    match move detached {
+        .Ok(_) => true,
+        .Err(err) => {
+            let std.sys.IoDetachError { child, .. } = err
+            child.abort()
+            false
+        },
+    }
+}
+
+priv fn extension_host_ping(socket_path: str, timeout_ms: u64) -> bool needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let request = std.json.encode<ExtensionHostRequest>(ExtensionHostRequest { op: "ping" })
+    match extension_host_exchange(socket_path, request, timeout_ms) {
+        .Line { text } => {
+            let decoded: Option<ExtensionHostReply> = try { .Some(std.json.decode<ExtensionHostReply>(text)?) } catch { _ => .None }
+            match decoded { .Some(reply) => reply.ok, .None => false }
+        },
+        _ => false,
+    }
+}
+
+priv fn extension_host_stop_socket(socket_path: str, timeout_ms: u64) -> bool needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let request = std.json.encode<ExtensionHostRequest>(ExtensionHostRequest { op: "stop" })
+    match extension_host_exchange(socket_path, request, timeout_ms) {
+        .Line { text } => {
+            let decoded: Option<ExtensionHostReply> = try { .Some(std.json.decode<ExtensionHostReply>(text)?) } catch { _ => .None }
+            match decoded { .Some(reply) => reply.ok, .None => false }
+        },
+        _ => false,
+    }
+}
+
+pub fn extension_host_cli_main(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    if args.len() < 2u64 { return 2u8 }
+    let action = args[1]
+    let workspace = ""
+    let host_pid = 0u64
+    let bridge_root = ""
+    let socket_path = ""
+    let extension = ""
+    let tick_ms = EXTENSION_HOST_DEFAULT_TICK_MS
+    let index = 2u64
+    while index < args.len() {
+        let flag = args[index]
+        if flag == "--workspace" || flag == "--host-pid" || flag == "--bridge-root" || flag == "--socket" || flag == "--extension" || flag == "--tick-ms" {
+            index += 1u64
+            if index >= args.len() { return 2u8 }
+            let value = args[index]
+            if flag == "--workspace" {
+                workspace = value.clone()
+            } else if flag == "--host-pid" {
+                let parsed: Option<u64> = try std.num.parse_u64(value)
+                let .Some(number) = parsed else { return 2u8 }
+                host_pid = number
+            } else if flag == "--bridge-root" {
+                bridge_root = value.clone()
+            } else if flag == "--socket" {
+                socket_path = value.clone()
+            } else if flag == "--extension" {
+                extension = value.clone()
+            } else {
+                let parsed: Option<u64> = try std.num.parse_u64(value)
+                let .Some(number) = parsed else { return 2u8 }
+                tick_ms = number
+            }
+            index += 1u64
+        } else {
+            return 2u8
+        }
+    }
+    if action == "serve" {
+        if socket_path.is_empty() || extension.is_empty() || host_pid == 0u64 { return 2u8 }
+        return extension_host_serve_command(socket_path, workspace, extension, host_pid, bridge_root, tick_ms)
+    }
+    if action == "start" {
+        if !workspace.starts_with("/") || host_pid == 0u64 || bridge_root.is_empty() || !bridge_root.starts_with("/") { return 2u8 }
+        let loaded = load_lock_option() ?? { extension_host_print("extension host: lock unavailable\n"); return 1u8 }
+        let base = extension_host_state_base() ?? return 1u8
+        if !extension_host_make_dirs(base) { return 1u8 }
+        let self_opt: Option<str> = try { .Some(std.sys.Process.self_path()?) } catch { std.sys.IoError { .. } => .None }
+        let .Some(self_path) = self_opt else { return 1u8 }
+        let sockets = Vec.new<str>()
+        for entry in loaded.extensions.view_of() {
+            if !entry.enabled || !entry.trusted { continue }
+            let id = entry.manifest.id.clone()
+            if entry.manifest.capabilities.is_empty() { continue }
+            let socket_opt = extension_host_socket_path(id.clone(), host_pid)
+            let .Some(socket) = socket_opt else { continue }
+            if extension_host_ping(socket.clone(), 300u64) {
+                if !sockets.contains(socket.clone()) { sockets.push(socket) }
+                continue
+            }
+            if extension_host_spawn_daemon(self_path.clone(), socket.clone(), workspace.clone(), id, host_pid, bridge_root.clone(), tick_ms) {
+                if !sockets.contains(socket.clone()) { sockets.push(socket) }
+            }
+        }
+        let deadline = std.sys.Clock.now() + 4_000u64
+        let pending = true
+        while pending && std.sys.Clock.now() < deadline {
+            let waiting = false
+            for socket in sockets.view_of() {
+                if !extension_host_ping(socket.clone(), 200u64) { waiting = true }
+            }
+            if !waiting { break }
+            std.sys.Clock.sleep(std.time.millis(15i64))
+        }
+        extension_host_print("started ${std.text.show(sockets.len())}\n")
+        return 0u8
+    }
+    if action == "stop" {
+        if host_pid == 0u64 { return 2u8 }
+        let base_opt = extension_host_state_base()
+        match base_opt {
+            .Some(base) => {
+                let listed: Option<Vec<std.sys.DirEntry>> = try { .Some(std.sys.Fs.list(base.clone())?) } catch { std.sys.IoError { .. } => .None }
+                match listed {
+                    .Some(entries) => {
+                        let prefix = "eh-${std.text.show(host_pid)}-"
+                        for entry in entries.view_of() {
+                            if entry.name.starts_with(prefix) && entry.name.ends_with(".sock") {
+                                let socket = std.path.join(base.clone(), entry.name.clone())
+                                if extension_host_ping(socket.clone(), 200u64) {
+                                    let _ = extension_host_stop_socket(socket, 500u64)
+                                }
+                            }
+                        }
+                    },
+                    .None => (),
+                }
+            },
+            .None => (),
+        }
+        extension_host_print("stopped\n")
+        return 0u8
+    }
+    2u8
+}
+
+/// Start session daemons for all enabled extensions. Called by the TUI parent
+/// before worker threads or tool subprocesses can issue extension calls.
+pub fn start_extension_hosts(workspace: str, host_pid: u64, bridge_root: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
+    let args = Vec.new<str>()
+    for value in ["extension-host", "start", "--workspace", workspace.clone(), "--host-pid", std.text.show(host_pid), "--bridge-root", bridge_root.clone()] {
+        args.push(value.clone())
+    }
+    let captured = run_manager_timeout(args.view_of(), 4096u64, 5_000_000_000u64, workspace.clone())
+    let .Some(out) = captured else { return false }
+    let text_opt: Option<str> = try std.text.from_utf8(out)
+    let .Some(text) = text_opt else { return false }
+    text.starts_with("started ") && !text.starts_with("started 0")
+}
+
+pub fn stop_extension_hosts(workspace: str, host_pid: u64) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
+    let args = Vec.new<str>()
+    for value in ["extension-host", "stop", "--workspace", workspace.clone(), "--host-pid", std.text.show(host_pid)] {
+        args.push(value.clone())
+    }
+    let _ = run_manager_timeout(args.view_of(), 4096u64, 3_000_000_000u64, workspace)
+}

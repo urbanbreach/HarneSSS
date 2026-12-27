@@ -116,6 +116,44 @@ conflicts surface as a bounded notice pointing at
 `harness extension shortcuts --rows`. Manager failure surfaces the
 `extension shortcuts unavailable; run harness doctor` notice.
 
+## Persistent session host
+
+The TUI starts one detached `extension-host` daemon per enabled, trusted
+extension at session start (`harness-manager extension-host start`) and stops
+them on exit or `/reload`. A daemon owns one verified sidecar resident for the
+entire session, so in-memory extension state survives across slash commands,
+hooks, tool calls, provider calls, and UI renders. Intermediate processes
+(manager delegation, tool subprocesses, hooks) find the session daemon by
+walking their process ancestry to the TUI pid and connecting to the per-pid
+Unix socket under the agent/state `ext/` directory; outside a TUI session the
+same calls transparently fall back to the request-scoped resident path.
+
+Each daemon also drives server-initiated background work. A sidecar that
+advertises the `runtime` capability in its hello response receives serialized
+`runtime` / `tick` requests (`{"nowMs":...,"intervalMs":...}`) while idle
+(default 100 ms). During a tick or ordinary call the sidecar can issue v2
+`callback` requests (including `ui` dialogs/confirm/input/editor and
+fire-and-forget UI updates) and `notification` frames. The daemon routes `ui.*`
+notifications to the TUI bridge (notify/status/widget/header/footer/title/
+editor updates) and returns captured `ui.*`/`mcp.*` notifications to callers.
+The TUI polls the bridge while idle whenever session hosts are active.
+
+Blood extensions can implement stateful persistent handlers with
+`harness.extension.Session` (`extension/session.blood`): `Session.start`
+performs the v2 hello, `next_message` exposes each request (including
+`runtime.tick`), `ok`/`error` reply, `notify` emits fire-and-forget updates,
+`call_host` waits for a callback response, and `ui_*` helpers build validated
+UI callback payloads. Existing stateless `serve_main` extensions continue to
+work unchanged and are kept resident for the session; they simply do not
+receive ticks unless they advertise `runtime` and handle it.
+
+Network-permission extensions are not prewarmed before explicit approval; their
+daemon starts the sidecar on the first approved request and begins ticks after
+that. Each extension has its own daemon process, so a long-running call in one
+extension does not pause timers or calls in another. Session daemons monitor
+the owning TUI pid and shut down and abort their sidecars if the parent session
+disappears.
+
 ## Hooks, host context, and protocol v2
 
 Framed API v2 supports bidirectional host callbacks (`callback` /

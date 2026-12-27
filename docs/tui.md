@@ -15,7 +15,7 @@ paste, clipboard, modes, image entry, and terminal setup are documented in
 - `harness tui --fake` uses the deterministic local provider for offline
   rendering and PTY tests.
 - Flags also include `--session NAME`, `--resume`, `--models PATTERNS`,
-  `--system-prompt TEXT`, `--append-system-prompt TEXT`, and
+  `--permission-mode MODE`, `--system-prompt TEXT`, `--append-system-prompt TEXT`, and
   `--no-context-files`.
 
 ## Surfaces and states
@@ -27,7 +27,7 @@ error, status), composer (multiline, undo/redo, history, external editor,
 selection/copy/paste, pending image chip), autocomplete (slash commands,
 extension commands/arguments, prompts, skills, `@files`), queue/steering
 indicators, spinner/status, footer (cwd, branch, session, model, thinking,
-context/token/cost usage), notices, transcript search, scrollbar, copy,
+context/token/cost usage and active permission mode), notices, transcript search, scrollbar, copy,
 help/hotkeys/changelog/session info, and error rows.
 
 ## Pickers and overlays
@@ -36,19 +36,36 @@ help/hotkeys/changelog/session info, and error rows.
   reasoning/image flags, pricing/cache/compat/request caps, and auth hints;
   accepts exact IDs, provider/id, fuzzy names, and `:thinking` suffixes.
 - `/thinking` — all thinking levels with descriptions.
-- `/resume` (session picker) — type-to-filter, `ctrl+s` name sort, two-step
-  delete/`ctrl+d` for inactive sessions; current session deletion refused.
-- `/tree` — session branches and in-file branch leaves.
-- `/settings` — theme, thinking, visibility, padding, autocomplete count,
-  scrollbar, startup quietness, queue modes, plugin configs and reload.
+- `/resume` (session picker) — type-to-filter, `ctrl+p` path toggle, `ctrl+s`
+  sort, `ctrl+n` named-only filter, `ctrl+r` rename, two-step `ctrl+d` delete
+  and `ctrl+backspace` non-invasive delete for inactive sessions; current
+  session deletion refused.
+- `/tree` — session branches and in-file branch leaves with the current leaf
+  selected, fold/unfold, labels, label-ordinal toggle, filters (`default`,
+  `no-tools`, `user-only`, `labeled-only`, `all`, cycle forward/backward), and
+  the branch-summary prompt (`No summary`, `Summarize`, custom instructions)
+  when navigating away. Selecting a user message navigates before it and
+  pre-fills that message in the composer.
+- `/fork` — opens the user-message selector and creates a new durable session
+  containing only the branch before the chosen message (pre-filling the chosen
+  text). `/clone` duplicates the current durable session leaf.
+- `/settings` — theme, thinking, permission mode, visibility, padding,
+  autocomplete count, scrollbar, startup quietness, queue modes, double-escape
+  action, plugin configs and reload.
+- `/permissions [MODE]` — show or change the session permission mode
+  (`ask`, `auto-edit`, `auto`, `read-only`); `alt+p` / `app.permissions.cycle`
+  cycles modes. Changes are session-local and blocked while a permission
+  prompt or prompt request is pending.
 - `/theme` — built-in and user/workspace/package themes with live preview.
 - `/login [PROVIDER [MODEL]]` — masked API-key entry stored mode 0600; input is
   never added to prompt history. `/logout` removes saved credentials.
 - `/mcp` — configured server rows (including source when present), tools/log
   tails, reconnect, enable/disable, OAuth status/sign-in/sign-out, and exposure
-  mutation. Sign-in begins host OAuth (`mcp auth begin --json`), shows the
-  authorization URL and redirect URI, accepts a pasted redirect URL or code to
-  complete, and cancels pending state with `escape` (`mcp auth cancel`).
+  mutation. Sign-in begins host OAuth (`mcp auth begin --json`), opens the
+  authorization URL when a desktop display is available, listens on the
+  configured loopback callback port (default `127.0.0.1:8976`) to complete
+  browser callbacks automatically, continues to accept a pasted redirect URL
+  or code, and cancels pending state with `escape` (`mcp auth cancel`).
   Exposure changes use `mcp get-exposure`/`mcp set-exposure` (`direct`,
   `deferred`, `codemode`, `hidden`). Interactive sign-in, completion, cancel,
   and daemon warm-up fail closed outside a TTY; read-only tools/log/status and
@@ -87,6 +104,11 @@ layout bounds:
 - `/extui EXTENSION KIND` loads one component document on demand through the
   host route; active renderer documents are prefetched on startup and
   `/reload`.
+- Extension commands and shortcuts run in the TUI host process context: live
+  `ctx.ui.*` callbacks from an executing extension enqueue validated bridge
+  requests, appear as the same modal/dialog or non-blocking header/footer/
+  widget/status/editor updates, and return structured responses to the waiting
+  extension call.
 
 ## Image entry and rendering
 
@@ -160,20 +182,31 @@ Zellij, and disabled graphics rather than emitting swallowed sequences.
 
 ## Current boundaries
 
-- Interactive drag is covered when a terminal delivers the dropped path as
-  pasted text; a terminal-private drag protocol outside bracketed paste/OSC 52
-  is not decoded.
-- Bracketed paste above the terminal decoder's 1 MiB cap drains safely as an
-  unknown event instead of inserting content.
-- Sixel emission decodes PNG color types 0/2/4/6 at 8-bit non-interlaced depth;
-  other encoded raster variants (JPEG/WebP/GIF sources or interlaced/16-bit
-  PNGs) still preview through APC graphics or inline OSC where the terminal
-  supports it, and fail closed for sixel.
-- Inline OSC 1337 has no source-crop field; `--crop` is honored for APC and
-  sixel and falls back to contain placement for inline.
+- Kitty OSC 72 drag-and-drop is negotiated on TUI entry (`text/uri-list
+  text/plain`), handles drag enter/leave/drop/data/error replies, attaches
+  dropped image files, and inserts dropped local file paths or text into the
+  composer. Terminals that deliver drops as plain path paste remain covered;
+  other terminal-private drag protocols are not decoded.
+- Streaming bracketed paste supports arbitrarily large payloads bounded only by
+  process memory and per-frame span limits; an unterminated paste expires safely
+  instead of inserting content.
+- Sixel emission decodes PNG variants, JPEG, GIF, WebP, BMP, QOI, and PPM
+  through the bounded first-party image decoder before palette quantization;
+  sources beyond the pixel/emission bounds fail closed.
+- Inline OSC 1337 has no source-crop field; `--crop` is honored by decoding the
+  source, cropping to the placement rectangle, re-encoding a PNG, and sending
+  that cropped raster (with contain fallback only when the source is
+  undecodable or exceeds bounds).
 - Component documents for dialogs/pickers/widgets/notifications are loaded on
-  demand (`/extui`) or through host routes; extension-side automatic dialog
-  requests are manager-defined.
-- MCP OAuth browser loopback completion uses the manager's paste redirect/code
-  path from the TUI; browser auto-return without paste is driven by the manager
-  CLI login flow. Interactive sign-in requires stdin/stdout to be a terminal.
+  demand (`/extui`) or through host routes. A TUI session starts one persistent
+  extension host daemon per enabled extension; `ctx.ui.*` callbacks from
+  commands, shortcuts, hooks, tools, providers, and background `runtime.tick`
+  timers are polled by the TUI host loop (including while idle) as modal
+  components or notices, and structured responses are written back to the
+  waiting extension bridge. Sidecars keep in-memory state and timers for the
+  whole session; `/reload` restarts the session hosts.
+- MCP OAuth browser loopback completion listens on the configured loopback
+  callback port (default `127.0.0.1:8976`), opens the authorization URL when a
+  desktop display is available, completes the callback automatically, and
+  keeps redirect URL/code paste as the fallback for remote/SSH sessions.
+  Interactive sign-in requires stdin/stdout to be a terminal.

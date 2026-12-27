@@ -297,7 +297,7 @@ def main() -> int:
     )
     try:
         tui.wait(b"HarneSSS")
-        tui.wait(b"ctrl+o to show full startup help")
+        tui.wait(b"alt+t to show full startup help")
         tui.wait_idle()
         before = len(REQUESTS)
         mark = tui.submit(b"/review tui\r")

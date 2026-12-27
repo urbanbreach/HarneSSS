@@ -327,6 +327,184 @@ pub fn mcp_oauth_complete(workspace: str, server: str, redirect_input: str) -> R
     }
 }
 
+priv fn mcp_loopback_stop(mut s: ViewState) needs { std.os.Libc } {
+    if s.mcp_oauth_listener_raw >= 0i32 {
+        let fd = std.os.from_raw(s.mcp_oauth_listener_raw)
+        std.os.close_quiet(move fd)
+        s.mcp_oauth_listener_raw = -1i32
+    }
+    s.mcp_oauth_server = ""
+    s.mcp_oauth_port = 0u16
+    s.mcp_oauth_state = ""
+    s.mcp_oauth_redirect = ""
+    s.mcp_oauth_deadline_ns = 0u64
+}
+
+pub fn mcp_loopback_start(mut s: ViewState, info: McpOAuthBegin) -> bool needs { std.os.Libc } {
+    mcp_loopback_stop(mut s)
+    let prefix = "http://127.0.0.1:"
+    if !info.redirect_uri.starts_with(prefix) { return false }
+    let rest = info.redirect_uri[prefix.len()..].clone()
+    let slash_opt: Option<u64> = try rest.find("/")
+    let end = match slash_opt { .Some(value) => value, .None => rest.len() }
+    let port_opt: Option<u64> = try std.num.parse_u64(rest[0..end].clone())
+    let .Some(port) = port_opt else { return false }
+    if port == 0u64 || port > 65_535u64 { return false }
+    let listener_opt: Option<std.os.Fd> = try {
+        .Some(std.os.tcp_listen(0x7f00_0001u32, port.to_u16(), 8i32)?)
+    } catch {
+        std.os.Errno { .. } => .None,
+    }
+    let .Some(listener) = listener_opt else { return false }
+    let nb_ok: Option<()> = try {
+        std.os.set_nonblocking(listener)?
+        .Some(())
+    } catch {
+        std.os.Errno { .. } => .None,
+    }
+    if nb_ok.is_none() {
+        std.os.close_quiet(move listener)
+        return false
+    }
+    s.mcp_oauth_listener_raw = std.os.into_raw(move listener)
+    s.mcp_oauth_server = info.server.clone()
+    s.mcp_oauth_port = port.to_u16()
+    s.mcp_oauth_state = info.state.clone()
+    s.mcp_oauth_redirect = info.redirect_uri.clone()
+    s.mcp_oauth_deadline_ns = std.perf.now_ns() + 600_000_000_000u64
+    true
+}
+
+pub fn mcp_loopback_open_browser(url: str) needs { std.sys.Env, std.sys.Process } {
+    let visual = std.sys.Env.var("DISPLAY") ?? ""
+    let wayland = std.sys.Env.var("WAYLAND_DISPLAY") ?? ""
+    if visual.is_empty() && wayland.is_empty() { return }
+    let args = Vec.new<str>()
+    args.push(url.clone())
+    let cmd = harness.process.command("/usr/bin/xdg-open", args.view_of())
+    std.sys.timeout(mut cmd, 1_000_000_000u64)
+    let _: Option<std.sys.BytesOutput> = try std.sys.run_bytes(cmd, 256u64)
+}
+
+priv fn mcp_loopback_read_request(client: std.os.Fd) -> Option<str> needs { std.os.Libc, std.sys.Clock } {
+    let rx = std.bytes.Bytes.with_capacity(4096)
+    let deadline = std.perf.now_ns() + 2_000_000_000u64
+    while rx.len() < 8192u64 && std.perf.now_ns() < deadline {
+        let got: Option<u64> = try {
+            .Some(rx.read_from_fd(client, 1024u64)?)
+        } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EAGAIN || code == std.os.EINTR {
+                    std.time.sleep(std.time.millis(5))
+                    .Some(1u64)
+                } else {
+                    .None
+                }
+            },
+        }
+        let .Some(count) = got else { break }
+        if count == 0u64 { break }
+        let text_opt: Option<str> = try std.text.from_utf8_slice(rx.view_of())
+        if text_opt is .Some(text) && text.contains("\n") { break }
+    }
+    let text_opt: Option<str> = try std.text.from_utf8_slice(rx.view_of())
+    text_opt
+}
+
+/// Poll one pending MCP OAuth loopback callback. Returns true when visible
+/// state changed. Browser completion is equivalent to pasting the redirected
+/// URL; the paste field remains the fallback for remote/SSH sessions.
+pub fn poll_mcp_oauth_loopback(mut s: ViewState) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    if s.mcp_oauth_listener_raw < 0i32 { return false }
+    if s.mcp_oauth_deadline_ns > 0u64 && std.perf.now_ns() >= s.mcp_oauth_deadline_ns {
+        let server = s.mcp_oauth_server.clone()
+        mcp_loopback_stop(mut s)
+        let _ = mcp_oauth_cancel(s.workspace.clone(), server.clone())
+        s.menu.close()
+        push_row(mut s, .Error, "MCP OAuth sign-in expired: ${server}")
+        return true
+    }
+    let listener = std.os.from_raw(s.mcp_oauth_listener_raw)
+    let listener_failed = false
+    let client_opt: Option<std.os.Fd> = try {
+        .Some(std.os.accept_nonblocking(listener)?)
+    } catch {
+        std.os.Errno { code } => {
+            if code != std.os.EAGAIN && code != std.os.EINTR { listener_failed = true }
+            .None
+        },
+    }
+    let _ = std.os.into_raw(move listener)
+    if listener_failed {
+        match move client_opt {
+            .Some(client) => std.os.close_quiet(move client),
+            .None => (),
+        }
+        let server = s.mcp_oauth_server.clone()
+        mcp_loopback_stop(mut s)
+        s.notice = "MCP OAuth callback listener failed for ${server}"
+        return true
+    }
+    let .Some(client) = client_opt else { return false }
+    let request_opt = mcp_loopback_read_request(client)
+    let .Some(request_text) = request_opt else {
+        let body = "Invalid request.\r\n"
+        let response = "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nContent-Length: ${std.text.show(body.len())}\r\nConnection: close\r\n\r\n${body}"
+        let _: Option<()> = try { std.os.send_all(client, response)?; .Some(()) } catch { std.os.Errno { .. } => .None }
+        std.os.close_quiet(move client)
+        return false
+    }
+    let lines = request_text.lines()
+    let target = if lines.len() > 0u64 {
+        let parts = lines[0u64].trim().split(" ")
+        if parts.len() >= 2u64 && parts[0u64] == "GET" { parts[1u64].clone() } else { "" }
+    } else { "" }
+    let server = s.mcp_oauth_server.clone()
+    let port = s.mcp_oauth_port
+    let state = s.mcp_oauth_state.clone()
+    let redirect = s.mcp_oauth_redirect.clone()
+    let valid_target = !target.is_empty() && target.starts_with("/") && target.len() <= 4096u64 && !target.contains("\0") && !target.contains("\r") && !target.contains("\n")
+    let expected_state = state.clone()
+    let state_ok = valid_target && {
+        let query_opt: Option<u64> = try { .Some(target.find("?")?) } catch { std.NotFound { .. } => .None }
+        match query_opt {
+            .Some(at) => {
+                let q = target[at + 1u64..].clone()
+                let param = harness.tools.query_param("?${q}", "state") ?? ""
+                param == expected_state
+            },
+            .None => false,
+        }
+    }
+    if !valid_target || !state_ok {
+        let body = "Sign-in state did not match.\r\n"
+        let response = "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nContent-Length: ${std.text.show(body.len())}\r\nConnection: close\r\n\r\n${body}"
+        let _: Option<()> = try { std.os.send_all(client, response)?; .Some(()) } catch { std.os.Errno { .. } => .None }
+        std.os.close_quiet(move client)
+        return false
+    }
+    let body = "<html><body>Signed in. You can close this window.</body></html>\n"
+    let response = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${std.text.show(body.len())}\r\nConnection: close\r\n\r\n${body}"
+    let _: Option<()> = try { std.os.send_all(client, response)?; .Some(()) } catch { std.os.Errno { .. } => .None }
+    std.os.close_quiet(move client)
+    let redirect_url = "http://127.0.0.1:${std.text.show(port)}${target}"
+    let _ = redirect
+    mcp_loopback_stop(mut s)
+    match mcp_oauth_complete(s.workspace.clone(), server.clone(), redirect_url) {
+        .Ok(info) => {
+            s.menu.close()
+            let scope_note = if info.scope.is_empty() { "" } else { " scope=${info.scope}" }
+            push_row(mut s, .Status, "MCP OAuth authenticated: ${info.server}${scope_note}")
+            true
+        },
+        .Err(message) => {
+            s.menu.close()
+            push_row(mut s, .Error, message)
+            true
+        },
+    }
+}
+
 pub fn mcp_oauth_cancel(workspace: str, server: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc } {
     if !tui_mcp_is_tty() { return false }
     if !mcp_ui_ident(server.clone(), 64u64) { return false }

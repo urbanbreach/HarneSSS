@@ -499,7 +499,7 @@ def smoke_tui(runtime, case):
 def ready_tui(runtime, case, **kwargs):
     tui = start_tui(runtime, case, **kwargs)
     tui.wait(b"HarneSSS")
-    tui.wait(b"ctrl+o to show full startup help")
+    tui.wait(b"alt+t to show full startup help")
     tui.wait_idle()
     return tui
 

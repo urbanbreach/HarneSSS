@@ -80,7 +80,7 @@ def main() -> int:
         s = Session(args.binary.resolve(), ["tui", "--fake"], root / "workspace", env)
         first = s.wait(b"HarneSSS", 0, timeout=10.0)
         startup_seconds = time.monotonic() - started
-        s.wait(b"Press ctrl+o", 0, timeout=5.0)
+        s.wait(b"Press alt+t", 0, timeout=5.0)
         time.sleep(0.15)
         s.drain()
         idle_rss = s.rss_kib()

@@ -12,6 +12,17 @@ pub fn valid_session_name(name: str) -> bool {
     true
 }
 
+pub fn valid_tree_label(label: str) -> bool {
+    if label.is_empty() || label.len() > 64u64 { return false }
+    for scalar in label.chars() {
+        let valid = (scalar >= 'a' && scalar <= 'z') || (scalar >= 'A' && scalar <= 'Z')
+            || (scalar >= '0' && scalar <= '9') || scalar == '.' || scalar == '_'
+            || scalar == '-' || scalar == ':' || scalar == '/'
+        if !valid { return false }
+    }
+    true
+}
+
 priv fn session_store_root() -> Option<str> needs { std.sys.Env } {
     match std.sys.Env.var("HARNESS_AGENT_DIR") {
         .Some(path) if path.starts_with("/") && path.len() > 1u64 => return .Some(std.path.join(path, "sessions")),
@@ -52,6 +63,17 @@ pub fn session_has_log(name: str) -> bool needs { std.sys.Env, std.sys.Fs } {
         std.sys.IoError { .. } => return false,
     }
     stat.kind is std.sys.FileKind.File
+}
+
+priv fn empty_session_meta() -> harness.app.SessionMeta {
+    harness.app.SessionMeta { cwd: "", name: "", model: "", thinking: "" }
+}
+
+priv fn session_meta_for(name: str) -> harness.app.SessionMeta needs { std.sys.Env, std.sys.Fs } {
+    match harness.app.resolve_session_paths(name, .None) {
+        .Some(paths) => harness.app.read_session_meta(paths),
+        .None => empty_session_meta(),
+    }
 }
 
 priv fn remove_branch_dir(path: str) needs { std.sys.Fs } {
@@ -172,6 +194,33 @@ pub fn delete_session(name: str, current: str) -> bool needs { std.sys.Env, std.
     !session_name_exists(name)
 }
 
+pub fn rename_session_dir(old_name: str, new_name: str) -> bool needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    if !valid_session_name(old_name) || !valid_session_name(new_name) || old_name == new_name { return false }
+    if !session_has_log(old_name) || session_name_exists(new_name) { return false }
+    let .Some(from) = session_directory(old_name) else { return false }
+    let .Some(to) = session_directory(new_name) else { return false }
+    let renamed: Option<()> = try {
+        std.sys.Fs.rename(from, to)?
+        .Some(())
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if renamed.is_none() || !session_has_log(new_name.clone()) { return false }
+    if harness.app.resolve_session_paths(new_name.clone(), .None) is .Some(paths) {
+        let meta = harness.app.read_session_meta(paths)
+        let cwd = meta.cwd.clone()
+        let model = meta.model.clone()
+        let thinking = meta.thinking.clone()
+        let _ = harness.app.write_session_meta(paths, harness.app.SessionMeta {
+            cwd,
+            name: new_name.clone(),
+            model,
+            thinking,
+        })
+    }
+    true
+}
+
 pub fn list_session_names() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
     let out = Vec.new<str>()
     let root = session_store_root() ?? return out
@@ -205,22 +254,29 @@ pub fn menu_rebuild_resume(mut s: ViewState) needs { std.sys.Env, std.sys.Fs } {
     } else {
         let total = names.len()
         for pos in 0..total {
-            let index = if s.menu.return_to_settings { total - 1u64 - pos } else { pos }
+            let index = if s.menu.session_sort_desc { total - 1u64 - pos } else { pos }
             let name = names[index]
             let current = name == s.session_name
-            let paths_opt = harness.app.resolve_session_paths(name.clone(), .None)
-            let meta = if paths_opt is .Some(paths) { harness.app.read_session_meta(paths) } else { harness.app.SessionMeta { cwd: "", name: "", model: "", thinking: "" } }
+            let meta = session_meta_for(name.clone())
+            if s.menu.session_named_only && (meta.name.is_empty() || meta.name.starts_with("session-")) { continue }
             let detail = if !meta.model.is_empty() && !meta.thinking.is_empty() {
                 " · ${meta.model} · thinking=${meta.thinking}"
             } else if !meta.model.is_empty() {
                 " · ${meta.model}"
             } else { "" }
+            let label = if meta.name.is_empty() { name.clone() } else { "${meta.name} (${name})" }
+            let path_value = if s.menu.session_show_path && !meta.cwd.is_empty() {
+                " · ${meta.cwd}"
+            } else { "" }
             out.push(MenuItem {
                 id: "session:${name}",
-                label: name.clone(),
-                value: if current { "(current)" } else { "" },
+                label,
+                value: if current { "(current)${path_value}" } else { path_value },
                 description: if current { "Current session${detail}" } else { "Resume this session${detail}" },
             })
+        }
+        if out.is_empty() {
+            out.push(MenuItem { id: "none", label: "(no named sessions)", value: "", description: "Disable the named-only filter with ctrl+n" })
         }
     }
     s.menu.items = out
@@ -246,9 +302,106 @@ priv fn session_tree_preview(message: harness.provider.Message) -> str {
     line
 }
 
-priv fn append_tree_leaf_items(mut out: Vec<MenuItem>, session_name: str) needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
-    if session_name.is_empty() { return }
+pub fn tree_labels_for_session(session_name: str) -> Vec<harness.session.SessionLabel> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let out = Vec.new<harness.session.SessionLabel>()
+    if session_name.is_empty() { return out }
     let paths_opt = harness.app.resolve_session_paths(session_name, .None)
+    let .Some(paths) = paths_opt else { return out }
+    let opened: Option<(harness.app.SessionStore, Option<harness.session.AgentState>)> = try {
+        .Some(harness.app.SessionStore.open(paths.log, paths.snapshot, Vec.new<str>())?)
+    } catch {
+        _ => .None,
+    }
+    let .Some((store, _state_opt)) = opened else { return out }
+    let ext = store.extension_state()
+    ext.3
+}
+
+pub fn persist_tree_label(session_name: str, target: str, label: str) -> bool needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    if session_name.is_empty() || target.is_empty() { return false }
+    if !label.is_empty() && !valid_tree_label(label.clone()) { return false }
+    let paths_opt = harness.app.resolve_session_paths(session_name, .None)
+    let .Some(paths) = paths_opt else { return false }
+    let opened: Option<(harness.app.SessionStore, Option<harness.session.AgentState>)> = try {
+        .Some(harness.app.SessionStore.open(paths.log, paths.snapshot, Vec.new<str>())?)
+    } catch {
+        _ => .None,
+    }
+    let .Some((_store, state_opt)) = opened else { return false }
+    let .Some(state) = state_opt else { return false }
+    let kept = Vec.new<harness.session.SessionLabel>()
+    for item in state.labels.view_of() {
+        if item.target != target { kept.push(item.clone()) }
+    }
+    state.labels = kept
+    if !label.is_empty() {
+        if !harness.session.set_session_label(mut state, target.clone(), label.clone()) { return false }
+    }
+    let encoded = harness.session.encode_agent_state(state)
+    let written: Option<()> = try {
+        harness.session.write_snapshot(paths.snapshot, paths.log, encoded.view_of())?
+        .Some(())
+    } catch {
+        _ => .None,
+    }
+    written.is_some()
+}
+
+priv fn label_for(labels: [harness.session.SessionLabel], target: str) -> str {
+    for item in labels {
+        if item.target == target { return item.label.clone() }
+    }
+    ""
+}
+
+priv fn has_label(labels: [harness.session.SessionLabel], target: str) -> bool {
+    for item in labels {
+        if item.target == target { return true }
+    }
+    false
+}
+
+priv fn tree_parent_for(tree: [harness.session.TreeEntry], id: str) -> str {
+    for entry in tree {
+        if entry.id == id { return entry.parent.clone() }
+    }
+    ""
+}
+
+priv fn tree_depth_for(tree: [harness.session.TreeEntry], id: str) -> u64 {
+    let depth = 0u64
+    let current = tree_parent_for(tree, id)
+    while !current.is_empty() && depth < 16u64 {
+        depth += 1u64
+        current = tree_parent_for(tree, current)
+    }
+    depth
+}
+
+priv fn tree_folded_by_ancestor(tree: [harness.session.TreeEntry], collapsed: [str], id: str) -> bool {
+    let current = tree_parent_for(tree, id)
+    let guard = 0u64
+    while !current.is_empty() && guard < 16u64 {
+        for item in collapsed {
+            if item == current { return true }
+        }
+        current = tree_parent_for(tree, current)
+    }
+    false
+}
+
+priv fn tree_entry_passes_filter(entry: harness.session.TreeEntry, labels: [harness.session.SessionLabel], filter_mode: u8) -> bool {
+    if filter_mode == 1u8 {
+        return !(entry.message.role is .ToolResult) && !(entry.message.role is .AssistantTool)
+    }
+    if filter_mode == 2u8 { return entry.message.role is .User }
+    if filter_mode == 3u8 { return has_label(labels, entry.id.clone()) }
+    true
+}
+
+priv fn append_tree_leaf_items(mut out: Vec<MenuItem>, s: ViewState) needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    if s.session_name.is_empty() { return }
+    let paths_opt = harness.app.resolve_session_paths(s.session_name.clone(), .None)
     let .Some(paths) = paths_opt else { return }
     let opened: Option<(harness.app.SessionStore, Option<harness.session.AgentState>)> = try {
         .Some(harness.app.SessionStore.open(paths.log, paths.snapshot, Vec.new<str>())?)
@@ -258,50 +411,67 @@ priv fn append_tree_leaf_items(mut out: Vec<MenuItem>, session_name: str) needs 
     let .Some((store, state_opt)) = opened else { return }
     let .Some(state) = state_opt else { return }
     let (tree, leaf) = store.tree()
+    let labels = store.extension_state().3
+    let visible = 0u64
     for entry in tree.view_of() {
+        if tree_folded_by_ancestor(tree.view_of(), s.menu.tree_collapsed.view_of(), entry.id.clone()) { continue }
+        if !tree_entry_passes_filter(entry.clone(), labels.view_of(), s.menu.tree_filter) { continue }
+        let depth = tree_depth_for(tree.view_of(), entry.id.clone())
+        let pad = std.text.repeat("  ", if depth > 8u64 { 8u64 } else { depth })
         let preview = session_tree_preview(entry.message.clone())
+        let label = label_for(labels.view_of(), entry.id.clone())
+        let label_note = if label.is_empty() {
+            ""
+        } else if s.menu.tree_show_timestamps {
+            " [${label} #${visible + 1u64}]"
+        } else {
+            " [${label}]"
+        }
         let current = entry.id == leaf
         out.push(MenuItem {
             id: "leaf:${entry.id}",
-            label: "${entry.id} ${preview}",
+            label: "${pad}${entry.id} ${preview}${label_note}",
             value: if current { "(current)" } else { "" },
             description: if current { "Current branch leaf" } else { "Switch to this branch; sending a turn creates a new branch" },
         })
+        visible += 1u64
     }
 }
 
 pub fn menu_rebuild_tree(mut s: ViewState) needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
     let out = Vec.new<MenuItem>()
-    append_tree_leaf_items(mut out, s.session_name.clone())
-    let names = list_session_names()
-    if names.is_empty() {
+    append_tree_leaf_items(mut out, s)
+    if out.is_empty() {
         out.push(MenuItem {
-            id: "none",
-            label: "(no sessions)",
+            id: "tree:none",
+            label: "(no entries for this filter)",
             value: "",
-            description: "Send a turn in a named session to create a durable branch",
+            description: "Change the tree filter with its ctrl shortcuts",
         })
-    } else {
-        let total = names.len()
-        for pos in 0..total {
-            let index = if s.menu.return_to_settings { total - 1u64 - pos } else { pos }
-            let name = names[index]
-            let current = name == s.session_name
-            let parent = read_branch_parent(name)
-            let value = if current {
-                "(current)"
-            } else if !parent.is_empty() {
-                "from ${parent}"
-            } else {
-                ""
-            }
-            out.push(MenuItem {
-                id: "session:${name}",
-                label: name.clone(),
-                value,
-                description: if current { "Current session" } else { "Switch to this branch" },
-            })
+    }
+    let names = list_session_names()
+    for pos in 0..names.len() {
+        let index = if s.menu.session_sort_desc { names.len() - 1u64 - pos } else { pos }
+        let name = names[index]
+        let meta = session_meta_for(name.clone())
+        if s.menu.session_named_only && (meta.name.is_empty() || meta.name.starts_with("session-")) { continue }
+        let current = name == s.session_name
+        let parent = read_branch_parent(name.clone())
+        let path_value = if s.menu.session_show_path && !meta.cwd.is_empty() { " · ${meta.cwd}" } else { "" }
+        let value = if current {
+            "(current)${path_value}"
+        } else if !parent.is_empty() {
+            "from ${parent}${path_value}"
+        } else {
+            path_value
         }
+        let label = if meta.name.is_empty() { name.clone() } else { "${meta.name} (${name})" }
+        out.push(MenuItem {
+            id: "session:${name}",
+            label,
+            value,
+            description: if current { "Current session" } else { "Switch to this branch" },
+        })
     }
     s.menu.items = out
 }
@@ -313,7 +483,284 @@ pub fn open_tree_menu(mut s: ViewState) needs { std.sys.Env, std.sys.Fs, std.os.
     s.menu.search = true
     menu_rebuild_tree(mut s)
     s.menu.recompute()
+    let leaf = ""
     if !s.session_name.is_empty() {
+        let paths_opt = harness.app.resolve_session_paths(s.session_name.clone(), .None)
+        if paths_opt is .Some(paths) {
+            let opened: Option<(harness.app.SessionStore, Option<harness.session.AgentState>)> = try {
+                .Some(harness.app.SessionStore.open(paths.log, paths.snapshot, Vec.new<str>())?)
+            } catch {
+                _ => .None,
+            }
+            if opened is .Some(pair) {
+                let (store, _state) = pair
+                let (_tree, current_leaf) = store.tree()
+                leaf = current_leaf
+            }
+        }
+    }
+    if !leaf.is_empty() {
+        menu_select_id(mut s, "leaf:${leaf}")
+    } else if !s.session_name.is_empty() {
         menu_select_id(mut s, "session:${s.session_name}")
+    }
+}
+
+/// Resolve Pi-style tree navigation: selecting a user message navigates to its
+/// parent and pre-fills the composer with that message; other entries navigate
+/// to themselves. Returns (new_leaf, editor_text, already_at_point).
+pub fn tree_navigation_target(session_name: str, entry_id: str) -> Option<(str, str, bool)> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    if session_name.is_empty() || entry_id.is_empty() { return .None }
+    let paths_opt = harness.app.resolve_session_paths(session_name, .None)
+    let .Some(paths) = paths_opt else { return .None }
+    let opened: Option<(harness.app.SessionStore, Option<harness.session.AgentState>)> = try {
+        .Some(harness.app.SessionStore.open(paths.log, paths.snapshot, Vec.new<str>())?)
+    } catch {
+        _ => .None,
+    }
+    let .Some((_store, state_opt)) = opened else { return .None }
+    let .Some(state) = state_opt else { return .None }
+    let selected: Option<harness.session.TreeEntry> = .None
+    for entry in state.tree.view_of() {
+        if entry.id == entry_id { selected = .Some(entry.clone()); break }
+    }
+    let .Some(entry) = selected else { return .None }
+    let new_leaf = if entry.message.role is .User { entry.parent.clone() } else { entry.id.clone() }
+    let editor_text = if entry.message.role is .User { entry.message.content.clone() } else { "" }
+    let already = entry.id == state.leaf && new_leaf == entry.id
+    .Some((new_leaf, editor_text, already))
+}
+
+/// Messages on the abandoned branch from the old leaf up to (and excluding)
+/// the common ancestor with the target leaf, in chronological order.
+pub fn branch_summary_messages(tree: [harness.session.TreeEntry], old_leaf: str, new_leaf: str) -> Vec<harness.provider.Message> {
+    let target_ancestors = Vec.new<str>()
+    let cursor = new_leaf.clone()
+    let guard = 0u64
+    while !cursor.is_empty() && guard < 1024u64 {
+        target_ancestors.push(cursor.clone())
+        cursor = tree_parent_for(tree, cursor)
+        guard += 1u64
+    }
+    let reversed = Vec.new<harness.provider.Message>()
+    let walk = old_leaf.clone()
+    let steps = 0u64
+    while !walk.is_empty() && steps < 1024u64 {
+        if target_ancestors.contains(walk.clone()) { break }
+        let entry_opt: Option<harness.session.TreeEntry> = .None
+        for entry in tree {
+            if entry.id == walk { entry_opt = .Some(entry.clone()); break }
+        }
+        let .Some(entry) = entry_opt else { break }
+        reversed.push(entry.message.clone())
+        walk = entry.parent.clone()
+        steps += 1u64
+    }
+    let out = Vec.new<harness.provider.Message>()
+    let index = reversed.len()
+    while index > 0u64 {
+        index -= 1u64
+        out.push(reversed[index].clone())
+    }
+    out
+}
+
+pub fn open_tree_summary_menu(mut s: ViewState, leaf: str, editor_text: str) {
+    s.menu.close()
+    s.menu.active = true
+    s.menu.kind = .TreeSummary
+    s.menu.search = false
+    s.menu.tree_pending_leaf = leaf.clone()
+    s.menu.tree_pending_text = editor_text.clone()
+    s.menu.items = [
+        MenuItem { id: "summary:none", label: "No summary", value: "", description: "Switch branches without summarizing the abandoned branch" },
+        MenuItem { id: "summary:yes", label: "Summarize", value: "", description: "Summarize the abandoned branch for the new branch" },
+        MenuItem { id: "summary:custom", label: "Summarize with custom prompt", value: "", description: "Provide additional instructions for branch summarization" },
+    ]
+    s.menu.recompute()
+}
+
+pub fn open_fork_menu(mut s: ViewState) needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    if s.session_name.is_empty() { s.notice = "No messages to fork from"; return }
+    let paths_opt = harness.app.resolve_session_paths(s.session_name.clone(), .None)
+    let .Some(paths) = paths_opt else { s.notice = "No messages to fork from"; return }
+    let opened: Option<(harness.app.SessionStore, Option<harness.session.AgentState>)> = try {
+        .Some(harness.app.SessionStore.open(paths.log, paths.snapshot, Vec.new<str>())?)
+    } catch {
+        _ => .None,
+    }
+    let .Some((_store, state_opt)) = opened else { s.notice = "No messages to fork from"; return }
+    let .Some(state) = state_opt else { s.notice = "No messages to fork from"; return }
+    let items = Vec.new<MenuItem>()
+    let last_id = ""
+    for entry in state.tree.view_of() {
+        if entry.message.role != .User { continue }
+        let raw = entry.message.content.trim().clone()
+        let first = raw.split("\n")[0].trim().clone()
+        let preview = if first.is_empty() { "(empty message)" } else if first.len() > 80u64 {
+            first[0u64..first.floor_char_boundary(80u64)].clone()
+        } else { first }
+        items.push(MenuItem {
+            id: "fork:${entry.id}",
+            label: preview,
+            value: "",
+            description: "Fork before this message",
+        })
+        last_id = "fork:${entry.id}"
+    }
+    if items.is_empty() { s.notice = "No messages to fork from"; return }
+    s.menu.close()
+    s.menu.active = true
+    s.menu.kind = .Fork
+    s.menu.search = true
+    s.menu.items = items
+    s.menu.recompute()
+    menu_select_id(mut s, last_id)
+}
+
+/// Create a new durable session containing only the branch before the chosen
+/// user message. Returns the new session name and the selected message text
+/// (prefilled into the composer, matching the reference fork flow).
+pub fn fork_session_before_entry(mut s: ViewState, entry_id: str) -> Option<(str, str)> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    if s.session_name.is_empty() || entry_id.is_empty() { return .None }
+    let paths_opt = harness.app.resolve_session_paths(s.session_name.clone(), .None)
+    let .Some(paths) = paths_opt else { return .None }
+    let opened: Option<(harness.app.SessionStore, Option<harness.session.AgentState>)> = try {
+        .Some(harness.app.SessionStore.open(paths.log, paths.snapshot, Vec.new<str>())?)
+    } catch {
+        _ => .None,
+    }
+    let .Some((_store, state_opt)) = opened else { return .None }
+    let .Some(state) = state_opt else { return .None }
+    let selected: Option<harness.session.TreeEntry> = .None
+    for entry in state.tree.view_of() {
+        if entry.id == entry_id { selected = .Some(entry.clone()); break }
+    }
+    let .Some(selected_entry) = selected else { return .None }
+    if selected_entry.message.role != .User { return .None }
+    let selected_text = selected_entry.message.content.clone()
+    let target_leaf = selected_entry.parent.clone()
+    let ancestors = Vec.new<str>()
+    let cursor = target_leaf.clone()
+    let guard = 0u64
+    while !cursor.is_empty() && guard < 1024u64 {
+        ancestors.push(cursor.clone())
+        cursor = tree_parent_for(state.tree.view_of(), cursor.clone())
+        guard += 1u64
+    }
+    let filtered_tree = Vec.new<harness.session.TreeEntry>()
+    for entry in state.tree.view_of() {
+        if ancestors.contains(entry.id.clone()) { filtered_tree.push(entry.clone()) }
+    }
+    let filtered_labels = Vec.new<harness.session.SessionLabel>()
+    for label in state.labels.view_of() {
+        if ancestors.contains(label.target.clone()) { filtered_labels.push(label.clone()) }
+    }
+    let messages: Vec<harness.provider.Message> = if target_leaf.is_empty() {
+        Vec.new<harness.provider.Message>()
+    } else {
+        match harness.session.branch_messages(state.tree.view_of(), target_leaf.clone()) {
+            .Some(list) => list,
+            .None => return .None,
+        }
+    }
+    let branch_router = if target_leaf.is_empty() {
+        ""
+    } else {
+        match harness.session.router_state_for_leaf(state.tree.view_of(), target_leaf.clone()) {
+            .Some(value) => value,
+            .None => "",
+        }
+    }
+    state.messages = messages
+    state.tree = filtered_tree
+    state.leaf = target_leaf.clone()
+    state.router_state = branch_router
+    state.current = ""
+    state.status = harness.session.StoredAgentStatus.Ready
+    state.pending.clear()
+    state.uncertain.clear()
+    state.context_summary = ""
+    state.summary_upto = 0u64
+    state.branch_summary = ""
+    state.branch_files.clear()
+    state.session_name = ""
+    state.labels = filtered_labels
+    state.turn = state.messages.len()
+    state.provider_turn = 0u64
+    let stamp = std.perf.now_ns()
+    let target_name = "fork-${stamp}"
+    if session_name_exists(target_name.clone()) { return .None }
+    let .Some(target_paths) = harness.app.resolve_session_paths(target_name.clone(), .None) else { return .None }
+    let model_meta = state.model.clone()
+    let thinking_meta = state.thinking.clone()
+    if !harness.app.write_initial_session_state(target_paths.log.clone(), target_paths.snapshot.clone(), state) {
+        return .None
+    }
+    let cwd = s.workspace.clone()
+    let _ = harness.app.write_session_meta(target_paths, harness.app.SessionMeta {
+        cwd,
+        name: "",
+        model: model_meta,
+        thinking: thinking_meta,
+    })
+    let _ = write_branch_meta(target_name.clone(), s.session_name.clone(), "fork")
+    .Some((target_name, selected_text))
+}
+
+pub fn tree_toggle_fold(mut s: ViewState, fold: bool) needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let item_opt = s.menu.selected_item()
+    let .Some(item) = item_opt else { return }
+    if !item.id.starts_with("leaf:") { return }
+    let id = item.id[5u64..].clone()
+    if s.session_name.is_empty() { return }
+    let paths_opt = harness.app.resolve_session_paths(s.session_name.clone(), .None)
+    let .Some(paths) = paths_opt else { return }
+    let opened: Option<(harness.app.SessionStore, Option<harness.session.AgentState>)> = try {
+        .Some(harness.app.SessionStore.open(paths.log, paths.snapshot, Vec.new<str>())?)
+    } catch {
+        _ => .None,
+    }
+    let .Some((store, _state)) = opened else { return }
+    let (tree, _leaf) = store.tree()
+    let has_children = false
+    let first_child = ""
+    for entry in tree.view_of() {
+        if entry.parent == id {
+            if !has_children { first_child = entry.id.clone() }
+            has_children = true
+            break
+        }
+    }
+    let collapsed = s.menu.tree_collapsed.contains(id.clone())
+    if fold {
+        if has_children && !collapsed {
+            s.menu.tree_collapsed.push(id.clone())
+            menu_rebuild_tree(mut s)
+            s.menu.recompute()
+            menu_select_id(mut s, "leaf:${id}")
+            s.notice = "folded tree segment"
+        } else {
+            let parent = tree_parent_for(tree.view_of(), id.clone())
+            if !parent.is_empty() {
+                menu_select_id(mut s, "leaf:${parent}")
+                s.notice = "jumped to parent segment"
+            }
+        }
+    } else {
+        if collapsed {
+            let kept = Vec.new<str>()
+            for entry in s.menu.tree_collapsed.view_of() {
+                if entry != id { kept.push(entry.clone()) }
+            }
+            s.menu.tree_collapsed = kept
+            menu_rebuild_tree(mut s)
+            s.menu.recompute()
+            menu_select_id(mut s, "leaf:${id}")
+            s.notice = "unfolded tree segment"
+        } else if has_children {
+            menu_select_id(mut s, "leaf:${first_child}")
+            s.notice = "jumped to child segment"
+        }
     }
 }

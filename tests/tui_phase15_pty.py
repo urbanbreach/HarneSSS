@@ -105,7 +105,7 @@ def main() -> int:
 
     try:
         tui.wait(b"HarneSSS")
-        capture("01-startup", b"Press ctrl+o to show full startup help", {
+        capture("01-startup", b"Press alt+t to show full startup help", {
             "wordmark": "HarneSSS",
         })
         mark = len(tui.out)
@@ -115,7 +115,7 @@ def main() -> int:
         tui.send(b"/hotkeys\r")
         tui.settle()
         tui.send(b"search")
-        capture("03-hotkeys", b"ctrl+shift+f", {"matrix": "ctrl+shift+f"})
+        capture("03-hotkeys", b"ctrl+alt+f", {"matrix": "ctrl+alt+f"})
         tui.send(b"\x1b")
         time.sleep(0.25)
         tui.settle()
