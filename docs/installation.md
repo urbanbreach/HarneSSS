@@ -36,13 +36,13 @@ Entry points and sizes:
 | Binary | Entry | Role | Gate |
 |---|---|---|---|
 | `harness` | `harness.app.main` | Thin launcher/routes/status; hops to manager/runtime/ACP | ≤ 2,097,152 bytes |
-| `harness-runtime` | `harness.runtime.main` | TUI, headless `ask`/`resume` | ≤ 4,718,592 bytes |
+| `harness-runtime` | `harness.runtime.main` | TUI, headless `ask`/`resume` | ≤ 5,242,880 bytes |
 | `harness-manager` | `harness.manager.main` | Installer, doctor, catalog, extensions, content, web-search | uncapped |
 | `harness-acp` | `harness.acp.main` | ACP v1 stdio server | ≤ 2,621,440 bytes |
 | `harness-bimg` | `bimgcodec.main` | Bounded image codec/resize helper (uncapped) | helper |
 | `harness-native` | `harness.native.main` | Native search/delegation helper | uncapped |
 
-Helper binaries used by backend/plugin conformance and installed catalog plugins are built from their own entries: `harness.find.main` → `harness-find`, `harness.find_fd.main` → `harness-find-fd`, `harness.json.main` → `harness-json`, `harness.json_jq.main` → `harness-json-jq`, `harness.pick.main` → `harness-pick`, `harness.pick_fzf.main` → `harness-pick-fzf`, `harness.diff.main` → `harness-diff`, `harness.web_search.main` → `harness-web-search`, `harness.plugin_echo.main` → `harness-echo` (plus the optional rpc/tool/codemode/command-echo/sdk-demo entries). `bench/gates.sh` first ensures the pinned musl sysroot via `scripts/fetch_musl_sysroot.sh` (exporting `BLOOD_MUSL_SYSROOT`), then builds all of them with `--target x86_64-unknown-linux-musl --lto full --opt z` (statically linked) except `harness-manager` and `harness-native`, which are built with `--lto full --opt z` glibc dynamic, and runs the curated catalog checksum/binary comparisons. Final measured release binaries: `harness` 2,007,024 B (sha256 `030f16d9…`), `harness-runtime` 4,544,624 B (`4df56c85…`), `harness-acp` 2,337,360 B (`9e56eeaf…`), `harness-manager` 3,611,888 B (`a863b9fc…`, glibc dynamic), `harness-native` 2,660,912 B (`95f6648b…`, glibc dynamic, uncapped), `harness-bimg` 754,336 B, `harness-echo` 177,120 B (`c0c48ef0…`), `harness-web-search` 455,344 B (`ce04e545…`). Catalog plugins were rebuilt static musl and updated with matching manifests/`SHA256SUMS`; the gate's `sha256sum -c` and `cmp` checks pass. `file harness` reports `statically linked`; `file harness-manager` and `file harness-native` report the glibc dynamic interpreter by design.
+Helper binaries used by backend/plugin conformance and installed catalog plugins are built from their own entries: `harness.find.main` → `harness-find`, `harness.find_fd.main` → `harness-find-fd`, `harness.json.main` → `harness-json`, `harness.json_jq.main` → `harness-json-jq`, `harness.pick.main` → `harness-pick`, `harness.pick_fzf.main` → `harness-pick-fzf`, `harness.diff.main` → `harness-diff`, `harness.web_search.main` → `harness-web-search`, `harness.plugin_echo.main` → `harness-echo` (plus the optional rpc/tool/codemode/command-echo/sdk-demo entries). `bench/gates.sh` first ensures the pinned musl sysroot via `scripts/fetch_musl_sysroot.sh` (exporting `BLOOD_MUSL_SYSROOT`), then builds all of them with `--target x86_64-unknown-linux-musl --lto full --opt z` (statically linked) except `harness-manager` and `harness-native`, which are built with `--lto full --opt z` glibc dynamic, and runs the curated catalog checksum/binary comparisons. Final measured release binaries: `harness` 2,059,016 B (sha256 `f857a22d…`), `harness-runtime` 4,950,312 B (`62c73e47…`), `harness-acp` 2,600,328 B (`fbad39b9…`), `harness-manager` 3,694,592 B (`f1d91a81…`, glibc dynamic), `harness-native` 2,692,064 B (`919e8ea3…`, glibc dynamic, uncapped), `harness-bimg` 754,336 B, `harness-echo` 177,120 B (`c0c48ef0…`), `harness-web-search` 455,344 B (`ce04e545…`). Catalog plugins were rebuilt static musl and updated with matching manifests/`SHA256SUMS`; the gate's `sha256sum -c` and `cmp` checks pass. `file harness` reports `statically linked`; `file harness-manager` and `file harness-native` report the glibc dynamic interpreter by design.
 
 Keep the binaries as siblings in one directory (for example the repository root or an install directory); the launcher resolves fixed sibling names rather than `PATH` names. For a clean user install, put the sibling binaries on a private path and invoke `harness` by absolute path or put that directory first in `PATH`.
 
@@ -57,8 +57,10 @@ SHA-256, version, platform, channel, and HTTPS release URL. The member list is e
 sorted with `LC_ALL=C`; tar metadata (mtime `0`, owner/group `0`, numeric owner) and gzip
 headers (no mtime or embedded filename) are fixed, so identical inputs produce
 byte-identical archives. The current re-cut release pin is SHA-256
-`132b8e8e6d38e81b2453c70adb575d8f493ed8804e86b221faf4d8ecf8ad0865`
-(Homebrew formula and AUR `PKGBUILD` pinned to the same digest).
+`94c12ad26cdbd592e480646617fc78cdbf9fa2ce7768d069093d8370b5c9e8d2`
+(15,850,840 bytes; `release.lock` file SHA-256
+`d8906f46af79b4a89ca61d1aa84be577d721a2c9c108881968889fe200d7ce66`;
+Homebrew formula and AUR `PKGBUILD` pinned to the same archive digest).
 `tests/release_reproducibility.py` rebuilds twice, compares the bytes and
 `release.lock` digest, validates the manifest and archive layout, and statically
 reviews the installer/packaging/workflow files (303 checks pass);

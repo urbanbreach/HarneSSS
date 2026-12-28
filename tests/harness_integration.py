@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import json, os, shutil, stat, sys, tempfile, threading, time
+import json, os, shutil, socket, stat, sys, tempfile, threading, time
 from functools import partial
 from pathlib import Path
 
@@ -202,13 +202,65 @@ def snapshot_tui(args, env, name):
 def assert_credentials_protected(live, provider):
     header = ROOT / "xdg-config" / "harness" / "providers" / f"{provider}.header"
     assert stat.S_IMODE(header.stat().st_mode) == 0o600
+    assert b"test-key" in header.read_bytes()
     cmdlines = live.descendant_cmdlines()
     assert b"test-key" not in cmdlines and b"hold" not in cmdlines
     assert b"test-key" not in live.descendant_environ() and b"HARNESS_" not in live.descendant_environ()
-    assert b"@-" in cmdlines and str(header).encode() in cmdlines
+    # Loopback plain-HTTP providers use the in-process native transport, so no
+    # curl/header-file child is present while a request is held in flight.
+    assert b"curl" not in cmdlines and b"@-" not in cmdlines and str(header).encode() not in cmdlines
+
+
+def assert_curl_credentials_protected(live, provider):
+    header = ROOT / "xdg-config" / "harness" / "providers" / f"{provider}.header"
+    assert stat.S_IMODE(header.stat().st_mode) == 0o600
+    assert b"test-key" in header.read_bytes()
+    cmdlines = live.descendant_cmdlines()
+    assert b"/usr/bin/curl" in cmdlines and b"@-" in cmdlines
+    assert f"@{header}".encode() in cmdlines
+    assert b"test-key" not in cmdlines and b"hold" not in cmdlines
+    assert b"Authorization" not in cmdlines and b"Bearer" not in cmdlines
+    assert b"test-key" not in live.descendant_environ() and b"HARNESS_" not in live.descendant_environ()
+
+
+class HoldServer:
+    def __init__(self):
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(8)
+        self.port = self.sock.getsockname()[1]
+        self.connections = []
+        self.lock = threading.Lock()
+        self.accepted = threading.Event()
+        threading.Thread(target=self.run, daemon=True).start()
+
+    def run(self):
+        while True:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                return
+            with self.lock:
+                self.connections.append(conn)
+            self.accepted.set()
+
+    def close(self):
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+        with self.lock:
+            for conn in self.connections:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
 
 
 server, base = start_loopback(Handler)
+curl_server = HoldServer()
+curl_base = f"http://127.0.0.1:{curl_server.port}/v1beta"
 
 
 def ask(prompt, provider="openai", approve=False, session=None, resume=False):
@@ -774,6 +826,33 @@ try:
     checks.append("PTY Anthropic cancellation, credential argv protection, tool round trip and Ctrl-C quit")
     expected_requests += 3
 
+    curl_env = environment()
+    curl_env.update({
+        "HARNESS_PROVIDER": "google",
+        "HARNESS_GOOGLE_BASE_URL": curl_base,
+        "HARNESS_GOOGLE_API_KEY": "test-key",
+        "HARNESS_GOOGLE_MODEL": "gemini-2.5-flash",
+    })
+    curl_server.accepted.clear()
+    live = start_tui(["tui"], curl_env)
+    live.send(b"hold\r")
+    assert curl_server.accepted.wait(5)
+    deadline = time.monotonic() + 5
+    cmdlines = b""
+    while time.monotonic() < deadline:
+        live.read()
+        cmdlines = live.descendant_cmdlines()
+        if b"/usr/bin/curl" in cmdlines:
+            break
+        time.sleep(.01)
+    assert b"/usr/bin/curl" in cmdlines, bytes(live.out[-800:])
+    assert_curl_credentials_protected(live, "google")
+    mark = len(live.out)
+    live.send(b"\x1b")
+    live.wait(b"cancelled", mark)
+    end_tui(live, "tui-curl-fallback.ansi")
+    checks.append("PTY curl fallback keeps credentials in a mode-0600 header file and out of child argv and environment")
+
     note.unlink(missing_ok=True)
     live = start_tui(["tui"], environment(base))
     mark = submit(live, b"write\r", b"approval required", b"written")
@@ -891,4 +970,5 @@ finally:
     if fake: fake.close()
     if live: live.close()
     server.shutdown(); server.server_close()
+    curl_server.close()
     TMP.cleanup()

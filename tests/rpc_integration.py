@@ -232,7 +232,8 @@ def main() -> int:
         check("RPC set_tools validates aliases and deny wins",
               by_id["t2"]["success"] and by_id["t3"]["data"]["tools"] == ["read_file"]
               and not by_id["t4"]["success"] and by_id["t5"]["success"]
-              and len(by_id["t6"]["data"]["tools"]) == 4, (by_id.get("t2"), by_id.get("t3"), by_id.get("t4")))
+              and len(by_id["t6"]["data"]["tools"]) == 5 and "task" in by_id["t6"]["data"]["tools"],
+              (by_id.get("t2"), by_id.get("t3"), by_id.get("t4"), by_id.get("t6")))
         code, rows, stderr = run_rpc([
             json.dumps({"id": "p", "type": "prompt", "message": "inspect"}),
             json.dumps({"id": "s", "type": "get_state"}),
@@ -720,6 +721,33 @@ def main() -> int:
                            env=rpc_env(home, data=False, create=False), input=b"", timeout=30)
         check("RPC --help prints protocol usage on stdout", proc.returncode == 0 and proc.stderr == b""
               and b"extension_ui_request" in proc.stdout and b"extension_ui_response" in proc.stdout, proc)
+        # ---- cooperative fleet command + events --------------------------------
+        fleet_commands = [
+            json.dumps({"id": "f1", "type": "fleet", "mode": "each", "prompt": "do {}",
+                        "items": ["alpha", "beta"], "check": "true", "jobs": 2}),
+            json.dumps({"id": "f2", "type": "fleet", "mode": "race", "prompt": "fix it",
+                        "check": "true", "jobs": 2}),
+            json.dumps({"id": "f3", "type": "fleet", "mode": "each", "prompt": "", "items": ["x"]}),
+            json.dumps({"id": "f4", "type": "fleet", "mode": "bogus", "prompt": "x", "items": ["x"]}),
+            json.dumps({"id": "x", "type": "shutdown"}),
+        ]
+        code, rows, stderr = run_rpc(fleet_commands, ws, root / "fleet-env")
+        by_id = responses(rows)
+        fleet_starts = [row for row in rows if row.get("type") == "fleet_start"]
+        fleet_results = [row for row in rows if row.get("type") == "fleet_result"]
+        check("RPC fleet run exits cleanly", code == 0 and stderr == "", (code, stderr))
+        check("RPC fleet each succeeds with rows", by_id.get("f1", {}).get("success") is True
+              and by_id["f1"]["data"]["outcome"]["ok"] is True
+              and len(by_id["f1"]["data"]["rows"]) == 2, by_id.get("f1"))
+        check("RPC fleet race succeeds with rows", by_id.get("f2", {}).get("success") is True
+              and by_id["f2"]["data"]["outcome"]["ok"] is True
+              and len(by_id["f2"]["data"]["rows"]) == 2, by_id.get("f2"))
+        check("RPC fleet emits start/result events", len(fleet_starts) == 2 and len(fleet_results) == 2
+              and fleet_starts[0].get("mode") == "each" and fleet_starts[1].get("mode") == "race",
+              (fleet_starts, fleet_results))
+        check("RPC fleet rejects invalid requests without events",
+              not by_id.get("f3", {}).get("success") and not by_id.get("f4", {}).get("success"),
+              (by_id.get("f3"), by_id.get("f4")))
     print("ok: RPC integration checks")
     return 0
 

@@ -1,9 +1,9 @@
 # CLI and RPC
 
-Top-level commands: `ask`, `resume`, `tui`, `rpc`, `json-v2`, `acp`, `tool`,
-`bgrep`/`bfind`/`bjson`/`bpick`/`bdiff`/`bweb`, `providers`, `auth`, `mcp`,
-`export`, `status [--json]`, `version`, `changelog`, `catalog`, `install`,
-`doctor`, `content`, `package`, `extension`, and legacy aliases
+Top-level commands: `ask`, `resume`, `tui`, `rpc`, `json-v2`, `acp`, `each`,
+`race`, `tool`, `bgrep`/`bfind`/`bjson`/`bpick`/`bdiff`/`bweb`, `providers`,
+`auth`, `mcp`, `export`, `status [--json]`, `version`, `changelog`, `catalog`,
+`install`, `doctor`, `content`, `package`, `extension`, and legacy aliases
 (`search`/`find`/`json`/`pick`/`diff`/`web-search`).
 
 ## Version, changelog, update, and config inspection
@@ -57,7 +57,10 @@ Top-level commands: `ask`, `resume`, `tui`, `rpc`, `json-v2`, `acp`, `tool`,
 `harness ask` accepts `--json`, `--print`, `--mode text|json|json-v2|rpc`
 (with `=` forms for `--mode` and `--thinking`), `--fake`, `--yes`,
 `--permission-mode MODE` (or `--permission-mode=MODE`; `ask|auto-edit|auto|read-only`,
-default `ask`; `--yes` approves gated prompts while `auto` suppresses them), `--provider NAME`, `--model NAME`, `--session NAME`, `--resume`,
+default `ask`; `--yes` approves gated prompts while `auto` suppresses them),
+`--sandbox LEVEL` (or `--sandbox=LEVEL`; `on|offline|off`; default from user
+config `"sandbox"` (`on`) or `HARNESS_SANDBOX`; fences model shell commands),
+`--provider NAME`, `--model NAME`, `--session NAME`, `--resume`,
 `--continue`/`-c`, `--session-id ID`, `--fork SOURCE`, `--session-dir DIR`,
 `--no-session`, `--name NAME`, `--thinking LEVEL`, `--models PATTERNS`,
 `--tools LIST`, `--exclude-tools LIST`, `--no-tools`, `--no-skills`,
@@ -82,7 +85,7 @@ ask, resume, TUI, RPC, and JSON v2 delegation; `=` forms are accepted.
 
 Tool filters are comma-separated canonical names or aliases (`read`,
 `read_file`, `list`, `write`, `shell`, `search`, `find`, `json`, `pick`,
-`diff`, `web_search`, `codemode`, `tool_search`, `mcp__<server>__<tool>`,
+`diff`, `web_search`, `codemode`, `tool_search`, `task`, `mcp__<server>__<tool>`,
 `mcp`, `all`/`*`, or `none`). An include list constrains exposed schemas and
 callable actions; an exclude entry wins over an include entry; `--no-tools`
 excludes everything; unknown entries and mixing `--no-tools` with an include
@@ -104,6 +107,133 @@ startup and `/scoped-models` resolve patterns into concrete cycling entries.
 `harness tui` keeps its own TUI-mode options (`--regular`/`--inline`,
 `--fullscreen`, `--fake`, session flags, system-prompt/context flags) and
 prints help on stdout with exit 0.
+
+## Command sandbox
+
+`--sandbox LEVEL` (and `--sandbox=LEVEL`) selects the Linux kernel command
+sandbox for model shell commands: `on` (default), `offline` (also blocks IP
+sockets from shell commands while allowing local Unix sockets), or `off`.
+Precedence for one process is user config `"sandbox"` (default `"on"`),
+`HARNESS_SANDBOX`, then CLI. `ask`, `resume`, the top-level ask shorthand,
+`acp`, `each`, and `race` accept the flag; the TUI exposes `/sandbox [LEVEL]`
+at runtime. Invalid levels fail closed at config/CLI validation. `harness
+doctor` prints a `sandbox:` readiness note. If the fence cannot be applied the
+wrapper exits 126 and the command does not run; selecting `off` or obtaining
+approval for an `Open` shell action (including `outside: true`) is the only way
+to run unfenced (see [permissions.md](permissions.md) and
+[security.md](security.md)).
+`--offline` is the separate provider/network flag and does not change the
+sandbox level.
+
+## Cooperative fleets: each and race
+
+```sh
+harness each [OPTIONS] <prompt>
+harness race [OPTIONS] <prompt>
+```
+
+`each` reads work items from stdin (NUL-separated if stdin contains a NUL byte,
+otherwise one item per line; trailing CR is stripped and empty items skipped;
+UTF-8 input up to 64 MiB; a TTY stdin is refused) and runs the prompt once per
+item. `race` runs multiple isolated tries of the same prompt and keeps a
+passing result; it requires `--check` and a prompt (the prompt is optional for
+`race --replay PATCH`).
+
+Both use the cooperative `Agent.poll` fleet loop: workers never prompt, so any
+permission prompt is auto-denied; select an active permission mode that
+auto-approves needed actions (for example `--permission-mode auto`) and use
+`-y/--yes` for race patch application. Extension hooks are not dispatched on
+fleet/race paths (see [extensions.md](extensions.md)).
+
+Options:
+
+- `-j, --jobs N`: parallel workers (default 8 for `each`, 3 for `race`; max
+  300). `-n, --tries N` is an alias for the same worker/try count.
+- `--isolated`: for `each`, run every item in an isolated project copy and
+  collect patches. `race`, `--apply`, and `--prove` imply isolation.
+- `--check CMD`: shell command that must exit 0; required for `race` and
+  optional for `each`. Checks run as non-prompting shell actions under the
+  active sandbox level (Work profile when fenced; 60 s timeout, 256 KiB output
+  bound). On failure, `--retries N` (default 1, i.e. one repair attempt; `0`
+  disables) re-prompts the worker with the check output to repair the failure.
+- `--smallest`: in `race`, wait for every try and pick the passing patch with
+  the smallest added+removed line count.
+- `--prove`: require the base copy to fail `--check` with exit code 1 before
+  workers start; after changes, verify with two passing checks.
+- `--replay PATCH`: replay an existing patch in an isolated copy against
+  `--check` (check required; prompt optional for `race --replay`). Returns a
+  `replay` row/outcome and exits 0 if the check passes, 1 on failure.
+- `--timeout DURATION`: per-attempt timeout (plain milliseconds or `ms`/`s`/
+  `m`/`h`, e.g. `90s`, `15m`; default 600s; `0` disables).
+- `--max-time DURATION`: overall time limit in the same format (`0`
+  disables); reaching it aborts the run with exit 5.
+- `--max-cost USD`: overall cost limit in dollars (e.g. `0.50`, optional `$`;
+  `0` disables); reaching it aborts with exit 4.
+- `--json`: emit one JSON row per worker (`item`, `ok`, `tries`, `steps`,
+  `output`, `error`, `patch`, `files_changed`, `added`, `removed`) followed by
+  one outcome object (`ok`, `code`, `winner`, `winner_patch`, `message`,
+  `rows` as a row count).
+- `-y, --yes`: approve race patch application without asking (also applies in
+  `--json` mode).
+- `--apply`: for `each`, apply passing isolated row patches to the workspace
+  with `git apply` after rows finish; an apply failure exits 1. Implies
+  isolation.
+- `-c, --continue`: for `each`, read and update a per-run journal keyed by
+  workspace/prompt/check under the state directory `fleet/journals/`; items
+  already recorded as done are skipped (all-done input emits an
+  `all items already recorded` outcome and exits 0) and successful items are
+  appended.
+- `--fake`: use the local fake provider. `--provider NAME`, `--model NAME`,
+  `--base-url URL`, and `--api-key KEY` override the provider, model, endpoint,
+  and credential as on `ask`.
+- `--permission-mode MODE`: `ask|auto-edit|auto|read-only` (see above; workers
+  never prompt, so `ask` auto-denies gated actions).
+- `--sandbox LEVEL`: `on|offline|off` (see Command sandbox).
+- `-h, --help`: show help; `--` ends option parsing and remaining words form
+  the prompt.
+
+Placeholders in `each` prompts and `--check` commands are rendered from each
+item: `{}` full item, `{#}` 1-based index, `{/}` basename, `{.}` item without
+final extension, `{/.}` basename without final extension, `{//}` parent
+directory (`.` when absent). If the prompt has no placeholder, the item is
+appended to the prompt after a blank line. `race` does not render item
+placeholders.
+
+Isolation and race results:
+
+- `each` without isolation lets workers operate in the workspace concurrently
+  (use a permission mode that permits writes); with isolation each item gets a
+  project copy under the harness state directory (non-Git projects are
+  supported) and a collected patch is recorded in its row. Passing isolated
+  row patches are applied only with `--apply`.
+- `race` always runs isolated tries and collects each try's patch. Without
+  `--smallest`, the first passing check wins and other tries are cancelled;
+  with `--smallest`, all tries finish and the smallest passing patch wins. Text
+  output prints `winner patch: <path>` and the patch contents (up to 64 KiB);
+  `--json` reports the winner index and patch path in the outcome. `-y/--yes`
+  applies the winning patch with `git apply` automatically; otherwise text
+  mode prompts `[y/N]` only when stdin is a TTY, and non-TTY or `--json` runs
+  leave it unapplied. An apply failure exits 1.
+
+Exit codes: 0 success (all rows passed for `each`; a winner or passing replay
+for `race`), 1 worker/check/apply failure or no passing race try, 2
+usage/validation error (including missing prompt, missing `race --check`, bad
+options/limits, or TTY stdin for `each`), 4 cost limit reached, 5 time limit
+reached.
+
+## Subagent tool (`task`)
+
+The model-facing `task` tool runs cooperative parallel subagents through
+`Agent.poll` (no extension hook dispatch; see [extensions.md](extensions.md)).
+Arguments are `{"tasks":[{"title","prompt","write"?}],"model"?}`: at most 8
+tasks per call, 6 running concurrently, 60 tool results per subagent, a
+600000 ms (10-minute) per-subagent limit, and reports bounded to 8192 bytes.
+`write` defaults to false, which forces the child to `read-only`; `write: true`
+inherits the parent permission mode and sandbox configuration. Children never
+prompt (approval requests are auto-denied), cannot spawn nested subagents, and
+return titled markdown sections; a failed child makes the completion
+`uncertain`. The tool is subject to normal tool filters (`task` in
+`--tools`/`--exclude-tools`/`--no-tools`).
 
 ## JSON streams and RPC
 
@@ -148,6 +278,16 @@ atomic output, and supports theme-aware HTML via the validated theme loader.
   (the existing hook is documented in [RPC](rpc.md)).
 - `--offline`/`--verbose` apply to ask, resume, RPC, JSON v2, and update;
   `harness tui` keeps its own documented option set.
+- Fleet and subagent workers use the cooperative `Agent.poll` path: they never
+  prompt (approval requests are auto-denied) and do not dispatch synchronous
+  extension hooks, so a slow hook cannot stall cooperative workers; there is no
+  async extension-hook bridge, and interactive surfaces retain bounded
+  synchronous hook dispatch. Fleet runs are exposed through `harness each|race`,
+  the TUI `/race [N] CHECK -- PROMPT` command (worker-executed, winner patch not
+  auto-applied), the RPC `fleet` command (`fleet_start`/`fleet_result` events),
+  and the ACP custom method `harness/fleet` (see [rpc.md](rpc.md)). TUI sandbox
+  changes use `/sandbox [LEVEL]`; `--sandbox` is accepted by
+  `ask`/`resume`/`acp`/`each`/`race` and the top-level ask shorthand.
 - Channel variants and future event types remain additive under the frozen v2
   contract in [`docs/json-events-v2.md`](json-events-v2.md).
 

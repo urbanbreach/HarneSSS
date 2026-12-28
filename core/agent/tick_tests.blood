@@ -1,0 +1,249 @@
+namespace harness.agent
+
+priv fn tick_final_stream(label: str) -> str {
+    let out = "data: {\"choices\":[{\"delta\":{\"content\":"
+    out.push(std.json.encode<str>(label))
+    out.push("},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+    out
+}
+
+priv fn tick_config(label: str) -> harness.provider.ProviderConfig {
+    let streams = Vec.new<str>()
+    streams.push(tick_final_stream(label))
+    harness.test_support.fake_config(move streams)
+}
+
+priv struct TickSlot {
+    id: u64 = 0u64
+    agent: Option<Agent> = .None
+    session: Option<harness.provider.ProviderSession> = .None
+    done: bool = false
+    text: str = ""
+    error: str = ""
+    retries: u64 = 0u64
+}
+
+priv fn tick_discard_slot(move slot: TickSlot) needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
+    let TickSlot { agent, session, .. } = move slot
+    match move session {
+        .Some(value) => value.abort(),
+        .None => (),
+    }
+    match move agent {
+        .Some(value) => {
+            let cancelled = Agent.cancel(move value)
+            Agent.close(move cancelled)
+        },
+        .None => (),
+    }
+}
+
+priv fn tick_poll_one(mut slot: TickSlot, now_ms: u64) -> Option<u64> needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    if slot.done { return .None }
+    let agent_opt = move slot.agent
+    match move agent_opt {
+        .None => {
+            slot.agent = .None
+            .None
+        },
+        .Some(agent) => {
+            let session_opt = move slot.session
+            let session = match move session_opt {
+                .Some(value) => value,
+                .None => harness.provider.ProviderSession.inactive(),
+            }
+            let (next_agent, next_session, event) = Agent.poll(move agent, move session, now_ms)
+            slot.agent = .Some(next_agent)
+            slot.session = .Some(next_session)
+            match move event {
+                .Pending => .None,
+                .Thinking { .. } => .None,
+                .Text { delta } => {
+                    slot.text.push(delta)
+                    .None
+                },
+                .Retry { .. } => {
+                    slot.retries += 1u64
+                    .None
+                },
+                .Usage { .. } => .None,
+                .Compaction { .. } => .None,
+                .Permission { .. } => .None,
+                .ToolResult { .. } => .None,
+                .Done { text } => {
+                    slot.text = text
+                    slot.done = true
+                    .Some(slot.id)
+                },
+                .Error { message } => {
+                    slot.error = message
+                    slot.done = true
+                    .Some(slot.id)
+                },
+                .Cancelled => {
+                    slot.error = "cancelled"
+                    slot.done = true
+                    .Some(slot.id)
+                },
+            }
+        },
+    }
+}
+
+priv fn tick_poll_until_terminal(move agent: Agent, move session: harness.provider.ProviderSession, now_ms: u64) -> (Agent, harness.provider.ProviderSession, AgentEvent) needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    loop {
+        let (next_agent, next_session, event) = Agent.poll(move agent, move session, now_ms)
+        agent = next_agent
+        session = next_session
+        if event is .Done || event is .Error || event is .Cancelled {
+            return (agent, session, event)
+        }
+    }
+}
+
+test "eight fake agents share one manual poll loop within the tick bound" {
+    provide { std.sys.Host, std.os.Libc } {
+        let slots = Vec.new_linear<TickSlot>()
+        for i in 0..8u64 {
+            let config = tick_config("tick ${i}")
+            let agent = Agent.new(move config, "/tmp", "go")
+            slots.push_linear(TickSlot {
+                id: i,
+                agent: .Some(agent),
+                session: .Some(harness.provider.ProviderSession.inactive()),
+            })
+        }
+        let completion_order = Vec.new<u64>()
+        let now_ms = 1_000u64
+        let ticks = 0u64
+        let remaining = 8u64
+        let max_tick_ns = 0u64
+        while ticks < 64u64 && remaining > 0u64 {
+            let start = std.perf.now_ns()
+            let i = 0u64
+            while i < slots.len_linear() {
+                let empty = TickSlot {}
+                let slot = std.mem.replace(mut slots[i], move empty)
+                let finished = tick_poll_one(mut slot, now_ms)
+                match move finished {
+                    .Some(id) => {
+                        completion_order.push(id)
+                        remaining -= 1u64
+                    },
+                    .None => (),
+                }
+                let stale = std.mem.replace(mut slots[i], move slot)
+                tick_discard_slot(move stale)
+                i += 1u64
+            }
+            let elapsed = std.perf.now_ns() - start
+            if elapsed > max_tick_ns { max_tick_ns = elapsed }
+            ticks += 1u64
+            now_ms += 10u64
+        }
+        assert remaining == 0u64
+        assert ticks < 64u64
+        assert completion_order == [0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64]
+        assert max_tick_ns < 50_000_000u64
+        let idx = 0u64
+        while idx < slots.len_linear() {
+            assert slots[idx].text == "tick ${idx}"
+            assert slots[idx].error.is_empty()
+            assert slots[idx].retries == 0u64
+            idx += 1u64
+        }
+        slots.drain_with(|move slot: TickSlot| -> () {
+            tick_discard_slot(move slot)
+        })
+    }
+}
+
+test "Agent.poll defers retry to a manual deadline without sleeping" {
+    provide { std.sys.Host, std.os.Libc } {
+        let config = tick_config("recovered")
+        config.fake_retry_failures = 1u64
+        let agent = Agent.new(move config, "/tmp", "go")
+        let session = harness.provider.ProviderSession.inactive()
+        let (a1, s1, e1) = Agent.poll(move agent, move session, 5_000u64)
+        assert e1 is .Pending
+        let (a2, s2, e2) = Agent.poll(move a1, move s1, 5_000u64)
+        assert e2 is .Retry { .. }
+        let deadline = a2.retry_at_ms
+        assert deadline > 5_000u64
+        assert Agent.provider_turn(a2) == 0u64
+        let before = deadline - 1u64
+        let (a3, s3, e3) = Agent.poll(move a2, move s2, before)
+        assert e3 is .Pending
+        assert a3.retry_at_ms == deadline
+        assert Agent.provider_turn(a3) == 0u64
+        let start = std.perf.now_ns()
+        let polled = 0u64
+        while polled < 64u64 {
+            let (next_agent, next_session, next_event) = Agent.poll(move a3, move s3, before)
+            assert next_event is .Pending
+            assert next_agent.retry_at_ms == deadline
+            a3 = next_agent
+            s3 = next_session
+            polled += 1u64
+        }
+        assert std.perf.now_ns() - start < 50_000_000u64
+        let (a4, s4, e4) = Agent.poll(move a3, move s3, deadline)
+        assert e4 is .Pending
+        assert a4.retry_at_ms == 0u64
+        assert Agent.provider_turn(a4) == 1u64
+        let (done_agent, done_session, done_event) = tick_poll_until_terminal(move a4, move s4, deadline + 1u64)
+        let done_text = match move done_event {
+            .Done { text } => text,
+            .Error { message } => "ERROR ${message}",
+            .Cancelled => "cancelled",
+            _ => "",
+        }
+        assert done_text == "recovered"
+        assert Agent.status(done_agent) is .Done
+        done_session.abort()
+        Agent.close(move done_agent)
+    }
+}
+
+test "Agent.poll cancellation interrupts start active and retry states" {
+    provide { std.sys.Host, std.os.Libc } {
+        let pre_config = tick_config("never")
+        let pre_agent = Agent.new(move pre_config, "/tmp", "go")
+        let pre_cancelled = Agent.cancel(move pre_agent)
+        let (pre_done, pre_session, pre_event) = Agent.poll(move pre_cancelled, harness.provider.ProviderSession.inactive(), 1u64)
+        assert pre_event is .Cancelled
+        assert Agent.status(pre_done) is .Cancelled
+        assert Agent.provider_turn(pre_done) == 0u64
+        pre_session.abort()
+        Agent.close(move pre_done)
+        let active_config = tick_config("never")
+        let active_agent = Agent.new(move active_config, "/tmp", "go")
+        let (started_agent, started_session, started_event) = Agent.poll(move active_agent, harness.provider.ProviderSession.inactive(), 10u64)
+        assert started_event is .Pending
+        assert Agent.status(started_agent) is .Running
+        let active_cancelled = Agent.cancel(move started_agent)
+        let (active_done, active_session, active_event) = Agent.poll(move active_cancelled, move started_session, 11u64)
+        assert active_event is .Cancelled
+        assert Agent.status(active_done) is .Cancelled
+        let (again_agent, again_session, again_event) = Agent.poll(move active_done, move active_session, 12u64)
+        assert again_event is .Pending
+        assert Agent.status(again_agent) is .Cancelled
+        again_session.abort()
+        Agent.close(move again_agent)
+        let retry_config = tick_config("never")
+        retry_config.fake_retry_failures = 1u64
+        let retry_agent = Agent.new(move retry_config, "/tmp", "go")
+        let (r1, rs1, re1) = Agent.poll(move retry_agent, harness.provider.ProviderSession.inactive(), 100u64)
+        assert re1 is .Pending
+        let (r2, rs2, re2) = Agent.poll(move r1, move rs1, 100u64)
+        assert re2 is .Retry { .. }
+        let deadline = r2.retry_at_ms
+        let retry_cancelled = Agent.cancel(move r2)
+        let (r3, rs3, re3) = Agent.poll(move retry_cancelled, move rs2, deadline - 1u64)
+        assert re3 is .Cancelled
+        assert Agent.status(r3) is .Cancelled
+        assert Agent.provider_turn(r3) == 0u64
+        rs3.abort()
+        Agent.close(move r3)
+    }
+}

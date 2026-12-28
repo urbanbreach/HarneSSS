@@ -254,6 +254,7 @@ pub struct ProviderConfig {
     pub timeout_ns: u64
     pub capabilities: harness.tools.Capabilities
     pub permission_mode: harness.tools.PermissionMode = .Ask
+    pub sandbox: harness.sandbox.Level = .Off
     pub capability_spawn: harness.tools.CapabilitySpawn
     pub instructions: Vec<InstructionBlock>
     pub fake_retry_failures: u64
@@ -601,45 +602,54 @@ pub fn SseDecoder.new() -> SseDecoder {
     SseDecoder { line: std.bytes.Bytes.new(), data: std.bytes.Bytes.new(), has_data: false }
 }
 
-priv fn take_line(mut d: SseDecoder) -> str fails { std.Malformed } {
+priv fn SseDecoder.take_line_into(mut d: SseDecoder, mut out: Vec<str>) -> () fails { std.Malformed, std.sys.IoError } {
     let raw = std.mem.take(mut d.line)
-    let view = raw.view_of()
-    let n = view.len()
-    let end = if n > 0u64 && view[n - 1u64] == '\r' { n - 1u64 } else { n }
-    std.text.from_utf8_slice(view[0..end])?
+    let n = raw.len()
+    let end = if n > 0u64 && raw.byte(n - 1u64) == '\r' { n - 1u64 } else { n }
+    std.bytes.validate_utf8(raw.view_of()[0..end])?
+    if end == 0u64 {
+        if d.has_data {
+            let payload = std.mem.take(mut d.data).into_str()?
+            out.push(payload)
+            d.has_data = false
+        }
+    } else if raw.byte(0u64) == ':' {
+        // Comment line.
+    } else if end == 4u64 && raw.byte(0u64) == 'd' && raw.byte(1u64) == 'a' && raw.byte(2u64) == 't' && raw.byte(3u64) == 'a' {
+        if d.has_data { d.data.push_byte('\n') }
+        d.has_data = true
+    } else if end >= 5u64 && raw.byte(0u64) == 'd' && raw.byte(1u64) == 'a' && raw.byte(2u64) == 't' && raw.byte(3u64) == 'a' && raw.byte(4u64) == ':' {
+        let content_start = if end > 5u64 && raw.byte(5u64) == 32u8 { 6u64 } else { 5u64 }
+        if d.has_data {
+            d.data.push_byte('\n')
+        }
+        d.data.push_bytes(raw.view_of()[content_start..end])
+        d.has_data = true
+    }
+    raw.clear()
+    d.line = raw
 }
 
 pub fn SseDecoder.feed(mut d: SseDecoder, chunk: [u8]) -> Vec<str> fails { std.Malformed, std.sys.IoError } {
     let out = Vec.new<str>()
-    for byte in chunk {
-        if d.line.len() + d.data.len() >= MAX_SSE_BYTES {
+    let index = 0u64
+    while index < chunk.len() {
+        let end = std.bytes.find_byte(chunk, index, chunk.len(), '\n')
+        let has_newline = end < chunk.len()
+        let count = end - index
+        let held = d.line.len() + d.data.len()
+        if held + count > MAX_SSE_BYTES || (has_newline && held + count >= MAX_SSE_BYTES) {
             fail std.sys.io(std.sys.IoKind.Invalid, "SSE event exceeds 1 MiB")
         }
-        if byte == '\n' {
-            let line = take_line(mut d)?
-            if line.is_empty() {
-                if d.has_data {
-                    let payload = std.mem.take(mut d.data).into_str()?
-                    out.push(payload)
-                    d.has_data = false
-                }
-            } else if line.starts_with(":") {
-                // Comment line.
-            } else if line == "data" {
-                if d.has_data { d.data.push_byte('\n') }
-                d.has_data = true
-            } else if line.starts_with("data:") {
-                let rest = line[5..]
-                let content = if rest.starts_with(" ") { rest[1..] } else { rest }
-                if d.has_data {
-                    d.data.push_byte('\n')
-                }
-                d.data.push_str(content)
-                d.has_data = true
-            }
-        } else {
-            d.line.push_byte(byte)
+        if count > 0u64 {
+            d.line.push_bytes(chunk[index..end])
         }
+        index = end
+        if !has_newline {
+            break
+        }
+        index += 1u64
+        d.take_line_into(mut out)?
     }
     out
 }
@@ -857,6 +867,10 @@ pub fn ProviderSession.deferred_handle(move session: ProviderSession) -> (Provid
         .Live { child, state } => {
             let handle = make_deferred_handle(state)
             (.Live { child, state }, handle)
+        },
+        .Native { client, state } => {
+            let handle = make_deferred_handle(state)
+            (.Native { client, state }, handle)
         },
         .Fake { chunks, index, state } => {
             let handle = make_deferred_handle(state)
@@ -1887,8 +1901,20 @@ priv fn StreamState.finish(move state: StreamState) -> StreamFinish fails { std.
     StreamFinish { tools, completed: complete, reason: state.reason, usage: state.usage, thinking: state.thinking.clone(), thinking_signature: state.thinking_signature.clone(), redacted_thinking: state.redacted_thinking.clone() }
 }
 
+pub struct NativeHttpClient {
+    priv fd: i32
+    priv decoder: NativeHttpDecoder
+    priv scratch: std.bytes.Bytes
+    priv body: std.bytes.Bytes
+    priv deadline_ns: u64
+    priv timed_out: bool
+    priv failed: bool
+    priv error: str
+}
+
 pub enum ProviderSession {
     Live { child: std.sys.IoChild, state: StreamState }
+    Native { client: NativeHttpClient, state: StreamState }
     Fake { chunks: Vec<std.bytes.Bytes>, index: u64, state: StreamState }
 }
 
@@ -1899,7 +1925,7 @@ priv enum SessionText {
     Malformed
 }
 
-priv fn collect_session_text(move session: ProviderSession, max_bytes: u64) -> SessionText needs { std.sys.Process } {
+priv fn collect_session_text(move session: ProviderSession, max_bytes: u64) -> SessionText needs { std.sys.Process, std.os.Libc } {
     let current = session
     let text = ""
     loop {
@@ -1931,21 +1957,21 @@ pub fn ProviderSession.inactive() -> ProviderSession {
 
 priv fn encode_provider_body(config: ProviderConfig, messages: [Message]) -> str fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     if config.wire_kind is .Anthropic {
-        return encode_anthropic_request_for_config(config.clone(), messages)?
+        return encode_anthropic_request_for_config(config, messages)?
     }
     if config.wire_kind is .Responses {
-        return encode_responses_request_for_config(config.clone(), messages)?
+        return encode_responses_request_for_config(config, messages)?
     }
     if config.wire_kind is .Google || config.wire_kind is .Vertex {
-        return encode_google_request_for_thinking(config.model, config.max_tokens, messages, config.capabilities.clone(), config.thinking.clone(), config.thinking_effort.clone())?
+        return encode_google_request_for_thinking(config.model, config.max_tokens, messages, config.capabilities, config.thinking, config.thinking_effort)?
     }
     if config.wire_kind is .Bedrock {
-        return encode_bedrock_request_for_thinking(config.model, config.max_tokens, messages, config.capabilities.clone(), config.thinking.clone(), config.thinking_effort.clone())?
+        return encode_bedrock_request_for_thinking(config.model, config.max_tokens, messages, config.capabilities, config.thinking, config.thinking_effort)?
     }
     encode_openai_request_for_config(config, messages)?
 }
 
-pub fn ProviderSession.start(mut config: ProviderConfig, turn: u64, messages: [Message]) -> ProviderSession needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+pub fn ProviderSession.start(mut config: ProviderConfig, turn: u64, messages: [Message]) -> ProviderSession needs { std.sys.Process, std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     for message in messages {
         if !validate_images(message.images) {
             fail std.sys.io(std.sys.IoKind.Invalid, "invalid image content block")
@@ -1962,7 +1988,8 @@ pub fn ProviderSession.start(mut config: ProviderConfig, turn: u64, messages: [M
     if config.image_max_per_request > 0u64 && total_images > config.image_max_per_request {
         fail std.sys.io(std.sys.IoKind.Denied, "request exceeds model inputLimits.images.maxPerRequest")
     }
-    if !(config.kind is .Fake) && messages_have_images(messages) && !config.image_input {
+    let has_images = messages_have_images(messages)
+    if !(config.kind is .Fake) && has_images && !config.image_input {
         fail std.sys.io(std.sys.IoKind.Denied, "model does not support image input")
     }
     if config.kind is .Fake {
@@ -1983,15 +2010,13 @@ pub fn ProviderSession.start(mut config: ProviderConfig, turn: u64, messages: [M
         return .Fake { chunks, index: 0u64, state: stream_state_for(config) }
     }
     let base_limits = config.image_limits()
-    let prepared = if messages_have_images(messages) {
-        prepare_request_messages(messages, base_limits)
+    let body = if has_images {
+        let prepared = prepare_request_messages(messages, base_limits)
+        encode_provider_body(config, prepared.view_of())?
     } else {
-        let unchanged = Vec.new<Message>()
-        for message in messages { unchanged.push(message.clone()) }
-        unchanged
+        encode_provider_body(config, messages)?
     }
-    let body = encode_provider_body(config, prepared.view_of())?
-    if config.max_request_bytes > 0u64 && body.len() > config.max_request_bytes && messages_have_images(messages) {
+    if config.max_request_bytes > 0u64 && body.len() > config.max_request_bytes && has_images {
         let attempt = 0u64
         while attempt < 4u64 {
             attempt += 1u64
@@ -2006,6 +2031,11 @@ pub fn ProviderSession.start(mut config: ProviderConfig, turn: u64, messages: [M
         fail std.sys.io(std.sys.IoKind.Denied, "request exceeds model inputLimits.maxRequestBytes")
     }
     let wire_kind = config.wire_kind
+    let native_request = native_prepare_request(config, body)
+    if native_request is .Some(request) {
+        let client = native_start_client(config, request)
+        return .Native { client, state: stream_state_for(config) }
+    }
     let cmd = curl_command(config)?
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
     try {
@@ -2020,14 +2050,15 @@ pub fn ProviderSession.start(mut config: ProviderConfig, turn: u64, messages: [M
     .Live { child, state: stream_state_for(config) }
 }
 
-pub fn ProviderSession.abort(move session: ProviderSession) needs { std.sys.Process } {
+pub fn ProviderSession.abort(move session: ProviderSession) needs { std.sys.Process, std.os.Libc } {
     match move session {
         .Live { child, .. } => child.abort(),
+        .Native { client, .. } => native_close_client(mut client),
         .Fake => ()
     }
 }
 
-pub fn ProviderSession.close(move session: ProviderSession) -> ClosedSession needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+pub fn ProviderSession.close(move session: ProviderSession) -> ClosedSession needs { std.sys.Process, std.os.Libc } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     match move session {
         .Live { child, state } => {
             // Drain any trailing stdout after an early protocol stop under the
@@ -2070,6 +2101,108 @@ pub fn ProviderSession.close(move session: ProviderSession) -> ClosedSession nee
             let finished = state.finish()?
             closed_session(output.status, output.stderr, output.timed_out, finished.completed, move finished)
         }
+        .Native { client, state } => {
+            let draining = client.fd >= 0i32 && !client.failed && !client.timed_out && !(client.decoder.phase is .Done)
+            if draining {
+                loop {
+                    let wait = if client.deadline_ns > 0u64 {
+                        let now = std.perf.now_ns()
+                        if now >= client.deadline_ns {
+                            client.timed_out = true
+                            client.failed = true
+                            client.error = "provider timeout"
+                            native_close_client(mut client)
+                            break
+                        }
+                        let remaining = client.deadline_ns - now
+                        if remaining < POLL_NS { remaining } else { POLL_NS }
+                    } else {
+                        POLL_NS
+                    }
+                    let fd = client.fd
+                    let read = native_http_read_bytes(fd, mut client.scratch, wait)
+                    if read > 0i64 {
+                        let count = read.to_u64()
+                        state.total_read += count
+                        if state.total_read > MAX_TURN_SSE_BYTES {
+                            native_close_client(mut client)
+                            fail std.sys.io(std.sys.IoKind.Invalid, "provider response exceeded the per-turn byte bound")
+                        }
+                        let parsed = try {
+                            client.decoder.consume(client.scratch.view_of()[0u64..count], mut client.body)?
+                            true
+                        } catch {
+                            _ => false
+                        }
+                        client.body.clear()
+                        if !parsed {
+                            client.failed = true
+                            client.error = "provider response is malformed"
+                            native_close_client(mut client)
+                            break
+                        }
+                        if client.decoder.phase is .Done {
+                            native_close_client(mut client)
+                            break
+                        }
+                        continue
+                    }
+                    if read == 0i64 {
+                        let finish_failed = try {
+                            let _ = client.decoder.finish_eof()?
+                            false
+                        } catch {
+                            _ => true
+                        }
+                        if finish_failed {
+                            client.failed = true
+                            client.error = "provider response ended early"
+                        }
+                        native_close_client(mut client)
+                        break
+                    }
+                    if read == NATIVE_HTTP_PENDING || read == NATIVE_HTTP_TIMEOUT {
+                        if client.deadline_ns > 0u64 && std.perf.now_ns() >= client.deadline_ns {
+                            client.timed_out = true
+                            client.failed = true
+                            client.error = "provider timeout"
+                            native_close_client(mut client)
+                            break
+                        }
+                        continue
+                    }
+                    client.failed = true
+                    client.error = "provider read failed"
+                    native_close_client(mut client)
+                    break
+                }
+            } else {
+                native_close_client(mut client)
+            }
+            let finished = state.finish()?
+            let status = if client.timed_out {
+                std.sys.Exit.Code { code: 28u8 }
+            } else if client.failed {
+                std.sys.Exit.Code { code: 1u8 }
+            } else {
+                std.sys.Exit.Code { code: 0u8 }
+            }
+            let stderr = if client.failed || client.timed_out {
+                let message = if client.error.is_empty() { "provider transport failed" } else { client.error.clone() }
+                let http_code = if client.decoder.status > 0u64 {
+                    std.text.show(client.decoder.status)
+                } else {
+                    "000"
+                }
+                "${message}\n${http_code}"
+            } else if client.decoder.status > 0u64 {
+                std.text.show(client.decoder.status)
+            } else {
+                "000"
+            }
+            let completed = if client.failed || client.timed_out { false } else { finished.completed }
+            closed_session(status, stderr, client.timed_out, completed, move finished)
+        }
         .Fake { state, .. } => {
             let http_code = state.http_status
             let finished = state.finish()?
@@ -2101,6 +2234,10 @@ priv fn read_child_stdout(mut child: std.sys.IoChild, mut out: std.bytes.Bytes, 
 }
 
 priv fn live_next(move child: std.sys.IoChild, move state: StreamState) -> (ProviderSession, ModelEvent) needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    live_next_timeout(move child, move state, POLL_NS)?
+}
+
+priv fn live_next_timeout(move child: std.sys.IoChild, move state: StreamState, timeout_ns: u64) -> (ProviderSession, ModelEvent) needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let outcome = try {
         loop {
             if state.pending_index < state.pending.len() {
@@ -2110,7 +2247,7 @@ priv fn live_next(move child: std.sys.IoChild, move state: StreamState) -> (Prov
             if state.stop {
                 break (ProviderSession.Live { child, state }, .Eof)
             }
-            let read = read_child_stdout(mut child, mut state.input, POLL_NS)?
+            let read = read_child_stdout(mut child, mut state.input, timeout_ns)?
             match read {
                 .Pending => break (ProviderSession.Live { child, state }, .Pending),
                 .Read { count } => {
@@ -2143,6 +2280,128 @@ priv fn live_next(move child: std.sys.IoChild, move state: StreamState) -> (Prov
     outcome
 }
 
+priv fn native_next_timeout(move client: NativeHttpClient, move state: StreamState, timeout_ns: u64) -> (ProviderSession, ModelEvent) needs { std.os.Libc } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let call_deadline = native_http_deadline(timeout_ns)
+    loop {
+        if state.pending_index < state.pending.len() {
+            let event = state.take_pending()
+            return (ProviderSession.Native { client, state }, event)
+        }
+        if state.stop {
+            return (ProviderSession.Native { client, state }, .Eof)
+        }
+        if client.failed {
+            state.stop = true
+            native_close_client(mut client)
+            return (ProviderSession.Native { client, state }, .Eof)
+        }
+        if client.fd < 0i32 || client.decoder.phase is .Done {
+            state.stop = true
+            native_close_client(mut client)
+            return (ProviderSession.Native { client, state }, .Eof)
+        }
+        let now = std.perf.now_ns()
+        if client.deadline_ns > 0u64 && now >= client.deadline_ns {
+            client.timed_out = true
+            client.failed = true
+            client.error = "provider timeout"
+            state.stop = true
+            native_close_client(mut client)
+            return (ProviderSession.Native { client, state }, .Eof)
+        }
+        let wait = if timeout_ns == 0u64 {
+            0u64
+        } else {
+            let call_remaining = if now >= call_deadline { 0u64 } else { call_deadline - now }
+            if call_remaining == 0u64 {
+                return (ProviderSession.Native { client, state }, .Pending)
+            }
+            if client.deadline_ns > 0u64 {
+                let overall_remaining = client.deadline_ns - now
+                if overall_remaining < call_remaining { overall_remaining } else { call_remaining }
+            } else {
+                call_remaining
+            }
+        }
+        let fd = client.fd
+        let read = native_http_read_bytes(fd, mut client.scratch, wait)
+        if read > 0i64 {
+            let count = read.to_u64()
+            state.total_read += count
+            if state.total_read > MAX_TURN_SSE_BYTES {
+                native_close_client(mut client)
+                fail std.sys.io(std.sys.IoKind.Invalid, "provider response exceeded the per-turn byte bound")
+            }
+            let decode_failed = try {
+                client.decoder.consume(client.scratch.view_of()[0u64..count], mut client.body)?
+                false
+            } catch {
+                _ => true
+            }
+            if decode_failed {
+                client.failed = true
+                client.error = "provider response is malformed"
+                state.stop = true
+                native_close_client(mut client)
+                return (ProviderSession.Native { client, state }, .Eof)
+            }
+            if client.body.len() > 0u64 {
+                try {
+                    state.feed_bytes(client.body.view_of())?
+                } catch {
+                    err => {
+                        native_close_client(mut client)
+                        fail err
+                    }
+                }
+                client.body.clear()
+            }
+            if client.decoder.phase is .Done {
+                native_close_client(mut client)
+            }
+            continue
+        }
+        if read == 0i64 {
+            let finish_failed = try {
+                let _ = client.decoder.finish_eof()?
+                false
+            } catch {
+                _ => true
+            }
+            if finish_failed {
+                client.failed = true
+                client.error = "provider response ended early"
+                state.stop = true
+                native_close_client(mut client)
+                return (ProviderSession.Native { client, state }, .Eof)
+            }
+            state.stop = true
+            native_close_client(mut client)
+            return (ProviderSession.Native { client, state }, .Eof)
+        }
+        if read == NATIVE_HTTP_TIMEOUT {
+            let after = std.perf.now_ns()
+            if client.deadline_ns > 0u64 && after >= client.deadline_ns {
+                client.timed_out = true
+                client.failed = true
+                client.error = "provider timeout"
+                state.stop = true
+                native_close_client(mut client)
+                return (ProviderSession.Native { client, state }, .Eof)
+            }
+            return (ProviderSession.Native { client, state }, .Pending)
+        }
+        if read == NATIVE_HTTP_PENDING {
+            return (ProviderSession.Native { client, state }, .Pending)
+        }
+        client.failed = true
+        client.error = "provider read failed"
+        state.stop = true
+        native_close_client(mut client)
+        return (ProviderSession.Native { client, state }, .Eof)
+    }
+}
+
 priv fn fake_next(move chunks: Vec<std.bytes.Bytes>, move index: u64, move state: StreamState) -> (ProviderSession, ModelEvent) fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     loop {
         if state.pending_index < state.pending.len() {
@@ -2166,17 +2425,31 @@ priv fn fake_next(move chunks: Vec<std.bytes.Bytes>, move index: u64, move state
     }
 }
 
-pub fn ProviderSession.next(move session: ProviderSession) -> (ProviderSession, ModelEvent) needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+pub fn ProviderSession.next(move session: ProviderSession) -> (ProviderSession, ModelEvent) needs { std.sys.Process, std.os.Libc } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     match move session {
         .Live { child, state } => live_next(move child, move state)?,
+        .Native { client, state } => native_next_timeout(move client, move state, POLL_NS)?,
         .Fake { chunks, index, state } => fake_next(move chunks, move index, move state)?,
     }
+}
+
+pub fn ProviderSession.next_now(move session: ProviderSession) -> (ProviderSession, ModelEvent) needs { std.sys.Process, std.os.Libc } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    match move session {
+        .Live { child, state } => live_next_timeout(move child, move state, 0u64)?,
+        .Native { client, state } => native_next_timeout(move client, move state, 0u64)?,
+        .Fake { chunks, index, state } => fake_next(move chunks, move index, move state)?,
+    }
+}
+
+/// Canonical nonblocking poll: returns `.Pending` immediately when no provider event is ready.
+pub fn ProviderSession.poll(move session: ProviderSession) -> (ProviderSession, ModelEvent) needs { std.sys.Process, std.os.Libc } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    ProviderSession.next_now(move session)?
 }
 
 /// Run one bounded non-streaming-looking summarization completion through the
 /// active provider adapter, collecting only text deltas. Fake providers use the
 /// dedicated scripted compaction chunks so normal turn scripts stay intact.
-pub fn summarize_messages(config: ProviderConfig, messages: [Message], instructions: str) -> Option<str> needs { std.sys.Process } {
+pub fn summarize_messages(config: ProviderConfig, messages: [Message], instructions: str) -> Option<str> needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
     let summary_config = if config.kind is .Fake {
         if config.fake_compaction_chunks.is_empty() { return .None }
         let chunks = Vec.new<std.bytes.Bytes>()
@@ -2207,6 +2480,17 @@ pub fn summarize_messages(config: ProviderConfig, messages: [Message], instructi
     if summary.is_empty() { .None } else { .Some(summary.clone()) }
 }
 
+priv fn wire_capacity_for(messages: [Message], extra: u64) -> u64 {
+    let total = extra
+    for message in messages {
+        total += message.content.len() + message.id.len() + message.name.len() + message.arguments.len() + message.thinking.len() + message.thinking_signature.len() + message.redacted_thinking.len() + 96u64
+        for image in message.images.view_of() {
+            total += image.data.len() + image.mime_type.len() + 64u64
+        }
+    }
+    total
+}
+
 priv fn image_data_url(image: ImageBlock) -> str {
     let url = "data:"
     url.push(image.mime_type)
@@ -2232,6 +2516,34 @@ priv fn joined_system_messages(messages: [Message]) -> str {
         }
     }
     out
+}
+
+priv fn system_has_content(messages: [Message]) -> bool {
+    for message in messages {
+        if message.role is .System && !message.content.is_empty() { return true }
+    }
+    false
+}
+
+priv fn push_system_json(mut out: std.bytes.Bytes, messages: [Message]) {
+    let count = 0u64
+    let only = 0u64
+    for index in 0..messages.len() {
+        if messages[index].role is .System {
+            count += 1u64
+            only = index
+        }
+    }
+    if count == 1u64 {
+        std.json.push_str(mut out, messages[only].content)
+        return
+    }
+    if count == 0u64 {
+        std.json.push_str(mut out, "")
+        return
+    }
+    let joined = joined_system_messages(messages)
+    std.json.push_str(mut out, joined)
 }
 
 priv fn assistant_tool_run(messages: [Message], start: u64) -> (u64, str) {
@@ -2262,7 +2574,7 @@ priv fn push_sampling_params(mut out: std.bytes.Bytes, sampling_params: str) {
 
 priv fn push_responses_assistant_text(mut out: std.bytes.Bytes, text: str) {
     out.push_str("{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":")
-    wire_push_json(mut out, text)
+    std.json.push_str(mut out, text)
     out.push_str("}]}")
 }
 
@@ -2271,7 +2583,7 @@ priv fn push_responses_input_parts(mut out: std.bytes.Bytes, message: Message) {
     let first = true
     if !message.content.is_empty() {
         out.push_str("{\"type\":\"input_text\",\"text\":")
-        wire_push_json(mut out, message.content)
+        std.json.push_str(mut out, message.content)
         out.push_byte('}')
         first = false
     }
@@ -2289,16 +2601,16 @@ priv fn push_responses_reasoning_item(mut out: std.bytes.Bytes, message: Message
     out.push_str("{\"type\":\"reasoning\"")
     if !message.thinking_signature.is_empty() {
         out.push_str(",\"id\":")
-        wire_push_json(mut out, message.thinking_signature)
+        std.json.push_str(mut out, message.thinking_signature)
     }
     if !message.thinking.is_empty() {
         out.push_str(",\"summary\":[{\"type\":\"summary_text\",\"text\":")
-        wire_push_json(mut out, message.thinking)
+        std.json.push_str(mut out, message.thinking)
         out.push_str("}]")
     }
     if !message.redacted_thinking.is_empty() {
         out.push_str(",\"encrypted_content\":")
-        wire_push_json(mut out, message.redacted_thinking)
+        std.json.push_str(mut out, message.redacted_thinking)
     }
     out.push_byte('}')
     true
@@ -2313,16 +2625,11 @@ priv fn push_tools_compat(mut out: std.bytes.Bytes, caps: harness.tools.Capabili
         }
         return
     }
-    let current = harness.tools.schemas_for(caps)
-    out.push_byte('[')
-    let first = true
-    for schema in current {
-        first = wire_next_field(mut out, first)
-        let prefix = if responses { "{\"type\":\"function\",\"name\":" } else { "{\"type\":\"function\",\"function\":{\"name\":" }
-        let suffix = if responses { ",\"strict\":true}" } else { ",\"strict\":true}}" }
-        wire_push_tool_schema(mut out, prefix, schema.name, schema.description, ",\"parameters\":", schema.parameters, suffix)
+    if responses {
+        harness.tools.push_responses_tools_strict_for(mut out, caps)
+    } else {
+        harness.tools.push_openai_tools_strict_for(mut out, caps)
     }
-    out.push_byte(']')
 }
 
 pub fn encode_responses_request_for_thinking_parts(model: str, max_tokens: u64, messages: [Message], caps: harness.tools.Capabilities, thinking: str, effort_override: str, sampling_params: str) -> str fails { std.Malformed, std.json.Bad, std.sys.IoError } {
@@ -2337,18 +2644,17 @@ priv fn is_responses_codex_provider(provider_id: str) -> bool {
 }
 
 pub fn encode_responses_request_for_config(config: ProviderConfig, messages: [Message]) -> str fails { std.Malformed, std.json.Bad, std.sys.IoError } {
-    encode_responses_request_parts(config.model, config.max_tokens, messages, config.capabilities, config.thinking, config.thinking_effort, config.sampling_params, config.compat_supports_reasoning_effort, config.compat_supports_strict_mode, config.previous_response_id, config.deferred, config.deferred_window, is_responses_codex_provider(config.provider_id.clone()))?
+    encode_responses_request_parts(config.model, config.max_tokens, messages, config.capabilities, config.thinking, config.thinking_effort, config.sampling_params, config.compat_supports_reasoning_effort, config.compat_supports_strict_mode, config.previous_response_id, config.deferred, config.deferred_window, is_responses_codex_provider(config.provider_id))?
 }
 
 priv fn encode_responses_request_parts(model: str, max_tokens: u64, messages: [Message], caps: harness.tools.Capabilities, thinking: str, effort_override: str, sampling_params: str, supports_reasoning_effort: bool, strict_tools: bool, previous_response_id: str, background: bool, background_window: str, codex_store: bool) -> str fails { std.Malformed, std.json.Bad, std.sys.IoError } {
-    let instructions = joined_system_messages(messages)
     let effort = reasoning_effort(thinking, effort_override)
-    let out = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.with_capacity(wire_capacity_for(messages, 8192u64))
     out.push_str("{\"model\":")
-    wire_push_json(mut out, model)
-    if !instructions.is_empty() {
+    std.json.push_str(mut out, model)
+    if system_has_content(messages) {
         out.push_str(",\"instructions\":")
-        wire_push_json(mut out, instructions)
+        push_system_json(mut out, messages)
     }
     if max_tokens > 0u64 {
         out.push_str(",\"max_output_tokens\":")
@@ -2356,12 +2662,12 @@ priv fn encode_responses_request_parts(model: str, max_tokens: u64, messages: [M
     }
     if !effort.is_empty() && supports_reasoning_effort {
         out.push_str(",\"reasoning\":{\"effort\":")
-        wire_push_json(mut out, effort)
+        std.json.push_str(mut out, effort)
         out.push_byte('}')
     }
     if !previous_response_id.is_empty() {
         out.push_str(",\"previous_response_id\":")
-        wire_push_json(mut out, previous_response_id)
+        std.json.push_str(mut out, previous_response_id)
     }
     if background {
         out.push_str(",\"background\":true")
@@ -2370,7 +2676,7 @@ priv fn encode_responses_request_parts(model: str, max_tokens: u64, messages: [M
                 fail std.sys.io(std.sys.IoKind.Invalid, "unsupported deferred response completion window")
             }
             out.push_str(",\"background_options\":{\"completion_window\":")
-            wire_push_json(mut out, background_window)
+            std.json.push_str(mut out, background_window)
             out.push_byte('}')
         }
     }
@@ -2401,25 +2707,25 @@ priv fn encode_responses_request_parts(model: str, max_tokens: u64, messages: [M
                 let call = messages[call_at]
                 first = wire_next_field(mut out, first)
                 out.push_str("{\"type\":\"function_call\",\"call_id\":")
-                wire_push_json(mut out, call.id)
+                std.json.push_str(mut out, call.id)
                 out.push_str(",\"name\":")
-                wire_push_json(mut out, call.name)
+                std.json.push_str(mut out, call.name)
                 out.push_str(",\"arguments\":")
-                wire_push_json(mut out, object_text(call.arguments)?)
+                std.json.push_str(mut out, object_text(call.arguments)?)
                 out.push_byte('}')
             }
             continue
         }
-        if message.role is .Assistant && push_responses_reasoning_item(mut out, message.clone()) {
+        if message.role is .Assistant && push_responses_reasoning_item(mut out, message) {
             first = wire_next_field(mut out, first)
         }
         first = wire_next_field(mut out, first)
         if message.role is .ToolResult {
             out.push_str("{\"type\":\"function_call_output\",\"call_id\":")
-            wire_push_json(mut out, message.id)
+            std.json.push_str(mut out, message.id)
             out.push_str(",\"output\":")
             if message.images.is_empty() {
-                wire_push_json(mut out, message.content)
+                std.json.push_str(mut out, message.content)
             } else {
                 push_responses_input_parts(mut out, message)
                 out.push_byte('}')
@@ -2432,7 +2738,7 @@ priv fn encode_responses_request_parts(model: str, max_tokens: u64, messages: [M
             out.push_str("{\"type\":\"message\",\"role\":\"user\",\"content\":")
             if message.images.is_empty() {
                 out.push_str("[{\"type\":\"input_text\",\"text\":")
-                wire_push_json(mut out, message.content)
+                std.json.push_str(mut out, message.content)
                 out.push_str("}]}")
             } else {
                 push_responses_input_parts(mut out, message)
@@ -2460,7 +2766,7 @@ pub fn encode_responses_request(model: str, max_tokens: u64, messages: [Message]
 
 priv fn push_message_content(mut out: std.bytes.Bytes, message: Message, anthropic: bool) {
     if message.images.is_empty() {
-        wire_push_json(mut out, message.content)
+        std.json.push_str(mut out, message.content)
         return
     }
     out.push_byte('[')
@@ -2481,28 +2787,28 @@ priv fn push_message_content(mut out: std.bytes.Bytes, message: Message, anthrop
 
 priv fn push_openai_image_url(mut out: std.bytes.Bytes, image: ImageBlock) {
     out.push_str("{\"type\":\"image_url\",\"image_url\":{\"url\":")
-    wire_push_json(mut out, image_data_url(image))
+    std.json.push_str(mut out, image_data_url(image))
     out.push_str("}}")
 }
 
 priv fn push_anthropic_image_block(mut out: std.bytes.Bytes, image: ImageBlock) {
     out.push_str("{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":")
-    wire_push_json(mut out, image.mime_type)
+    std.json.push_str(mut out, image.mime_type)
     out.push_str(",\"data\":")
-    wire_push_json(mut out, image.data)
+    std.json.push_str(mut out, image.data)
     out.push_str("}}")
 }
 
 priv fn push_responses_image_part(mut out: std.bytes.Bytes, image: ImageBlock) {
     out.push_str("{\"type\":\"input_image\",\"image_url\":")
-    wire_push_json(mut out, image_data_url(image))
+    std.json.push_str(mut out, image_data_url(image))
     out.push_byte('}')
 }
 
 priv fn flush_openai_tool_media(mut out: std.bytes.Bytes, mut media: std.bytes.Bytes, first: bool) -> bool {
     if !first { out.push_byte(',') }
     out.push_str("{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":")
-    wire_push_json(mut out, "Attachments returned by tool call(s):")
+    std.json.push_str(mut out, "Attachments returned by tool call(s):")
     out.push_bytes(media.view_of())
     out.push_str("]}")
     media.clear()
@@ -2526,9 +2832,9 @@ pub fn encode_openai_request_for_config(config: ProviderConfig, messages: [Messa
 }
 
 priv fn encode_openai_request_parts(model: str, messages: [Message], caps: harness.tools.Capabilities, thinking: str, effort_override: str, sampling_params: str, max_tokens: u64, max_tokens_field: str, supports_developer_role: bool, supports_reasoning_effort: bool, strict_tools: bool, supports_usage_streaming: bool, thinking_format: str) -> str fails { std.Malformed } {
-    let out = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.with_capacity(wire_capacity_for(messages, 8192u64))
     out.push_str("{\"model\":")
-    wire_push_json(mut out, model)
+    std.json.push_str(mut out, model)
     out.push_str(",\"stream\":true")
     if supports_usage_streaming {
         out.push_str(",\"stream_options\":{\"include_usage\":true}")
@@ -2552,7 +2858,7 @@ priv fn encode_openai_request_parts(model: str, messages: [Message], caps: harne
             out.push_str(if thinking_enabled { "true" } else { "false" })
             if !effort.is_empty() && supports_reasoning_effort {
                 out.push_str(",\"reasoning_effort\":")
-                wire_push_json(mut out, effort)
+                std.json.push_str(mut out, effort)
             }
             out.push_byte('}')
         } else if thinking_format == "deepseek" || thinking_format == "ant-ling" || thinking_format == "zai" {
@@ -2565,13 +2871,13 @@ priv fn encode_openai_request_parts(model: str, messages: [Message], caps: harne
             out.push_byte('}')
         } else if thinking_format == "openrouter" && !effort.is_empty() && supports_reasoning_effort {
             out.push_str(",\"reasoning\":{\"effort\":")
-            wire_push_json(mut out, effort)
+            std.json.push_str(mut out, effort)
             out.push_byte('}')
         }
     }
     if !effort.is_empty() && supports_reasoning_effort && (thinking_format.is_empty() || thinking_format == "openai" || thinking_format == "deepseek" || thinking_format == "ant-ling" || thinking_format == "together") {
         out.push_str(",\"reasoning_effort\":")
-        wire_push_json(mut out, effort)
+        std.json.push_str(mut out, effort)
     }
     out.push_str(",\"messages\":[")
     let first = true
@@ -2588,24 +2894,22 @@ priv fn encode_openai_request_parts(model: str, messages: [Message], caps: harne
             first = wire_next_field(mut out, first)
             let start = at
             let (next_at, content) = assistant_tool_run(messages, at)
-            let calls = std.bytes.Bytes.new()
+            at = next_at
+            out.push_str("{\"role\":\"assistant\",\"content\":")
+            std.json.push_str(mut out, content)
+            out.push_str(",\"tool_calls\":[")
             let first_call = true
             for call_at in start..next_at {
                 let call = messages[call_at]
-                first_call = wire_next_field(mut calls, first_call)
-                calls.push_str("{\"id\":")
-                wire_push_json(mut calls, call.id)
-                calls.push_str(",\"type\":\"function\",\"function\":{\"name\":")
-                wire_push_json(mut calls, call.name)
-                calls.push_str(",\"arguments\":")
-                wire_push_json(mut calls, call.arguments)
-                calls.push_str("}}")
+                first_call = wire_next_field(mut out, first_call)
+                out.push_str("{\"id\":")
+                std.json.push_str(mut out, call.id)
+                out.push_str(",\"type\":\"function\",\"function\":{\"name\":")
+                std.json.push_str(mut out, call.name)
+                out.push_str(",\"arguments\":")
+                std.json.push_str(mut out, call.arguments)
+                out.push_str("}}")
             }
-            at = next_at
-            out.push_str("{\"role\":\"assistant\",\"content\":")
-            wire_push_json(mut out, content)
-            out.push_str(",\"tool_calls\":[")
-            out.push_bytes(calls.view_of())
             out.push_str("]}")
             continue
         }
@@ -2626,14 +2930,14 @@ priv fn encode_openai_request_parts(model: str, messages: [Message], caps: harne
         if message.role is .User && !message.images.is_empty() {
             push_message_content(mut out, message, false)
         } else {
-            wire_push_json(mut out, message.content)
+            std.json.push_str(mut out, message.content)
         }
         if message.role is .ToolResult {
             out.push_str(",\"tool_call_id\":")
-            wire_push_json(mut out, message.id)
+            std.json.push_str(mut out, message.id)
             for image in message.images.view_of() {
                 tool_media.push_byte(',')
-                push_openai_image_url(mut tool_media, image.clone())
+                push_openai_image_url(mut tool_media, image)
                 tool_media_count += 1u64
             }
         }
@@ -2661,7 +2965,7 @@ pub fn encode_anthropic_request_for(model: str, max_tokens: u64, messages: [Mess
 priv fn push_content_text_block(mut out: std.bytes.Bytes, text: str, first: bool) -> bool {
     if !first { out.push_byte(',') }
     out.push_str("{\"type\":\"text\",\"text\":")
-    wire_push_json(mut out, text)
+    std.json.push_str(mut out, text)
     out.push_byte('}')
     false
 }
@@ -2670,17 +2974,17 @@ priv fn push_anthropic_thinking_block(mut out: std.bytes.Bytes, message: Message
     if !message.redacted_thinking.is_empty() {
         if !first { out.push_byte(',') }
         out.push_str("{\"type\":\"redacted_thinking\",\"data\":")
-        wire_push_json(mut out, message.redacted_thinking)
+        std.json.push_str(mut out, message.redacted_thinking)
         out.push_byte('}')
         return false
     }
     if !message.thinking.is_empty() || !message.thinking_signature.is_empty() {
         if !first { out.push_byte(',') }
         out.push_str("{\"type\":\"thinking\",\"thinking\":")
-        wire_push_json(mut out, message.thinking)
+        std.json.push_str(mut out, message.thinking)
         if !message.thinking_signature.is_empty() {
             out.push_str(",\"signature\":")
-            wire_push_json(mut out, message.thinking_signature)
+            std.json.push_str(mut out, message.thinking_signature)
         }
         out.push_byte('}')
         return false
@@ -2705,9 +3009,9 @@ pub fn encode_anthropic_request_for_config(config: ProviderConfig, messages: [Me
 priv fn encode_anthropic_request_parts(model: str, max_tokens: u64, messages: [Message], caps: harness.tools.Capabilities, thinking: str, sampling_params: str, cache_ttl: str) -> str fails { std.Malformed, std.json.Bad, std.sys.IoError } {
     let budget = wire_thinking_budget(thinking, "", 512u64, 1024u64, 2048u64, 3072u64, 4096u64)
     let effective_max = if budget > 0u64 && max_tokens <= budget + 512u64 { budget + 1024u64 } else { max_tokens }
-    let out = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.with_capacity(wire_capacity_for(messages, 8192u64))
     out.push_str("{\"model\":")
-    wire_push_json(mut out, model)
+    std.json.push_str(mut out, model)
     out.push_str(",\"max_tokens\":")
     out.push_u64(effective_max)
     if budget > 0u64 {
@@ -2716,15 +3020,14 @@ priv fn encode_anthropic_request_parts(model: str, max_tokens: u64, messages: [M
         out.push_byte('}')
     }
     out.push_str(",\"system\":")
-    let system = joined_system_messages(messages)
-    if !cache_ttl.is_empty() && !system.is_empty() {
+    if !cache_ttl.is_empty() && system_has_content(messages) {
         out.push_str("[{\"type\":\"text\",\"text\":")
-        wire_push_json(mut out, system)
+        push_system_json(mut out, messages)
         out.push_str(",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":")
-        wire_push_json(mut out, cache_ttl)
+        std.json.push_str(mut out, cache_ttl)
         out.push_str("}}]")
     } else {
-        wire_push_json(mut out, system)
+        push_system_json(mut out, messages)
     }
     out.push_str(",\"stream\":true,\"messages\":[")
     let first = true
@@ -2749,9 +3052,9 @@ priv fn encode_anthropic_request_parts(model: str, max_tokens: u64, messages: [M
                 let call = messages[call_at]
                 first_block = wire_next_field(mut out, first_block)
                 out.push_str("{\"type\":\"tool_use\",\"id\":")
-                wire_push_json(mut out, call.id)
+                std.json.push_str(mut out, call.id)
                 out.push_str(",\"name\":")
-                wire_push_json(mut out, call.name)
+                std.json.push_str(mut out, call.name)
                 out.push_str(",\"input\":")
                 out.push_str(object_text(call.arguments)?)
                 out.push_str("}")
@@ -2768,7 +3071,7 @@ priv fn encode_anthropic_request_parts(model: str, max_tokens: u64, messages: [M
                 let result = messages[at]
                 first_block = wire_next_field(mut out, first_block)
                 out.push_str("{\"type\":\"tool_result\",\"tool_use_id\":")
-                wire_push_json(mut out, result.id)
+                std.json.push_str(mut out, result.id)
                 out.push_str(",\"content\":")
                 let is_error = result.content.starts_with("ERROR")
                 if !is_error && !result.images.is_empty() {
@@ -2779,15 +3082,15 @@ priv fn encode_anthropic_request_parts(model: str, max_tokens: u64, messages: [M
                     }
                     for image in result.images.view_of() {
                         first_part = wire_next_field(mut out, first_part)
-                        push_anthropic_image_block(mut out, image.clone())
+                        push_anthropic_image_block(mut out, image)
                     }
                     out.push_byte(']')
                 } else {
-                    wire_push_json(mut out, result.content)
+                    std.json.push_str(mut out, result.content)
                     if is_error {
                         for image in result.images.view_of() {
                             hoisted.push_byte(',')
-                            push_anthropic_image_block(mut hoisted, image.clone())
+                            push_anthropic_image_block(mut hoisted, image)
                             hoisted_count += 1u64
                         }
                     }
@@ -2804,7 +3107,7 @@ priv fn encode_anthropic_request_parts(model: str, max_tokens: u64, messages: [M
             continue
         }
         out.push_str("{\"role\":")
-        wire_push_json(mut out, if message.role is .User { "user" } else { "assistant" })
+        std.json.push_str(mut out, if message.role is .User { "user" } else { "assistant" })
         out.push_str(",\"content\":")
         if message.role is .User && !message.images.is_empty() {
             push_message_content(mut out, message, true)
@@ -2816,7 +3119,7 @@ priv fn encode_anthropic_request_parts(model: str, max_tokens: u64, messages: [M
             }
             out.push_byte(']')
         } else {
-            wire_push_json(mut out, message.content)
+            std.json.push_str(mut out, message.content)
         }
         out.push_byte('}')
         at += 1u64
@@ -2839,9 +3142,10 @@ priv fn provider_trim_slashes(text: str) -> str {
 }
 
 priv fn wire_percent_encode(value: str) -> str fails { std.Malformed } {
-    let out = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.with_capacity(value.len())
     let hex = "0123456789ABCDEF"
-    for byte in std.bytes.of_str(value) {
+    for index in 0..value.len() {
+        let byte = value.byte(index)
         let unreserved = (byte >= 'A' && byte <= 'Z') || (byte >= 'a' && byte <= 'z') || (byte >= '0' && byte <= '9') || byte == '-' || byte == '_' || byte == '.' || byte == '~'
         if unreserved {
             out.push_byte(byte)
@@ -2849,16 +3153,16 @@ priv fn wire_percent_encode(value: str) -> str fails { std.Malformed } {
             let hi = (byte >> 4u8).to_u64()
             let lo = (byte & 15u8).to_u64()
             out.push_byte(37u8)
-            out.push_str(hex[hi..hi + 1u64].clone())
-            out.push_str(hex[lo..lo + 1u64].clone())
+            out.push_byte(hex.byte(hi))
+            out.push_byte(hex.byte(lo))
         }
     }
     out.into_str()?
 }
 
 priv fn cloud_request_url(config: ProviderConfig) -> str fails { std.Malformed } {
-    let base = provider_trim_slashes(config.base_url.clone())
-    let model = wire_percent_encode(config.model.clone())?
+    let base = provider_trim_slashes(config.base_url)
+    let model = wire_percent_encode(config.model)?
     let url = ""
     if config.wire_kind is .Google {
         url = "${base}/models/${model}:streamGenerateContent?alt=sse"
@@ -2866,8 +3170,8 @@ priv fn cloud_request_url(config: ProviderConfig) -> str fails { std.Malformed }
         if base.contains("/projects/") || base.contains("/publishers/") {
             url = "${base}/models/${model}:streamGenerateContent?alt=sse"
         } else if !config.vertex_project.is_empty() {
-            let project = wire_percent_encode(config.vertex_project.clone())?
-            let location = if config.vertex_location.is_empty() { "us-central1" } else { wire_percent_encode(config.vertex_location.clone())? }
+            let project = wire_percent_encode(config.vertex_project)?
+            let location = if config.vertex_location.is_empty() { "us-central1" } else { wire_percent_encode(config.vertex_location)? }
             url = "${base}/projects/${project}/locations/${location}/publishers/google/models/${model}:streamGenerateContent?alt=sse"
         } else {
             url = "${base}/publishers/google/models/${model}:streamGenerateContent?alt=sse"
@@ -2881,7 +3185,7 @@ priv fn cloud_request_url(config: ProviderConfig) -> str fails { std.Malformed }
         } else {
             url.push("?api-version=")
         }
-        url.push(config.api_version.clone())
+        url.push(config.api_version)
     }
     url
 }
@@ -2891,7 +3195,7 @@ priv fn push_curl_auth_headers(mut args: Vec<str>, config: ProviderConfig) {
         args.push("--header")
         args.push("anthropic-version: 2023-06-01")
     }
-    if is_responses_codex_provider(config.provider_id.clone()) {
+    if is_responses_codex_provider(config.provider_id) {
         args.push("--header")
         args.push("originator: harness")
     }
@@ -2909,6 +3213,266 @@ priv fn push_curl_auth_headers(mut args: Vec<str>, config: ProviderConfig) {
     }
 }
 
+priv fn provider_request_url(config: ProviderConfig) -> str fails { std.sys.IoError, std.Malformed } {
+    if config.wire_kind is .Google || config.wire_kind is .Vertex || config.wire_kind is .Bedrock {
+        return cloud_request_url(config)?
+    }
+    let endpoint = if config.wire_kind is .Anthropic {
+        "messages"
+    } else if config.wire_kind is .Responses {
+        if is_responses_codex_provider(config.provider_id) {
+            let family = "co"
+            family.push("dex")
+            family.push("/responses")
+            family.clone()
+        } else { "responses" }
+    } else {
+        "chat/completions"
+    }
+    let joined_url = std.path.join(config.base_url, endpoint)
+    if !config.api_version.is_empty() { "${joined_url}?api-version=${config.api_version}" } else { joined_url }
+}
+
+priv struct NativeRequest {
+    url: NativeUrl
+    bytes: std.bytes.Bytes
+}
+
+priv fn native_auth_headers(config: ProviderConfig) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = Vec.new<str>()
+    if config.auth_file.is_empty() { return out }
+    let source = read_config_text(config.auth_file, "credential header is not UTF-8", "credential headers are invalid")?
+    let body_end = source.len() - 1u64
+    let line_start = 0u64
+    let line_count = 0u64
+    while line_start <= body_end {
+        let line_end = line_start
+        while line_end < body_end && source.byte(line_end) != 10u8 { line_end += 1u64 }
+        let raw_line: view str = source[line_start..line_end]
+        let line: view str = std.text.trim_view(raw_line)
+        if line.len() == 0u64 { fail std.sys.io(std.sys.IoKind.Denied, "credential header line is empty") }
+        let colon = 0u64
+        let found = false
+        for index in 0..line.len() {
+            if line.byte(index) == 58u8 {
+                colon = index
+                found = true
+                break
+            }
+        }
+        if !found || colon == 0u64 { fail std.sys.io(std.sys.IoKind.Invalid, "credential header is missing a colon") }
+        let name: view str = line[0..colon]
+        if !native_header_name_ok(name) { fail std.sys.io(std.sys.IoKind.Invalid, "credential header name is invalid") }
+        let raw_value: view str = line[colon + 1u64..]
+        let value: view str = std.text.trim_view(raw_value)
+        if value.len() == 0u64 { fail std.sys.io(std.sys.IoKind.Denied, "credential header value is empty") }
+        if !native_header_value_ok(value) { fail std.sys.io(std.sys.IoKind.Invalid, "credential header value is invalid") }
+        let header = ""
+        header.push(name)
+        header.push(": ")
+        header.push(value)
+        out.push(header)
+        line_count += 1u64
+        if line_count > 16u64 { fail std.sys.io(std.sys.IoKind.Denied, "credential header count is invalid") }
+        if line_end >= body_end { break }
+        line_start = line_end + 1u64
+    }
+    out
+}
+
+priv fn native_method_ok(method: str) -> bool {
+    if method.is_empty() || method.len() > 16u64 { return false }
+    for index in 0..method.len() {
+        let byte = method.byte(index)
+        let upper = byte >= 65u8 && byte <= 90u8
+        let lower = byte >= 97u8 && byte <= 122u8
+        if !upper && !lower { return false }
+    }
+    true
+}
+
+priv fn native_build_http_request(config: ProviderConfig, url: NativeUrl, method: str, body: str, auth: Vec<str>) -> std.bytes.Bytes {
+    let capacity = 256u64 + method.len() + url.target.len() + url.host_header.len() + body.len()
+    for header in auth.view_of() {
+        capacity += header.len() + 2u64
+    }
+    let out = std.bytes.Bytes.with_capacity(capacity)
+    out.push_str(method)
+    out.push_str(" ")
+    out.push_str(url.target)
+    out.push_str(" HTTP/1.1\r\nHost: ")
+    out.push_str(url.host_header)
+    out.push_str("\r\nAccept: */*\r\n")
+    if !body.is_empty() {
+        out.push_str("Content-Type: application/json\r\n")
+    }
+    out.push_str("Content-Length: ")
+    out.push_u64(body.len())
+    out.push_str("\r\nConnection: close\r\n")
+    if config.kind is .Anthropic {
+        out.push_str("anthropic-version: 2023-06-01\r\n")
+    }
+    if is_responses_codex_provider(config.provider_id) {
+        out.push_str("originator: harness\r\n")
+    }
+    for header in auth.view_of() {
+        out.push_str(header)
+        out.push_str("\r\n")
+    }
+    out.push_str("\r\n")
+    out.push_str(body)
+    out
+}
+
+priv fn native_config_allowed(config: ProviderConfig) -> bool {
+    if config.kind is .Fake { return false }
+    if !config.extension_stream_extension.is_empty() { return false }
+    if !config.signing_file.is_empty() { return false }
+    if !config.extra_headers.is_empty() { return false }
+    if config.wire_kind is .Google || config.wire_kind is .Vertex || config.wire_kind is .Bedrock { return false }
+    true
+}
+
+priv fn native_transport_url(config: ProviderConfig) -> Option<NativeUrl> {
+    if !native_config_allowed(config) { return .None }
+    let url_opt: Option<str> = try {
+        .Some(provider_request_url(config)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    let .Some(url) = url_opt else { return .None }
+    native_loopback_url(url)
+}
+
+priv fn native_prepare_url_request(config: ProviderConfig, url: NativeUrl, method: str, body: str) -> Option<NativeRequest> needs { std.sys.Fs } {
+    let auth_opt: Option<Vec<str>> = try {
+        .Some(native_auth_headers(config)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(auth) = auth_opt else { return .None }
+    let bytes = native_build_http_request(config, url, method, body, auth)
+    .Some(NativeRequest { url: url.clone(), bytes })
+}
+
+priv fn native_prepare_request(config: ProviderConfig, body: str) -> Option<NativeRequest> needs { std.sys.Fs } {
+    let url_opt = native_transport_url(config)
+    let .Some(url) = url_opt else { return .None }
+    native_prepare_url_request(config, url, "POST", body)
+}
+
+priv fn native_prepare_raw_request(config: ProviderConfig, method: str, url: str, body: str) -> Option<NativeRequest> needs { std.sys.Fs } {
+    if !native_config_allowed(config) { return .None }
+    if !native_method_ok(method) { return .None }
+    let target_opt = native_loopback_url(url)
+    let .Some(target) = target_opt else { return .None }
+    native_prepare_url_request(config, target, method, body)
+}
+
+priv fn native_start_client(config: ProviderConfig, request: NativeRequest) -> NativeHttpClient needs { std.os.Libc } {
+    let timeout_ns = config.timeout_ns
+    let has_deadline = timeout_ns > 0u64
+    let deadline_ns = native_http_deadline(timeout_ns)
+    let raw = native_http_send_until(request.url.host, request.url.port, request.bytes.view_of(), deadline_ns, has_deadline)
+    let fd = if raw >= 0i64 { raw.to_i32() } else { -1i32 }
+    let timed_out = raw == NATIVE_HTTP_TIMEOUT
+    let failed = raw < 0i64
+    let error = if timed_out {
+        "provider timeout"
+    } else if failed {
+        "provider connection failed"
+    } else {
+        ""
+    }
+    NativeHttpClient {
+        fd,
+        decoder: NativeHttpDecoder.new(),
+        scratch: std.bytes.Bytes.zeroed(NATIVE_HTTP_READ_CHUNK),
+        body: std.bytes.Bytes.new(),
+        deadline_ns,
+        timed_out,
+        failed,
+        error,
+    }
+}
+
+priv fn native_http_raw_request(config: ProviderConfig, request: NativeRequest, max_bytes: u64) -> RawHttpResponse needs { std.os.Libc } fails { std.sys.IoError } {
+    let timeout_ns = config.timeout_ns
+    let has_deadline = timeout_ns > 0u64
+    let deadline_ns = native_http_deadline(timeout_ns)
+    let raw = native_http_send_until(request.url.host, request.url.port, request.bytes.view_of(), deadline_ns, has_deadline)
+    if raw < 0i64 {
+        if raw == NATIVE_HTTP_TIMEOUT {
+            fail std.sys.io(std.sys.IoKind.Invalid, "provider request timed out")
+        }
+        fail std.sys.io(std.sys.IoKind.Invalid, "provider request write failed")
+    }
+    let fd = raw.to_i32()
+    defer native_http_close(fd)
+    let decoder = NativeHttpDecoder.new()
+    let body = std.bytes.Bytes.new()
+    let read_buf: [u8; 16384] = [0u8; 16384]
+    loop {
+        let wait = if deadline_ns > 0u64 {
+            let now = std.perf.now_ns()
+            if now >= deadline_ns {
+                fail std.sys.io(std.sys.IoKind.Invalid, "provider request timed out")
+            }
+            deadline_ns - now
+        } else {
+            POLL_NS
+        }
+        let read = native_http_read(fd, mut read_buf, wait)
+        if read > 0i64 {
+            let count = read.to_u64()
+            try {
+                decoder.consume(read_buf[0..count], mut body)?
+            } catch {
+                _ => fail std.sys.io(std.sys.IoKind.Invalid, "provider response is malformed")
+            }
+            if body.len() > max_bytes {
+                fail std.sys.io(std.sys.IoKind.Invalid, "provider response exceeded its bound")
+            }
+            if decoder.phase is .Done { break }
+            continue
+        }
+        if read == 0i64 {
+            let _ = decoder.finish_eof()?
+            break
+        }
+        if read == NATIVE_HTTP_TIMEOUT || read == NATIVE_HTTP_PENDING {
+            if deadline_ns > 0u64 && std.perf.now_ns() >= deadline_ns {
+                fail std.sys.io(std.sys.IoKind.Invalid, "provider request timed out")
+            }
+            continue
+        }
+        fail std.sys.io(std.sys.IoKind.Invalid, "provider request read failed")
+    }
+    if decoder.status == 0u64 {
+        fail std.sys.io(std.sys.IoKind.Invalid, "provider response status is missing")
+    }
+    let text_opt: Option<str> = try {
+        .Some(body.to_str()?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    let .Some(text) = text_opt else {
+        fail std.sys.io(std.sys.IoKind.Invalid, "provider response is not UTF-8")
+    }
+    if text.len() > max_bytes {
+        fail std.sys.io(std.sys.IoKind.Invalid, "provider response exceeded its bound")
+    }
+    RawHttpResponse { status: decoder.status, body: text }
+}
+
+priv fn native_close_client(mut client: NativeHttpClient) needs { std.os.Libc } {
+    if client.fd >= 0i32 {
+        native_http_close(client.fd)
+        client.fd = -1i32
+    }
+}
+
 priv fn curl_command(config: ProviderConfig) -> std.sys.Command fails { std.sys.IoError, std.Malformed } {
     if !config.extension_stream_extension.is_empty() {
         if config.extension_stream_manager.is_empty() { fail std.sys.io(std.sys.IoKind.NotFound, "extension provider manager is unavailable") }
@@ -2920,36 +3484,22 @@ priv fn curl_command(config: ProviderConfig) -> std.sys.Command fails { std.sys.
         std.sys.timeout(mut cmd, config.timeout_ns)
         return cmd
     }
-    let url = if config.wire_kind is .Google || config.wire_kind is .Vertex || config.wire_kind is .Bedrock {
-        cloud_request_url(config.clone())?
-    } else {
-        let endpoint = if config.wire_kind is .Anthropic {
-            "messages"
-        } else if config.wire_kind is .Responses {
-            if is_responses_codex_provider(config.provider_id.clone()) {
-                let family = "co"
-                family.push("dex")
-                family.push("/responses")
-                family.clone()
-            } else { "responses" }
-        } else {
-            "chat/completions"
-        }
-        let joined_url = std.path.join(config.base_url, endpoint)
-        if !config.api_version.is_empty() { "${joined_url}?api-version=${config.api_version}" } else { joined_url }
-    }
+    let url = provider_request_url(config)?
     let args = Vec.new<str>()
-    for arg in ["-i", "PATH=/usr/local/bin:/usr/bin:/bin", "HOME=/nonexistent", "LANG=C.UTF-8", "TZ=UTC", "/usr/bin/curl", "--disable"] {
-        args.push(arg.clone())
-    }
-    for arg in ["--globoff", "--silent", "--show-error", "--no-buffer", "--noproxy", "127.0.0.1,localhost", "--max-redirs", "0", "--proto", "=https,http", "--request", "POST", "--header", "Content-Type: application/json"] {
+    for arg in ["--disable", "--globoff", "--silent", "--show-error", "--no-buffer", "--noproxy", "127.0.0.1,localhost", "--max-redirs", "0", "--proto", "=https,http", "--request", "POST", "--header", "Content-Type: application/json"] {
         args.push(arg.clone())
     }
     push_curl_auth_headers(mut args, config)
     for arg in ["--data-binary", "@-", "--write-out", "%{stderr}%{http_code}", url] {
         args.push(arg.clone())
     }
-    let cmd = harness.process.command("/usr/bin/env", args.view_of())
+    let env = Vec.new<str>()
+    env.push("PATH=/usr/local/bin:/usr/bin:/bin")
+    env.push("HOME=/nonexistent")
+    env.push("LANG=C.UTF-8")
+    env.push("TZ=UTC")
+    let cmd = harness.process.command("/usr/bin/curl", args.view_of())
+    cmd.env = .Some(env)
     std.sys.timeout(mut cmd, config.timeout_ns)
     cmd
 }
@@ -2990,15 +3540,19 @@ pub struct RawHttpResponse {
 
 /// Bounded fixed-host JSON transport shared by image generation and deferred
 /// response retrieval. Secrets stay in the configured mode-0600 header file.
-pub fn provider_http_request(config: ProviderConfig, method: str, url: str, body: str, max_bytes: u64) -> RawHttpResponse needs { std.sys.Process } fails { std.sys.IoError } {
+pub fn provider_http_request(config: ProviderConfig, method: str, url: str, body: str, max_bytes: u64) -> RawHttpResponse needs { std.sys.Process, std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
     if !harness.webcontract.valid_url(url, true) {
         fail std.sys.io(std.sys.IoKind.Invalid, "provider URL is invalid")
     }
     if max_bytes == 0u64 || max_bytes > MAX_IMAGE_TRANSPORT_BYTES {
         fail std.sys.io(std.sys.IoKind.Invalid, "provider response bound is invalid")
     }
+    let native_request = native_prepare_raw_request(config, method, url, body)
+    if native_request is .Some(request) {
+        return native_http_raw_request(config, request, max_bytes)?
+    }
     let args = Vec.new<str>()
-    for arg in ["-i", "PATH=/usr/local/bin:/usr/bin:/bin", "HOME=/nonexistent", "LANG=C.UTF-8", "LC_ALL=C.UTF-8", "TZ=UTC", "/usr/bin/curl", "--disable", "--globoff", "--silent", "--show-error", "--no-buffer", "--noproxy", "127.0.0.1,localhost,::1", "--max-redirs", "0", "--proto", "=https,http", "--max-time", "60", "--write-out", "\n%{http_code}", "--request"] {
+    for arg in ["--disable", "--globoff", "--silent", "--show-error", "--no-buffer", "--noproxy", "127.0.0.1,localhost,::1", "--max-redirs", "0", "--proto", "=https,http", "--max-time", "60", "--write-out", "\n%{http_code}", "--request"] {
         args.push(arg.clone())
     }
     args.push(method.clone())
@@ -3008,7 +3562,14 @@ pub fn provider_http_request(config: ProviderConfig, method: str, url: str, body
     }
     push_curl_auth_headers(mut args, config)
     wire_push_body_url(mut args, body, url)
-    let cmd = harness.process.command("/usr/bin/env", args.view_of())
+    let env = Vec.new<str>()
+    env.push("PATH=/usr/local/bin:/usr/bin:/bin")
+    env.push("HOME=/nonexistent")
+    env.push("LANG=C.UTF-8")
+    env.push("LC_ALL=C.UTF-8")
+    env.push("TZ=UTC")
+    let cmd = harness.process.command("/usr/bin/curl", args.view_of())
+    cmd.env = .Some(env)
     std.sys.timeout(mut cmd, config.timeout_ns)
     let out = match wire_run_piped(move cmd, body, config.timeout_ns, max_bytes + 32u64)? {
         .Complete { bytes, timed_out, .. } => {
@@ -3035,7 +3596,7 @@ pub fn provider_http_request(config: ProviderConfig, method: str, url: str, body
 
 pub const MAX_IMAGE_TRANSPORT_BYTES: u64 = 24u64 * 1024u64 * 1024u64
 
-pub fn fetch_deferred_response(config: ProviderConfig, move handle: DeferredHandle) -> DeferredPoll needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+pub fn fetch_deferred_response(config: ProviderConfig, move handle: DeferredHandle) -> DeferredPoll needs { std.sys.Process, std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     if !DeferredHandle.valid(handle) {
         fail std.sys.io(std.sys.IoKind.Invalid, "deferred response handle is invalid")
     }
@@ -3071,7 +3632,7 @@ pub fn fetch_deferred_response(config: ProviderConfig, move handle: DeferredHand
     }
     let event = std.bytes.Bytes.new()
     event.push_str("{\"type\":")
-    wire_push_json(mut event, event_kind)
+    std.json.push_str(mut event, event_kind)
     event.push_str(",\"response\":")
     event.push_str(response.body.trim())
     event.push_byte('}')

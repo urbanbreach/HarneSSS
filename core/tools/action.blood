@@ -16,6 +16,7 @@ pub struct Action {
     pub exact: str
     pub ask: bool
     pub kind: ActionKind
+    pub outside: bool = false
 }
 
 @derive(Eq)
@@ -176,7 +177,7 @@ pub fn parse_action_for_with_options(workspace: str, requested_name: str, argume
         return Action { name: "write_file", exact, ask: true, kind: .Write { path, content, old_str } }
     }
     if name == "shell" {
-        allow_fields(root, ["command", "cwd", "env", "timeout_ms", "max_output_bytes"])?
+        allow_fields(root, ["command", "cwd", "env", "timeout_ms", "max_output_bytes", "outside"])?
         let command = root.field("command")?.as_str()?
         if command.is_empty() || command.len() > MAX_SHELL_COMMAND || shell_has_nul(command) {
             fail std.sys.io(std.sys.IoKind.Invalid, "shell command is empty, too large, or contains NUL")
@@ -195,12 +196,13 @@ pub fn parse_action_for_with_options(workspace: str, requested_name: str, argume
             .None => Vec.new<EnvEntry>(),
             .Some(value) => parse_env(value)?,
         }
+        let outside = (json_optional_bool(root, "outside")?) ?? false
         let environment = ""
         for entry in env.view_of() {
             environment.push("${entry.key}=${entry.value}\n")
         }
         let exact = "shell cwd=${cwd.resolved} timeout_ms=${timeout_ms} max_output_bytes=${max_output_bytes}\n${environment}${command}"
-        return Action { name: "shell", exact, ask: true, kind: .Shell { cwd, command, env, timeout_ms, max_output_bytes } }
+        return Action { name: "shell", exact, ask: true, kind: .Shell { cwd, command, env, timeout_ms, max_output_bytes }, outside }
     }
     if name == "search" {
         require_capability(caps, name)?
@@ -360,16 +362,36 @@ priv fn write_action(workspace: str, move path: ResolvedPath, move content: str,
     Completion { content: "${verb} ${result.path} (${result.bytes} bytes)", uncertain: false }
 }
 
-priv fn shell_action(workspace: str, move cwd: ResolvedPath, move command: str, env: Vec<EnvEntry>, timeout_ms: u64, max_output_bytes: u64) -> ActionStart needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
-    if !resolution_matches(same_resolution(workspace, cwd, "shell")) {
-        return .Complete { completion: Completion { content: "ERROR shell cwd changed after approval", uncertain: false } }
-    }
+priv fn shell_action(workspace: str, move cwd: ResolvedPath, move command: str, env: Vec<EnvEntry>, timeout_ms: u64, max_output_bytes: u64, fence_hex: str) -> ActionStart needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
     let pinned: std.os.DirFd = try {
-        if cwd.resolved == "/" {
-            open_root_nofollow("/", cwd.resolved)?
-        } else {
-            let root: std.os.DirFd = open_root_nofollow("/", cwd.resolved)?
-            walk_dir_at(move root, cwd.resolved, cwd.resolved)?
+        match same_resolution(workspace, cwd, "shell") {
+            .Changed => return .Complete { completion: Completion { content: "ERROR shell cwd changed after approval", uncertain: false } },
+            .Verified { parent, resolved } => {
+                if resolved.resolved == "/" {
+                    parent
+                } else {
+                    let leaf_bytes: [u8] = resolved.leaf
+                    let next: std.os.DirFd = try {
+                        std.os.validate_single_leaf_bytes_in(std.os.windows(), leaf_bytes)?
+                        parent.open_dir_at_nofollow_bytes(leaf_bytes)?
+                    } catch {
+                        std.os.Errno { code } => {
+                            close_dir(move parent)
+                            fail std.sys.io_of(code, resolved.resolved)
+                        },
+                    }
+                    close_dir(move parent)
+                    next
+                }
+            },
+            .LegacyFallback { resolved } => {
+                if resolved.resolved == "/" {
+                    open_root_nofollow("/", resolved.resolved)?
+                } else {
+                    let root: std.os.DirFd = open_root_nofollow("/", resolved.resolved)?
+                    walk_dir_at(move root, resolved.resolved, resolved.resolved)?
+                }
+            },
         }
     } catch {
         std.sys.IoError { kind, path: error_path } => return .Complete { completion: Completion { content: "ERROR ${kind.message()}: ${error_path}", uncertain: false } },
@@ -379,7 +401,11 @@ priv fn shell_action(workspace: str, move cwd: ResolvedPath, move command: str, 
         return .Complete { completion: Completion { content: "ERROR shell cwd changed after approval", uncertain: false } }
     }
     let session = try {
-        start_shell(cwd.resolved, move pinned, move command, env, timeout_ms, max_output_bytes)?
+        if fence_hex.is_empty() {
+            start_shell(cwd.resolved, move pinned, move command, env, timeout_ms, max_output_bytes)?
+        } else {
+            start_shell_fenced(cwd.resolved, move pinned, move command, env, timeout_ms, max_output_bytes, fence_hex)?
+        }
     } catch {
         std.sys.IoError { kind, path: error_path } => return .Complete { completion: Completion { content: "ERROR ${kind.message()}: ${error_path}", uncertain: false } },
     }
@@ -410,12 +436,7 @@ priv fn capability_action(workspace: str, request: CapabilityRequest, spawn: Cap
     }
 }
 
-/// Execute only after the per-action decision. `approved` is deliberately required even though
-/// the agent state machine also checks it, so a missed UI/CLI decision fails closed.
-pub fn start_action_for(workspace: str, move action: Action, approved: bool, caps: Capabilities, spawn: CapabilitySpawn) -> ActionStart needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
-    if action.ask && !approved {
-        return .Complete { completion: Completion { content: "ERROR permission denied", uncertain: false } }
-    }
+priv fn dispatch_action(workspace: str, move action: Action, caps: Capabilities, spawn: CapabilitySpawn, fence_hex: str) -> ActionStart needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
     if action.kind is .Capability && !caps.enabled(action.name) {
         return .Complete { completion: Completion { content: "ERROR tool is disabled by configuration", uncertain: false } }
     }
@@ -424,10 +445,48 @@ pub fn start_action_for(workspace: str, move action: Action, approved: bool, cap
         .Read { path } => .Complete { completion: read_action(workspace, move path) },
         .List { path, limit } => .Complete { completion: list_action(workspace, move path, limit) },
         .Write { path, content, old_str } => .Complete { completion: write_action(workspace, move path, move content, move old_str) },
-        .Shell { cwd, command, env, timeout_ms, max_output_bytes } => shell_action(workspace, move cwd, move command, env, timeout_ms, max_output_bytes),
+        .Shell { cwd, command, env, timeout_ms, max_output_bytes } => shell_action(workspace, move cwd, move command, env, timeout_ms, max_output_bytes, fence_hex),
         .Capability { request } => capability_action(workspace, request, spawn),
         .ToolSearch { query, limit } => .Complete { completion: Completion { content: search_deferred_mcp(caps, query, limit), uncertain: false } },
     }
+}
+
+/// Execute only after the per-action decision. `approved` is deliberately required even though
+/// the agent state machine also checks it, so a missed UI/CLI decision fails closed.
+pub fn start_action_for(workspace: str, move action: Action, approved: bool, caps: Capabilities, spawn: CapabilitySpawn) -> ActionStart needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
+    if action.ask && !approved {
+        return .Complete { completion: Completion { content: "ERROR permission denied", uncertain: false } }
+    }
+    dispatch_action(workspace, move action, caps, spawn, "")
+}
+
+/// Execute a shell action using the sandbox place decision and a precomputed
+/// fence spec; non-shell actions keep the existing unfenced semantics and
+/// approval checks.
+pub fn start_action_with_fence(workspace: str, move action: Action, approved: bool, caps: Capabilities, spawn: CapabilitySpawn, place: harness.sandbox.Place, fence_hex: str) -> ActionStart needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
+    if place.deny {
+        return .Complete { completion: Completion { content: "ERROR permission denied", uncertain: false } }
+    }
+    if action.kind is .Shell {
+        if place.ask && !approved {
+            return .Complete { completion: Completion { content: "ERROR permission denied", uncertain: false } }
+        }
+        return dispatch_action(workspace, move action, caps, spawn, fence_hex)
+    }
+    if action.ask && !approved {
+        return .Complete { completion: Completion { content: "ERROR permission denied", uncertain: false } }
+    }
+    dispatch_action(workspace, move action, caps, spawn, "")
+}
+
+/// Execute a shell action using the sandbox place decision; non-shell actions
+/// keep the existing unfenced semantics and approval checks.
+pub fn start_action_with_place(workspace: str, move action: Action, approved: bool, caps: Capabilities, spawn: CapabilitySpawn, place: harness.sandbox.Place, level: harness.sandbox.Level) -> ActionStart needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.os.Libc } {
+    let fence_hex = ""
+    if !place.deny && action.kind is .Shell && !(place.ask && !approved) && !(level is .Off) && !(place.kind is .Open) {
+        fence_hex = harness.sandbox.fence_spec(level, place.kind, workspace)
+    }
+    start_action_with_fence(workspace, move action, approved, caps, spawn, place, fence_hex)
 }
 
 pub fn start_action(workspace: str, move action: Action, approved: bool) -> ActionStart needs { std.sys.Process, std.sys.Fs, std.os.Libc } {

@@ -400,7 +400,7 @@ def test_prompt_injection_confinement():
     check("selected kind-2 prompt text never reaches the ordinary provider request",
           "PROMPT-ONLY-INJECTION-MARKER" not in last_text())
     tools = baseline_tools = tool_names(last_body())
-    check("injection does not change the advertised capability set", tools == {"bread", "blist", "bwrite", "bshell"}, tools)
+    check("injection does not change the advertised capability set", tools == {"bread", "blist", "bwrite", "bshell", "task"}, tools)
     result = case.ask("escape", yes=True)
     rows = json_lines(result.stdout)
     escaped = os.path.realpath(case.root / "escape")

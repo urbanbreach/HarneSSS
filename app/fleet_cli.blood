@@ -1,0 +1,1254 @@
+namespace harness.app
+
+priv const MAX_ITEMS_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+priv const PATCH_PRINT_MAX: u64 = 65_536u64
+
+pub const FLEET_HELP: str = """
+usage:
+  harness each [OPTIONS] <prompt>
+  harness race [OPTIONS] <prompt>
+
+Each reads work items from stdin (NUL-separated if the input contains a NUL
+byte, otherwise one item per line; trailing CR is stripped and empty lines are
+skipped) and runs the prompt once per item. Race runs isolated tries of the
+same prompt and keeps the first passing --check result (or the smallest passing
+patch with --smallest).
+
+Options:
+  -j, --jobs N              Parallel workers (each default 8; race tries default 3)
+  -n, --tries N             Alias for --jobs (race tries)
+      --isolated            Each: run every item in an isolated copy and collect patches
+      --check CMD           Shell command that must exit 0 (required for race)
+      --retries N           Retry a failed check N times (default 1)
+      --smallest            Race: wait for every try and pick the smallest passing patch
+      --prove               Require the base tree to fail --check before running
+      --replay PATCH        Replay an existing patch against --check
+      --timeout DURATION    Per-attempt timeout (e.g. 90s, 15m, 2h, or plain ms; default 600s)
+      --max-time DURATION   Overall time limit (same format; 0 disables)
+      --max-cost USD        Overall cost limit in dollars (e.g. 0.50; 0 disables)
+      --json                Emit one JSON object per row plus a final outcome object
+  -y, --yes                 Approve race patch application without asking
+      --apply               Each: apply passing isolated row patches with git apply
+  -c, --continue            Each: skip items recorded as done in the state journal
+      --fake                Use the local fake provider
+      --provider NAME       Provider override
+      --model NAME          Model override
+      --base-url URL        Provider base URL override
+      --api-key KEY         Provider API key override
+      --permission-mode MODE  ask|auto-edit|auto|read-only
+      --sandbox LEVEL       on|offline|off
+  -h, --help                Show this help
+      --                    End option parsing; remaining words are the prompt
+"""
+
+priv struct FleetFlags {
+    race: bool = false
+    help: bool = false
+    prompt: str = ""
+    check: str = ""
+    jobs: u64 = 0u64
+    isolated: bool = false
+    retries: u64 = 1u64
+    smallest: bool = false
+    prove: bool = false
+    replay_patch: str = ""
+    timeout_ms: u64 = 600_000u64
+    max_time_ms: u64 = 0u64
+    max_cost_micros: u64 = 0u64
+    json: bool = false
+    yes: bool = false
+    apply: bool = false
+    continue_journal: bool = false
+    fake: bool = false
+    provider: Option<str> = .None
+    model: Option<str> = .None
+    base_url: Option<str> = .None
+    api_key: Option<str> = .None
+}
+
+priv fn shq(text: str) -> str {
+    let out = "'"
+    out.push(text.replace("'", "'\\''"))
+    out.push("'")
+    out
+}
+
+priv fn out_line(text: str) needs { std.sys.Stdio } {
+    let written: Option<()> = try std.sys.Stdio.write_out(text)
+    let _ = written
+}
+
+priv fn fleet_usage_error(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("harness: ${message}")
+    std.sys.Stdio.eprintln("usage: harness each [OPTIONS] <prompt>")
+    std.sys.Stdio.eprintln("       harness race [OPTIONS] <prompt>")
+    std.sys.Stdio.eprintln("try 'harness each --help' or 'harness race --help' for options")
+    2u8
+}
+
+priv fn take_value(args: [str], index: u64, long: str, short: str) -> Option<(str, u64)> {
+    let arg = args[index]
+    if arg == long || (!short.is_empty() && arg == short) {
+        if index + 1u64 >= args.len() { return .None }
+        let value = args[index + 1u64].clone()
+        if value.is_empty() { return .None }
+        return .Some((value, index + 2u64))
+    }
+    if !long.is_empty() && arg.starts_with("${long}=") {
+        let value = arg[long.len() + 1u64..].clone()
+        if value.is_empty() { return .None }
+        return .Some((value, index + 1u64))
+    }
+    .None
+}
+
+priv fn parse_u64_option(raw: str) -> Option<u64> {
+    let parsed: Option<u64> = try {
+        .Some(std.num.parse_u64(raw)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    parsed
+}
+
+priv fn parse_duration_option(raw: str) -> Option<u64> {
+    let text = raw.trim()
+    if text.is_empty() { return .None }
+    let number_text = ""
+    let multiplier = 1u64
+    if text.ends_with("ms") {
+        if text.len() <= 2u64 { return .None }
+        number_text = text[0..text.len() - 2u64].clone()
+        multiplier = 1u64
+    } else if text.ends_with("s") {
+        if text.len() <= 1u64 { return .None }
+        number_text = text[0..text.len() - 1u64].clone()
+        multiplier = 1_000u64
+    } else if text.ends_with("m") {
+        if text.len() <= 1u64 { return .None }
+        number_text = text[0..text.len() - 1u64].clone()
+        multiplier = 60_000u64
+    } else if text.ends_with("h") {
+        if text.len() <= 1u64 { return .None }
+        number_text = text[0..text.len() - 1u64].clone()
+        multiplier = 3_600_000u64
+    } else {
+        number_text = text.clone()
+        multiplier = 1u64
+    }
+    let .Some(value) = parse_u64_option(number_text) else { return .None }
+    if value > std.u64.MAX / multiplier { return .None }
+    .Some(value * multiplier)
+}
+
+priv fn all_digits(text: str) -> bool {
+    if text.is_empty() { return false }
+    let index = 0u64
+    while index < text.len() {
+        let byte = text.byte(index)
+        if byte < 48u8 || byte > 57u8 { return false }
+        index += 1u64
+    }
+    true
+}
+
+priv fn pow10(exp: u64) -> u64 {
+    let value = 1u64
+    let index = 0u64
+    while index < exp {
+        value *= 10u64
+        index += 1u64
+    }
+    value
+}
+
+priv fn parse_cost_option(raw: str) -> Option<u64> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .None }
+    let text = if trimmed.starts_with("$") { trimmed[1u64..].trim().clone() } else { trimmed.clone() }
+    if text.is_empty() { return .None }
+    let dot: Option<u64> = try {
+        .Some(text.find(".")?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    let whole_text = ""
+    let frac_text = ""
+    match dot {
+        .Some(position) => {
+            whole_text = text[0..position].clone()
+            frac_text = text[position + 1u64..].clone()
+            if frac_text.is_empty() { return .None }
+        },
+        .None => {
+            whole_text = text.clone()
+            frac_text = ""
+        },
+    }
+    if whole_text.is_empty() && frac_text.is_empty() { return .None }
+    if !whole_text.is_empty() && !all_digits(whole_text) { return .None }
+    if !frac_text.is_empty() && !all_digits(frac_text) { return .None }
+    let whole = if whole_text.is_empty() { 0u64 } else {
+        let .Some(value) = parse_u64_option(whole_text) else { return .None }
+        value
+    }
+    if frac_text.len() > 6u64 { return .None }
+    let frac = if frac_text.is_empty() { 0u64 } else {
+        let .Some(value) = parse_u64_option(frac_text) else { return .None }
+        value
+    }
+    if whole > std.u64.MAX / 1_000_000u64 { return .None }
+    let whole_micros = whole * 1_000_000u64
+    let scale = pow10(6u64 - frac_text.len())
+    if frac > 0u64 && frac > (std.u64.MAX - whole_micros) / scale { return .None }
+    .Some(whole_micros + frac * scale)
+}
+
+priv fn parse_fleet_args(args: [str]) -> Option<(FleetFlags, CliPermissionOptions)> {
+    if args.len() == 0u64 { return .None }
+    let flags = FleetFlags { race: args[0] == "race" }
+    let permission_options = CliPermissionOptions {}
+    let prompt_parts = Vec.new<str>()
+    let stopped = false
+    let index = 1u64
+    while index < args.len() {
+        let arg = args[index]
+        if stopped {
+            prompt_parts.push(arg.clone())
+            index += 1u64
+            continue
+        }
+        if arg == "--" {
+            stopped = true
+            index += 1u64
+            continue
+        }
+        if !arg.starts_with("-") || arg == "-" {
+            stopped = true
+            prompt_parts.push(arg.clone())
+            index += 1u64
+            continue
+        }
+        if arg == "--help" || arg == "-h" {
+            flags.help = true
+            return .Some((flags, permission_options))
+        }
+        if arg == "--isolated" {
+            flags.isolated = true
+            index += 1u64
+            continue
+        }
+        if arg == "--smallest" {
+            flags.smallest = true
+            index += 1u64
+            continue
+        }
+        if arg == "--prove" {
+            flags.prove = true
+            index += 1u64
+            continue
+        }
+        if arg == "--json" {
+            flags.json = true
+            index += 1u64
+            continue
+        }
+        if arg == "--yes" || arg == "-y" {
+            flags.yes = true
+            index += 1u64
+            continue
+        }
+        if arg == "--apply" {
+            flags.apply = true
+            index += 1u64
+            continue
+        }
+        if arg == "--continue" || arg == "-c" {
+            flags.continue_journal = true
+            index += 1u64
+            continue
+        }
+        if arg == "--fake" {
+            flags.fake = true
+            index += 1u64
+            continue
+        }
+        if is_permission_mode_option(arg) {
+            let .Some(next) = parse_permission_mode_option(mut permission_options, args, index, true) else { return .None }
+            index = next
+            continue
+        }
+        if is_sandbox_option(arg) {
+            let .Some(next) = parse_sandbox_option(mut permission_options, args, index, true) else { return .None }
+            index = next
+            continue
+        }
+        if arg == "-j" || arg == "--jobs" || arg.starts_with("--jobs=") {
+            let .Some((raw, next)) = take_value(args, index, "--jobs", "-j") else { return .None }
+            let .Some(value) = parse_u64_option(raw) else { return .None }
+            flags.jobs = value
+            index = next
+            continue
+        }
+        if arg == "-n" || arg == "--tries" || arg.starts_with("--tries=") {
+            let .Some((raw, next)) = take_value(args, index, "--tries", "-n") else { return .None }
+            let .Some(value) = parse_u64_option(raw) else { return .None }
+            flags.jobs = value
+            index = next
+            continue
+        }
+        if arg == "--retries" || arg.starts_with("--retries=") {
+            let .Some((raw, next)) = take_value(args, index, "--retries", "") else { return .None }
+            let .Some(value) = parse_u64_option(raw) else { return .None }
+            flags.retries = value
+            index = next
+            continue
+        }
+        if arg == "--check" || arg.starts_with("--check=") {
+            let .Some((raw, next)) = take_value(args, index, "--check", "") else { return .None }
+            flags.check = raw
+            index = next
+            continue
+        }
+        if arg == "--replay" || arg.starts_with("--replay=") {
+            let .Some((raw, next)) = take_value(args, index, "--replay", "") else { return .None }
+            flags.replay_patch = raw
+            index = next
+            continue
+        }
+        if arg == "--timeout" || arg.starts_with("--timeout=") {
+            let .Some((raw, next)) = take_value(args, index, "--timeout", "") else { return .None }
+            let .Some(value) = parse_duration_option(raw) else { return .None }
+            flags.timeout_ms = value
+            index = next
+            continue
+        }
+        if arg == "--max-time" || arg.starts_with("--max-time=") {
+            let .Some((raw, next)) = take_value(args, index, "--max-time", "") else { return .None }
+            let .Some(value) = parse_duration_option(raw) else { return .None }
+            flags.max_time_ms = value
+            index = next
+            continue
+        }
+        if arg == "--max-cost" || arg.starts_with("--max-cost=") {
+            let .Some((raw, next)) = take_value(args, index, "--max-cost", "") else { return .None }
+            let .Some(value) = parse_cost_option(raw) else { return .None }
+            flags.max_cost_micros = value
+            index = next
+            continue
+        }
+        if arg == "--provider" || arg.starts_with("--provider=") {
+            let .Some((raw, next)) = take_value(args, index, "--provider", "") else { return .None }
+            flags.provider = .Some(raw)
+            index = next
+            continue
+        }
+        if arg == "--model" || arg.starts_with("--model=") {
+            let .Some((raw, next)) = take_value(args, index, "--model", "") else { return .None }
+            flags.model = .Some(raw)
+            index = next
+            continue
+        }
+        if arg == "--base-url" || arg.starts_with("--base-url=") {
+            let .Some((raw, next)) = take_value(args, index, "--base-url", "") else { return .None }
+            flags.base_url = .Some(raw)
+            index = next
+            continue
+        }
+        if arg == "--api-key" || arg.starts_with("--api-key=") {
+            let .Some((raw, next)) = take_value(args, index, "--api-key", "") else { return .None }
+            flags.api_key = .Some(raw)
+            index = next
+            continue
+        }
+        return .None
+    }
+    flags.prompt = std.text.join(prompt_parts, " ")
+    .Some((flags, permission_options))
+}
+
+priv fn wire_name(kind: harness.provider.WireKind) -> str {
+    if kind is .Anthropic { return "anthropic" }
+    if kind is .Responses { return "responses" }
+    if kind is .Google { return "google" }
+    if kind is .Vertex { return "vertex" }
+    if kind is .Bedrock { return "bedrock" }
+    "openai"
+}
+
+priv fn wire_kind_from_name(wire: str) -> harness.provider.WireKind {
+    if wire == "anthropic" { return .Anthropic }
+    if wire == "responses" { return .Responses }
+    if wire == "google" { return .Google }
+    if wire == "vertex" { return .Vertex }
+    if wire == "bedrock" { return .Bedrock }
+    .OpenAi
+}
+
+priv fn is_local_url(url: str) -> bool {
+    url.starts_with("http://127.0.0.1")
+        || url.starts_with("http://localhost")
+        || url.starts_with("http://[::1]")
+        || url.starts_with("https://127.0.0.1")
+        || url.starts_with("https://localhost")
+        || url.starts_with("https://[::1]")
+}
+
+priv fn provider_config_for_wire(kind: harness.provider.WireKind, move base_url: str, move auth_file: str, move model: str) -> harness.provider.ProviderConfig {
+    if kind is .Anthropic {
+        harness.provider.ProviderConfig.anthropic(move base_url, move auth_file, move model)
+    } else if kind is .Responses {
+        harness.provider.ProviderConfig.openai_responses(move base_url, move auth_file, move model)
+    } else if kind is .Google {
+        harness.provider.ProviderConfig.google(move base_url, move auth_file, move model)
+    } else if kind is .Vertex {
+        harness.provider.ProviderConfig.vertex(move base_url, move auth_file, move model)
+    } else if kind is .Bedrock {
+        harness.provider.ProviderConfig.bedrock(move base_url, move auth_file, move model)
+    } else {
+        harness.provider.ProviderConfig.openai(move base_url, move auth_file, move model)
+    }
+}
+
+priv fn copy_provider_fields(move dst: harness.provider.ProviderConfig, src: harness.provider.ProviderConfig) -> harness.provider.ProviderConfig {
+    dst.max_tokens = src.max_tokens
+    dst.timeout_ns = src.timeout_ns
+    dst.capabilities = src.capabilities.clone()
+    dst.permission_mode = src.permission_mode
+    dst.sandbox = src.sandbox
+    dst.capability_spawn = src.capability_spawn.clone()
+    dst.instructions = src.instructions.clone()
+    dst.fake_retry_failures = src.fake_retry_failures
+    dst.fake_http_failures = src.fake_http_failures
+    dst.pricing_known = src.pricing_known
+    dst.input_price_micros = src.input_price_micros
+    dst.output_price_micros = src.output_price_micros
+    dst.cache_read_price_micros = src.cache_read_price_micros
+    dst.cache_write_price_micros = src.cache_write_price_micros
+    dst.thinking = src.thinking.clone()
+    dst.provider_id = src.provider_id.clone()
+    dst.thinking_effort = src.thinking_effort.clone()
+    dst.sampling_params = src.sampling_params.clone()
+    dst.system_prompt_override = src.system_prompt_override.clone()
+    dst.append_system_prompt = src.append_system_prompt.clone()
+    dst.no_context_files = src.no_context_files
+    dst.no_mcp = src.no_mcp
+    dst.no_skills = src.no_skills
+    dst.no_prompts = src.no_prompts
+    dst.no_extensions = src.no_extensions
+    dst.no_themes = src.no_themes
+    dst.fake_compaction_chunks = src.fake_compaction_chunks.clone()
+    dst.context_window = src.context_window
+    dst.compaction_reserve_tokens = src.compaction_reserve_tokens
+    dst.compaction_keep_tokens = src.compaction_keep_tokens
+    dst.api_version = src.api_version.clone()
+    dst.max_request_bytes = src.max_request_bytes
+    dst.image_input = src.image_input
+    dst.image_max_width = src.image_max_width
+    dst.image_max_height = src.image_max_height
+    dst.image_max_bytes = src.image_max_bytes
+    dst.image_jpeg_quality = src.image_jpeg_quality
+    dst.image_max_per_message = src.image_max_per_message
+    dst.image_max_per_request = src.image_max_per_request
+    dst.compat_supports_finish_reason = src.compat_supports_finish_reason
+    dst.compat_supports_developer_role = src.compat_supports_developer_role
+    dst.compat_supports_strict_mode = src.compat_supports_strict_mode
+    dst.compat_supports_reasoning_effort = src.compat_supports_reasoning_effort
+    dst.compat_supports_usage_streaming = src.compat_supports_usage_streaming
+    dst.compat_max_tokens_field = src.compat_max_tokens_field.clone()
+    dst.compat_thinking_format = src.compat_thinking_format.clone()
+    dst.compat_chat_template_kwargs = src.compat_chat_template_kwargs.clone()
+    dst.compat_chat_template_args = src.compat_chat_template_args.clone()
+    dst.compat_requires_tool_result_name = src.compat_requires_tool_result_name
+    dst.compat_requires_assistant_after_tool_result = src.compat_requires_assistant_after_tool_result
+    dst.prompt_cache_short = src.prompt_cache_short
+    dst.prompt_cache_long = src.prompt_cache_long
+    dst.deferred = src.deferred
+    dst.deferred_window = src.deferred_window.clone()
+    dst.previous_response_id = src.previous_response_id.clone()
+    dst.branch_summary_skip = src.branch_summary_skip
+    dst.branch_summary_reserve_tokens = src.branch_summary_reserve_tokens
+    dst.signing_file = src.signing_file.clone()
+    dst.cloud_region = src.cloud_region.clone()
+    dst.vertex_project = src.vertex_project.clone()
+    dst.vertex_location = src.vertex_location.clone()
+    dst.cloud_source = src.cloud_source.clone()
+    dst.extension_stream_extension = src.extension_stream_extension.clone()
+    dst.extension_stream_provider = src.extension_stream_provider.clone()
+    dst.extension_stream_manager = src.extension_stream_manager.clone()
+    dst.extension_stream_approved = src.extension_stream_approved
+    dst.extra_headers = src.extra_headers.clone()
+    dst
+}
+
+priv fn state_base() -> Option<str> needs { std.sys.Env } {
+    match std.sys.state_dir() {
+        .Some(dir) => .Some(std.path.join(dir, "harness")),
+        .None => match std.sys.Env.var("HOME") {
+            .Some(home) => {
+                let local = std.path.join(home, ".local/state")
+                .Some(std.path.join(local, "harness"))
+            },
+            .None => .None,
+        },
+    }
+}
+
+priv fn ensure_private_dir(path: str) -> bool needs { std.sys.Process } {
+    if path.is_empty() { return false }
+    let script = "umask 077\nmkdir -p -- "
+    script.push(shq(path.clone()))
+    script.push(" || exit 1\nchmod 700 -- ")
+    script.push(shq(path.clone()))
+    script.push(" || exit 1\n")
+    let (code, _) = harness.clone.run_script(script, "/")
+    code == 0u8
+}
+
+priv fn write_temp_header(provider: str, wire: str, api_key: str) -> Option<str> needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let state_opt = state_base()
+    let .Some(base) = state_opt else { return .None }
+    let fleet_dir = std.path.join(base, "fleet")
+    let dir = std.path.join(fleet_dir, "headers")
+    if !ensure_private_dir(dir.clone()) { return .None }
+    let header = harness.app.provider_header_line(provider.clone(), wire.clone(), api_key.clone())
+    let pid = std.sys.Process.pid()
+    let now = std.sys.Clock.now()
+    let name = "header-${std.text.show(pid)}-${std.text.show(now)}.header"
+    let path = std.path.join(dir, name)
+    let wrote: Option<()> = try {
+        harness.tools.atomic_private_write(path.clone(), header, 384u32, false)?
+        .Some(())
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if wrote.is_none() { return .None }
+    .Some(path)
+}
+
+priv fn apply_permission_flags(move config: harness.provider.ProviderConfig, flags: FleetFlags, permission_options: CliPermissionOptions) -> harness.provider.ProviderConfig {
+    if permission_options.mode is .Some(mode) {
+        config.permission_mode = mode
+        config.extension_stream_approved = mode is .Auto
+    } else if flags.yes && config.permission_mode is .ReadOnly {
+        config.permission_mode = .Ask
+    }
+    if flags.yes || config.permission_mode is .Auto {
+        config.extension_stream_approved = true
+    }
+    if permission_options.sandbox is .Some(level) {
+        config.sandbox = level
+    }
+    config
+}
+
+priv fn fake_final_turn() -> harness.provider.FakeTurn {
+    let chunk = std.bytes.Bytes.new()
+    chunk.push_str("data: {\"choices\":[{\"delta\":{\"content\":\"Done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+    let chunks = Vec.new<std.bytes.Bytes>()
+    chunks.push(chunk)
+    harness.provider.FakeTurn { chunks }
+}
+
+priv fn fake_provider_config(workspace: str) -> harness.provider.ProviderConfig needs { std.sys.Env, std.sys.Fs } {
+    let turns = Vec.new<harness.provider.FakeTurn>()
+    let index = 0u64
+    while index < 128u64 {
+        turns.push(fake_final_turn())
+        index += 1u64
+    }
+    let config = harness.provider.ProviderConfig.fake(move turns)
+    config.sandbox = .On
+    harness.app.with_runtime_capabilities(move config, workspace)
+}
+
+priv fn fallback_provider_config(workspace: str, provider_override: str, model_override: str, base_url_override: str, api_key_override: str) -> Option<harness.provider.ProviderConfig> needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let snapshot = harness.app.user_config_snapshot()
+    let configured_provider = if snapshot.valid && !snapshot.provider.is_empty() {
+        snapshot.provider.clone()
+    } else {
+        ""
+    }
+    let configured_model = if snapshot.valid && !snapshot.model.is_empty() {
+        snapshot.model.clone()
+    } else {
+        ""
+    }
+    let provider_id = if !provider_override.is_empty() {
+        provider_override.clone()
+    } else {
+        let env_provider = std.sys.Env.var("HARNESS_PROVIDER") ?? ""
+        if !env_provider.is_empty() {
+            env_provider
+        } else if !configured_provider.is_empty() {
+            configured_provider
+        } else {
+            "openai"
+        }
+    }
+    let profile_opt = harness.app.provider_profile(provider_id.clone())
+    let .Some(profile) = profile_opt else {
+        std.sys.Stdio.eprintln("harness: unsupported provider '${provider_id}'")
+        return .None
+    }
+    let prefix = harness.app.provider_prefix(provider_id.clone())
+    let model = if !model_override.is_empty() {
+        model_override.clone()
+    } else {
+        let env_model = std.sys.Env.var("HARNESS_${prefix}_MODEL") ?? ""
+        if !env_model.is_empty() {
+            env_model
+        } else {
+            configured_model
+        }
+    }
+    if !harness.provider.ProviderConfig.valid_model(model.clone()) {
+        std.sys.Stdio.eprintln("harness: a valid model is required (use --model)")
+        return .None
+    }
+    let base_url = if !base_url_override.is_empty() {
+        base_url_override.clone()
+    } else {
+        profile.default_base.clone()
+    }
+    if !harness.webcontract.valid_url(base_url.clone(), true) {
+        std.sys.Stdio.eprintln("harness: invalid base_url")
+        return .None
+    }
+    let key_raw = if !api_key_override.is_empty() {
+        api_key_override.clone()
+    } else {
+        let from_harness = std.sys.Env.var("HARNESS_${prefix}_API_KEY") ?? ""
+        if !from_harness.is_empty() {
+            from_harness
+        } else if !profile.env_key.is_empty() {
+            std.sys.Env.var(profile.env_key.clone()) ?? ""
+        } else {
+            ""
+        }
+    }
+    let key = if !key_raw.is_empty() {
+        key_raw
+    } else if is_local_url(base_url.clone()) {
+        "local"
+    } else {
+        ""
+    }
+    if key.is_empty() {
+        std.sys.Stdio.eprintln("harness: missing API key; pass --api-key")
+        return .None
+    }
+    if key.len() > 4096u64 || key.contains("\n") || key.contains("\r") {
+        std.sys.Stdio.eprintln("harness: a valid API key is required")
+        return .None
+    }
+    let wire_kind = wire_kind_from_name(profile.wire.clone())
+    let header_opt = write_temp_header(provider_id.clone(), profile.wire.clone(), key)
+    let .Some(auth_file) = header_opt else {
+        std.sys.Stdio.eprintln("harness: could not store provider credentials")
+        return .None
+    }
+    let config = provider_config_for_wire(wire_kind, move base_url, move auth_file, move model)
+    config.provider_id = provider_id
+    let snapshot_mode = harness.tools.PermissionMode.parse(snapshot.permission_mode.clone())
+    if snapshot_mode is .Some(mode) {
+        config.permission_mode = mode
+    }
+    let snapshot_sandbox = harness.sandbox.parse_level(snapshot.sandbox.clone())
+    if snapshot_sandbox is .Some(level) {
+        config.sandbox = level
+    } else {
+        config.sandbox = .On
+    }
+    let config = harness.app.with_runtime_capabilities(move config, workspace)
+    .Some(config)
+}
+
+priv fn try_load_base_provider(workspace: str) -> (Option<harness.provider.ProviderConfig>, str) needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.os.Libc } {
+    let config: harness.provider.ProviderConfig = try {
+        harness.app.load_provider(workspace)?
+    } catch {
+        std.sys.IoError { path, .. } => {
+            return (.None, path.clone())
+        },
+    }
+    (.Some(config), "")
+}
+
+priv fn try_load_provider_for_task(workspace: str, provider: str, model: str) -> (Option<harness.provider.ProviderConfig>, str) needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.os.Libc } {
+    let config: harness.provider.ProviderConfig = try {
+        harness.app.load_provider_for_task(workspace, provider, model, "")?
+    } catch {
+        std.sys.IoError { path, .. } => {
+            return (.None, path.clone())
+        },
+    }
+    (.Some(config), "")
+}
+
+priv fn load_fleet_config(flags: FleetFlags, permission_options: CliPermissionOptions, workspace: str) -> Option<harness.provider.ProviderConfig> needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    if flags.fake {
+        let config = fake_provider_config(workspace)
+        let config = apply_permission_flags(config, flags, permission_options)
+        return .Some(config)
+    }
+    let provider_override = flags.provider.clone() ?? ""
+    let model_override = flags.model.clone() ?? ""
+    let base_url_override = flags.base_url.clone() ?? ""
+    let api_key_override = flags.api_key.clone() ?? ""
+    if !model_override.is_empty() && !harness.provider.ProviderConfig.valid_model(model_override.clone()) {
+        std.sys.Stdio.eprintln("harness: a valid model is required")
+        return .None
+    }
+    if !api_key_override.is_empty() && (api_key_override.len() > 4096u64 || api_key_override.contains("\n") || api_key_override.contains("\r")) {
+        std.sys.Stdio.eprintln("harness: a valid API key is required")
+        return .None
+    }
+    let has_wire_override = !base_url_override.is_empty() || !api_key_override.is_empty()
+    let (base_opt, base_error) = try_load_base_provider(workspace)
+    let load_error = base_error
+    let base_model_hint = ""
+    let config_opt: Option<harness.provider.ProviderConfig> = .None
+    if !provider_override.is_empty() {
+        if base_opt is .Some(cfg) {
+            base_model_hint = harness.provider.ProviderConfig.model(cfg)
+        }
+        let target_model = if !model_override.is_empty() {
+            model_override.clone()
+        } else if !base_model_hint.is_empty() {
+            base_model_hint.clone()
+        } else {
+            let prefix = harness.app.provider_prefix(provider_override.clone())
+            std.sys.Env.var("HARNESS_${prefix}_MODEL") ?? ""
+        }
+        if target_model.is_empty() {
+            load_error = "harness: a valid model is required"
+            config_opt = .None
+        } else {
+            let (override_config, override_error) = try_load_provider_for_task(workspace, provider_override, target_model)
+            config_opt = override_config
+            if !override_error.is_empty() { load_error = override_error }
+        }
+    } else {
+        match base_opt {
+            .Some(base) => {
+                if !model_override.is_empty() {
+                    config_opt = .Some(harness.provider.ProviderConfig.with_model(base, model_override.clone()))
+                } else {
+                    config_opt = .Some(base)
+                }
+            },
+            .None => {
+                config_opt = .None
+            },
+        }
+    }
+    let .Some(selected) = config_opt else {
+        if has_wire_override {
+            let fallback_model = if !model_override.is_empty() {
+                model_override.clone()
+            } else {
+                base_model_hint.clone()
+            }
+            let fallback_opt = fallback_provider_config(workspace, provider_override, fallback_model, base_url_override, api_key_override)
+            let .Some(fallback) = fallback_opt else { return .None }
+            return .Some(apply_permission_flags(fallback, flags, permission_options))
+        }
+        if !load_error.is_empty() {
+            std.sys.Stdio.eprintln(load_error)
+        } else {
+            std.sys.Stdio.eprintln("harness: provider configuration is incomplete")
+        }
+        return .None
+    }
+    if !has_wire_override {
+        return .Some(apply_permission_flags(selected, flags, permission_options))
+    }
+    let provider_id = if !provider_override.is_empty() {
+        provider_override.clone()
+    } else if !selected.provider_id.is_empty() {
+        selected.provider_id.clone()
+    } else {
+        harness.app.provider_kind_label(selected.clone())
+    }
+    let model_value = if !model_override.is_empty() {
+        model_override.clone()
+    } else {
+        harness.provider.ProviderConfig.model(selected.clone())
+    }
+    if !harness.provider.ProviderConfig.valid_model(model_value.clone()) {
+        std.sys.Stdio.eprintln("harness: a valid model is required")
+        return .None
+    }
+    let base_url = if !base_url_override.is_empty() {
+        base_url_override.clone()
+    } else {
+        harness.provider.ProviderConfig.base_url(selected.clone())
+    }
+    if !harness.webcontract.valid_url(base_url.clone(), true) {
+        std.sys.Stdio.eprintln("harness: invalid base_url")
+        return .None
+    }
+    let wire_kind = harness.provider.ProviderConfig.wire_kind(selected.clone())
+    let wire = wire_name(wire_kind)
+    let key_raw = if !api_key_override.is_empty() {
+        api_key_override.clone()
+    } else if !selected.signing_file.is_empty() {
+        ""
+    } else {
+        let found: str = try {
+            let values = harness.provider.ProviderConfig.secrets(selected.clone())?
+            if values.len() > 0u64 { values[0].clone() } else { "" }
+        } catch {
+            std.sys.IoError { .. } => "",
+        }
+        found
+    }
+    let key = if !key_raw.is_empty() {
+        key_raw
+    } else if is_local_url(base_url.clone()) {
+        "local"
+    } else {
+        ""
+    }
+    if !key.is_empty() && (key.len() > 4096u64 || key.contains("\n") || key.contains("\r")) {
+        std.sys.Stdio.eprintln("harness: a valid API key is required")
+        return .None
+    }
+    let cloud = wire_kind is .Google || wire_kind is .Vertex || wire_kind is .Bedrock
+    if key.is_empty() && selected.signing_file.is_empty() && !cloud {
+        std.sys.Stdio.eprintln("harness: missing API key; pass --api-key")
+        return .None
+    }
+    let auth_file = if key.is_empty() {
+        ""
+    } else {
+        let header_opt = write_temp_header(provider_id.clone(), wire.clone(), key)
+        let .Some(path) = header_opt else {
+            std.sys.Stdio.eprintln("harness: could not store provider credentials")
+            return .None
+        }
+        path
+    }
+    let next = provider_config_for_wire(wire_kind, move base_url, move auth_file, move model_value)
+    let next = copy_provider_fields(move next, selected)
+    next.provider_id = provider_id
+    let next = apply_permission_flags(next, flags, permission_options)
+    .Some(next)
+}
+
+priv fn read_stdin_bounded(limit: u64) -> Option<str> needs { std.sys.Stdio } {
+    if std.sys.Stdio.is_tty(0i32) { return .None }
+    let bytes = std.bytes.Bytes.new()
+    loop {
+        let count: Option<u64> = try {
+            .Some(std.sys.Stdio.read_in(mut bytes)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let .Some(read) = count else { return .None }
+        if read == 0u64 { break }
+        if bytes.len() > limit { return .None }
+    }
+    let decoded: Option<str> = try std.text.from_utf8_slice(bytes.view_of())
+    decoded
+}
+
+priv fn strip_trailing_cr(text: str) -> str {
+    if text.ends_with("\r") {
+        text[0..text.len() - 1u64].clone()
+    } else {
+        text.clone()
+    }
+}
+
+priv fn split_fleet_items(text: str) -> Vec<str> {
+    let items = Vec.new<str>()
+    if text.contains("\0") {
+        for part in text.split("\0") {
+            let item = strip_trailing_cr(part)
+            if item.is_empty() { continue }
+            items.push(item)
+        }
+    } else {
+        for part in text.split("\n") {
+            let item = strip_trailing_cr(part)
+            if item.is_empty() { continue }
+            items.push(item)
+        }
+    }
+    items
+}
+
+priv fn journal_path_for(workspace: str, prompt: str, check: str) -> Option<str> needs { std.sys.Env } {
+    let state_opt = state_base()
+    let .Some(base) = state_opt else { return .None }
+    let key = "${workspace}\0${prompt}\0${check}"
+    let digest = std.hash.crc32c(std.bytes.of_str(key))
+    let suffix = std.text.fmt_hex_u64(digest.to_u64(), 8u64)
+    let fleet_dir = std.path.join(base, "fleet")
+    let dir = std.path.join(fleet_dir, "journals")
+    .Some(std.path.join(dir, "${suffix}.journal"))
+}
+
+priv fn journal_done(path: str) -> Vec<str> needs { std.sys.Fs } {
+    let done = Vec.new<str>()
+    let text: str = try {
+        std.sys.Fs.read_text(path.clone())?
+    } catch {
+        std.sys.IoError { .. } => "",
+        std.Malformed { .. } => "",
+    }
+    for raw in text.lines() {
+        let line = strip_trailing_cr(raw)
+        if line.is_empty() { continue }
+        done.push(line)
+    }
+    done
+}
+
+priv fn append_journal(path: str, items: Vec<str>) -> bool needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
+    if items.is_empty() { return true }
+    let parent_opt: Option<str> = try {
+        .Some(std.path.parent(path.clone())?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    if parent_opt is .Some(parent) {
+        if !parent.is_empty() && !ensure_private_dir(parent.clone()) { return false }
+    }
+    let existing: str = try {
+        std.sys.Fs.read_text(path.clone())?
+    } catch {
+        std.sys.IoError { .. } => "",
+        std.Malformed { .. } => "",
+    }
+    let out = existing.clone()
+    for item in items.view_of() {
+        if item.is_empty() || item.contains("\n") || item.contains("\r") { continue }
+        let present = false
+        let snapshot = out.clone()
+        for line in snapshot.split("\n") {
+            let clean = strip_trailing_cr(line)
+            if clean == item {
+                present = true
+            }
+        }
+        if present { continue }
+        if !out.is_empty() && !out.ends_with("\n") { out.push("\n") }
+        out.push(item.clone())
+        out.push("\n")
+    }
+    let wrote: Option<()> = try {
+        harness.tools.atomic_private_write(path.clone(), out, 384u32, false)?
+        .Some(())
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    wrote.is_some()
+}
+
+priv fn apply_patch_file(patch_path: str, workspace: str) -> (bool, str) needs { std.sys.Process, std.sys.Fs } {
+    let present: bool = try {
+        std.sys.Fs.exists(patch_path.clone())?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !present { return (false, "patch file not found: ${patch_path}") }
+    let script = "set -u\nPATCH="
+    script.push(shq(patch_path))
+    script.push("\nWS=")
+    script.push(shq(workspace))
+    script.push("\n[ -f \"$$PATCH\" ] || { echo 'ERROR patch file not found' >&2; exit 1; }\n")
+    script.push("[ -s \"$$PATCH\" ] || exit 0\n")
+    script.push("GIT=/usr/bin/git\n")
+    script.push("[ -x \"$$GIT\" ] || GIT=git\n")
+    script.push("ROOT=\"$$($$GIT -C \"$$WS\" rev-parse --show-toplevel 2>/dev/null || true)\"\n")
+    script.push("[ -n \"$$ROOT\" ] || ROOT=\"$$WS\"\n")
+    script.push("cd -- \"$$ROOT\" || exit 1\n")
+    script.push("\"$$GIT\" apply --check --whitespace=nowarn -- \"$$PATCH\" || exit 1\n")
+    script.push("\"$$GIT\" apply --whitespace=nowarn -- \"$$PATCH\" || exit 1\n")
+    let (code, output) = harness.clone.run_script(script, workspace.clone())
+    if code == 0u8 { return (true, output) }
+    (false, output)
+}
+
+priv fn report_apply_failure(patch_path: str, message: str) needs { std.sys.Stdio } {
+    let detail = message.trim()
+    if detail.is_empty() {
+        std.sys.Stdio.eprintln("harness: failed to apply patch ${patch_path}")
+    } else {
+        std.sys.Stdio.eprintln("harness: failed to apply patch ${patch_path}: ${detail}")
+    }
+}
+
+priv fn outcome_summary_json(ok: bool, code: u8, winner: i64, winner_patch: str, message: str, rows: u64) -> str {
+    let out = "{\"ok\":${if ok { "true" } else { "false" }},\"code\":${std.text.show(code)},\"winner\":${std.text.show(winner)},\"winner_patch\":${std.json.encode<str>(winner_patch)},\"message\":${std.json.encode<str>(message)},\"rows\":${std.text.show(rows)}}"
+    out
+}
+
+pub fn outcome_json(outcome: harness.fleet.Outcome) -> str {
+    outcome_summary_json(outcome.ok, outcome.code, outcome.winner, outcome.winner_patch.clone(), outcome.message.clone(), outcome.rows.len())
+}
+
+// Shared RPC/ACP payload: the CLI outcome summary plus the full row array,
+// with every dynamic string redacted for the caller's secrets.
+pub fn outcome_rows_json(outcome: harness.fleet.Outcome, secrets: [str]) -> str {
+    let out = "{\"outcome\":"
+    out.push(outcome_summary_json(outcome.ok, outcome.code, outcome.winner, harness.session.redact_text(outcome.winner_patch.clone(), secrets), harness.session.redact_text(outcome.message.clone(), secrets), outcome.rows.len()))
+    out.push(",\"rows\":[")
+    let first = true
+    for row in outcome.rows.view_of() {
+        if !first { out.push(",") }
+        first = false
+        let clean = harness.fleet.Row {
+            item: harness.session.redact_text(row.item.clone(), secrets),
+            ok: row.ok,
+            tries: row.tries,
+            steps: row.steps,
+            output: harness.session.redact_text(row.output.clone(), secrets),
+            error: harness.session.redact_text(row.error.clone(), secrets),
+            patch: harness.session.redact_text(row.patch.clone(), secrets),
+            files_changed: row.files_changed,
+            added: row.added,
+            removed: row.removed,
+        }
+        out.push(std.json.encode<harness.fleet.Row>(clean))
+    }
+    out.push("]}")
+    out
+}
+
+priv fn emit_rows(outcome: harness.fleet.Outcome, json: bool) needs { std.sys.Stdio } {
+    if json {
+        for row in outcome.rows.view_of() {
+            out_line(std.json.encode<harness.fleet.Row>(row.clone()))
+            out_line("\n")
+        }
+        out_line(outcome_json(outcome))
+        out_line("\n")
+        return
+    }
+    for row in outcome.rows.view_of() {
+        let status = if row.ok { "ok" } else { "failed" }
+        let line = "${status} item=${row.item} tries=${row.tries} steps=${row.steps} changed=+${row.added}/-${row.removed} files=${row.files_changed}"
+        if !row.patch.is_empty() {
+            line.push(" patch=${row.patch}")
+        }
+        if !row.error.is_empty() {
+            line.push(" error=${row.error}")
+        }
+        out_line(line)
+        out_line("\n")
+    }
+    out_line("summary: ${outcome.message} (code=${outcome.code})")
+    out_line("\n")
+}
+
+priv fn show_winner_patch(patch_path: str) needs { std.sys.Fs, std.sys.Stdio } {
+    out_line("winner patch: ${patch_path}\n")
+    let content: str = try {
+        std.sys.Fs.read_text(patch_path.clone())?
+    } catch {
+        std.sys.IoError { .. } => "",
+        std.Malformed { .. } => "",
+    }
+    if content.is_empty() { return }
+    if content.len() <= PATCH_PRINT_MAX {
+        out_line(content)
+        if !content.ends_with("\n") { out_line("\n") }
+    } else {
+        out_line("(patch is ${std.text.show(content.len())} bytes; see ${patch_path})\n")
+    }
+}
+
+priv fn confirm_apply() -> bool needs { std.sys.Stdio } {
+    out_line("Apply this patch to the workspace? [y/N] ")
+    let bytes = std.bytes.Bytes.new()
+    let count: Option<u64> = try {
+        .Some(std.sys.Stdio.read_in(mut bytes)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(read) = count else { return false }
+    if read == 0u64 { return false }
+    let view = bytes.view_of()
+    if view.len() == 0u64 { return false }
+    let first = view[0]
+    first == 121u8 || first == 89u8
+}
+
+priv fn finish_race(outcome: harness.fleet.Outcome, flags: FleetFlags, workspace: str) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+    emit_rows(outcome, flags.json)
+    if !outcome.ok {
+        return outcome.code
+    }
+    if outcome.winner_patch.is_empty() {
+        return 0u8
+    }
+    let patch = outcome.winner_patch.clone()
+    if flags.json {
+        if flags.yes {
+            let (applied_ok, apply_message) = apply_patch_file(patch.clone(), workspace.clone())
+            if !applied_ok {
+                report_apply_failure(patch.clone(), apply_message)
+                return 1u8
+            }
+        }
+        return 0u8
+    }
+    show_winner_patch(patch.clone())
+    let tty = std.sys.Stdio.is_tty(0i32)
+    let should_apply = false
+    if flags.yes {
+        should_apply = true
+    } else if tty {
+        should_apply = confirm_apply()
+    }
+    if should_apply {
+        let (applied_ok, apply_message) = apply_patch_file(patch.clone(), workspace.clone())
+        if !applied_ok {
+            report_apply_failure(patch.clone(), apply_message)
+            return 1u8
+        }
+        out_line("Applied patch: ${patch}\n")
+        return 0u8
+    }
+    out_line("Not applied. The patch: ${patch}\n")
+    0u8
+}
+
+priv fn finish_each(outcome: harness.fleet.Outcome, flags: FleetFlags, workspace: str, journal_path: str) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+    emit_rows(outcome, flags.json)
+    if !journal_path.is_empty() && !flags.apply {
+        let ok_items = Vec.new<str>()
+        for row in outcome.rows.view_of() {
+            if row.ok { ok_items.push(row.item.clone()) }
+        }
+        if !ok_items.is_empty() {
+            let _ = append_journal(journal_path.clone(), ok_items)
+        }
+    }
+    if !flags.apply {
+        if !flags.json {
+            for row in outcome.rows.view_of() {
+                if !row.patch.is_empty() {
+                    out_line("patch: ${row.patch}\n")
+                }
+            }
+        }
+        return outcome.code
+    }
+    let apply_failed = false
+    let journal_items = Vec.new<str>()
+    for row in outcome.rows.view_of() {
+        if !row.ok { continue }
+        if row.patch.is_empty() {
+            journal_items.push(row.item.clone())
+            continue
+        }
+        let (applied_ok, apply_message) = apply_patch_file(row.patch.clone(), workspace.clone())
+        if applied_ok {
+            journal_items.push(row.item.clone())
+            if !flags.json {
+                out_line("applied ${row.item} <- ${row.patch}\n")
+            }
+        } else {
+            apply_failed = true
+            report_apply_failure(row.patch.clone(), apply_message)
+        }
+    }
+    if !journal_path.is_empty() && !journal_items.is_empty() {
+        let _ = append_journal(journal_path.clone(), journal_items)
+    }
+    if apply_failed { return 1u8 }
+    outcome.code
+}
+
+pub fn fleet_cli_main(args: [str]) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc } {
+    if args.len() == 0u64 {
+        return fleet_usage_error("missing each/race command")
+    }
+    let parsed_opt = parse_fleet_args(args)
+    let .Some(parsed) = parsed_opt else {
+        return fleet_usage_error("invalid or incomplete option")
+    }
+    let (flags, permission_options) = parsed
+    if flags.help {
+        out_line(FLEET_HELP)
+        return 0u8
+    }
+    let allow_empty_prompt = flags.race && (!flags.replay_patch.is_empty() || flags.prove)
+    if flags.prompt.trim().is_empty() && !allow_empty_prompt {
+        return fleet_usage_error("missing prompt")
+    }
+    let workspace_opt: Option<str> = try {
+        .Some(std.path.resolve(".")?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let workspace = workspace_opt ?? "."
+    let items = Vec.new<str>()
+    let journal_path = ""
+    if !flags.race {
+        if std.sys.Stdio.is_tty(0i32) {
+            return fleet_usage_error("each expects work items on stdin")
+        }
+        let stdin_opt = read_stdin_bounded(MAX_ITEMS_BYTES)
+        let .Some(stdin_text) = stdin_opt else {
+            return fleet_usage_error("could not read work items from stdin (UTF-8, limit 64 MiB)")
+        }
+        items = split_fleet_items(stdin_text)
+        if items.is_empty() {
+            return fleet_usage_error("each expects at least one work item on stdin")
+        }
+        if flags.continue_journal {
+            let journal_opt = journal_path_for(workspace.clone(), flags.prompt.clone(), flags.check.clone())
+            if journal_opt is .Some(path) {
+                journal_path = path.clone()
+                let done = journal_done(journal_path.clone())
+                let filtered = Vec.new<str>()
+                for item in items.view_of() {
+                    if !done.contains(item.clone()) {
+                        filtered.push(item.clone())
+                    }
+                }
+                items = move filtered
+                if items.is_empty() {
+                    let outcome = harness.fleet.Outcome { ok: true, code: 0u8, rows: [], winner: -1i64, winner_patch: "", message: "all items already recorded" }
+                    emit_rows(outcome, flags.json)
+                    return 0u8
+                }
+            }
+        }
+    }
+    let config_opt = load_fleet_config(flags, permission_options, workspace.clone())
+    let .Some(config) = config_opt else { return 1u8 }
+    let jobs = if flags.jobs == 0u64 {
+        if flags.race { 3u64 } else { 8u64 }
+    } else {
+        flags.jobs
+    }
+    let isolated = flags.race || flags.isolated || flags.apply || flags.prove
+    let options = harness.fleet.Options {
+        items: move items,
+        prompt: flags.prompt.clone(),
+        check_command: flags.check.clone(),
+        retries: flags.retries,
+        jobs,
+        isolated,
+        race: flags.race,
+        smallest: flags.smallest,
+        prove: flags.prove,
+        replay_patch: flags.replay_patch.clone(),
+        timeout_ms: flags.timeout_ms,
+        max_time_ms: flags.max_time_ms,
+        max_cost_micros: flags.max_cost_micros,
+    }
+    let outcome = harness.fleet.run(move config, workspace.clone(), move options)
+    if flags.race {
+        return finish_race(outcome, flags, workspace.clone())
+    }
+    finish_each(outcome, flags, workspace.clone(), journal_path)
+}

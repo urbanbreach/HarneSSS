@@ -1,0 +1,852 @@
+namespace harness.sandbox
+
+/// Sandbox level selected by the user. On fences work commands with Landlock
+/// and optional mount/user namespaces; Offline also blocks IP sockets; Off
+/// disables the fence and follows the ordinary permission decision.
+@derive(Copy, Eq)
+pub enum Level {
+    On
+    Offline
+    Off
+}
+
+/// Fence profile for a shell command. Open runs unfenced, Work permits the
+/// workspace and home development caches, and Strict keeps the filesystem
+/// read-only with no sockets.
+@derive(Copy, Eq)
+pub enum Kind {
+    Open
+    Work
+    Strict
+}
+
+/// Approval and fence classification for one parsed tool action.
+@derive(Copy, Eq)
+pub struct Place {
+    pub ask: bool
+    pub deny: bool
+    pub kind: Kind
+}
+
+/// Native Linux fence exported by core/fence.c. The probe validates the spec
+/// and reports 0 unavailable, 1 Landlock+seccomp ready, or 2 also mount
+/// namespace ready. Exec never returns on success and returns nonzero when the
+/// fence cannot be applied.
+pub extern service FenceC {
+    fn harness_fence_probe(spec: [u8]) -> i32 = "harness_fence_probe";
+    fn harness_fence_exec(spec: [u8], argv_nul: [u8]) -> i32 = "harness_fence_exec";
+}
+
+pub fn parse_level(s: str) -> Option<Level> {
+    let value = s.trim()
+    if std.text.eq_ignore_ascii_case(value, "on") { return .Some(.On) }
+    if std.text.eq_ignore_ascii_case(value, "offline") { return .Some(.Offline) }
+    if std.text.eq_ignore_ascii_case(value, "off") { return .Some(.Off) }
+    .None
+}
+
+pub fn level_name(l: Level) -> str {
+    match l {
+        .On => "on",
+        .Offline => "offline",
+        .Off => "off",
+    }
+}
+
+priv fn decision_place(decision: harness.tools.PermissionDecision) -> Place {
+    match decision {
+        .Allow => Place { ask: false, deny: false, kind: .Open },
+        .Ask => Place { ask: true, deny: false, kind: .Open },
+        .Deny => Place { ask: false, deny: true, kind: .Open },
+    }
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    let alpha = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+    let digit = b >= '0' && b <= '9'
+    alpha || digit || b == '_' || b == '-' || b == '.'
+}
+
+priv fn ascii_only(text: str) -> bool {
+    let bytes: [u8] = text
+    let i = 0u64
+    while i < bytes.len() {
+        if bytes[i] >= 128u8 { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn lowered(text: str) -> str {
+    if ascii_only(text) { return std.text.ascii_lower_str(text) }
+    std.text.lower(text)
+}
+
+priv fn has_token(haystack: str, word: str) -> bool {
+    let h: [u8] = haystack
+    let w: [u8] = word
+    if w.len() == 0u64 || h.len() < w.len() { return false }
+    let total = h.len() - w.len() + 1u64
+    let i = 0u64
+    while i < total {
+        if h[i] == w[0] {
+            let matched = true
+            let j = 1u64
+            while j < w.len() {
+                if h[i + j] != w[j] {
+                    matched = false
+                    break
+                }
+                j += 1u64
+            }
+            if matched {
+                let before_ok = i == 0u64 || !is_word_byte(h[i - 1u64])
+                let after = i + w.len()
+                let after_ok = after >= h.len() || !is_word_byte(h[after])
+                if before_ok && after_ok { return true }
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn command_is_dangerous(command: str) -> bool {
+    let lower = lowered(command)
+    for word in ["rm", "rmdir", "unlink", "truncate", "shred", "dd", "mkfs", "mount", "umount", "chmod", "chown", "kill", "pkill", "mv", "cp", "tee", "curl", "wget", "nc", "ncat", "socat", "telnet", "scp", "rsync", "sudo", "su", "doas", "ssh", "sftp", "gh", "glab", "docker", "podman", "systemctl", "service", "env", "printenv", "export", "source", "eval", "exec", "sh", "bash", "zsh", "dash", "ksh", "fish", "apt", "apt-get", "pacman", "yay", "paru"] {
+        if has_token(lower, word) { return true }
+    }
+    if lower.contains("git push") || lower.contains("git fetch") || lower.contains("git clean") || lower.contains("git reset") || lower.contains("git checkout") || lower.contains("git clone") || lower.contains("git commit") || lower.contains("git add") || lower.contains("git rebase") || lower.contains("git merge") {
+        return true
+    }
+    if lower.contains(".sh") || lower.contains(".bash") || lower.contains(".zsh") {
+        return true
+    }
+    if lower.contains("$(") || lower.contains("`") {
+        return true
+    }
+    false
+}
+
+priv fn path_under(path: str, root: str) -> bool {
+    if root.is_empty() { return false }
+    if path == root { return true }
+    if root == "/" { return path.starts_with("/") }
+    if !path.starts_with(root) || path.len() <= root.len() { return false }
+    path.byte(root.len()) == 47u8
+}
+
+priv fn path_allowed_in_command(path: str, workspace: str) -> bool {
+    if !path.is_empty() && workspace != "" && path_under(path, workspace) { return true }
+    if path_under(path, "/tmp") || path_under(path, "/var/tmp") { return true }
+    if path_under(path, "/usr") || path_under(path, "/bin") || path_under(path, "/sbin") || path_under(path, "/lib") || path_under(path, "/lib64") || path_under(path, "/etc") || path_under(path, "/dev") {
+        return true
+    }
+    false
+}
+
+priv fn command_reaches_outside(command: str, workspace: str) -> bool {
+    let lower = lowered(command)
+    if lower.contains("~") || lower.contains("$$home") || lower.contains("$${home}") || lower.contains("../") || lower.contains("/..") {
+        return true
+    }
+    let bytes: [u8] = command
+    let i = 0u64
+    while i < bytes.len() {
+        if bytes[i] == '/' {
+            let starts_path = if i == 0u64 {
+                true
+            } else {
+                let prev = bytes[i - 1u64]
+                !is_word_byte(prev) && prev != '/' && prev != ':' && prev != '~'
+            }
+            if starts_path {
+                let j = i
+                while j < bytes.len() {
+                    let b = bytes[j]
+                    let stop = b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '"' || b == '\'' || b == '`' || b == ';' || b == '|' || b == '&' || b == '(' || b == ')' || b == '<' || b == '>' || b == ',' || b == ':'
+                    if stop { break }
+                    j += 1u64
+                }
+                let path = command[i..j]
+                if !path_allowed_in_command(path, workspace) { return true }
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn split_ws(text: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let bytes = std.bytes.of_str(text)
+    let start = 0u64
+    let i = 0u64
+    while i <= bytes.len() {
+        let is_space = if i == bytes.len() {
+            true
+        } else {
+            bytes[i] == ' ' || bytes[i] == '\t' || bytes[i] == '\n' || bytes[i] == '\r'
+        }
+        if is_space {
+            if i > start {
+                out.push(text[start..i].clone())
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn is_safe_read_command(word: str) -> bool {
+    for safe in ["ls", "cat", "head", "tail", "less", "more", "pwd", "echo", "printf", "wc", "sort", "uniq", "cut", "tr", "grep", "rg", "find", "fd", "stat", "file", "du", "df", "tree", "which", "whereis", "type", "date", "uname", "id", "whoami", "readlink", "realpath", "basename", "dirname", "sha256sum", "sha1sum", "md5sum", "xxd", "hexdump", "od", "jq", "true", "false", "test", "[", "cmp", "diff", "comm", "nl", "column", "fold", "expand", "unexpand", "sleep"] {
+        if word == safe { return true }
+    }
+    false
+}
+
+priv fn command_is_read_only(command: str) -> bool {
+    let lower = lowered(command)
+    for bad in [">", "<", "&", ";", "`", "$(", "\n", "\r"] {
+        if lower.contains(bad) { return false }
+    }
+    let segments = lower.split("|")
+    for segment in segments.view_of() {
+        let trimmed = segment.trim()
+        if trimmed.is_empty() { return false }
+        let words = split_ws(trimmed)
+        if words.is_empty() { return false }
+        let token_index = 0u64
+        while token_index < words.len() && words[token_index].contains("=") {
+            token_index += 1u64
+        }
+        if token_index >= words.len() { return false }
+        let command_word = words[token_index]
+        if command_word == "git" {
+            if token_index + 1u64 >= words.len() { return false }
+            let sub = words[token_index + 1u64]
+            if !(sub == "status" || sub == "log" || sub == "diff" || sub == "show" || sub == "rev-parse" || sub == "ls-files" || sub == "blame" || sub == "describe") {
+                return false
+            }
+        } else if command_word == "find" {
+            if trimmed.contains("-delete") || trimmed.contains("-exec") || trimmed.contains("-ok") {
+                return false
+            }
+        } else if command_word == "sort" {
+            if trimmed.contains(" -o") { return false }
+        } else if !is_safe_read_command(command_word) {
+            return false
+        }
+    }
+    true
+}
+
+/// Classify one action for approval and sandbox profile. Non-shell actions are
+/// unfenced and keep permission_decision semantics. Shell actions outside the
+/// workspace always ask (Open) unless denied; shell commands inside the
+/// workspace use the conservative work/strict policy for the active level.
+pub fn place(mode: harness.tools.PermissionMode, level: Level, action: harness.tools.Action, workspace: str) -> Place {
+    let decision = harness.tools.permission_decision(mode, action)
+    let outside = action.outside
+    match action.kind {
+        .Shell { command, cwd, .. } => {
+            if decision is .Deny || mode is .ReadOnly {
+                return Place { ask: false, deny: true, kind: .Open }
+            }
+            if level is .Off {
+                if outside { return Place { ask: true, deny: false, kind: .Open } }
+                return decision_place(decision)
+            }
+            if outside || !cwd.inside {
+                return Place { ask: true, deny: false, kind: .Open }
+            }
+            if mode is .Auto {
+                let root = std.path.normalize(workspace)
+                if command_reaches_outside(command, root) {
+                    return Place { ask: true, deny: false, kind: .Open }
+                }
+                if command_is_dangerous(command) {
+                    return Place { ask: true, deny: false, kind: .Work }
+                }
+                if command_is_read_only(command) {
+                    return Place { ask: false, deny: false, kind: .Work }
+                }
+                return Place { ask: false, deny: false, kind: .Strict }
+            }
+            if mode is .AutoEdit {
+                return Place { ask: true, deny: false, kind: .Work }
+            }
+            Place { ask: true, deny: false, kind: .Work }
+        },
+        _ => decision_place(decision),
+    }
+}
+
+priv fn is_permission_refusal(text: str) -> bool {
+    let lower = lowered(text)
+    for phrase in ["operation not permitted", "permission denied", "not permitted", "eacces", "eperm", "read-only file system", "readonly file system", "erofs", "no such file or directory", "sandbox", "seccomp", "landlock"] {
+        if lower.contains(phrase) { return true }
+    }
+    false
+}
+
+priv fn is_network_refusal(text: str) -> bool {
+    let lower = lowered(text)
+    for phrase in ["could not resolve host", "could not resolve", "temporary failure in name resolution", "name or service not known", "nodename nor servname", "network is unreachable", "network is down", "no route to host", "connection refused", "connection timed out", "failed to connect", "unknown host", "enotfound", "eai_again", "getaddrinfo", "address family not supported"] {
+        if lower.contains(phrase) { return true }
+    }
+    false
+}
+
+/// Return a newline-prefixed hint when command output looks like a sandbox
+/// refusal or blocked network, pointing the user at an approved outside retry.
+pub fn note(kind: Kind, offline: bool, output: str, failed: bool, cwd: str) -> str {
+    if kind is .Open { return "" }
+    if !failed && output.is_empty() { return "" }
+    let permission = is_permission_refusal(output)
+    let network = (offline || kind is .Strict) && is_network_refusal(output)
+    if !permission && !network { return "" }
+    let label = match kind {
+        .Work => "work",
+        .Strict => "strict",
+        .Open => "open",
+    }
+    let location = if cwd.is_empty() { "" } else { " (cwd: ${cwd})" }
+    if network && !permission {
+        return "\n[Sandbox: network is unavailable in the ${label} sandbox${location}; retry with outside: true after user approval]"
+    }
+    "\n[Sandbox: access was refused by the ${label} sandbox${location}; retry with outside: true after user approval]"
+}
+
+// ---- fence spec construction -------------------------------------------------
+
+priv fn valid_spec_path(path: str) -> bool {
+    !path.is_empty() && path.starts_with("/") && !path.contains("\0")
+}
+
+priv fn add_rule(mut bytes: std.bytes.Bytes, letter: str, path: str) {
+    if valid_spec_path(path) {
+        bytes.push_str(letter)
+        bytes.push_str(path)
+        bytes.push_byte(0u8)
+    }
+}
+
+priv fn add_mount(mut bytes: std.bytes.Bytes, mut seen: Vec<(str, str)>, letter: str, path: str) {
+    if !valid_spec_path(path) { return }
+    for item in seen.view_of() {
+        if item.0 == letter && item.1 == path { return }
+    }
+    seen.push((letter.clone(), path.clone()))
+    bytes.push_str(letter)
+    bytes.push_str(path)
+    bytes.push_byte(0u8)
+}
+
+priv fn push_unique(mut items: Vec<str>, value: str) {
+    for item in items.view_of() {
+        if item == value { return }
+    }
+    items.push(value.clone())
+}
+
+priv fn secret_component(name: str) -> bool {
+    let lower = lowered(name)
+    if lower == ".ssh" || lower == ".aws" || lower == ".gnupg" || lower == ".kube" || lower == ".docker" || lower == ".gh" || lower == ".gcloud" {
+        return true
+    }
+    if lower == ".npmrc" || lower == ".netrc" || lower == ".pypirc" || lower == ".git-credentials" {
+        return true
+    }
+    if lower == ".env" || lower.starts_with(".env.") || lower.starts_with(".env-") {
+        return true
+    }
+    if lower.contains("secret") || lower.contains("credential") || lower.contains("token") || lower.contains("password") {
+        return true
+    }
+    if lower.ends_with(".pem") || lower.ends_with(".key") || lower.ends_with(".p12") || lower.ends_with(".pfx") || lower.ends_with(".kdbx") {
+        return true
+    }
+    if lower == "id_rsa" || lower == "id_ed25519" || lower == "id_ecdsa" || lower.starts_with("id_rsa.") || lower.starts_with("id_ed25519.") || lower.starts_with("id_ecdsa.") {
+        return true
+    }
+    false
+}
+
+priv fn relative_has_secret(rel: str) -> bool {
+    let parts = rel.split("/")
+    for part in parts.view_of() {
+        if secret_component(part) { return true }
+    }
+    false
+}
+
+priv fn add_read_if_not_symlink(mut bytes: std.bytes.Bytes, path: str) needs { std.sys.Fs } {
+    let meta: Option<std.sys.Stat> = try std.sys.Fs.lstat(path)
+    if meta is .Some(st) && st.kind is std.sys.FileKind.Symlink { return }
+    add_rule(mut bytes, "r", path)
+}
+
+priv fn add_cache_if_not_symlink(mut bytes: std.bytes.Bytes, path: str) needs { std.sys.Fs } {
+    let meta: Option<std.sys.Stat> = try std.sys.Fs.lstat(path)
+    if meta is .Some(st) && st.kind is std.sys.FileKind.Symlink { return }
+    add_rule(mut bytes, "w", path)
+}
+
+priv fn add_home_tool_dir(mut bytes: std.bytes.Bytes, path: str) needs { std.sys.Fs } {
+    let listed: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(path)
+    match listed {
+        .Some(entries) => {
+            let safe = true
+            for entry in entries.view_of() {
+                if secret_component(entry.name) {
+                    safe = false
+                }
+            }
+            if safe {
+                add_read_if_not_symlink(mut bytes, path)
+                return
+            }
+            let meta: Option<std.sys.Stat> = try std.sys.Fs.lstat(path)
+            if meta is .Some(st) && st.kind is std.sys.FileKind.Symlink { return }
+            for entry in entries.view_of() {
+                if entry.kind is std.sys.FileKind.Symlink || secret_component(entry.name) {
+                    continue
+                }
+                let child = std.path.join(path, entry.name)
+                if entry.kind is std.sys.FileKind.Dir || entry.kind is std.sys.FileKind.File {
+                    add_rule(mut bytes, "r", child)
+                }
+            }
+        },
+        .None => {
+            add_read_if_not_symlink(mut bytes, path)
+        },
+    }
+}
+
+priv fn root_path_allowed(path: str, home: str, strict: bool, workspace: str) -> bool {
+    if !valid_spec_path(path) || path == "/" { return false }
+    if path == "/dev" || path == "/tmp" || path == "/var/tmp" || path == "/run" || path == "/run/user" { return false }
+    if path == "/home" || path == "/root" { return false }
+    if strict && (path == "/mnt" || path == "/media") { return false }
+    if path == workspace { return false }
+    if strict && !workspace.is_empty() && path_under(workspace, path) { return false }
+    if !home.is_empty() && path_under(home, path) { return false }
+    true
+}
+
+priv fn root_candidate_name(name: str) -> bool {
+    for fixed in ["usr", "bin", "sbin", "lib", "lib64", "etc", "opt", "proc", "sys", "var", "boot", "srv", "mnt", "media"] {
+        if name == fixed { return true }
+    }
+    false
+}
+
+priv fn add_root_reads(mut bytes: std.bytes.Bytes, home: str, strict: bool, workspace: str) needs { std.sys.Fs } {
+    for path in ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/opt", "/proc", "/sys", "/var", "/boot", "/srv", "/mnt", "/media"] {
+        if !root_path_allowed(path, home, strict, workspace) { continue }
+        let meta: Option<std.sys.Stat> = try std.sys.Fs.lstat(path)
+        if meta is .Some(st) && st.kind is std.sys.FileKind.Dir {
+            add_rule(mut bytes, "r", path)
+        }
+    }
+    let listed: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list("/")
+    if listed is .Some(entries) {
+        for entry in entries.view_of() {
+            if entry.kind is std.sys.FileKind.Dir && !entry.name.is_empty() && !root_candidate_name(entry.name) {
+                let path = std.path.join("/", entry.name)
+                if !root_path_allowed(path, home, strict, workspace) { continue }
+                let meta: Option<std.sys.Stat> = try std.sys.Fs.lstat(path)
+                if meta is .Some(st) && st.kind is std.sys.FileKind.Dir {
+                    add_rule(mut bytes, "r", path)
+                }
+            }
+        }
+    }
+    for path in ["/run/systemd/resolve", "/run/nscd", "/run/postgresql", "/run/mysqld"] {
+        let meta: Option<std.sys.Stat> = try std.sys.Fs.lstat(path)
+        if meta is .Some(st) && st.kind is std.sys.FileKind.Dir {
+            add_rule(mut bytes, "r", path)
+        }
+    }
+}
+
+priv fn add_home_rules(mut bytes: std.bytes.Bytes, home: str) needs { std.sys.Fs } {
+    if !valid_spec_path(home) || home == "/" { return }
+    for rel in [".cargo", ".rustup", ".npm", ".nvm", ".bun", ".deno", ".local/bin", ".local/lib", ".local/share", ".config/git", ".config/go", ".config/nvim", ".config/helix", ".config/fish", ".config/zsh", ".config/tmux", ".config/wezterm", ".config/alacritty", ".config/kitty", ".config/direnv"] {
+        if !relative_has_secret(rel) {
+            let path = std.path.join(home, rel)
+            add_home_tool_dir(mut bytes, path)
+        }
+    }
+    for rel in [".cache", ".npm", ".cargo/registry", ".cargo/git", ".gradle", ".m2/repository", "go/pkg", ".local/share/pnpm/store", ".bun/install/cache"] {
+        if !relative_has_secret(rel) {
+            let path = std.path.join(home, rel)
+            add_cache_if_not_symlink(mut bytes, path)
+        }
+    }
+}
+
+priv fn heavy_strict_dir(name: str) -> bool {
+    for heavy in [".git", ".blood", "node_modules", "target", "site-packages", "vendor", ".venv", "dist", "build", "evidence", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".cache", ".gradle", ".m2", ".next", "coverage", "out"] {
+        if name == heavy { return true }
+    }
+    false
+}
+
+priv fn add_strict_workspace(mut bytes: std.bytes.Bytes, workspace: str) needs { std.sys.Fs } {
+    if !valid_spec_path(workspace) || workspace == "/" { return }
+    add_rule(mut bytes, "l", workspace)
+    let stack = Vec.new<str>()
+    stack.push(workspace.clone())
+    let index = 0u64
+    let count = 0u64
+    let excluded = false
+    let overflow = false
+    while index < stack.len() && !overflow {
+        let dir = stack[index].clone()
+        index += 1u64
+        let listed: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(dir)
+        match listed {
+            .Some(entries) => {
+                for entry in entries.view_of() {
+                    if count >= 20_000u64 {
+                        overflow = true
+                        break
+                    }
+                    count += 1u64
+                    if entry.kind is std.sys.FileKind.Symlink || secret_component(entry.name) {
+                        excluded = true
+                        continue
+                    }
+                    let child = std.path.join(dir, entry.name)
+                    if entry.kind is std.sys.FileKind.Dir {
+                        if heavy_strict_dir(entry.name) {
+                            // Heavy non-secret dependency/build/output dirs are opened
+                            // read-only whole instead of walked file by file.
+                            add_rule(mut bytes, "r", child)
+                        } else {
+                            add_rule(mut bytes, "l", child)
+                            stack.push(child)
+                        }
+                    } else if entry.kind is std.sys.FileKind.File {
+                        add_rule(mut bytes, "r", child)
+                    } else {
+                        excluded = true
+                    }
+                }
+            },
+            .None => { excluded = true },
+        }
+    }
+    if overflow {
+        // Fail closed: keep only the rules accumulated before the cap so
+        // secret/symlink exclusions are never replaced by a blanket read.
+        return
+    }
+    if !excluded {
+        add_rule(mut bytes, "r", workspace)
+    }
+}
+
+priv fn first_line_trimmed(text: str) -> str {
+    let lines = text.lines()
+    for line in lines.view_of() {
+        let trimmed = line.trim()
+        if !trimmed.is_empty() { return trimmed.clone() }
+    }
+    ""
+}
+
+priv fn parse_gitdir_pointer(text: str, base: str) -> Option<str> {
+    let line = first_line_trimmed(text)
+    if !line.starts_with("gitdir:") { return .None }
+    let prefix = "gitdir:"
+    let value = line[prefix.len()..].trim()
+    if value.is_empty() { return .None }
+    if value.starts_with("/") { return .Some(std.path.normalize(value)) }
+    .Some(std.path.normalize(std.path.join(base, value)))
+}
+
+priv fn read_common_dir(git_dir: str) -> str needs { std.sys.Fs } {
+    let marker = std.path.join(git_dir, "commondir")
+    let content: Option<str> = try std.sys.Fs.read_text(marker)
+    if content is .Some(text) {
+        let line = first_line_trimmed(text)
+        if !line.is_empty() {
+            if line.starts_with("/") { return std.path.normalize(line) }
+            return std.path.normalize(std.path.join(git_dir, line))
+        }
+    }
+    git_dir.clone()
+}
+
+priv fn git_bases(workspace: str) -> Vec<str> needs { std.sys.Fs } {
+    let bases = Vec.new<str>()
+    if !valid_spec_path(workspace) || workspace == "/" { return bases }
+    let current = workspace.clone()
+    loop {
+        let marker = std.path.join(current, ".git")
+        let meta: Option<std.sys.Stat> = try std.sys.Fs.lstat(marker)
+        if meta is .Some(st) {
+            if st.kind is std.sys.FileKind.Dir {
+                push_unique(mut bases, marker)
+            } else if st.kind is std.sys.FileKind.File {
+                let text = std.sys.Fs.read_text(marker) ?? ""
+                let target = parse_gitdir_pointer(text, current)
+                if target is .Some(git_dir) {
+                    push_unique(mut bases, git_dir.clone())
+                    let common = read_common_dir(git_dir)
+                    push_unique(mut bases, common)
+                }
+            }
+            break
+        }
+        let parent: Option<str> = try {
+            .Some(std.path.parent(current)?.clone())
+        } catch {
+            std.NotFound { .. } => .None,
+        }
+        match parent {
+            .Some(next) => {
+                if next == current { break }
+                current = next
+            },
+            .None => break,
+        }
+    }
+    bases
+}
+
+priv fn add_git_mounts(mut bytes: std.bytes.Bytes, mut seen: Vec<(str, str)>, workspace: str, strict: bool) needs { std.sys.Fs } {
+    let bases = git_bases(workspace)
+    for base in bases.view_of() {
+        if strict {
+            add_rule(mut bytes, "r", base)
+        } else {
+            add_rule(mut bytes, "w", base)
+        }
+        for leaf in ["config", "hooks", "commondir", "gitdir", "config.worktree"] {
+            add_mount(mut bytes, mut seen, "p", std.path.join(base, leaf))
+        }
+    }
+}
+
+priv fn add_dev_basics(mut bytes: std.bytes.Bytes) {
+    for path in ["/dev/null", "/dev/zero", "/dev/full", "/dev/random", "/dev/urandom", "/dev/tty", "/dev/ptmx", "/dev/shm"] {
+        add_rule(mut bytes, "w", path)
+    }
+}
+
+priv fn add_work_sockets(mut bytes: std.bytes.Bytes, workspace: str, temp: str) {
+    add_rule(mut bytes, "s", temp)
+    for path in ["/run/systemd/resolve", "/run/nscd", "/run/postgresql", "/run/mysqld"] {
+        add_rule(mut bytes, "s", path)
+    }
+    add_rule(mut bytes, "s", workspace)
+}
+
+priv fn add_work_hides(mut bytes: std.bytes.Bytes, mut seen: Vec<(str, str)>, home: str, ssh: str, uid: Option<u32>) {
+    for path in ["/run/docker.sock", "/run/podman", "/run/containerd", "/run/dbus/system_bus_socket", "/run/snapd.socket"] {
+        add_mount(mut bytes, mut seen, "h", path)
+    }
+    if uid is .Some(value) {
+        let uid_num = value.to_u64()
+        add_mount(mut bytes, mut seen, "h", "/tmp/tmux-${uid_num}")
+        add_mount(mut bytes, mut seen, "h", "/run/user/${uid_num}")
+    }
+    if valid_spec_path(ssh) {
+        add_mount(mut bytes, mut seen, "h", ssh)
+    }
+    if valid_spec_path(home) && home != "/" {
+        for rel in [".npmrc", ".netrc", ".pypirc", ".git-credentials"] {
+            add_mount(mut bytes, mut seen, "h", std.path.join(home, rel))
+        }
+    }
+}
+
+/// Build the lowercase-hex binary fence spec for a level and profile.
+/// Open and Off return "" (no fence). Physical paths are emitted only when
+/// absolute; the C fence safely ignores paths that do not exist.
+pub fn fence_spec(level: Level, kind: Kind, workspace: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    if kind is .Open || level is .Off { return "" }
+    let bytes = std.bytes.Bytes.with_capacity(8192u64)
+    let mount_seen = Vec.new<(str, str)>()
+    let strict = kind is .Strict
+    if strict {
+        bytes.push_str("s")
+    } else {
+        bytes.push_str("w")
+    }
+    let workspace_norm = std.path.normalize(workspace)
+    let workspace_ok = valid_spec_path(workspace_norm)
+    let home_raw = match std.sys.Env.var("HOME") {
+        .Some(value) => value,
+        .None => "",
+    }
+    let home = if valid_spec_path(home_raw) && home_raw != "/" { std.path.normalize(home_raw) } else { "" }
+    let temp = temp_dir()
+    let uid = std.os.current_euid()
+    if strict {
+        add_root_reads(mut bytes, home, true, workspace_norm)
+        if workspace_ok {
+            add_strict_workspace(mut bytes, workspace_norm)
+        }
+        add_rule(mut bytes, "w", temp)
+        add_rule(mut bytes, "w", "/tmp")
+        add_rule(mut bytes, "w", "/var/tmp")
+        add_dev_basics(mut bytes)
+        if workspace_ok {
+            add_git_mounts(mut bytes, mut mount_seen, workspace_norm, true)
+        }
+        bytes.push_str("n")
+        bytes.push_byte(0u8)
+    } else {
+        if workspace_ok {
+            add_rule(mut bytes, "w", workspace_norm)
+        }
+        add_rule(mut bytes, "w", temp)
+        add_rule(mut bytes, "w", "/tmp")
+        add_rule(mut bytes, "w", "/var/tmp")
+        add_dev_basics(mut bytes)
+        add_home_rules(mut bytes, home)
+        add_root_reads(mut bytes, home, false, workspace_norm)
+        if workspace_ok {
+            add_work_sockets(mut bytes, workspace_norm, temp)
+        } else {
+            add_work_sockets(mut bytes, "", temp)
+        }
+        if workspace_ok {
+            add_git_mounts(mut bytes, mut mount_seen, workspace_norm, false)
+        }
+        let ssh_raw = match std.sys.Env.var("SSH_AUTH_SOCK") {
+            .Some(value) => value,
+            .None => "",
+        }
+        let ssh = if valid_spec_path(ssh_raw) { std.path.normalize(ssh_raw) } else { "" }
+        add_work_hides(mut bytes, mut mount_seen, home, ssh, uid)
+        if level is .Offline {
+            bytes.push_str("o")
+            bytes.push_byte(0u8)
+        }
+    }
+    std.text.to_hex(bytes.into_vec())
+}
+
+// ---- process wrapper and probe ----------------------------------------------
+
+/// The verified running executable path plus its held O_PATH descriptor.
+pub fn self_program() -> Option<(str, Option<std.os.Fd>)> needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
+    let executable: Option<str> = try std.sys.Process.self_path()
+    let .Some(path) = executable else { return .None }
+    harness.process.fixed_executable(path)
+}
+
+/// Per-user scratch directory under /tmp, falling back to /tmp if unavailable
+/// or if the predictable path is a symlink/non-directory.
+pub fn temp_dir() -> str needs { std.sys.Fs } {
+    let uid = match std.os.current_euid() {
+        .Some(value) => value.to_u64(),
+        .None => return "/tmp",
+    }
+    let path = "/tmp/harnessbox-${uid}"
+    let existing: Option<std.sys.Stat> = try std.sys.Fs.lstat(path)
+    if existing is .Some(stat) {
+        if stat.kind is std.sys.FileKind.Dir { return path }
+        return "/tmp"
+    }
+    let created = try {
+        std.sys.Fs.create_dir(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if created { return path }
+    "/tmp"
+}
+
+/// Spawn ourselves as the fence probe and parse its 0/1/2 readiness line.
+pub fn probe(level: Level, kind: Kind, workspace: str) -> i32 needs { std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.Env } {
+    let spec_hex = fence_spec(level, kind, workspace)
+    if spec_hex.is_empty() { return 0 }
+    let resolved = self_program()
+    let .Some((self_path, held)) = resolved else { return 0 }
+    let program = harness.tools.spawn_target(self_path, held)
+    defer harness.tools.close_fd_option(move held)
+    let argv = Vec.new<str>()
+    argv.push("__harness-fence-probe")
+    argv.push(spec_hex)
+    let cmd = harness.process.command(program, argv.view_of())
+    let output: Option<std.sys.Output> = try std.sys.Process.run_status(cmd)
+    let .Some(result) = output else { return 0 }
+    let text = result.stdout.trim()
+    if text == "2" { return 2 }
+    if text == "1" { return 1 }
+    0
+}
+
+/// Build the argv the self-wrapper receives: marker, hex spec, program, args.
+pub fn wrapper_argv(spec_hex: str, program: str, args: Vec<str>) -> Vec<str> {
+    let out = Vec.new<str>()
+    out.push("__harness-fence-exec")
+    out.push(spec_hex.clone())
+    out.push(program.clone())
+    for arg in args.view_of() {
+        out.push(arg.clone())
+    }
+    out
+}
+
+/// Dispatch the wrapper modes when the process was launched by wrapper_argv.
+/// Returns None for ordinary program startup.
+pub fn wrapper_dispatch(args: [str]) -> Option<u8> needs { harness.sandbox.FenceC, std.os.Libc, std.sys.Env } {
+    if args.len() == 0u64 {
+        let from_env = std.os.args()
+        if from_env.len() == 0u64 { return .None }
+        return wrapper_dispatch(from_env.view_of())
+    }
+    if args[0] == "__harness-fence-exec" {
+        if args.len() < 3u64 {
+            let _: Option<()> = try std.os.eprint("harness: sandbox wrapper: missing program arguments\n")
+            return .Some(126)
+        }
+        let decoded: Option<Vec<u8>> = try std.text.from_hex(args[1])
+        let .Some(spec) = decoded else {
+            let _: Option<()> = try std.os.eprint("harness: sandbox wrapper: invalid fence spec\n")
+            return .Some(126)
+        }
+        let total = 0u64
+        let count_i = 2u64
+        while count_i < args.len() {
+            total += args[count_i].len() + 1u64
+            count_i += 1u64
+        }
+        let argv_nul = std.bytes.Bytes.with_capacity(total)
+        for i in 2u64..args.len() {
+            argv_nul.push_str(args[i])
+            argv_nul.push_byte(0u8)
+        }
+        let result = FenceC.harness_fence_exec(spec.view_of(), argv_nul.view_of())
+        if result == 0i32 { return .Some(0) }
+        let _: Option<()> = try std.os.eprint("harness: sandbox fence could not be applied\n")
+        return .Some(126)
+    }
+    if args[0] == "__harness-fence-probe" {
+        if args.len() < 2u64 {
+            let _: Option<()> = try std.os.print("0")
+            return .Some(0)
+        }
+        let decoded: Option<Vec<u8>> = try std.text.from_hex(args[1])
+        let .Some(spec) = decoded else {
+            let _: Option<()> = try std.os.print("0")
+            return .Some(0)
+        }
+        let code = FenceC.harness_fence_probe(spec.view_of())
+        let text = if code == 2i32 { "2" } else if code == 1i32 { "1" } else { "0" }
+        let _: Option<()> = try std.os.print(text)
+        return .Some(0)
+    }
+    .None
+}

@@ -1826,3 +1826,223 @@ test "tree leaf menu selection requests in-file branch switch" {
         close_ui_case(move commands, move wch)
     }
 }
+
+test "/race parser accepts optional N, check, and prompt" {
+    let .Some(spec) = parse_race_args("2 'test -f out' -- add out") else { assert false; return }
+    assert spec.tries == 2u64
+    assert spec.check_command == "test -f out"
+    assert spec.prompt == "add out"
+
+    let .Some(inner_quotes) = parse_race_args("test -f 'a b' -- add") else { assert false; return }
+    assert inner_quotes.check_command == "test -f 'a b'"
+
+    let .Some(defaulted) = parse_race_args("test -f out -- add out") else { assert false; return }
+    assert defaulted.tries == RACE_DEFAULT_TRIES
+    assert defaulted.check_command == "test -f out"
+    assert defaulted.prompt == "add out"
+
+    let .Some(maxed) = parse_race_args("300 true -- ship") else { assert false; return }
+    assert maxed.tries == RACE_MAX_TRIES
+
+    let .Some(multi) = parse_race_args("2 test -f out --   fix the bug\nwith detail") else { assert false; return }
+    assert multi.prompt == "fix the bug\nwith detail"
+
+    for bad in ["", "2 test -f out", "2 -- add out", "2 test -f out --", "0 true -- x", "301 true -- x", "999999999999999999999999 true -- x"] {
+        assert parse_race_args(bad).is_none()
+    }
+}
+
+test "/race submission validates, emits a worker command, and blocks overlap" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { std.sys.Host, terminal.TermWakeSys, terminal.TermWakeCtlSys, std.os.Libc } {
+        let (s, commands, wch, waker) = new_ui_case(4u64)
+        let malformed = submission(mut s, "/race 2 test -f out", commands, waker)
+        assert malformed is .Redraw
+        expect_no_command(commands)
+        assert !s.busy && s.pending.is_none()
+        assert s.rows[s.rows.len() - 1u64].kind == .Error
+        assert s.rows[s.rows.len() - 1u64].text == RACE_USAGE_MESSAGE
+
+        let accepted = submission(mut s, "/race 2 'test -f out' -- add out", commands, waker)
+        assert accepted is .Redraw
+        let .Some(pending) = s.pending else { assert false; return }
+        assert pending.kind is .Race && s.busy && s.notice == "race running..."
+        assert s.rows[s.rows.len() - 1u64].kind == .Status
+        assert s.rows[s.rows.len() - 1u64].text.contains("prompts queue")
+
+        match commands.try_recv() {
+            .Ok(.Race { request_id, tries, check_command, prompt }) => {
+                assert request_id == pending.id && tries == 2u64
+                assert check_command == "test -f out" && prompt == "add out"
+            },
+            _ => assert false,
+        }
+
+        let blocked = submission(mut s, "/race 1 true -- again", commands, waker)
+        assert blocked is .Redraw
+        expect_no_command(commands)
+        assert s.rows[s.rows.len() - 1u64].kind == .Error
+        assert s.rows[s.rows.len() - 1u64].text.contains("race unavailable")
+        close_ui_case(move commands, move wch)
+    }
+}
+
+test "/race is reserved and appears once in slash completion" {
+    let s = ViewState.new()
+    s.prompt_commands.push(harness.app.PromptCommandRow { id: "race", description: "Prompt collision", argument_hint: "" })
+    s.extension_commands.push(harness.app.ExtensionCommandRow { extension: "ext", name: "race", description: "Extension collision", argument_hint: "", completions: [] })
+    assert harness.app.is_reserved_command_name("race") && is_reserved_command("race")
+    let (candidates, _) = command_choices(s)
+    let hits = 0u64
+    for candidate in candidates {
+        if candidate == "/race" { hits += 1u64 }
+    }
+    assert hits == 1u64
+    let .Some(info) = command_info_for("race") else { assert false; return }
+    assert info.usage == "/race [N] CHECK -- PROMPT"
+}
+
+test "/help lists /race and /sandbox" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { std.sys.Host, terminal.TermWakeSys, terminal.TermWakeCtlSys, std.os.Libc } {
+        let (s, commands, wch, waker) = new_ui_case(4u64)
+        let action = submission(mut s, "/help", commands, waker)
+        assert action is .Redraw
+        expect_no_command(commands)
+        let race_seen = false
+        let sandbox_seen = false
+        for row in s.rows.view_of() {
+            if row.text.contains("/race [N] CHECK -- PROMPT") { race_seen = true }
+            if row.text.contains("/sandbox [LEVEL]") { sandbox_seen = true }
+        }
+        assert race_seen && sandbox_seen
+        assert s.rows[s.rows.len() - 1u64].text.contains("enter send")
+        close_ui_case(move commands, move wch)
+    }
+}
+
+priv fn race_final_stream(text: str) -> str {
+    let out = ""
+    out.push(r#"data: {"choices":[{"delta":{"content":"#)
+    out.push(std.json.encode<str>(text))
+    out.push(r#"},"finish_reason":"stop"}]}"#)
+    out.push("\n\ndata: [DONE]\n\n")
+    out
+}
+
+test "/race executes fleet race on fake config and reports candidates and winner patch" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { std.sys.Host, terminal.TermWakeSys, terminal.TermWakeCtlSys, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-ui-race")?
+        defer temp.close()?
+        let streams = Vec.new<str>()
+        streams.push(race_final_stream("winner"))
+        let config = harness.app.fake_config(move streams)
+        let outcome = execute_race(move config, temp.path().clone(), 2u64, "true", "solve")
+        let winner = outcome.winner
+        let patch = outcome.winner_patch.clone()
+        let row_count = outcome.rows.len()
+        assert outcome.ok && winner >= 0i64 && !patch.is_empty()
+        let lines = race_lines("fake", outcome)
+        assert lines.len() == row_count + 2u64
+        let candidate_hits = 0u64
+        for line in lines.view_of() {
+            if line.text.starts_with("race try ") { candidate_hits += 1u64 }
+        }
+        assert candidate_hits == row_count
+        let winner_text = lines[row_count].text
+        assert winner_text.contains("#${winner}") && winner_text.contains("model=fake") && winner_text.contains("won")
+        let patch_text = lines[row_count + 1u64].text
+        assert patch_text.contains(patch.clone()) && patch_text.contains("not applied")
+
+        let s = ViewState.new()
+        let id = begin_pending(mut s, .Race)
+        s.busy = true
+        assert apply_ui_event(mut s, .RaceDone { request_id: id, lines: move lines })
+        assert !s.busy && s.pending.is_none()
+        assert s.rows.len() == row_count + 2u64
+        assert s.rows[s.rows.len() - 1u64].kind == .Status
+        assert s.rows[s.rows.len() - 1u64].text.contains(patch)
+
+        let failed = harness.fleet.Outcome { ok: false, code: 1u8, rows: [], winner: -1i64, winner_patch: "", message: "no try passed the check" }
+        let failed_lines = race_lines("fake", failed)
+        assert failed_lines.len() == 1u64 && failed_lines[0].error
+        assert failed_lines[0].text.contains("no try passed the check")
+    }
+}
+
+test "startup extension discovery skips manager only when lock is provably absent" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-ui-extension-state")?
+        defer temp.close()?
+        std.sys.Env.Test.unset("HARNESS_AGENT_DIR")
+        std.sys.Env.Test.unset("XDG_CONFIG_HOME")
+        std.sys.Env.Test.unset("HOME")
+        assert extension_state_present()
+        std.sys.Env.Test.set("HOME", temp.path())
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", temp.path())
+        assert !extension_state_present()
+        let s = ViewState.new()
+        s.workspace = temp.path().clone()
+        refresh_extension_rows(mut s)
+        assert s.extension_commands.is_empty() && s.extension_shortcuts.is_empty()
+        assert s.notice.is_empty()
+        let (skipped_state, skipped_error) = startup_extension_ui(temp.path().clone(), false)
+        assert skipped_state.renderers.is_empty() && skipped_state.documents.is_empty() && skipped_error.is_none()
+        let lock_dir = temp.join("harness/extensions")?
+        std.sys.Fs.make_dir_all(lock_dir.clone())?
+        std.sys.Fs.write(std.path.join(lock_dir, "lock.json"), std.bytes.of_str("not-json"))?
+        assert extension_state_present()
+        let (_, locked_error) = startup_extension_ui(temp.path().clone(), true)
+        assert locked_error is .Some(_)
+        refresh_extension_rows(mut s)
+        assert s.notice == "extension shortcuts unavailable; run harness doctor"
+    }
+}
+
+test "default view caps match empty terminal environment" {
+    let s = ViewState.new()
+    let expected = terminal.caps_for_env("", "", .None, .None, false)
+    assert s.caps.color == expected.color
+    assert s.caps.glyphs == expected.glyphs
+    assert s.caps.glyph_override == expected.glyph_override
+    assert s.caps.bracketed_paste == expected.bracketed_paste
+    assert s.caps.focus_tracking == expected.focus_tracking
+    assert s.caps.width_method == expected.width_method
+}
+
+test "compat settings overlay applies identically with a preloaded compat value" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-ui-compat-settings")?
+        defer temp.close()?
+        std.sys.Env.Test.unset("HARNESS_AGENT_DIR")
+        std.sys.Env.Test.set("HOME", temp.path())
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", temp.path())
+        std.sys.Env.Test.unset("XDG_STATE_HOME")
+        let workspace = std.path.join(temp.path(), "workspace")
+        let harness_dir = std.path.join(workspace.clone(), ".harness")
+        std.sys.Fs.make_dir_all(harness_dir.clone())?
+        std.sys.Fs.write(std.path.join(harness_dir.clone(), "settings.json"), std.bytes.of_str("{\"defaultThinkingLevel\":\"high\",\"theme\":\"dark\",\"enabledModels\":[\"model-a\",\"model-b\"],\"defaultTools\":[\"read_file\",\"list_files\"],\"hideThinkingBlock\":true}"))?
+        let scoped = Vec.new<str>()
+        scoped.push("model-c")
+        let base = TuiSettings {
+            theme: "light",
+            thinking: .Low,
+            view: UiSettings.new(),
+            scoped_models: scoped,
+        }
+        let config_root = std.path.join(temp.path(), "harness")
+        std.sys.Fs.make_dir_all(config_root.clone())?
+        assert save_tui_settings(base)
+        let compat = harness.app.load_compat_settings(workspace.clone())
+        assert compat.default_tools == ["read_file", "list_files"]
+        let preloaded = load_tui_settings_with_compat(compat)
+        let reloaded = load_tui_settings_for(workspace.clone())
+        assert preloaded.theme == reloaded.theme && preloaded.theme == "dark"
+        assert preloaded.thinking == reloaded.thinking && preloaded.thinking == .High
+        assert preloaded.view.hide_thinking && reloaded.view.hide_thinking
+        assert preloaded.scoped_models == reloaded.scoped_models && preloaded.scoped_models == ["model-a", "model-b"]
+    }
+}

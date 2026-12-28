@@ -80,12 +80,12 @@ priv struct RunResult {
     events: Vec<AgentEvent>
 }
 
-priv fn close_run(move result: RunResult) needs { std.sys.Process, std.sys.Fs } {
+priv fn close_run(move result: RunResult) needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
     let RunResult { agent, events: _ } = move result
     Agent.close(move agent)
 }
 
-priv fn run_agent(move config: harness.provider.ProviderConfig, workspace: str) -> RunResult needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+priv fn run_agent(move config: harness.provider.ProviderConfig, workspace: str) -> RunResult needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.os.Libc } {
     let owned = workspace.clone()
     let agent = Agent.new(move config, move owned, move "inspect")
     drive_agent(move agent, harness.provider.ProviderSession.inactive())
@@ -134,7 +134,7 @@ priv fn process_running(pid: str) -> bool needs { std.sys.Process } {
     }
 }
 
-priv fn drive_agent(move agent: Agent, move session: harness.provider.ProviderSession) -> RunResult needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+priv fn drive_agent(move agent: Agent, move session: harness.provider.ProviderSession) -> RunResult needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.os.Libc } {
     let events = Vec.new<AgentEvent>()
     loop {
         let (next_agent, next_session, event) = Agent.next(move agent, move session)
@@ -166,7 +166,7 @@ priv fn uncertain_has(agent: Agent, id: str, require_uncommitted: bool) -> bool 
     false
 }
 
-priv fn wait_pending_until(move agent: Agent, move session: harness.provider.ProviderSession, ready: () -> bool) -> (Agent, harness.provider.ProviderSession, bool, bool) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+priv fn wait_pending_until(move agent: Agent, move session: harness.provider.ProviderSession, ready: () -> bool) -> (Agent, harness.provider.ProviderSession, bool, bool) needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.os.Libc } {
     let is_ready = false
     let unexpected = false
     let deadline = std.perf.now_ns() + 2_000_000_000u64
@@ -610,7 +610,7 @@ test "HTTP 400 overflow compacts once and retries the provider" {
     }
 }
 
-priv fn loop_next_done(move agent: Agent, move session: harness.provider.ProviderSession) -> (Agent, harness.provider.ProviderSession, AgentEvent) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+priv fn loop_next_done(move agent: Agent, move session: harness.provider.ProviderSession) -> (Agent, harness.provider.ProviderSession, AgentEvent) needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.os.Libc } {
     loop {
         let (next_agent, next_session, event) = Agent.next(agent, session)
         if event is .Done || event is .Error || event is .Cancelled {
@@ -2388,7 +2388,7 @@ test "threshold compaction deny leaves context untouched" {
         let agent = Agent.new(move config, "/tmp", "old")
         agent.messages.push(harness.provider.Message.new(.Assistant, std.text.repeat("Z", 50_000u64).clone()))
         agent.messages.push(harness.provider.Message.new(.User, "latest"))
-        let compacted = maybe_compact_for_provider_with_hooks(move agent, { name, payload => hook_policy_compaction_deny(name, payload) })
+        let compacted = maybe_compact_for_provider_with_hooks(move agent, { name, payload => hook_policy_compaction_deny(name, payload) }, .Dispatch)
         assert compacted.context_summary.is_empty() && compacted.summary_upto == 0u64
         assert compacted.pending_event is .None
         Agent.close(move compacted)
@@ -2415,6 +2415,137 @@ test "session_end hook deny turns terminal completion into an error" {
         assert Agent.status(agent) is .Failed
         session.abort()
         Agent.close(move agent)
+    }
+}
+
+priv fn hook_policy_canonical_allow(event: str, payload: str) -> str {
+    let _ = event
+    let _ = payload
+    "{\"action\":\"allow\",\"payload\":\"\",\"message\":\"\"}"
+}
+
+priv fn hook_policy_state_changed(event: str, payload: str) -> str {
+    let _ = event
+    let _ = payload
+    harness.agent.HOOK_EXTENSION_STATE_CHANGED_RAW
+}
+
+priv fn hook_policy_canonical_input_modify(event: str, payload: str) -> str {
+    let _ = payload
+    if event == "input" {
+        return r#"{"action":"modify","payload":"{\"text\":\"hooked input\"}"}"#
+    }
+    "{\"action\":\"allow\",\"payload\":\"\",\"message\":\"\"}"
+}
+
+priv fn hook_policy_canonical_input_deny(event: str, payload: str) -> str {
+    let _ = payload
+    if event == "input" {
+        return r#"{"action":"deny","reason":"canonical dispatch deny"}"#
+    }
+    "{\"action\":\"allow\",\"payload\":\"\",\"message\":\"\"}"
+}
+
+test "hook decision canonical allow fast path matches parsed decisions" {
+    let canonical = hook_decision_call({ name, payload => hook_policy_canonical_allow(name, payload) }, "input", "{\"text\":\"x\"}")
+    assert canonical.action == "allow" && canonical.payload.is_empty() && canonical.message.is_empty()
+    let short = hook_decision_call({ name, payload => hook_policy_allow_short(name, payload) }, "input", "{\"text\":\"x\"}")
+    assert short.action == "allow" && short.payload.is_empty() && short.message.is_empty()
+}
+
+priv fn hook_policy_allow_short(event: str, payload: str) -> str {
+    let _ = event
+    let _ = payload
+    r#"{"action":"allow"}"#
+}
+
+test "canonical allow fast path preserves extension modify and deny decisions" {
+    provide { std.sys.Host, std.os.Libc } {
+        let streams = Vec.new<str>()
+        streams.push(final_stream())
+        let agent = Agent.new(harness.test_support.fake_config(move streams), "/tmp", "canonical")
+        let session = harness.provider.ProviderSession.inactive()
+        let events = Vec.new<AgentEvent>()
+        loop {
+            let (next_agent, next_session, event) = Agent.next_with_hooks(move agent, move session, { name, payload => hook_policy_canonical_input_modify(name, payload) })
+            agent = next_agent
+            session = next_session
+            let terminal = event is .Done || event is .Error || event is .Cancelled
+            events.push(event)
+            if terminal { break }
+        }
+        assert events[events.len() - 1u64] == .Done { text: "Done" }
+        let messages = Agent.messages(agent)
+        assert messages[1u64].content == "hooked input"
+        session.abort()
+        Agent.close(move agent)
+        let denied = Agent.new(harness.provider.ProviderConfig.fake([]), "/tmp", "inspect")
+        let (denied, denied_session, event) = Agent.next_with_hooks(move denied, harness.provider.ProviderSession.inactive(), { name, payload => hook_policy_canonical_input_deny(name, payload) })
+        let rejected = match move event { .Error { message } => message.contains("canonical dispatch deny"), _ => false }
+        assert rejected && Agent.status(denied) is .Failed
+        denied_session.abort()
+        Agent.close(move denied)
+    }
+}
+
+test "canonical allow hook decision still permits oversized explicit allow" {
+    provide { std.sys.Host, std.os.Libc } {
+        let streams = Vec.new<str>()
+        streams.push(final_stream())
+        let oversized = std.text.repeat("x", harness.extension.MAX_HOOK_PAYLOAD_BYTES + 1u64)
+        let agent = Agent.new(harness.test_support.fake_config(move streams), "/tmp", move oversized)
+        let session = harness.provider.ProviderSession.inactive()
+        let events = Vec.new<AgentEvent>()
+        loop {
+            let (next_agent, next_session, event) = Agent.next_with_hooks(move agent, move session, { name, payload => hook_policy_canonical_allow(name, payload) })
+            agent = next_agent
+            session = next_session
+            let terminal = event is .Done || event is .Error || event is .Cancelled
+            events.push(event)
+            if terminal { break }
+        }
+        assert events[events.len() - 1u64] == .Done { text: "Done" }
+        session.abort()
+        Agent.close(move agent)
+    }
+}
+
+test "extension-free agent turn rejects oversized deniable input" {
+    provide { std.sys.Host, std.os.Libc } {
+        let streams = Vec.new<str>()
+        streams.push(final_stream())
+        let agent = Agent.new(harness.test_support.fake_config(move streams), "/tmp", "extfree")
+        let session = harness.provider.ProviderSession.inactive()
+        let events = Vec.new<AgentEvent>()
+        loop {
+            let (next_agent, next_session, event) = Agent.next_extension_free(move agent, move session, { name, payload => hook_policy_canonical_allow(name, payload) })
+            agent = next_agent
+            session = next_session
+            let terminal = event is .Done || event is .Error || event is .Cancelled
+            events.push(event)
+            if terminal { break }
+        }
+        assert events[events.len() - 1u64] == .Done { text: "Done" }
+        session.abort()
+        Agent.close(move agent)
+        let oversized = std.text.repeat("x", harness.extension.MAX_HOOK_PAYLOAD_BYTES + 1u64)
+        let denied = Agent.new(harness.provider.ProviderConfig.fake([]), "/tmp", move oversized)
+        let (failed, failed_session, event) = Agent.next_extension_free(move denied, harness.provider.ProviderSession.inactive(), { name, payload => hook_policy_canonical_allow(name, payload) })
+        let rejected = match move event { .Error { message } => message.contains("extension hook denied: invalid extension hook timeout or payload"), _ => false }
+        assert rejected && Agent.status(failed) is .Failed
+        failed_session.abort()
+        Agent.close(move failed)
+    }
+}
+
+test "extension-free agent step fails closed when extension state changes" {
+    provide { std.sys.Host, std.os.Libc } {
+        let agent = Agent.new(harness.provider.ProviderConfig.fake([]), "/tmp", "extfree-state")
+        let (failed, failed_session, event) = Agent.next_extension_free(move agent, harness.provider.ProviderSession.inactive(), { name, payload => hook_policy_state_changed(name, payload) })
+        let rejected = match move event { .Error { message } => message.contains("extension state changed during turn") && message.contains("retry"), _ => false }
+        assert rejected && Agent.status(failed) is .Failed
+        failed_session.abort()
+        Agent.close(move failed)
     }
 }
 

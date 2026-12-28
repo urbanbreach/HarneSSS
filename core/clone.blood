@@ -1,0 +1,474 @@
+namespace harness.clone
+
+// Isolated project copies and patches for fleet/race runs.
+//
+// The disk layout under the harness state directory is:
+//   runs/<id>/<n>/git       private staging repository (metadata only)
+//   runs/<id>/<n>/files     NUL-separated numstat metadata from collect
+//   runs/<id>/<n><base>     copied project tree for candidate n
+//   patches/<id>-<n+1>.patch  collected patch for candidate n
+//
+// Run.prepare copies the project and records the baseline tree; Run.collect
+// produces a patch and returns its kept path (or an "ERROR ..." string when it
+// fails). Run.apply checks and applies that patch to the original project root.
+// Non-git projects are supported: prepare still records the copied tree in the
+// private staging repo and apply works outside a Git repository. An empty
+// collected patch (no changes) applies as a successful no-op.
+// All shell work uses /bin/sh with an explicit minimal PATH and isolated Git
+// configuration; paths are single-quoted before interpolation.
+
+priv const MAX_SCRIPT_OUTPUT: u64 = 256u64 * 1024u64
+priv const SCRIPT_TIMEOUT_NS: u64 = 120_000_000_000u64
+
+pub struct Run {
+    pub root: str = ""
+    pub sub: str = ""
+    pub runs: str = ""
+    pub dir: str = ""
+    pub patches: str = ""
+    pub id: str = ""
+    /// Workspace passed to open_registry (resolved by project_root for root).
+    pub workspace: str = ""
+    pub isolated: bool = false
+}
+
+/// Single-quote a shell argument safely.
+priv fn shq(text: str) -> str {
+    let out = "'"
+    out.push(text.replace("'", "'\\''"))
+    out.push("'")
+    out
+}
+
+priv fn valid_run_id(id: str) -> bool {
+    if id.len() > 128u64 || !id.starts_with("run-") { return false }
+    for scalar in id.chars() {
+        let valid = (scalar >= 'a' && scalar <= 'z') || (scalar >= 'A' && scalar <= 'Z') || (scalar >= '0' && scalar <= '9') || scalar == '-'
+        if !valid { return false }
+    }
+    true
+}
+
+priv fn bound_output(text: str) -> str {
+    if text.len() <= MAX_SCRIPT_OUTPUT { return text.clone() }
+    let end = text.floor_char_boundary(MAX_SCRIPT_OUTPUT)
+    text[0..end].clone()
+}
+
+/// Run `script` through `/bin/sh -c` in `dir` with an explicit, untrusted-free
+/// environment. Returns `(exit_code, combined_output)`; spawn failures are
+/// reported as exit code 255 and a diagnostic string. Output is bounded.
+pub fn run_script(script: str, dir: str) -> (u8, str) needs { std.sys.Process } {
+    let cmd = harness.process.command("/bin/sh", ["-c", script.clone()])
+    let env = Vec.new<str>()
+    env.push("PATH=/usr/local/bin:/usr/bin:/bin")
+    env.push("HOME=/nonexistent")
+    env.push("TMPDIR=/tmp")
+    env.push("LANG=C.UTF-8")
+    env.push("LC_ALL=C")
+    env.push("TZ=UTC")
+    env.push("GIT_CONFIG_NOSYSTEM=1")
+    env.push("GIT_CONFIG_GLOBAL=/dev/null")
+    env.push("GIT_TERMINAL_PROMPT=0")
+    cmd.env = .Some(env)
+    if !dir.is_empty() { std.sys.in_dir(mut cmd, dir) }
+    std.sys.timeout(mut cmd, SCRIPT_TIMEOUT_NS)
+    try {
+        let output = std.sys.Process.run_status(cmd)?
+        let std.sys.Output { status, stdout, stderr, timed_out, .. } = output
+        let code: u8 = if timed_out {
+            124u8
+        } else {
+            match status {
+                std.sys.Exit.Code { code: exit_code } => exit_code,
+                std.sys.Exit.Signal { number } => if number <= 127u8 { 128u8 + number } else { 255u8 },
+                std.sys.Exit.Unknown => 255u8,
+            }
+        }
+        stdout.push(stderr)
+        let text = bound_output(stdout)
+        if timed_out {
+            let message = "ERROR script timed out\n"
+            message.push(text)
+            (code, message)
+        } else {
+            (code, text)
+        }
+    } catch {
+        std.sys.IoError { kind, path } => (255u8, "ERROR process failed: ${kind.message()}: ${path}"),
+    }
+}
+
+priv fn failure(label: str, code: u8, output: str) -> str {
+    let detail = output.trim().clone()
+    if detail.is_empty() {
+        "ERROR ${label} failed (exit ${code})"
+    } else {
+        "ERROR ${label} failed (exit ${code}): ${detail}"
+    }
+}
+
+/// Walk upward from `cwd` (resolved) to the nearest ancestor containing `.git`
+/// (directory, file, or symlink marker). Returns `(root, sub)` where `sub` is
+/// the cwd suffix relative to root (`""` or e.g. `"/src/app"`). If no project
+/// marker is found, returns `(resolved_cwd, "")`.
+pub fn project_root(cwd: str) -> (str, str) needs { std.sys.Fs } {
+    let resolved: str = try {
+        std.sys.Fs.resolve(cwd)?
+    } catch {
+        std.sys.IoError { .. } => return (cwd.clone(), ""),
+    }
+    let current = resolved.clone()
+    loop {
+        let marker = std.path.join(current, ".git")
+        let present: bool = try {
+            std.sys.Fs.exists(marker)?
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if present {
+            let sub = if resolved.len() > current.len() {
+                resolved[current.len()..].clone()
+            } else {
+                ""
+            }
+            return (current, sub)
+        }
+        let parent: Option<str> = try {
+            .Some(std.path.parent(current)?.clone())
+        } catch {
+            std.NotFound { .. } => .None,
+        }
+        match parent {
+            .Some(next) => {
+                if next == current { break }
+                current = next
+            },
+            .None => break,
+        }
+    }
+    (resolved, "")
+}
+
+/// Open a run registry for `workspace`. Creates `runs/` (0700) and `patches/`
+/// (0750) under the harness state directory and a unique private run directory
+/// `runs/<id>`. This never copies the project; Run.prepare is the copy step for
+/// isolated candidates (and `isolated` is recorded on Run). Returns None when
+/// the state directory cannot be determined or created.
+pub fn open_registry(workspace: str, isolated: bool) -> Option<Run> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let root_sub = project_root(workspace)
+    let (root, sub) = root_sub
+    let base_raw: str = match std.sys.state_dir() {
+        .Some(dir) => std.path.join(dir, "harness"),
+        .None => match std.sys.Env.var("HOME") {
+            .Some(home) => {
+                let local = std.path.join(home, ".local/state")
+                std.path.join(local, "harness")
+            },
+            .None => return .None,
+        },
+    }
+    let base: str = try {
+        std.sys.Fs.resolve(base_raw)?
+    } catch {
+        std.sys.IoError { .. } => base_raw.clone(),
+    }
+    let script = "B="
+    script.push(shq(base))
+    script.push("\n")
+    script.push(r#"umask 077
+mkdir -p -- "$B" || exit 1
+chmod 700 -- "$B" || exit 1
+mkdir -p -- "$B/runs" "$B/patches" || exit 1
+chmod 700 -- "$B/runs" || exit 1
+chmod 750 -- "$B/patches" || exit 1
+id="run-$(date +%s%3N)-$$"
+mkdir -- "$B/runs/$id" || exit 1
+printf '%s' "$id"
+"#)
+    let (code, output) = run_script(script, "/")
+    if code != 0u8 { return .None }
+    let id = output.trim().clone()
+    if !valid_run_id(id) { return .None }
+    let runs = "${base}/runs"
+    let patches = "${base}/patches"
+    let dir = "${runs}/${id}"
+    .Some(Run { root, sub, runs, dir, patches, id, workspace: workspace.clone(), isolated })
+}
+
+/// Directory holding candidate `n` metadata (its private `git` repo and
+/// `files` numstat list): `$dir/$n`.
+pub fn Run.place(run: Run, n: u64) -> str {
+    "${run.dir}/${n}"
+}
+
+/// Path of the project copy for candidate `n`: `$dir/$n<basename(root)>`.
+pub fn Run.folder(run: Run, n: u64) -> str {
+    let base: str = try {
+        std.path.file_name(run.root)?.clone()
+    } catch {
+        std.NotFound { .. } => "",
+    }
+    let name = if base.is_empty() { "project" } else { base.clone() }
+    "${run.dir}/${n}${name}"
+}
+
+/// Working directory inside candidate `n`'s copy, including the original
+/// cwd suffix relative to project_root (e.g. the copy of `src/app`).
+pub fn Run.workdir(run: Run, n: u64) -> str {
+    let copy = Run.folder(run, n)
+    if run.sub.is_empty() { copy } else { "${copy}${run.sub}" }
+}
+
+/// Kept patch path for candidate `n`: `$patches/<id>-<n+1>.patch`.
+pub fn Run.patch(run: Run, n: u64) -> str {
+    let index = n + 1u64
+    "${run.patches}/${run.id}-${index}.patch"
+}
+
+priv fn prepare_script(run: Run, n: u64) -> str {
+    let place = Run.place(run, n)
+    let folder = Run.folder(run, n)
+    let script = "set -u\nROOT="
+    script.push(shq(run.root))
+    script.push("\nP=")
+    script.push(shq(place))
+    script.push("\nD=")
+    script.push(shq(folder))
+    script.push(r#"
+G="$P/git"
+g() { GIT_DIR="$G" GIT_WORK_TREE="$D" git "$@"; }
+rm -rf -- "$P" "$D" || exit 1
+mkdir -p -- "$P" || exit 1
+if ! cp -a --reflink=auto -- "$ROOT" "$D"; then
+  rm -rf -- "$D"
+  cp -a -- "$ROOT" "$D" || { echo "ERROR copy failed" >&2; exit 1; }
+fi
+if [ -L "$D/.git" ] && [ -d "$D/.git" ]; then
+  target=$(cd -- "$ROOT/.git" && pwd -P) || exit 1
+  rm -f -- "$D/.git" || exit 1
+  cp -a -- "$target" "$D/.git" || exit 1
+fi
+if [ -f "$D/.git" ]; then
+  line=$(tr -d '\r' < "$D/.git") || exit 1
+  case "$line" in
+    gitdir:*) gd=${line#gitdir:} ;;
+    *) echo "ERROR invalid .git pointer file" >&2; exit 1 ;;
+  esac
+  while :; do
+    case "$gd" in
+      " "*) gd=${gd# } ;;
+      *) break ;;
+    esac
+  done
+  case "$gd" in
+    /*) : ;;
+    *) gd="$ROOT/$gd" ;;
+  esac
+  [ -d "$gd" ] || { echo "ERROR .git pointer target missing: $gd" >&2; exit 1; }
+  gd=$(cd -- "$gd" && pwd -P) || exit 1
+  if [ -f "$gd/commondir" ]; then
+    cdrel=$(cat "$gd/commondir") || exit 1
+    case "$cdrel" in
+      /*) common="$cdrel" ;;
+      *) common="$gd/$cdrel" ;;
+    esac
+  else
+    common="$gd"
+  fi
+  [ -d "$common" ] || { echo "ERROR git common directory missing: $common" >&2; exit 1; }
+  common=$(cd -- "$common" && pwd -P) || exit 1
+  tmpg="$D/.git.harness-materialize"
+  rm -rf -- "$tmpg" || exit 1
+  mkdir -- "$tmpg" || exit 1
+  for entry in "$common"/* "$common"/.[!.]* "$common"/..?*; do
+    [ -e "$entry" ] || [ -L "$entry" ] || continue
+    name=${entry##*/}
+    [ "$name" = "worktrees" ] && continue
+    cp -a -- "$entry" "$tmpg/" || exit 1
+  done
+  if [ "$gd" != "$common" ]; then
+    rm -f -- "$tmpg/index" || exit 1
+    if [ -f "$gd/HEAD" ]; then cp -a -- "$gd/HEAD" "$tmpg/HEAD" || exit 1; fi
+    if [ -f "$gd/index" ]; then cp -a -- "$gd/index" "$tmpg/index" || exit 1; fi
+  fi
+  rm -f -- "$tmpg/commondir" "$tmpg/gitdir" || exit 1
+  git --git-dir="$tmpg" config --unset-all core.worktree >/dev/null 2>&1 || true
+  git --git-dir="$tmpg" config core.bare false || exit 1
+  rm -f -- "$D/.git" || exit 1
+  mv -- "$tmpg" "$D/.git" || exit 1
+fi
+rm -rf -- "$G" || exit 1
+GIT_DIR="$G" GIT_WORK_TREE="$D" git init -q || exit 1
+GIT_DIR="$G" git config core.bare false || exit 1
+if [ -d "$D/.git/objects" ]; then
+  mkdir -p -- "$G/objects/info" || exit 1
+  printf '%s\n' "$D/.git/objects" > "$G/objects/info/alternates" || exit 1
+  if [ -f "$D/.git/index" ]; then
+    cp -a -- "$D/.git/index" "$G/index" || exit 1
+  fi
+fi
+mkdir -p -- "$G/info" || exit 1
+printf '%s\n' '__pycache__/' 'node_modules/' '.DS_Store' >> "$G/info/exclude" || exit 1
+g add -A || exit 1
+g write-tree > "$G/start" || exit 1
+g diff --submodule=diff --ignore-submodules=untracked > "$G/inner" || exit 1
+"#)
+    script
+}
+
+/// Prepare candidate `n`: copy the project root, materialize any `.git`
+/// worktree/submodule pointer, create the private staging repository, and
+/// record the baseline tree and inner-submodule diff. Returns `(error, code)`:
+/// `error` is empty on success; otherwise it starts with "ERROR ". Works for
+/// non-git project directories too (the baseline is the copied plain tree).
+pub fn Run.prepare(run: Run, n: u64) -> (str, u8) needs { std.sys.Process } {
+    let script = prepare_script(run, n)
+    let (code, output) = run_script(script, run.dir)
+    if code == 0u8 { return ("", 0u8) }
+    (failure("prepare", code, output), code)
+}
+
+priv fn collect_script(run: Run, n: u64) -> str {
+    let place = Run.place(run, n)
+    let folder = Run.folder(run, n)
+    let patch = Run.patch(run, n)
+    let script = "set -u\nP="
+    script.push(shq(place))
+    script.push("\nD=")
+    script.push(shq(folder))
+    script.push("\nPATCHDIR=")
+    script.push(shq(run.patches))
+    script.push("\nPATCH=")
+    script.push(shq(patch))
+    script.push(r#"
+G="$P/git"
+g() { GIT_DIR="$G" GIT_WORK_TREE="$D" git "$@"; }
+[ -d "$G" ] || { echo "ERROR run is not prepared" >&2; exit 1; }
+mkdir -p -- "$PATCHDIR" || exit 1
+rm -f -- "$PATCH" "$P/files" || exit 1
+g add -A || exit 1
+end=$(g write-tree) || exit 1
+start=$(cat "$G/start") || exit 1
+g diff-tree -r --no-renames -p --binary --full-index "$start" "$end" > "$G/patch" || exit 1
+g diff-tree -r --no-renames --numstat -z "$start" "$end" > "$G/files" || exit 1
+g diff --submodule=diff --ignore-submodules=untracked > "$G/inner-now" || exit 1
+if ! cmp -s "$G/inner-now" "$G/inner"; then
+  rm -f -- "$G/inner-now" "$G/patch" "$G/files" || true
+  echo "ERROR nested repository changes are not supported" >&2
+  exit 3
+fi
+rm -f -- "$G/inner-now" || exit 1
+mv -f -- "$G/files" "$P/files" || exit 1
+mv -f -- "$G/patch" "$PATCH" || exit 1
+"#)
+    script
+}
+
+/// Collect candidate `n`'s changes. Returns the kept patch path on success, or
+/// an "ERROR ..." message on failure (including rejected nested-repo changes).
+/// Numstat metadata is kept at `$dir/$n/files` for Run.targets.
+pub fn Run.collect(run: Run, n: u64) -> str needs { std.sys.Process } {
+    let script = collect_script(run, n)
+    let (code, output) = run_script(script, run.dir)
+    if code == 0u8 { return Run.patch(run, n) }
+    failure("collect", code, output)
+}
+
+priv fn safe_relative_target(path: str) -> bool {
+    if path.is_empty() || path.starts_with("/") { return false }
+    for part in path.split("/") {
+        if part == ".." { return false }
+    }
+    true
+}
+
+priv fn target_from_row(row: str) -> Option<str> {
+    let tab1: u64 = try {
+        row.find("\t")?
+    } catch {
+        std.NotFound { .. } => return .None,
+    }
+    let rest = row[tab1 + 1u64..]
+    let tab2: u64 = try {
+        rest.find("\t")?
+    } catch {
+        std.NotFound { .. } => return .None,
+    }
+    let path = rest[tab2 + 1u64..]
+    if !safe_relative_target(path) { return .None }
+    .Some(path.clone())
+}
+
+/// Parse candidate `n`'s NUL-separated numstat metadata into absolute paths in
+/// the original project root. Absolute, `..`, empty, or malformed rows are
+/// skipped.
+pub fn Run.targets(run: Run, n: u64) -> Vec<str> needs { std.sys.Fs } {
+    let targets = Vec.new<str>()
+    let place = Run.place(run, n)
+    let metadata = "${place}/files"
+    let text: str = try {
+        std.sys.Fs.read_text(metadata)?
+    } catch {
+        std.sys.IoError { .. } => return targets,
+        std.Malformed { .. } => return targets,
+    }
+    if text.is_empty() { return targets }
+    for row in text.split("\0") {
+        if row.is_empty() { continue }
+        match target_from_row(row) {
+            .Some(relative) => targets.push(std.path.join(run.root, relative)),
+            .None => (),
+        }
+    }
+    targets
+}
+
+priv fn apply_script(run: Run, n: u64) -> str {
+    let script = "set -u\nROOT="
+    script.push(shq(run.root))
+    script.push("\nPATCH=")
+    script.push(shq(Run.patch(run, n)))
+    script.push(r#"
+[ -f "$PATCH" ] || { echo "ERROR patch file not found: $PATCH" >&2; exit 1; }
+[ -s "$PATCH" ] || exit 0
+cd -- "$ROOT" || exit 1
+git apply --check --whitespace=nowarn -- "$PATCH" || exit 1
+git apply --whitespace=nowarn -- "$PATCH" || exit 1
+"#)
+    script
+}
+
+/// Check and apply candidate `n`'s saved patch to the original project root.
+/// Returns `(applied, message)`; `message` is stderr/output on either result and
+/// starts with "ERROR " on failure. The caller performs backups beforehand.
+pub fn Run.apply(run: Run, n: u64) -> (bool, str) needs { std.sys.Process, std.sys.Fs } {
+    let patch = Run.patch(run, n)
+    let present: bool = try {
+        std.sys.Fs.exists(patch.clone())?
+    } catch {
+        std.sys.IoError { kind, .. } => return (false, "ERROR patch check failed: ${kind.message()}"),
+    }
+    if !present { return (false, "ERROR patch file not found: ${patch}") }
+    let script = apply_script(run, n)
+    let (code, output) = run_script(script, run.root)
+    if code == 0u8 { return (true, output) }
+    (false, failure("apply", code, output))
+}
+
+/// Remove the run directory recursively (best-effort) and drop the registry
+/// handle. Saved patches are left under patches/ for the caller.
+pub fn Run.close(move run: Run) needs { std.sys.Process, std.sys.Fs } {
+    let dir = run.dir.clone()
+    if dir.is_empty() { return }
+    let script = "rm -rf -- "
+    script.push(shq(dir))
+    let (code, _) = run_script(script, "/")
+    if code != 0u8 {
+        try {
+            std.sys.Fs.remove_tree(dir)?
+        } catch {
+            std.sys.IoError { .. } => (),
+        }
+    }
+}

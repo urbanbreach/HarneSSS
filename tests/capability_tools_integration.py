@@ -268,8 +268,8 @@ class Tui(TuiSession):
         super().__init__([BIN, "tui"], WORKSPACE, env, cols=100, rows=30, kill_group=True)
 
 
-EXPECTED_TOOLS = {"bread", "blist", "bwrite", "bshell", "bgrep", "bfind", "bjson", "bpick", "bdiff", "bweb"}
-BASE_TOOLS = {"bread", "blist", "bwrite", "bshell"}
+EXPECTED_TOOLS = {"bread", "blist", "bwrite", "bshell", "task", "bgrep", "bfind", "bjson", "bpick", "bdiff", "bweb"}
+BASE_TOOLS = {"bread", "blist", "bwrite", "bshell", "task"}
 DIRECT = {
     "search": ["search", "--workspace", WORKSPACE, "--pattern", "--backend", "--limit", "10", "--yes", "--json"],
     "find": ["find", "--workspace", WORKSPACE, "--pattern", "note", "--limit", "10", "--yes", "--json"],

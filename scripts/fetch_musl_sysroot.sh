@@ -21,8 +21,14 @@ case "$arch" in
 esac
 
 multiarch="$root/usr/lib/$arch-linux-musl"
+arch_include="$root/usr/include/$arch-linux-musl"
 if [ -f "$multiarch/crt1.o" ] && [ -f "$multiarch/libc.a" ] && [ -f "$multiarch/libm.a" ] \
     && [ -f "$root/usr/include/stdio.h" ]; then
+    if [ ! -e "$arch_include/stdlib.h" ]; then
+        mkdir -p "$root/usr/include"
+        rm -f "$arch_include"
+        ln -s . "$arch_include"
+    fi
     printf '%s\n' "$root"
     exit 0
 fi
@@ -66,6 +72,8 @@ tar -xzf "$archive" -C "$work/src" --strip-components=1
 mkdir -p "$multiarch" "$root/usr/include"
 cp "$work/install/usr/lib/"*.a "$work/install/usr/lib/"*.o "$multiarch/"
 cp -R "$work/install/usr/include/." "$root/usr/include/"
+rm -f "$root/usr/include/$arch-linux-musl"
+ln -s . "$root/usr/include/$arch-linux-musl"
 if [ ! -f "$multiarch/libc.a" ] || [ ! -f "$multiarch/crt1.o" ]; then
     echo "musl sysroot build did not produce libc.a/crt1.o" >&2
     exit 1

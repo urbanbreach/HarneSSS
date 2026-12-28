@@ -20,6 +20,15 @@ priv const MCP_MENU_ACTION_PREFIXES: [(str, str); 8] = [
     ("oauth-status:", "oauth-status"), ("tools:", "tools"), ("logs:", "logs"), ("reconnect:", "reconnect"),
     ("enable:", "enable"), ("disable:", "disable"), ("logout:", "logout"), ("login:", "login"),
 ]
+priv const RACE_DEFAULT_TRIES: u64 = 3u64
+priv const RACE_MAX_TRIES: u64 = 300u64
+priv const RACE_USAGE_MESSAGE: str = "usage: /race [N] CHECK -- PROMPT (N 1..300, default 3)"
+
+pub struct RaceSpec {
+    pub tries: u64
+    pub check_command: str
+    pub prompt: str
+}
 
 /// Production commands. The old optimistic `Submit` path is retired: every
 /// non-built-in input is a correlated Prompt request, and content operations
@@ -34,6 +43,8 @@ pub enum Command {
     Model { name: str }
     Thinking { level: str }
     PermissionMode { mode: str }
+    Sandbox { level: str }
+    Race { request_id: u64, tries: u64, check_command: str, prompt: str }
     Decision { approve: bool }
     Compact { instructions: str }
     Share { destination: str, theme: str }
@@ -53,7 +64,7 @@ pub enum Command {
 /// reserved names are intentionally unreachable through TUI slash invocation:
 /// the reserved built-in always wins with zero manager calls.
 priv fn is_reserved_command(name: str) -> bool {
-    if name == "changelog" || name == "extui" || name == "image" { return true }
+    if name == "changelog" || name == "extui" || name == "image" || name == "sandbox" { return true }
     harness.app.is_reserved_command_name(name)
 }
 
@@ -152,6 +163,10 @@ priv fn command_choices(s: ViewState) -> (Vec<str>, Vec<str>) {
     for info in command_infos() {
         candidates.push("/${info.name}")
         descriptions.push(info.description.clone())
+    }
+    if !candidates.contains("/sandbox") {
+        candidates.push("/sandbox")
+        descriptions.push("Show or change the shell sandbox level (on, offline, off)")
     }
     for command in s.extension_commands.view_of() {
         let rendered = rendered_choice(command.description, command.argument_hint, "Extension command")
@@ -712,9 +727,41 @@ priv fn apply_extension_rows(mut s: ViewState, move rows: Option<harness.app.Ext
     }
 }
 
-priv fn refresh_extension_rows(mut s: ViewState) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
+/// Presence of the extension lock file: Some(false) only when the path is
+/// conclusively absent; None when state cannot be inspected (fail closed).
+priv fn extension_lock_presence() -> Option<bool> needs { std.sys.Env, std.sys.Fs } {
+    let lock_path_opt: Option<str> = try harness.app.extension_lock_path()
+    let .Some(lock_path) = lock_path_opt else { return .None }
+    let present: Option<bool> = try std.sys.Fs.exists(lock_path)
+    present
+}
+
+/// True when extension lock state exists or cannot be proven absent; mirrors
+/// the fail-closed discovery fallback so startup skips manager calls only when
+/// the lock file is provably absent.
+priv fn extension_state_present() -> bool needs { std.sys.Env, std.sys.Fs } {
+    let present = extension_lock_presence()
+    present ?? true
+}
+
+priv fn refresh_extension_rows_with_state(mut s: ViewState, extensions_present: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
+    if !extensions_present {
+        apply_extension_rows(mut s, .Some(harness.app.ExtensionManifestRows { commands: [], shortcuts: [] }))
+        return
+    }
     let rows = harness.app.extension_manifest_rows_timeout(s.workspace, PLUGIN_MANAGER_TIMEOUT_NS)
     apply_extension_rows(mut s, move rows)
+}
+
+priv fn refresh_extension_rows(mut s: ViewState) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
+    refresh_extension_rows_with_state(mut s, extension_state_present())
+}
+
+/// Startup extension UI descriptors: with no extension lock there are no
+/// installed renderer descriptors, so avoid spawning the manager.
+priv fn startup_extension_ui(workspace: str, extensions_present: bool) -> (ExtensionUiState, Option<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
+    if !extensions_present { return (ExtensionUiState.new(), .None) }
+    refresh_extension_ui(workspace)
 }
 
 priv fn extension_shortcut_target(s: ViewState, chord: str) -> Option<harness.app.ExtensionShortcutRow> {
@@ -781,18 +828,20 @@ priv fn refresh_resources(mut s: ViewState) needs { std.sys.Env, std.sys.Fs, std
 /// Refresh manifest/dynamic command and shortcut rows plus extension renderer
 /// descriptors while preserving modal and bridge state.
 priv fn refresh_extension_surfaces(mut s: ViewState) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
-    let lock_present: bool = try {
-        let lock_path = harness.app.extension_lock_path()?
-        std.sys.Fs.exists(lock_path)?
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
-    if lock_present && harness.app.load_lock_option() is .Some(_) {
+    let lock_present = extension_lock_presence()
+    if lock_present == .Some(true) && harness.app.load_lock_option() is .Some(_) {
         let rows = harness.app.extension_manifest_rows_timeout(s.workspace, PLUGIN_MANAGER_TIMEOUT_NS)
         match move rows {
             .Some(bundle) => apply_extension_rows(mut s, .Some(bundle)),
             .None => if s.notice.is_empty() { s.notice = "extension shortcuts unavailable; run harness doctor" },
         }
+    }
+    if lock_present == .Some(false) {
+        s.extension_ui.renderers = []
+        s.extension_ui.renderer_docs = []
+        s.extension_ui.transform_cache.clear()
+        s.rendered_width = 0u16
+        return
     }
     match refresh_extension_ui_state(mut s) {
         .Some(message) => if s.notice.is_empty() { s.notice = message.clone() },
@@ -1097,6 +1146,7 @@ priv fn debug_log_text(s: ViewState) -> str {
     out.push("model: ${s.model}\n")
     out.push("thinking: ${s.thinking.label()}\n")
     out.push("permission_mode: ${s.permission_mode.label()}\n")
+    out.push("sandbox: ${harness.sandbox.level_name(s.sandbox)}\n")
     out.push("messages: ${s.session_messages}\n")
     out.push("busy: ${harness.app.json_bool_text(s.busy)} streaming: ${harness.app.json_bool_text(s.streaming)}\n\n")
     out.push("## Rendered terminal rows\n")
@@ -1150,6 +1200,7 @@ priv fn bug_report_text(s: ViewState, description: str) -> str needs { std.sys.E
     out.push("- provider: ${s.provider}\n")
     out.push("- model: ${s.model}\n")
     out.push("- permission_mode: ${s.permission_mode.label()}\n")
+    out.push("- sandbox: ${harness.sandbox.level_name(s.sandbox)}\n")
     out.push("- messages: ${s.session_messages}\n")
     out.push("- description: ${described}\n\n")
     out.push("## Environment\n")
@@ -1198,6 +1249,171 @@ priv fn bug_submission(mut s: ViewState, args_text: str) -> tui.Action needs { s
     tui.Action.Redraw
 }
 
+priv fn race_skip_space(text: str, from: u64) -> u64 {
+    let i = from
+    while i < text.len() {
+        let decoded = std.text.decode_char(text, i)
+        if !harness.app.is_prompt_space(decoded.c) { break }
+        i += decoded.len
+    }
+    i
+}
+
+priv fn race_separator_at(text: str) -> Option<u64> {
+    let i = 0u64
+    while i < text.len() {
+        i = race_skip_space(text, i)
+        if i >= text.len() { break }
+        let start = i
+        while i < text.len() {
+            let decoded = std.text.decode_char(text, i)
+            if harness.app.is_prompt_space(decoded.c) { break }
+            i += decoded.len
+        }
+        if i == start + 2u64 && text.byte(start) == '-' && text.byte(start + 1u64) == '-' {
+            return .Some(start)
+        }
+    }
+    .None
+}
+
+priv fn race_unquote_check(text: str) -> str {
+    let trimmed = text.trim()
+    if trimmed.len() < 2u64 { return trimmed.clone() }
+    let first = trimmed.byte(0u64)
+    if first != '\'' && first != '"' { return trimmed.clone() }
+    if trimmed.byte(trimmed.len() - 1u64) != first { return trimmed.clone() }
+    let i = 1u64
+    while i + 1u64 < trimmed.len() {
+        if trimmed.byte(i) == first { return trimmed.clone() }
+        i += 1u64
+    }
+    trimmed[1u64..trimmed.len() - 1u64].clone()
+}
+
+/// Parse `/race [N] CHECK -- PROMPT`. The first standalone `--` token separates
+/// the shell check from the prompt; N defaults to 3 and must be 1..300. One
+/// pair of outer quotes around CHECK is stripped so `/race 2 'test -f out'
+/// -- add out` passes `test -f out` to the shell.
+priv fn parse_race_args(args_text: str) -> Option<RaceSpec> {
+    let text = args_text.trim()
+    if text.is_empty() { return .None }
+    let first_end = 0u64
+    while first_end < text.len() {
+        let decoded = std.text.decode_char(text, first_end)
+        if harness.app.is_prompt_space(decoded.c) { break }
+        first_end += decoded.len
+    }
+    let first = text[0..first_end].clone()
+    let digits = true
+    for i in 0..first.len() {
+        let b = first.byte(i)
+        if b < '0' || b > '9' {
+            digits = false
+            break
+        }
+    }
+    let tries = RACE_DEFAULT_TRIES
+    let rest = text.clone()
+    if digits {
+        let parsed: Option<u64> = try {
+            .Some(std.num.parse_u64(first)?)
+        } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow { .. } => .None,
+        }
+        let .Some(value) = parsed else { return .None }
+        if value < 1u64 || value > RACE_MAX_TRIES { return .None }
+        tries = value
+        if first_end >= text.len() { return .None }
+        rest = text[first_end..].trim().clone()
+        if rest.is_empty() { return .None }
+    }
+    let .Some(sep) = race_separator_at(rest) else { return .None }
+    let check = race_unquote_check(rest[0..sep].trim())
+    let prompt = rest[sep + 2u64..].trim()
+    if check.is_empty() || prompt.is_empty() { return .None }
+    .Some(RaceSpec { tries, check_command: check.clone(), prompt: prompt.clone() })
+}
+
+priv fn execute_race(move config: harness.provider.ProviderConfig, workspace: str, tries: u64, check_command: str, prompt: str) -> harness.fleet.Outcome needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let options = harness.fleet.Options {
+        items: [],
+        prompt: prompt.clone(),
+        check_command: check_command.clone(),
+        jobs: tries,
+        isolated: true,
+        race: true,
+    }
+    harness.fleet.run(move config, workspace, move options)
+}
+
+priv fn race_lines(model: str, outcome: harness.fleet.Outcome) -> Vec<RaceLine> {
+    let lines = Vec.new<RaceLine>()
+    for row in outcome.rows.view_of() {
+        let status = if row.ok { "ok" } else { "failed" }
+        let text = "race ${row.item}: ${status} | tries=${row.tries} steps=${row.steps} files=${row.files_changed} +${row.added}/-${row.removed}"
+        if !row.error.is_empty() { text.push(" | ${row.error}") }
+        if !row.patch.is_empty() { text.push(" | patch=${row.patch}") }
+        lines.push(RaceLine { text, error: false })
+    }
+    if outcome.ok && outcome.winner >= 0i64 {
+        let idx = outcome.winner.to_u64()
+        let label = if idx < outcome.rows.len() {
+            outcome.rows[idx].item.clone()
+        } else {
+            "try ${idx + 1u64}"
+        }
+        let model_suffix = if model.trim().is_empty() { "" } else { " model=${model}" }
+        lines.push(RaceLine {
+            text: "race winner: #${outcome.winner} (${label})${model_suffix} — ${outcome.message}",
+            error: false,
+        })
+        if outcome.winner_patch.is_empty() {
+            lines.push(RaceLine { text: "race patch: none (no workspace changes)", error: false })
+        } else {
+            lines.push(RaceLine {
+                text: "race patch: ${outcome.winner_patch} (not applied; apply with 'harness race -y ...' or 'git apply ${outcome.winner_patch}')",
+                error: false,
+            })
+        }
+    } else {
+        lines.push(RaceLine { text: "race failed: ${outcome.message} (code=${outcome.code})", error: true })
+    }
+    lines
+}
+
+priv fn handle_race_command(move config: harness.provider.ProviderConfig, workspace: str, request_id: u64, tries: u64, check_command: str, prompt: str, events: std.sync.Channel<UiEvent>, waker: terminal.Waker) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, terminal.TermWakeSys, std.os.Libc } {
+    let model = harness.provider.ProviderConfig.model(config)
+    let outcome = execute_race(move config, workspace, tries, check_command, prompt)
+    let lines = race_lines(model, outcome)
+    emit(events, waker, .RaceDone { request_id, lines })
+}
+
+priv fn race_submission(mut s: ViewState, args_text: str, commands: std.sync.Channel<Command>, waker: terminal.Waker) -> tui.Action needs { terminal.TermWakeSys } {
+    let parsed = parse_race_args(args_text)
+    let .Some(spec) = parsed else {
+        return error_redraw(mut s, RACE_USAGE_MESSAGE.clone())
+    }
+    if reject_busy_state(mut s, "race unavailable while busy or another request is pending") { return tui.Action.Redraw }
+    let request_id = begin_pending(mut s, .Race)
+    let sent = send_command(commands, waker, .Race {
+        request_id,
+        tries: spec.tries,
+        check_command: spec.check_command.clone(),
+        prompt: spec.prompt.clone(),
+    })
+    if !sent {
+        s.pending = .None
+        push_row(mut s, .Error, "worker unavailable")
+        return tui.Action.Redraw
+    }
+    s.busy = true
+    s.notice = "race running..."
+    push_row(mut s, .Status, "race: running ${spec.tries} isolated tries | prompts queue, /race unavailable until done")
+    tui.Action.Redraw
+}
+
 priv fn builtin_submission(mut s: ViewState, id: str, args_text: str, commands: std.sync.Channel<Command>, waker: terminal.Waker) -> tui.Action needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, terminal.TermWakeSys, std.os.Libc } {
     if no_arg_builtin(id) && reject_unexpected_args(mut s, id, args_text) { return tui.Action.Redraw }
     if id == "quit" || id == "q" {
@@ -1215,10 +1431,13 @@ priv fn builtin_submission(mut s: ViewState, id: str, args_text: str, commands: 
     }
     if id == "help" {
         push_row(mut s, .Status, "/new [NAME] | /resume [NAME] | /import PATH | /name NEW | /fork [NAME] | /clone [NAME] | /tree | /compact | /export [FILE] | /share [FILE|auto|radius|gist] | /search TEXT")
-        push_row(mut s, .Status, "/next | /prev | /copy [ROW] | /paste | /pick | /plugins | /content | /model [NAME] | /scoped-models | /thinking LEVEL | /permissions [MODE] | /theme NAME | /settings | /hotkeys | /changelog | /session")
+        push_row(mut s, .Status, "/next | /prev | /copy [ROW] | /paste | /pick | /plugins | /content | /model [NAME] | /scoped-models | /thinking LEVEL | /permissions [MODE] | /sandbox [LEVEL] | /race [N] CHECK -- PROMPT | /theme NAME | /settings | /hotkeys | /changelog | /session")
         push_row(mut s, .Status, "/login [PROVIDER [MODEL]] | /logout | /trust | /mcp | /llama [list|load|unload|download] | /image PATH | /debug | /bug [TEXT] | /reload | /clear | /quit | pgup/pgdn scroll")
         push_row(mut s, .Status, "/prompt FILE [ARGS...] | enter send | up/down history | shift-enter newline | alt-enter queue | tab complete")
         return tui.Action.Redraw
+    }
+    if id == "race" {
+        return race_submission(mut s, args_text, commands, waker)
     }
     if id == "debug" {
         return debug_submission(mut s)
@@ -1559,6 +1778,21 @@ priv fn builtin_submission(mut s: ViewState, id: str, args_text: str, commands: 
         if reject_decision_pending(mut s) { return tui.Action.Redraw }
         if s.pending.is_some() { return notice_redraw(mut s, "permission mode unavailable while a request is pending") }
         let _ = apply_permission_mode(mut s, mode, commands, waker)
+        return tui.Action.Redraw
+    }
+    if id == "sandbox" {
+        let raw = args_text.trim()
+        if raw.is_empty() {
+            push_row(mut s, .Status, "sandbox: ${harness.sandbox.level_name(s.sandbox)} | use /sandbox on|offline|off")
+            return tui.Action.Redraw
+        }
+        let parsed_level = harness.sandbox.parse_level(raw)
+        let .Some(level) = parsed_level else {
+            return error_redraw(mut s, "usage: /sandbox on|offline|off")
+        }
+        if reject_decision_pending(mut s) { return tui.Action.Redraw }
+        if s.pending.is_some() { return notice_redraw(mut s, "sandbox unavailable while a request is pending") }
+        let _ = apply_sandbox_level(mut s, level, commands, waker)
         return tui.Action.Redraw
     }
     if id == "settings" || id == "hotkeys" || id == "session" || id == "theme" || id == "thinking" || id == "reload" {
@@ -3256,6 +3490,17 @@ priv fn apply_permission_mode(mut s: ViewState, mode: harness.tools.PermissionMo
     sent
 }
 
+priv fn apply_sandbox_level(mut s: ViewState, level: harness.sandbox.Level, commands: std.sync.Channel<Command>, waker: terminal.Waker) -> bool needs { terminal.TermWakeSys } {
+    let sent = send_command(commands, waker, .Sandbox { level: harness.sandbox.level_name(level) })
+    if sent {
+        s.sandbox = level
+        s.notice = "sandbox: ${harness.sandbox.level_name(level)}"
+    } else {
+        push_row(mut s, .Error, "worker unavailable; sandbox level unchanged")
+    }
+    sent
+}
+
 priv fn interrupt_action(mut s: ViewState, commands: std.sync.Channel<Command>, waker: terminal.Waker) -> tui.Action needs { terminal.TermWakeSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc } {
     s.ctrl_c_armed = false
     s.ctrl_c_armed_ns = 0u64
@@ -4368,21 +4613,6 @@ priv fn emit(events: std.sync.Channel<UiEvent>, waker: terminal.Waker, move even
     sent
 }
 
-priv fn redacted_event(move event: harness.agent.AgentEvent, secrets: [str]) -> harness.agent.AgentEvent {
-    match move event {
-        .Pending => .Pending,
-        .Thinking { delta } => .Thinking { delta: harness.session.redact_text(move delta, secrets) },
-        .Text { delta } => .Text { delta: harness.session.redact_text(move delta, secrets) },
-        .Retry { attempt, message } => .Retry { attempt, message: harness.session.redact_text(move message, secrets) },
-        .Usage { input, output, cache_read, cache_write } => .Usage { input, output, cache_read, cache_write },
-        .Compaction { reason, summary_upto, changed } => .Compaction { reason: harness.session.redact_text(move reason, secrets), summary_upto, changed },
-        .Permission { id, action } => .Permission { id: harness.session.redact_text(move id, secrets), action: harness.session.redact_text(move action, secrets) },
-        .ToolResult { name, content } => .ToolResult { name: harness.session.redact_text(move name, secrets), content: harness.session.redact_text(move content, secrets) },
-        .Done { text } => .Done { text: harness.session.redact_text(move text, secrets) },
-        .Error { message } => .Error { message: harness.session.redact_text(move message, secrets) },
-        .Cancelled => .Cancelled,
-    }
-}
 
 @derive(std.Json)
 priv struct ShellToolArgs {
@@ -4424,6 +4654,7 @@ priv fn busy_event(command: Command) -> Option<UiEvent> {
         .ContentMutation { request_id, .. } => .Some(.Content { request_id, outcome: .Error { message: INPUT_BUSY_MESSAGE.clone() } }),
         .Compact { .. } => .Some(.Notice { text: "compaction unavailable while busy or another request is pending", error: true }),
         .Share { .. } => .Some(.Notice { text: "share unavailable while busy or another request is pending", error: true }),
+        .Race { request_id, .. } => .Some(.RaceDone { request_id, lines: [RaceLine { text: "race unavailable while busy or another request is pending", error: true }] }),
         _ => .None,
     }
 }
@@ -4541,22 +4772,24 @@ priv fn handle_shell(request_id: u64, raw: str, include_context: bool, workspace
     true
 }
 
-priv fn degrade_session(move agent: harness.agent.Agent, move session: harness.provider.ProviderSession, move store: harness.app.SessionStore, events: std.sync.Channel<UiEvent>, waker: terminal.Waker) -> (harness.agent.Agent, harness.app.SessionStore) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, terminal.TermWakeSys, std.os.Libc } {
-    agent = harness.agent.Agent.cancel(move agent)
-    let (next_agent, next_session, _) = harness.agent.Agent.next(move agent, move session)
-    next_session.abort()
+priv fn degrade_session(move agent: harness.agent.Agent, move session: harness.provider.ProviderSession, move store: harness.app.SessionStore, events: std.sync.Channel<UiEvent>, waker: terminal.Waker) -> (harness.agent.Agent, harness.app.SessionStore) needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, terminal.TermWakeSys, std.os.Libc } {
+    let runtime = harness.app.AgentRuntime.new(move agent, move session, move store)
+    let runtime = runtime.degrade()
     let _ = emit(events, waker, .Agent(.Error { message: SESSION_PERSISTENCE_NOTICE.clone() }))
-    (next_agent, store)
+    let (next_agent, next_session, next_store) = runtime.parts()
+    next_session.abort()
+    (next_agent, next_store)
 }
 
 priv fn run_agent(move agent: harness.agent.Agent, move session: harness.provider.ProviderSession, move store: harness.app.SessionStore, commands: std.sync.Channel<Command>, events: std.sync.Channel<UiEvent>, waker: terminal.Waker, active_request: u64) -> (bool, harness.agent.Agent, harness.app.SessionStore) needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, terminal.TermWakeSys, std.os.Libc } {
     let workspace = agent.workspace.clone()
+    let runtime = harness.app.AgentRuntime.new(move agent, move session, move store)
     let quit = false
     loop {
         match commands.try_recv() {
-            .Ok(.Cancel) => agent = harness.agent.Agent.cancel(move agent),
+            .Ok(.Cancel) => runtime = runtime.cancel(),
             .Ok(.Quit) => {
-                agent = harness.agent.Agent.cancel(move agent)
+                runtime = runtime.cancel()
                 quit = true
             },
             .Ok(.CancelPending { request_id }) => {
@@ -4564,61 +4797,66 @@ priv fn run_agent(move agent: harness.agent.Agent, move session: harness.provide
                 // follows normal agent cancellation and emits no second
                 // Prompt outcome. Stale or mismatched IDs change nothing.
                 if active_request != 0u64 && request_id == active_request {
-                    agent = harness.agent.Agent.cancel(move agent)
+                    runtime = runtime.cancel()
                 }
             },
             .Ok(.Model) => (), // The UI sends model changes only while idle.
             .Ok(.Thinking { level }) => {
                 if harness.provider.ProviderConfig.valid_thinking(level) {
-                    agent = harness.agent.Agent.with_thinking(move agent, move level)
+                    runtime = runtime.with_thinking(move level)
                 }
             },
             .Ok(.PermissionMode { mode }) => {
                 match harness.tools.PermissionMode.parse(mode) {
-                    .Some(parsed_mode) => agent = harness.agent.Agent.with_permission_mode(move agent, parsed_mode),
+                    .Some(parsed_mode) => runtime = runtime.with_permission_mode(parsed_mode),
                     .None => (),
                 }
             },
-            .Ok(.Decision { approve }) => agent = harness.agent.Agent.decide(move agent, approve),
+            .Ok(.Sandbox { level }) => {
+                match harness.sandbox.parse_level(level) {
+                    .Some(parsed_level) => runtime.agent.config.sandbox = parsed_level,
+                    .None => (),
+                }
+            },
+            .Ok(.Decision { approve }) => runtime = runtime.decide(approve),
             .Ok(command) => {
                 // Busy commands are rejected without manager calls; exactly
                 // one outcome attempt per correlated request.
                 if !reject_busy_command(command, events, waker) {
+                    let (agent, session, store) = runtime.parts()
                     session.abort()
                     return (true, agent, store)
                 }
             },
             .Err(.Empty) => (),
             .Err(.Closed) => {
-                agent = harness.agent.Agent.cancel(move agent)
+                runtime = runtime.cancel()
                 quit = true
             },
         }
-        let hooks_approved = agent.config.permission_mode is .Auto
-        let (next_agent, next_session, event) = harness.agent.Agent.next_with_hooks(move agent, move session, { event, payload => harness.app.extension_hook_decision_in(workspace.clone(), event, payload, hooks_approved) })
-        agent = next_agent
-        session = next_session
-        store = store.record(agent)
-        let terminal = event is .Done || event is .Error || event is .Cancelled
-        let force = terminal || event is .Permission || event is .ToolResult
-        let (next_store, flushed) = store.flush(agent, force)
-        store = next_store
+        let hooks_approved = harness.app.permission_hooks_approved(false, runtime.agent.config.clone())
+        let (next_runtime, event, flushed) = runtime.step({ event, payload => harness.app.extension_hook_decision_in(workspace.clone(), event, payload, hooks_approved) })
+        runtime = next_runtime
         if !flushed {
             if !(event is .Permission) && !(event is .Pending) {
-                let visible = redacted_event(event.clone(), store.secrets())
+                let visible = harness.app.redact_event(event.clone(), runtime.store.secrets())
                 let _ = emit(events, waker, .Agent(move visible))
             }
-            let (next_agent, next_store) = degrade_session(move agent, move session, move store, events, waker)
+            let (next_agent, next_session, next_store) = runtime.parts()
+            let (next_agent, next_store) = degrade_session(move next_agent, move next_session, move next_store, events, waker)
             return (quit, next_agent, next_store)
         }
         if event is .Pending { continue }
-        let event = redacted_event(move event, store.secrets())
+        let terminal = harness.app.event_is_terminal(event)
+        let event = harness.app.redact_event(move event, runtime.store.secrets())
         if !emit(events, waker, .Agent(move event)) {
+            let (agent, session, store) = runtime.parts()
             session.abort()
             return (true, agent, store)
         }
         if terminal { break }
     }
+    let (agent, session, store) = runtime.parts()
     session.abort()
     (quit, agent, store)
 }
@@ -5068,6 +5306,7 @@ priv fn worker_turns(move agent: harness.agent.Agent, move store: harness.app.Se
                             return
                         }
                         active_config = harness.provider.ProviderConfig.with_permission_mode(active_config, agent.config.permission_mode)
+                        active_config.sandbox = agent.config.sandbox
                     },
                 }
             },
@@ -5163,8 +5402,23 @@ priv fn worker_turns(move agent: harness.agent.Agent, move store: harness.app.Se
                     .None => (),
                 }
             },
+            .Sandbox { level } => {
+                match harness.sandbox.parse_level(level) {
+                    .Some(parsed_level) => {
+                        active_config.sandbox = parsed_level
+                        agent.config.sandbox = parsed_level
+                    },
+                    .None => (),
+                }
+            },
+            .Race { request_id, tries, check_command, prompt } => {
+                if !handle_race_command(active_config.clone(), workspace, request_id, tries, check_command, prompt, events, waker) {
+                    harness.agent.Agent.close(move agent)
+                    return
+                }
+            },
             .Compact { instructions } => {
-                let hooks_approved = active_config.permission_mode is .Auto
+                let hooks_approved = harness.app.permission_hooks_approved(false, active_config.clone())
                 let (next_agent, summarized) = harness.agent.Agent.compact_now_with_hooks(move agent, instructions, { event, payload => harness.app.extension_hook_decision_in(workspace.clone(), event, payload, hooks_approved) })
                 agent = next_agent
                 let recorded = store.record(agent)
@@ -5224,14 +5478,14 @@ priv fn emit_share_result(session_name: str, destination: str, theme_name: str, 
     }
 }
 
-priv fn worker(commands: std.sync.Channel<Command>, events: std.sync.Channel<UiEvent>, waker: terminal.Waker, config: harness.provider.ProviderConfig, workspace: str, store: harness.app.SessionStore, resume_state: Option<harness.session.AgentState>, session_name: str, theme_name: str, explicit: harness.app.ExplicitResources) -> () needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Stdio, terminal.TermWakeSys, std.os.Libc } {
+priv fn worker(commands: std.sync.Channel<Command>, events: std.sync.Channel<UiEvent>, waker: terminal.Waker, move config: harness.provider.ProviderConfig, workspace: str, store: harness.app.SessionStore, resume_state: Option<harness.session.AgentState>, session_name: str, theme_name: str, explicit: harness.app.ExplicitResources) -> () needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Stdio, terminal.TermWakeSys, std.os.Libc } {
     let working_store = store.clone()
     let include_context_files = !config.no_context_files
     // Process-local instruction snapshot for initial-turn preparation. The
     // tui_main startup resolution stays, and the first submitted turn
     // intentionally refreshes again because startup may have been idle for an
     // arbitrary time.
-    let current_config = config.clone()
+    let current_config = move config
     let session_resume = resume_state.clone()
     loop {
         let command = try {
@@ -5289,6 +5543,7 @@ priv fn worker(commands: std.sync.Channel<Command>, events: std.sync.Channel<UiE
                             return
                         }
                         current_config = harness.provider.ProviderConfig.with_permission_mode(current_config, agent.config.permission_mode)
+                        current_config.sandbox = agent.config.sandbox
                         worker_turns(agent, next_store, commands, events, waker, workspace, current_config.clone(), include_context_files, session_name.clone(), theme_name.clone(), explicit)
                         return
                     },
@@ -5395,6 +5650,15 @@ priv fn worker(commands: std.sync.Channel<Command>, events: std.sync.Channel<UiE
                     .Some(parsed_mode) => current_config = harness.provider.ProviderConfig.with_permission_mode(current_config, parsed_mode),
                     .None => (),
                 }
+            },
+            .Sandbox { level } => {
+                match harness.sandbox.parse_level(level) {
+                    .Some(parsed_level) => current_config.sandbox = parsed_level,
+                    .None => (),
+                }
+            },
+            .Race { request_id, tries, check_command, prompt } => {
+                if !handle_race_command(current_config.clone(), workspace, request_id, tries, check_command, prompt, events, waker) { return }
             },
             .Compact { instructions } => {
                 let (next_store, had_state, ok) = compact_resumed_state(session_resume.clone(), current_config, workspace, instructions, current_config.permission_mode is .Auto, move working_store)
@@ -5582,13 +5846,13 @@ pub fn tui_command(args: [str], delegated: bool) -> u8 needs { std.sys.Env, std.
         .None => (),
     }
     if resources.no_context_files { config = harness.provider.ProviderConfig.with_no_context_files(config, true) }
-    config = harness.app.apply_permission_mode_override(config, permission_options, false)
+    config = harness.app.apply_permission_mode_override_owned(move config, permission_options, false)
     config.no_mcp = resources.no_mcp
     config.no_skills = resources.no_skills
     config.no_prompts = resources.no_prompt_templates
     config.no_extensions = resources.no_extensions
     config.no_themes = resources.no_themes
-    if resources.offline && !harness.app.provider_config_is_local(config.clone()) {
+    if resources.offline && !harness.app.provider_config_is_local(config) {
         std.sys.Stdio.eprintln("harness: offline mode refuses a non-local provider")
         return 1u8
     }
@@ -5600,7 +5864,7 @@ pub fn tui_command(args: [str], delegated: bool) -> u8 needs { std.sys.Env, std.
     if resources.no_mcp {
         if !harness.app.append_tool_filter_entries(mut exclude, "mcp") { return tui_usage() }
     }
-    let compat_settings = harness.app.load_compat_settings(workspace.clone())
+    let compat_settings = harness.app.load_compat_settings(workspace)
     let effective_include = if resources.no_tools {
         tool_filters.include.clone()
     } else {
@@ -5624,7 +5888,7 @@ pub fn tui_command(args: [str], delegated: bool) -> u8 needs { std.sys.Env, std.
         return 1u8
     }
     let explicit = harness.app.ExplicitResources { skill_paths: resources.explicit_skills.clone(), prompt_template_paths: resources.explicit_prompt_templates.clone() }
-    tui_main_mode(move config, move workspace, store, resume_state, delegated, session_label, scope_patterns, regular_mode, theme_override, explicit)
+    tui_main_mode_with_compat(move config, move workspace, store, resume_state, delegated, session_label, scope_patterns, regular_mode, theme_override, explicit, compat_settings)
 }
 
 priv fn provider_label(config: harness.provider.ProviderConfig) -> str {
@@ -5785,6 +6049,7 @@ priv struct CycleOutcome {
     pub view: UiSettings
     pub thinking: ThinkingLevel
     pub permission_mode: harness.tools.PermissionMode
+    pub sandbox: harness.sandbox.Level
     pub provider_reload: bool
     pub editor_request: bool
     pub editor_text: str
@@ -5793,7 +6058,7 @@ priv struct CycleOutcome {
 }
 
 priv fn route_virtual_turn(config: harness.provider.ProviderConfig, workspace: str, store: harness.app.SessionStore) -> (harness.provider.ProviderConfig, harness.app.SessionStore, bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
-    if harness.app.provider_kind_label(config.clone()) == "fake" { return (config.clone(), store.clone(), true) }
+    if harness.app.provider_kind_label(config) == "fake" { return (config.clone(), store.clone(), true) }
     if harness.app.configured_virtual_selection(workspace) is .None { return (config.clone(), store.clone(), true) }
     let context = std.sys.Env.var("HARNESS_ROUTER_CONTEXT") ?? ""
     let branch_state = store.router_state()
@@ -5807,6 +6072,7 @@ priv fn route_virtual_turn(config: harness.provider.ProviderConfig, workspace: s
     let (next_store, stored) = store.clone().set_router_state(pair.1)
     if !stored { return (config.clone(), keep_store, false) }
     let routed = harness.provider.ProviderConfig.with_permission_mode(pair.0, config.permission_mode)
+    routed.sandbox = config.sandbox
     (routed, next_store, true)
 }
 
@@ -6636,6 +6902,8 @@ priv fn run_tui_host(mut rt: tui.Runtime<UiEvent>, mut state: ViewState, run_con
     if ws.ws_col > 0 && ws.ws_row > 0 {
         rt.resize(ws.ws_col, ws.ws_row)
         rt.note_host_size(ws)
+    } else {
+        rt.resize(80u16, 24u16)
     }
     let image_output = ImageOutputState.new()
     let scratch: [u8; 8192] = [0; 8192]
@@ -6682,11 +6950,13 @@ priv fn run_tui_host(mut rt: tui.Runtime<UiEvent>, mut state: ViewState, run_con
         }
         if dirty_rx { rt.mark_dirty() }
         if poll_elicitation(mut state) { rt.mark_dirty() }
-        if poll_extension_ui_bridge(mut state) { rt.mark_dirty() }
-        match drain_extension_host_actions(mut state, commands, waker) {
-            tui.Action.Quit => { quit = true; break },
-            tui.Action.Redraw => rt.mark_dirty(),
-            tui.Action.None => (),
+        if state.extension_host_active || extension_state_present() {
+            if poll_extension_ui_bridge(mut state) { rt.mark_dirty() }
+            match drain_extension_host_actions(mut state, commands, waker) {
+                tui.Action.Quit => { quit = true; break },
+                tui.Action.Redraw => rt.mark_dirty(),
+                tui.Action.None => (),
+            }
         }
         if poll_mcp_oauth_loopback(mut state) { rt.mark_dirty() }
         if quit { break }
@@ -6788,7 +7058,7 @@ priv fn run_tui_host(mut rt: tui.Runtime<UiEvent>, mut state: ViewState, run_con
     if hc != 0 { hc } else { status }
 }
 
-priv fn run_tui_cycle(config: harness.provider.ProviderConfig, workspace: str, cycle_store: harness.app.SessionStore, cycle_resume: Option<harness.session.AgentState>, session_name: str, model: str, theme_name: str, view: UiSettings, thinking: ThinkingLevel, notice: str, seed: Option<Palette>, initial_input: str, scope_patterns: Option<str>, regular_mode: bool, explicit: harness.app.ExplicitResources) -> CycleOutcome needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Stdio, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup, std.tasks.Tasks } {
+priv fn run_tui_cycle(config: harness.provider.ProviderConfig, workspace: str, cycle_store: harness.app.SessionStore, cycle_resume: Option<harness.session.AgentState>, session_name: str, model: str, theme_name: str, view: UiSettings, thinking: ThinkingLevel, scoped_models: Vec<str>, notice: str, seed: Option<Palette>, initial_input: str, scope_patterns: Option<str>, regular_mode: bool, explicit: harness.app.ExplicitResources) -> CycleOutcome needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Stdio, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup, std.tasks.Tasks } {
     let commands = std.sync.Channel.new<Command>(8u64)
     let events = std.sync.Channel.new<UiEvent>(256u64)
     let wch = terminal.WakeChannel.open()
@@ -6811,6 +7081,7 @@ priv fn run_tui_cycle(config: harness.provider.ProviderConfig, workspace: str, c
             view,
             thinking,
             permission_mode: config.permission_mode,
+            sandbox: config.sandbox,
             provider_reload: false,
             editor_request: false,
             editor_text: "",
@@ -6825,7 +7096,10 @@ priv fn run_tui_cycle(config: harness.provider.ProviderConfig, workspace: str, c
         .None => load_theme(workspace, theme_name) ?? Palette.system(workspace),
     }
     let run_config = tui_run_config(regular_mode)
-    let rt = tui.Runtime.new<UiEvent>(80u16, 24u16, palette.appearance, caps, run_config)
+    // Start tiny and resize in run_tui_host before the first render: this
+    // avoids pre-filling a throwaway 80x24 grid and eager output buffer only
+    // to replace them with the real terminal geometry.
+    let rt = tui.Runtime.new<UiEvent>(16u16, 8u16, palette.appearance, caps, run_config)
     let state = ViewState.new()
     state.regular_mode = regular_mode
     state.workspace = workspace.clone()
@@ -6849,9 +7123,10 @@ priv fn run_tui_cycle(config: harness.provider.ProviderConfig, workspace: str, c
     state.view = view
     state.thinking = thinking
     state.permission_mode = config.permission_mode
+    state.sandbox = config.sandbox
     let (loaded_bindings, binding_error) = load_keybindings(workspace)
     state.keybindings = loaded_bindings
-    state.scoped_models = load_tui_settings_for(workspace).scoped_models
+    state.scoped_models = scoped_models.clone()
     match scope_patterns {
         .Some(patterns) => apply_model_scope(mut state, patterns),
         .None => (),
@@ -6870,8 +7145,9 @@ priv fn run_tui_cycle(config: harness.provider.ProviderConfig, workspace: str, c
     for block in config.instructions.view_of() {
         if block.kind is .Workspace { state.resources_context.push("AGENTS.md") }
     }
-    refresh_extension_rows(mut state)
-    let (ext_ui_state, ext_ui_error) = refresh_extension_ui(workspace)
+    let extensions_present = extension_state_present()
+    refresh_extension_rows_with_state(mut state, extensions_present)
+    let (ext_ui_state, ext_ui_error) = startup_extension_ui(workspace, extensions_present)
     state.extension_ui = ext_ui_state
     match ext_ui_error {
         .Some(message) => if state.notice.is_empty() { state.notice = message.clone() },
@@ -6880,7 +7156,7 @@ priv fn run_tui_cycle(config: harness.provider.ProviderConfig, workspace: str, c
     let rc = 1i32
     let session_thinking = state.thinking
     let tui_pid = std.os.current_pid().to_u64()
-    if !config.no_extensions && harness.app.extension_host_needed() && harness.app.ui_bridge_prepare() is .Some(bridge_root) {
+    if !config.no_extensions && extensions_present && harness.app.extension_host_needed() && harness.app.ui_bridge_prepare() is .Some(bridge_root) {
         harness.app.ui_bridge_cleanup_requests(bridge_root.clone())
         if harness.app.start_extension_hosts(workspace.clone(), tui_pid, bridge_root) {
             state.extension_host_active = true
@@ -6888,12 +7164,13 @@ priv fn run_tui_cycle(config: harness.provider.ProviderConfig, workspace: str, c
     }
     scope {
         let task = fork {
-            let session_config = harness.provider.ProviderConfig.with_thinking(
-                harness.provider.ProviderConfig.with_model(config.clone(), model.clone()),
-                session_thinking.label().clone(),
-            )
+            let session_config = harness.provider.ProviderConfig.with_model(config.clone(), model.clone())
+            let session_level = session_thinking.label()
+            if harness.provider.ProviderConfig.valid_thinking(session_level.clone()) {
+                session_config.thinking = session_level.clone()
+            }
             let worker_explicit = harness.app.ExplicitResources { skill_paths: explicit.skill_paths.clone(), prompt_template_paths: explicit.prompt_template_paths.clone() }
-            worker(commands, events, waker, session_config, workspace, cycle_store, cycle_resume, session_name.clone(), theme_name.clone(), worker_explicit)
+            worker(commands, events, waker, move session_config, workspace, cycle_store, cycle_resume, session_name.clone(), theme_name.clone(), worker_explicit)
         }
         rc = run_tui_host(
             mut rt,
@@ -6930,6 +7207,7 @@ priv fn run_tui_cycle(config: harness.provider.ProviderConfig, workspace: str, c
         view: state.view,
         thinking: state.thinking,
         permission_mode: state.permission_mode,
+        sandbox: state.sandbox,
         provider_reload: state.provider_reload,
         editor_request: state.editor_request,
         editor_text: state.input.text(),
@@ -6951,8 +7229,13 @@ priv fn reopen_cycle_session(session: str, secrets: Vec<str>) -> (harness.app.Se
 }
 
 pub fn tui_main_mode(move config: harness.provider.ProviderConfig, move workspace: str, move store: harness.app.SessionStore, move resume_state: Option<harness.session.AgentState>, delegated: bool, move session_label: str, move scope_patterns: Option<str>, regular_mode: bool, theme_override: Option<str>, explicit: harness.app.ExplicitResources) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Stdio, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup, std.tasks.Tasks } {
+    let compat = harness.app.load_compat_settings(workspace)
+    tui_main_mode_with_compat(move config, move workspace, move store, move resume_state, delegated, move session_label, move scope_patterns, regular_mode, theme_override, explicit, compat)
+}
+
+priv fn tui_main_mode_with_compat(move config: harness.provider.ProviderConfig, move workspace: str, move store: harness.app.SessionStore, move resume_state: Option<harness.session.AgentState>, delegated: bool, move session_label: str, move scope_patterns: Option<str>, regular_mode: bool, theme_override: Option<str>, explicit: harness.app.ExplicitResources, compat: harness.app.CompatSettings) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Stdio, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup, std.tasks.Tasks } {
     let env_theme: Option<str> = .None
-    let initial_settings = load_tui_settings_for(workspace)
+    let initial_settings = load_tui_settings_with_compat(compat)
     match theme_override.clone() {
         .Some(chosen) => {
             if !harness.app.valid_theme_name(chosen) {
@@ -7036,13 +7319,16 @@ pub fn tui_main_mode(move config: harness.provider.ProviderConfig, move workspac
     let cycle_model = active_model
     let cycle_view = initial_settings.view
     let cycle_thinking = initial_settings.thinking
+    let initial_scoped_models = initial_settings.scoped_models.clone()
     let cycle_notice = ""
-    let daemon_notice = maybe_start_mcp_daemon(workspace.clone())
+    let daemon_notice = maybe_start_mcp_daemon(workspace)
     if daemon_notice is .Some(message) { cycle_notice = message.clone() }
     let cycle_permission_mode = config.permission_mode
+    let cycle_sandbox = config.sandbox
     let cycle_config = config
     let cycle_input = ""
     let cycle_scope = scope_patterns
+    let cycle_first = true
     let rc = 1i32
     // The worker preparation and content operations call the fixed-sibling
     // manager client, which reads HOME/XDG through std.sys.Env. The live
@@ -7068,7 +7354,18 @@ pub fn tui_main_mode(move config: harness.provider.ProviderConfig, move workspac
                 cycle_seed = .None
                 let given_input = cycle_input.clone()
                 cycle_input = ""
-                cycle_config = harness.provider.ProviderConfig.with_permission_mode(cycle_config, cycle_permission_mode)
+                let permission_changed = cycle_config.permission_mode != cycle_permission_mode
+                    || cycle_config.extension_stream_approved != (cycle_permission_mode is .Auto)
+                if permission_changed {
+                    cycle_config = harness.provider.ProviderConfig.with_permission_mode(cycle_config, cycle_permission_mode)
+                }
+                cycle_config.sandbox = cycle_sandbox
+                let scoped_models = if cycle_first {
+                    cycle_first = false
+                    initial_scoped_models.clone()
+                } else {
+                    load_tui_settings_for(cycle_workspace.clone()).scoped_models
+                }
                 let outcome = run_tui_cycle(
                     cycle_config,
                     cycle_workspace.clone(),
@@ -7079,6 +7376,7 @@ pub fn tui_main_mode(move config: harness.provider.ProviderConfig, move workspac
                     cycle_theme_name,
                     cycle_view,
                     cycle_thinking,
+                    scoped_models,
                     cycle_notice,
                     seed,
                     given_input,
@@ -7088,6 +7386,7 @@ pub fn tui_main_mode(move config: harness.provider.ProviderConfig, move workspac
                 )
                 rc = outcome.rc
                 cycle_permission_mode = outcome.permission_mode
+                cycle_sandbox = outcome.sandbox
                 if rc == 0i32 && !outcome.auth_login_provider.is_empty() {
                     let signed_in = run_auth_oauth_login(outcome.auth_login_provider.clone())
                     let reloaded: Option<harness.provider.ProviderConfig> = try {
@@ -7097,6 +7396,7 @@ pub fn tui_main_mode(move config: harness.provider.ProviderConfig, move workspac
                     }
                     if reloaded is .Some(next_config) {
                         cycle_config = harness.provider.ProviderConfig.with_permission_mode(next_config, cycle_permission_mode)
+                        cycle_config.sandbox = cycle_sandbox
                         cycle_model = harness.provider.ProviderConfig.model(cycle_config)
                     }
                     let (next_store, next_resume, next_session) = reopen_cycle_session(cycle_session.clone(), secrets.clone())
@@ -7140,6 +7440,7 @@ pub fn tui_main_mode(move config: harness.provider.ProviderConfig, move workspac
                     }
                     if reloaded is .Some(next_config) {
                         cycle_config = harness.provider.ProviderConfig.with_permission_mode(next_config, cycle_permission_mode)
+                        cycle_config.sandbox = cycle_sandbox
                         cycle_model = harness.provider.ProviderConfig.model(cycle_config)
                         let (next_store, next_resume, next_session) = reopen_cycle_session(cycle_session.clone(), secrets.clone())
                         cycle_store = next_store

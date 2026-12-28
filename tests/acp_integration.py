@@ -672,6 +672,11 @@ def test_busy_prompt_during_turn(driver, argv):
     _, message = recv_until(client, 99)
     check(f"{driver}: second session/prompt during an active turn is -32602",
           is_error(message, -32602), message)
+    send_request(client, 98, "harness/fleet",
+                 {"sessionId": sid, "mode": "each", "prompt": "x", "items": ["x"]})
+    _, message = recv_until(client, 98)
+    check(f"{driver}: harness/fleet during an active turn is -32602",
+          is_error(message, -32602), message)
     send_notification(client, "session/cancel", {"sessionId": sid})
     _, message = recv_until(client, 3)
     check(f"{driver}: the busy turn still ends cancelled after the refusal",
@@ -817,6 +822,30 @@ def test_v2_negotiation_tree_history(driver, argv):
     close_clean(v1, driver, "v1 tree compatibility client")
 
 
+def test_fleet_method(driver, argv):
+    fixture = Fixture()
+    client, sid = fixture.session(argv, fake=True)
+    send_request(client, 20, "harness/fleet",
+                 {"sessionId": sid, "mode": "each", "prompt": "do {}",
+                  "items": ["alpha", "beta"], "check": "true", "jobs": 2})
+    _, message = client.recv()
+    result = message.get("result", {})
+    check(f"{driver}: ACP harness/fleet returns outcome and rows",
+          message.get("id") == 20 and result.get("outcome", {}).get("ok") is True
+          and len(result.get("rows", [])) == 2, message)
+    send_request(client, 21, "harness/fleet",
+                 {"sessionId": sid, "mode": "each", "prompt": "", "items": ["x"]})
+    _, message = client.recv()
+    check(f"{driver}: ACP harness/fleet rejects invalid params",
+          is_error(message, -32602, 21), message)
+    send_request(client, 22, "harness/fleet",
+                 {"sessionId": "acp-99", "mode": "each", "prompt": "x", "items": ["x"]})
+    _, message = client.recv()
+    check(f"{driver}: ACP harness/fleet unknown session is -32002",
+          is_error(message, -32002, 22), message)
+    close_clean(client, driver, "fleet client")
+
+
 def test_system_prompt_flags_argv(label, argv):
     proc = run_process([*argv, "--fake", "--system-prompt", "ACP-SYSTEM",
                         "--append-system-prompt=EXTRA", "--no-context-files"],
@@ -843,6 +872,7 @@ def main():
         test_fake_prompt_image_blocks,
         test_v2_negotiation_tree_history,
         test_cancel_request_form,
+        test_fleet_method,
     ]
     provider_tests = [
         test_permission_allow_once,

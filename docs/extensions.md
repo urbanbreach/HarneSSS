@@ -7,7 +7,8 @@ entry point, capabilities, declarative permissions, dependencies, config schema,
 commands, shortcuts, hooks, renderer descriptors, and hashes; unknown fields
 fail closed. The framed `HNS1` protocol has bounded message sizes and
 deadlines; child environments are scrubbed. Extensions are trusted user
-executables, not an OS sandbox, and permissions remain declarative.
+executables, not OS-sandboxed (the Linux shell command fence does not cover
+extension sidecars), and permissions remain declarative.
 
 The manager CLI is exposed under `harness extension ...` (top-level aliases
 exist for `list`, `update`, `remove`, and `config`):
@@ -520,6 +521,17 @@ recorded error) for observational events. The maximum applied modifications per
 event is bounded by `MAX_HOOKS_PER_EVENT` (32); exceeding it fails closed for
 deniable events.
 
+**Fleet and subagent hook boundary:** `harness each`, `harness race`, and
+`task` subagent workers are driven cooperatively through `Agent.poll`, which
+uses a no-op hook path: no extension hook is dispatched for those worker runs,
+and hook-based modify/deny decisions do not apply to them. Single-agent
+`ask`/`resume`/`tui`/`rpc`/`json-v2`/`acp` runs continue to dispatch hooks as
+documented with the active approval flag; a parent session still dispatches
+hooks around a `task` tool call, while the child workers themselves do not.
+Extension trust, enabled/capability checks, verified entries, and declarative
+permissions are unchanged; extensions remain trusted user executables and are
+not OS-sandboxed or covered by the shell command fence.
+
 The 53 canonical events (`HOOK_EVENT_NAMES`):
 
 `session_start`, `session_end`, `session_shutdown`, `session_switch`,
@@ -957,7 +969,9 @@ Focused tests for the extension platform:
   pending namespace catalog/prelude/routing and retryable errors.
 
 Network and web-search permissions still require explicit approval before
-spawning or streaming; project-origin plugins require trust. Remaining
+spawning or streaming; project-origin plugins require trust. Extension
+sidecars are not fenced by the shell command sandbox, and fleet/race/subagent
+worker runs skip hook dispatch as noted under Hooks. Remaining
 external platform-runner work is tracked in [docs/parity.md](parity.md) (CI and
 release workflows install Node.js for the TypeScript SDK suites), while the
 extension rows for protocol

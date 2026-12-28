@@ -37,7 +37,7 @@ def main() -> int:
     statuses = {}
     for row in rows:
         statuses[row.get("status")] = statuses.get(row.get("status"), 0) + 1
-    check("parity manifest has 136 rows", len(rows) == 136, len(rows))
+    check("parity manifest has 139 rows", len(rows) == 139, len(rows))
     external_ids = {row.get("id") for row in rows if row.get("status") == "external"}
     expected_external = {
         "platform.linux-arm64", "platform.macos-arm64", "platform.windows",
@@ -82,7 +82,7 @@ def main() -> int:
 
     parity_md = (project / "docs/parity.md").read_text()
     check("parity markdown summary reports complete plus external rows",
-          "136 rows: 129 `complete`, 0 `in_progress`, 0 `pending`, and 7 `external`" in parity_md)
+          "139 rows: 132 `complete`, 0 `in_progress`, 0 `pending`, and 7 `external`" in parity_md)
     check("parity markdown mirrors every row id",
           all(f"`{row['id']}`" in parity_md for row in rows))
     check("parity markdown has no pending/in_progress row statuses",

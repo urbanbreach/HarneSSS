@@ -27,28 +27,36 @@ priv fn hook_sort_compare(a: HookBinding, b: HookBinding) -> std.Ordering {
 }
 
 priv fn hook_elapsed_since(started: u64) -> u64 {
-    if std.perf.now_ns() >= started { std.perf.now_ns() - started } else { 0u64 }
+    let now = std.perf.now_ns()
+    if now >= started { now - started } else { 0u64 }
 }
 
 priv fn hook_spec_operation(spec: ExtensionHookSpec) -> str {
     if spec.operation.is_empty() { harness.extension.hook_operation(spec.event.clone()) } else { spec.operation.clone() }
 }
 
-priv fn extension_hooks_for(entry: LockedExtension, event: str) -> Vec<HookBinding> {
+priv fn load_extension_lock_for_hooks() -> Option<ExtensionLock> needs { std.sys.Env, std.sys.Fs } {
+    if !extension_lock_present() { return .None }
+    load_lock_option()
+}
+
+priv fn hook_bindings_from_lock(lock: ExtensionLock, event: str) -> Vec<HookBinding> {
     let out = Vec.new<HookBinding>()
-    if !entry.enabled || !entry.trusted { return out }
-    let id = entry.manifest.id.clone()
-    if !entry.manifest.hooks.is_empty() {
-        for spec in entry.manifest.hooks.view_of() {
-            if spec.event == event {
-                out.push(HookBinding { extension: id.clone(), event: event.clone(), capability: spec.capability.clone(), operation: hook_spec_operation(spec.clone()) })
+    for entry in lock.extensions.view_of() {
+        if !entry.enabled || !entry.trusted { continue }
+        if !entry.manifest.hooks.is_empty() {
+            for spec in entry.manifest.hooks.view_of() {
+                if spec.event == event {
+                    out.push(HookBinding { extension: entry.manifest.id.clone(), event: event.clone(), capability: spec.capability.clone(), operation: hook_spec_operation(spec.clone()) })
+                }
             }
+            continue
         }
-        return out
+        if manifest_declares_capability(entry.manifest, "hooks") {
+            out.push(HookBinding { extension: entry.manifest.id.clone(), event: event.clone(), capability: "hooks", operation: harness.extension.hook_operation(event.clone()) })
+        }
     }
-    if manifest_declares_capability(entry.manifest, "hooks") {
-        out.push(HookBinding { extension: id, event: event.clone(), capability: "hooks", operation: harness.extension.hook_operation(event.clone()) })
-    }
+    if out.len() > 1u64 { out.sort_by(hook_sort_compare) }
     out
 }
 
@@ -56,24 +64,18 @@ priv fn extension_hooks_for(entry: LockedExtension, event: str) -> Vec<HookBindi
 /// extensions. Extensions without `hooks` declarations participate dynamically
 /// when they declare the `hooks` capability.
 pub fn hook_bindings_for(event: str) -> Vec<HookBinding> needs { std.sys.Env, std.sys.Fs } {
-    let out = Vec.new<HookBinding>()
-    if !harness.extension.hook_event_valid(event) { return out }
-    let loaded = load_lock_option()
-    let .Some(lock) = loaded else { return out }
-    for entry in lock.extensions.view_of() {
-        for binding in extension_hooks_for(entry.clone(), event.clone()).view_of() {
-            out.push(binding.clone())
-        }
-    }
-    out.sort_by(hook_sort_compare)
-    out
+    if !harness.extension.hook_event_valid(event) { return Vec.new<HookBinding>() }
+    let loaded = load_extension_lock_for_hooks()
+    let .Some(lock) = loaded else { return Vec.new<HookBinding>() }
+    hook_bindings_from_lock(lock, event)
 }
 
 /// All declared hook rows for discovery/evidence output.
 pub fn hook_rows() -> Vec<HookBinding> needs { std.sys.Env, std.sys.Fs } {
     let out = Vec.new<HookBinding>()
-    let loaded = load_lock_option()
+    let loaded = load_extension_lock_for_hooks()
     let .Some(lock) = loaded else { return out }
+    if lock.extensions.is_empty() { return out }
     for entry in lock.extensions.view_of() {
         if !entry.enabled || !entry.trusted { continue }
         if !entry.manifest.hooks.is_empty() {
@@ -86,7 +88,7 @@ pub fn hook_rows() -> Vec<HookBinding> needs { std.sys.Env, std.sys.Fs } {
             out.push(HookBinding { extension: entry.manifest.id.clone(), event: "*", capability: "hooks", operation: "event" })
         }
     }
-    out.sort_by(hook_sort_compare)
+    if out.len() > 1u64 { out.sort_by(hook_sort_compare) }
     out
 }
 
@@ -181,6 +183,14 @@ pub fn dispatch_extension_hooks_in(workspace: str, event: str, payload: str, app
         return HookDispatch { decision: if harness.extension.hook_event_deniable(event) { "deny" } else { "allow" }, payload: payload.clone(), message: "invalid extension hook timeout or payload", applied: 0u64, denied_by: "", error: "invalid extension hook timeout or payload", elapsed_ns: elapsed }
     }
     let bindings = hook_bindings_for(event)
+    if bindings.is_empty() {
+        let elapsed = hook_elapsed_since(started)
+        return HookDispatch { decision: "allow", payload: payload.clone(), message: "", applied: 0u64, denied_by: "", error: "", elapsed_ns: elapsed }
+    }
+    dispatch_extension_hooks_bindings_in(workspace, event, payload, approved, timeout_ns, started, bindings)
+}
+
+priv fn dispatch_extension_hooks_bindings_in(workspace: str, event: str, payload: str, approved: bool, timeout_ns: u64, started: u64, bindings: Vec<HookBinding>) -> HookDispatch needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
     let current_payload = payload.clone()
     let applied = 0u64
     let last_error = ""
@@ -271,7 +281,18 @@ pub fn run_extension_hooks(event: str, payload: str, approved: bool) -> HookDisp
 /// Agent-loop adapter: returns one HookDecision JSON object for
 /// `Agent.next_with_hooks`. Dispatch is bounded and fail-closed for deniable
 /// pre-events; network-permission hooks require the caller's approval flag.
+/// With no applicable bindings the canonical allow decision is returned
+/// directly; allow decisions leave the caller's original payload in force.
 pub fn extension_hook_decision_in(workspace: str, event: str, payload: str, approved: bool) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    if harness.extension.hook_event_valid(event) && payload.len() <= harness.extension.hook_payload_limit(event.clone()) {
+        let loaded = load_extension_lock_for_hooks()
+        let .Some(lock) = loaded else { return "{\"action\":\"allow\",\"payload\":\"\",\"message\":\"\"}" }
+        let bindings = hook_bindings_from_lock(lock, event.clone())
+        if bindings.is_empty() { return "{\"action\":\"allow\",\"payload\":\"\",\"message\":\"\"}" }
+        let started = std.perf.now_ns()
+        let outcome = dispatch_extension_hooks_bindings_in(workspace, event, payload, approved, EXTENSION_HOOK_TIMEOUT_NS, started, bindings)
+        return std.json.encode(harness.extension.HookDecision { action: outcome.decision, payload: outcome.payload, message: outcome.message })
+    }
     let outcome = dispatch_extension_hooks_in(workspace, event, payload, approved, EXTENSION_HOOK_TIMEOUT_NS)
     std.json.encode(harness.extension.HookDecision { action: outcome.decision, payload: outcome.payload, message: outcome.message })
 }

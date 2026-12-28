@@ -449,10 +449,35 @@ pub fn parse_run_flag(mut flags: CliRunFlags, arg: str) -> bool {
 @derive(Copy)
 pub struct CliPermissionOptions {
     pub mode: Option<harness.tools.PermissionMode> = .None
+    pub sandbox: Option<harness.sandbox.Level> = .None
 }
 
 pub fn is_permission_mode_option(arg: str) -> bool {
     arg == "--permission-mode" || arg.starts_with("--permission-mode=")
+}
+
+pub fn is_sandbox_option(arg: str) -> bool {
+    arg == "--sandbox" || arg.starts_with("--sandbox=")
+}
+
+pub fn parse_sandbox_option(mut options: CliPermissionOptions, args: [str], index: u64, strict: bool) -> Option<u64> {
+    let arg = args[index]
+    if strict && options.sandbox.is_some() { return .None }
+    if arg == "--sandbox" {
+        if index + 1u64 >= args.len() { return .None }
+        let parsed = harness.sandbox.parse_level(args[index + 1u64])
+        let .Some(level) = parsed else { return .None }
+        options.sandbox = .Some(level)
+        return .Some(index + 2u64)
+    }
+    if arg.starts_with("--sandbox=") {
+        let value = arg[10u64..].clone()
+        let parsed = harness.sandbox.parse_level(value)
+        let .Some(level) = parsed else { return .None }
+        options.sandbox = .Some(level)
+        return .Some(index + 1u64)
+    }
+    .None
 }
 
 pub fn parse_permission_mode_option(mut options: CliPermissionOptions, args: [str], index: u64, strict: bool) -> Option<u64> {
@@ -476,20 +501,40 @@ pub fn parse_permission_mode_option(mut options: CliPermissionOptions, args: [st
 }
 
 pub fn apply_permission_mode_override(config: harness.provider.ProviderConfig, options: CliPermissionOptions, approve_all: bool) -> harness.provider.ProviderConfig {
-    let updated = match options.mode {
-        .Some(mode) => harness.provider.ProviderConfig.with_permission_mode(config, mode),
-        .None => if approve_all && config.permission_mode is .ReadOnly {
-            harness.provider.ProviderConfig.with_permission_mode(config, .Ask)
-        } else {
-            config
+    apply_permission_mode_override_owned(config.clone(), options, approve_all)
+}
+
+/// Same permission-mode policy as `apply_permission_mode_override`, mutating an
+/// already-owned config so startup does not clone the scripted turns and
+/// capabilities a second time.
+pub fn apply_permission_mode_override_owned(move config: harness.provider.ProviderConfig, options: CliPermissionOptions, approve_all: bool) -> harness.provider.ProviderConfig {
+    match options.mode {
+        .Some(mode) => {
+            config.permission_mode = mode
+            config.extension_stream_approved = mode is .Auto
+        },
+        .None => {
+            if approve_all && config.permission_mode is .ReadOnly {
+                config.permission_mode = .Ask
+                config.extension_stream_approved = false
+            }
         },
     }
-    if approve_all || updated.permission_mode is .Auto {
-        let approved = updated.clone()
-        approved.extension_stream_approved = true
-        return approved
+    if approve_all || config.permission_mode is .Auto {
+        config.extension_stream_approved = true
     }
-    updated
+    config
+}
+
+pub fn apply_sandbox_override(config: harness.provider.ProviderConfig, options: CliPermissionOptions) -> harness.provider.ProviderConfig {
+    match options.sandbox {
+        .Some(level) => {
+            let updated = config.clone()
+            updated.sandbox = level
+            return updated
+        },
+        .None => config.clone(),
+    }
 }
 
 pub struct CliSessionOptions {
@@ -548,7 +593,7 @@ pub fn cli_write_user_turn(content: str, secrets: [str]) needs { std.sys.Stdio }
     let _ = cli_write_line(CLI_EVENT_TURN_START)
 }
 
-pub fn cli_start_agent(config: harness.provider.ProviderConfig, workspace: str, prompt: str, move images: Vec<harness.provider.ImageBlock>, move resume_state: Option<harness.session.AgentState>) -> (harness.agent.Agent, harness.provider.ProviderSession) needs { std.sys.Process, std.sys.Fs } {
+pub fn cli_start_agent(config: harness.provider.ProviderConfig, workspace: str, prompt: str, move images: Vec<harness.provider.ImageBlock>, move resume_state: Option<harness.session.AgentState>) -> (harness.agent.Agent, harness.provider.ProviderSession) needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
     match move resume_state {
         .Some(state) => {
             let restored = harness.agent.Agent.resume(config.clone(), workspace.clone(), state)
@@ -569,7 +614,7 @@ pub fn cli_write_line(line: str) -> bool needs { std.sys.Stdio } {
 }
 
 pub fn cli_redact_json(value: str, secrets: [str]) -> str {
-    std.json.encode<str>(harness.session.redact_text(value.clone(), secrets))
+    std.json.encode<str>(harness.app.redacted_text(value.clone(), secrets))
 }
 
 pub fn cli_json_strings(items: [str], secrets: [str]) -> str {
@@ -632,6 +677,15 @@ pub fn cli_pop_text(mut queue: Vec<str>) -> Option<str> {
 
 // ---------- shared startup sequence ----------------------------------------
 
+/// Cheap presence check for the installed extension lock. A missing lock means
+/// no extension can bind hooks, tools, or actions; lookup errors fail toward
+/// present so callers keep the full dispatch/refresh path.
+pub fn extensions_lock_present() -> bool needs { std.sys.Env, std.sys.Fs } {
+    let path_opt: Option<str> = try extension_lock_path()
+    let .Some(path) = path_opt else { return true }
+    (std.sys.Fs.exists(path) ?? true)
+}
+
 pub struct CliProviderStartup {
     pub config: harness.provider.ProviderConfig
     pub routed_state: str = ""
@@ -657,7 +711,7 @@ pub fn cli_load_provider_config(fake: bool, workspace: str, virtual_mode: bool, 
                 .None => (),
             }
             let context = std.sys.Env.var("HARNESS_ROUTER_CONTEXT") ?? ""
-            let routed = load_provider_for_turn(workspace.clone(), context, router_state)?
+            let routed = load_provider_for_turn(workspace, context, router_state)?
             routed_state = routed.1.clone()
             .Some(routed.0)
         } else {
@@ -711,7 +765,7 @@ pub fn cli_finish_provider_config(mut config: harness.provider.ProviderConfig, t
         .None => .None,
     }
     cli_apply_config_overrides(mut config, thinking, resolved_system, resolved_append, resources.no_context_files)
-    if resources.offline && !harness.app.provider_config_is_local(config.clone()) {
+    if resources.offline && !harness.app.provider_config_is_local(config) {
         std.sys.Stdio.eprintln("harness: offline mode refuses a non-local provider")
         return .Some(1u8)
     }
@@ -728,7 +782,7 @@ pub fn cli_finish_provider_config(mut config: harness.provider.ProviderConfig, t
     if resources.no_mcp {
         if !harness.app.append_tool_filter_entries(mut exclude, "mcp") { return .Some(2u8) }
     }
-    let compat = harness.app.load_compat_settings(workspace.clone())
+    let compat = harness.app.load_compat_settings(workspace)
     let effective_include = if resources.no_tools {
         tool_filters.include.clone()
     } else {
@@ -739,11 +793,17 @@ pub fn cli_finish_provider_config(mut config: harness.provider.ProviderConfig, t
     }
     harness.app.apply_manager_capability_state(mut config, workspace)
     if !resources.no_extensions && !resources.no_mcp {
-        harness.app.attach_runtime_mcp_tools(mut config, workspace)
+        if extensions_lock_present() || config.capabilities.mcp.is_some() || !config.capabilities.extension_tools.is_empty() || !config.capabilities.mcp_tools.is_empty() {
+            harness.app.attach_runtime_mcp_tools(mut config, workspace)
+        }
     } else if !resources.no_extensions {
-        harness.app.refresh_extension_capabilities(mut config.capabilities, workspace)
+        if extensions_lock_present() || !config.capabilities.extension_tools.is_empty() {
+            harness.app.refresh_extension_capabilities(mut config.capabilities, workspace)
+        }
     } else if !resources.no_mcp {
-        harness.app.attach_mcp_tools(mut config.capabilities, workspace, harness.app.MCP_DIRECT_WAIT_MS)
+        if config.capabilities.mcp.is_some() || !config.capabilities.mcp_tools.is_empty() {
+            harness.app.attach_mcp_tools(mut config.capabilities, workspace, harness.app.MCP_DIRECT_WAIT_MS)
+        }
     }
     harness.app.filter_instruction_resources(mut config, resources.no_skills, resources.no_prompt_templates, resources.no_extensions, resources.no_themes)
     if resources.no_mcp {
@@ -755,7 +815,7 @@ pub fn cli_finish_provider_config(mut config: harness.provider.ProviderConfig, t
     }
     if resources.verbose && !verbose_mode.is_empty() {
         let session_label = match session_name { .Some(value) => value.clone(), .None => "" }
-        let line = harness.app.verbose_startup_line(config.clone(), session_label, verbose_mode)
+        let line = harness.app.verbose_startup_line(config, session_label, verbose_mode)
         std.sys.Stdio.eprintln(line)
     }
     .None
@@ -881,6 +941,7 @@ pub fn cli_resources_discover_payload(workspace: str, instructions: [harness.pro
 /// Non-deniable dispatch fails open on extension transport/protocol errors, so
 /// startup never blocks on observation.
 pub fn cli_emit_resources_discover(workspace: str, instructions: [harness.provider.InstructionBlock], approved: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    if !extensions_lock_present() { return }
     let payload = cli_resources_discover_payload(workspace.clone(), instructions)
     let _ = harness.app.run_extension_hooks_in(workspace, "resources_discover", payload, approved)
 }
@@ -914,7 +975,7 @@ pub fn cli_complete_startup_session(mut config: harness.provider.ProviderConfig,
         return .None
     }
     harness.app.filter_instruction_resources_with_explicit(mut config, resources.no_skills, resources.no_prompt_templates, resources.no_extensions, resources.no_themes, resources.explicit_skills.len() > 0u64)
-    harness.app.cli_emit_resources_discover(workspace.clone(), config.instructions.view_of(), config.permission_mode is .Auto)
+    harness.app.cli_emit_resources_discover(workspace, config.instructions.view_of(), config.permission_mode is .Auto)
     let prompt = match expand_new_input_with_options(prompt, workspace, secrets.view_of(), MANAGER_TIMEOUT_NS, !resources.no_prompt_templates, !resources.no_skills, resources.explicit_skills.view_of(), resources.explicit_prompt_templates.view_of()) {
         .Literal => prompt,
         .Expanded { text } => text,

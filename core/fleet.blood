@@ -1,0 +1,1145 @@
+namespace harness.fleet
+
+// Cooperative `each` and `race` fleet engine: one event loop drives every
+// worker through Agent.poll, with shell checks polled nonblockingly as well.
+
+priv const MAX_JOBS: u64 = 300u64
+priv const CHECK_TIMEOUT_MS: u64 = 60_000u64
+priv const CHECK_OUTPUT_BYTES: u64 = 262_144u64
+priv const ERROR_TEXT_MAX: u64 = 8_000u64
+priv const CHECK_SENTINEL: str = "__HARNESS_CHECK_EXIT__"
+
+pub struct Options {
+    pub items: Vec<str> = [],
+    pub prompt: str = "",
+    pub check_command: str = "",
+    pub retries: u64 = 1u64,
+    pub jobs: u64 = 8u64,
+    pub isolated: bool = false,
+    pub race: bool = false,
+    pub smallest: bool = false,
+    pub prove: bool = false,
+    pub replay_patch: str = "",
+    pub timeout_ms: u64 = 600_000u64,
+    pub max_time_ms: u64 = 0u64,
+    pub max_cost_micros: u64 = 0u64,
+}
+
+@derive(std.Json)
+pub struct Row {
+    pub item: str,
+    pub ok: bool,
+    pub tries: u64,
+    pub steps: u64,
+    pub output: str,
+    pub error: str,
+    pub patch: str,
+    pub files_changed: u64,
+    pub added: u64,
+    pub removed: u64,
+}
+
+pub struct Outcome {
+    pub ok: bool,
+    pub code: u8,
+    pub rows: Vec<Row>,
+    pub winner: i64,
+    pub winner_patch: str,
+    pub message: str,
+}
+
+@derive(Eq, Copy)
+priv enum Stage {
+    Queued
+    Working
+    Checking
+    Done
+}
+
+priv struct Worker {
+    item: str = ""
+    cwd: str = ""
+    candidate: u64 = 0u64
+    index: u64 = 0u64
+    prompt: str = ""
+    check: str = ""
+    stage: Stage = .Queued
+    agent: Option<harness.agent.Agent> = .None
+    session: Option<harness.provider.ProviderSession> = .None
+    shell: Option<harness.tools.ShellSession> = .None
+    tries: u64 = 0u64
+    steps: u64 = 0u64
+    output: str = ""
+    error: str = ""
+    patch: str = ""
+    files_changed: u64 = 0u64
+    added: u64 = 0u64
+    removed: u64 = 0u64
+    ok: bool = false
+    prepared: bool = false
+    collected: bool = false
+    check_passes: u64 = 0u64
+    check_prove: bool = false
+    deadline_ms: u64 = 0u64
+    cost_micros: u64 = 0u64
+}
+
+priv struct Engine {
+    config: harness.provider.ProviderConfig
+    workspace: str = ""
+    options: Options
+    run: harness.clone.Run
+    isolated: bool = false
+    race: bool = false
+    smallest: bool = false
+    prove: bool = false
+    start_ms: u64 = 0u64
+    limit_code: u8 = 0u8
+    limit_message: str = ""
+    winner: i64 = -1i64
+    winner_patch: str = ""
+    check_command: str = ""
+    fence_cache: str = ""
+    fence_cache_level: harness.sandbox.Level = .Off
+    fence_cache_workspace: str = ""
+}
+
+priv struct CheckResult {
+    ok: bool
+    code: i32
+    output: str
+}
+
+priv struct PatchStats {
+    added: u64 = 0u64
+    removed: u64 = 0u64
+}
+
+priv enum CheckStart {
+    Complete { result: CheckResult }
+    Running { shell: harness.tools.ShellSession }
+}
+
+priv fn invalid_outcome(message: str) -> Outcome {
+    Outcome { ok: false, code: 2u8, rows: [], winner: -1i64, winner_patch: "", message: message.clone() }
+}
+
+priv fn failure_outcome(message: str) -> Outcome {
+    Outcome { ok: false, code: 1u8, rows: [], winner: -1i64, winner_patch: "", message: message.clone() }
+}
+
+priv fn shq(text: str) -> str {
+    let out = "'"
+    out.push(text.replace("'", "'\\''"))
+    out.push("'")
+    out
+}
+
+priv fn head(text: str, limit: u64) -> str {
+    if text.len() <= limit { return text.clone() }
+    let end = text.floor_char_boundary(limit)
+    text[0..end].clone()
+}
+
+priv fn tail(text: str, limit: u64) -> str {
+    if text.len() <= limit { return text.clone() }
+    let start = text.floor_char_boundary(text.len() - limit)
+    text[start..].clone()
+}
+
+priv fn starts_at(text: str, at: u64, token: str) -> bool {
+    if at + token.len() > text.len() { return false }
+    let i = 0u64
+    while i < token.len() {
+        if text.byte(at + i) != token.byte(i) { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn strip_extension(path: str) -> str {
+    let slash = 0u64
+    let dot = 0u64
+    let has_slash = false
+    let has_dot = false
+    let i = 0u64
+    while i < path.len() {
+        let byte = path.byte(i)
+        if byte == 47u8 {
+            slash = i
+            has_slash = true
+            has_dot = false
+        } else if byte == 46u8 {
+            dot = i
+            has_dot = true
+        }
+        i += 1u64
+    }
+    let min_pos = if has_slash { slash + 1u64 } else { 0u64 }
+    if has_dot && dot > min_pos {
+        return path[0..dot].clone()
+    }
+    path.clone()
+}
+
+priv fn has_placeholder(template: str) -> bool {
+    let i = 0u64
+    while i < template.len() {
+        if template.byte(i) == 123u8 {
+            if starts_at(template, i, "{//}") || starts_at(template, i, "{/.}") || starts_at(template, i, "{/}") || starts_at(template, i, "{.}") || starts_at(template, i, "{#}") || starts_at(template, i, "{}") {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn template_parent(item: str) -> str {
+    let value: str = try {
+        std.path.parent(item)?
+    } catch {
+        std.NotFound { .. } => ".",
+    }
+    value
+}
+
+priv fn template_base(item: str) -> str {
+    let value: str = try {
+        std.path.file_name(item)?
+    } catch {
+        std.NotFound { .. } => item.clone(),
+    }
+    value
+}
+
+priv fn render_template(template: str, item: str, index: u64) -> str {
+    let out = ""
+    let cursor = 0u64
+    let i = 0u64
+    let n = template.len()
+    while i < n {
+        if template.byte(i) == 123u8 {
+            let width = 0u64
+            let replacement = ""
+            if starts_at(template, i, "{//}") {
+                width = 4u64
+                replacement = template_parent(item)
+            } else if starts_at(template, i, "{/.}") {
+                width = 4u64
+                let base = template_base(item)
+                replacement = strip_extension(base)
+            } else if starts_at(template, i, "{/}") {
+                width = 3u64
+                replacement = template_base(item)
+            } else if starts_at(template, i, "{.}") {
+                width = 3u64
+                replacement = strip_extension(item)
+            } else if starts_at(template, i, "{#}") {
+                width = 3u64
+                replacement = "${index + 1u64}"
+            } else if starts_at(template, i, "{}") {
+                width = 2u64
+                replacement = item.clone()
+            }
+            if width > 0u64 {
+                out.push(template[cursor..i])
+                out.push(replacement)
+                i += width
+                cursor = i
+                continue
+            }
+        }
+        i += 1u64
+    }
+    out.push(template[cursor..])
+    out
+}
+
+priv fn prompt_for(options: Options, item: str, index: u64) -> str {
+    if has_placeholder(options.prompt) {
+        return render_template(options.prompt, item, index)
+    }
+    let prompt = options.prompt.clone()
+    prompt.push("\n\n")
+    prompt.push(item)
+    prompt
+}
+
+priv fn check_for(options: Options, item: str, index: u64) -> str {
+    if options.check_command.is_empty() { return "" }
+    render_template(options.check_command, item, index)
+}
+
+priv fn add_error(mut worker: Worker, message: str) {
+    if message.is_empty() { return }
+    if worker.error.is_empty() {
+        worker.error = message.clone()
+    } else {
+        worker.error.push("\n")
+        worker.error.push(message)
+    }
+}
+
+priv fn replace_agent(mut worker: Worker, move agent: harness.agent.Agent) needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
+    let old = move worker.agent
+    match move old {
+        .Some(previous) => harness.agent.Agent.close(move previous),
+        .None => (),
+    }
+    worker.agent = .Some(agent)
+}
+
+priv fn replace_session(mut worker: Worker, move session: harness.provider.ProviderSession) needs { std.sys.Process, std.os.Libc } {
+    let old = move worker.session
+    match move old {
+        .Some(previous) => previous.abort(),
+        .None => (),
+    }
+    worker.session = .Some(session)
+}
+
+priv fn replace_shell(mut worker: Worker, move shell: harness.tools.ShellSession) needs { std.sys.Process } {
+    let old = move worker.shell
+    match move old {
+        .Some(previous) => previous.abort(),
+        .None => (),
+    }
+    worker.shell = .Some(shell)
+}
+
+priv fn discard_worker(move worker: Worker) needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
+    let Worker { agent, session, shell, .. } = move worker
+    match move shell {
+        .Some(shell) => shell.abort(),
+        .None => (),
+    }
+    match move session {
+        .Some(session) => session.abort(),
+        .None => (),
+    }
+    match move agent {
+        .Some(agent) => harness.agent.Agent.close(move agent),
+        .None => (),
+    }
+}
+
+priv fn consume_workers(move workers: Vec<Worker>) needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
+    workers.drain_with(|move worker: Worker| -> () {
+        discard_worker(move worker)
+    })
+}
+
+priv fn read_stats(run: harness.clone.Run, n: u64) -> PatchStats needs { std.sys.Fs } {
+    let stats = PatchStats {}
+    let metadata = "${run.place(n)}/files"
+    let text: str = try {
+        std.sys.Fs.read_text(metadata)?
+    } catch {
+        std.sys.IoError { .. } => "",
+        std.Malformed { .. } => "",
+    }
+    if text.is_empty() { return stats }
+    for row in text.split("\0") {
+        if row.is_empty() { continue }
+        let parts = row.split("\t")
+        if parts.len() < 3u64 { continue }
+        if parts[0] != "-" {
+            let value = std.num.parse_u64(parts[0]) ?? 0u64
+            stats.added += value
+        }
+        if parts[1] != "-" {
+            let value = std.num.parse_u64(parts[1]) ?? 0u64
+            stats.removed += value
+        }
+    }
+    stats
+}
+
+priv fn collect_worker(mut worker: Worker, mut engine: Engine) -> bool needs { std.sys.Process, std.sys.Fs } {
+    if !engine.isolated || !worker.prepared || worker.collected { return true }
+    let result = engine.run.collect(worker.candidate)
+    worker.collected = true
+    if result.starts_with("ERROR ") {
+        add_error(mut worker, result)
+        return false
+    }
+    worker.patch = result
+    let targets = engine.run.targets(worker.candidate)
+    let stats = read_stats(engine.run, worker.candidate)
+    worker.files_changed = targets.len()
+    worker.added = stats.added
+    worker.removed = stats.removed
+    true
+}
+
+priv fn finish_worker(mut worker: Worker, mut engine: Engine, ok_in: bool, message: str, collect: bool) needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
+    let ok = ok_in
+    add_error(mut worker, message)
+    if collect && engine.isolated && worker.prepared && !worker.collected {
+        if !collect_worker(mut worker, mut engine) {
+            ok = false
+        }
+    }
+    worker.ok = ok
+    if ok && engine.race && !engine.smallest && engine.winner < 0i64 {
+        engine.winner = worker.index.to_i64()
+        engine.winner_patch = worker.patch.clone()
+    }
+    worker.stage = .Done
+    let shell_opt = std.mem.replace(mut worker.shell, .None)
+    match move shell_opt {
+        .Some(shell) => shell.abort(),
+        .None => (),
+    }
+    let session_opt = std.mem.replace(mut worker.session, .None)
+    match move session_opt {
+        .Some(session) => session.abort(),
+        .None => (),
+    }
+    let agent_opt = std.mem.replace(mut worker.agent, .None)
+    match move agent_opt {
+        .Some(agent) => harness.agent.Agent.close(move agent),
+        .None => (),
+    }
+}
+
+priv fn cancel_worker(mut worker: Worker, mut engine: Engine, reason: str, collect: bool, now_ms: u64) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    if worker.stage is .Done { return }
+    if worker.stage is .Working {
+        let agent_opt = std.mem.replace(mut worker.agent, .None)
+        let session_opt = std.mem.replace(mut worker.session, .None)
+        match move agent_opt {
+            .Some(agent) => {
+                let session = match move session_opt {
+                    .Some(value) => value,
+                    .None => harness.provider.ProviderSession.inactive(),
+                }
+                let cancelled = harness.agent.Agent.cancel(move agent)
+                let (next_agent, next_session, _event) = harness.agent.Agent.poll(move cancelled, move session, now_ms)
+                let cost = next_agent.total_cost_micros
+                replace_agent(mut worker, move next_agent)
+                replace_session(mut worker, move next_session)
+                worker.cost_micros = cost
+            },
+            .None => {
+                match move session_opt {
+                    .Some(session) => session.abort(),
+                    .None => (),
+                }
+            },
+        }
+    }
+    finish_worker(mut worker, mut engine, false, reason, collect)
+}
+
+priv fn sentinel_code(content: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    for raw in content.lines() {
+        let line = raw.trim()
+        if line.starts_with(CHECK_SENTINEL) {
+            let rest = line[CHECK_SENTINEL.len()..]
+            let parsed: Option<u64> = try {
+                .Some(std.num.parse_u64(rest)?)
+            } catch {
+                std.Malformed { .. } => .None,
+                std.Overflow { .. } => .None,
+            }
+            found = parsed
+        }
+    }
+    found
+}
+
+priv fn parse_check(content: str, uncertain: bool) -> CheckResult {
+    let sentinel = sentinel_code(content)
+    match sentinel {
+        .Some(code) => {
+            let ok = code == 0u64
+            let bounded = if code > 2_147_483_647u64 { 2_147_483_647u64 } else { code }
+            CheckResult { ok, code: bounded.to_i32(), output: content.clone() }
+        },
+        .None => {
+            let code: i32 = if content.starts_with("ERROR shell timeout\n") || uncertain {
+                124i32
+            } else if content.starts_with("ERROR shell output limit exceeded\n") {
+                125i32
+            } else {
+                255i32
+            }
+            CheckResult { ok: false, code, output: content.clone() }
+        },
+    }
+}
+
+priv fn wrapped_check(command: str) -> str {
+    let wrapped = "("
+    wrapped.push(command)
+    wrapped.push("\n); __harness_check_rc=$$?; printf '\\n")
+    wrapped.push(CHECK_SENTINEL)
+    wrapped.push("%s\\n' \"$$__harness_check_rc\"; exit \"$$__harness_check_rc\"")
+    wrapped
+}
+
+priv fn cached_work_fence(mut engine: Engine, workspace: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let level = engine.config.sandbox
+    if level is .Off { return "" }
+    if engine.fence_cache_workspace != workspace || engine.fence_cache_level != level {
+        engine.fence_cache_workspace = workspace.clone()
+        engine.fence_cache_level = level
+        engine.fence_cache = ""
+    }
+    if engine.fence_cache.is_empty() {
+        engine.fence_cache = harness.sandbox.fence_spec(level, .Work, workspace)
+    }
+    engine.fence_cache.clone()
+}
+
+priv fn begin_check(command: str, cwd: str, config: harness.provider.ProviderConfig, fence_hex: str) -> CheckStart needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
+    let full = wrapped_check(command)
+    let arguments = "{\"command\":"
+    arguments.push(std.json.encode<str>(full))
+    arguments.push(",\"timeout_ms\":")
+    arguments.push(std.text.show(CHECK_TIMEOUT_MS))
+    arguments.push(",\"max_output_bytes\":")
+    arguments.push(std.text.show(CHECK_OUTPUT_BYTES))
+    arguments.push("}")
+    let parsed: Option<harness.tools.Action> = try {
+        .Some(harness.tools.parse_action(cwd, "shell", arguments)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(action) = parsed else {
+        return .Complete { result: CheckResult { ok: false, code: 255i32, output: "ERROR check command could not be prepared" } }
+    }
+    let place = harness.sandbox.Place { ask: false, deny: false, kind: .Work }
+    let started = harness.tools.start_action_with_fence(cwd, move action, true, config.capabilities.clone(), config.capability_spawn.clone(), place, fence_hex)
+    match move started {
+        .Complete { completion } => .Complete { result: parse_check(completion.content, completion.uncertain) },
+        .Running { shell } => .Running { shell },
+        .RunningCapability { session } => {
+            session.abort()
+            .Complete { result: CheckResult { ok: false, code: 255i32, output: "ERROR check did not launch a shell" } }
+        },
+    }
+}
+
+priv fn run_check_sync(command: str, cwd: str, config: harness.provider.ProviderConfig, fence_hex: str) -> CheckResult needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let started = begin_check(command, cwd, config, fence_hex)
+    match move started {
+        .Complete { result } => result,
+        .Running { shell } => {
+            let session = shell
+            let result = loop {
+                let (next, poll) = harness.tools.ShellSession.poll(move session)
+                session = next
+                match move poll {
+                    .Pending => std.time.sleep(std.time.millis(1i64)),
+                    .Complete { content, uncertain } => break parse_check(content, uncertain),
+                }
+            }
+            session.abort()
+            result
+        },
+    }
+}
+
+priv fn check_failure_message(code: i32, output: str) -> str {
+    let bounded = tail(output, ERROR_TEXT_MAX)
+    let detail = bounded.trim()
+    if detail.is_empty() {
+        return "check failed (exit ${code})"
+    }
+    "check failed (exit ${code}):\n${detail}"
+}
+
+priv fn retry_prompt(check: str, output: str) -> str {
+    let prompt = "The check failed. Find the cause and repair it; do not weaken the check.\n\n$$ "
+    prompt.push(check)
+    prompt.push("\n")
+    prompt.push(tail(output, ERROR_TEXT_MAX))
+    prompt
+}
+
+priv fn handle_check_failure(mut worker: Worker, mut engine: Engine, output: str, code: i32) needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
+    let message = check_failure_message(code, output)
+    if worker.tries <= engine.options.retries {
+        let agent_opt = std.mem.replace(mut worker.agent, .None)
+        let session_opt = std.mem.replace(mut worker.session, .None)
+        match move agent_opt {
+            .None => {
+                match move session_opt {
+                    .Some(session) => session.abort(),
+                    .None => (),
+                }
+                finish_worker(mut worker, mut engine, false, message, true)
+                return
+            },
+            .Some(agent) => {
+                let session = match move session_opt {
+                    .Some(value) => value,
+                    .None => harness.provider.ProviderSession.inactive(),
+                }
+                let prompt = retry_prompt(worker.check, output)
+                let (next_agent, next_session) = harness.agent.Agent.follow_up(move agent, move prompt, move session)
+                let cost = next_agent.total_cost_micros
+                replace_agent(mut worker, move next_agent)
+                replace_session(mut worker, move next_session)
+                worker.cost_micros = cost
+                worker.tries += 1u64
+                worker.check_passes = 0u64
+                worker.stage = .Working
+                return
+            },
+        }
+    }
+    finish_worker(mut worker, mut engine, false, message, true)
+}
+
+priv fn evaluate_check(mut worker: Worker, mut engine: Engine, result: CheckResult) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.os.Libc } {
+    if !result.ok {
+        worker.check_passes = 0u64
+        let output = result.output.clone()
+        handle_check_failure(mut worker, mut engine, output, result.code)
+        return
+    }
+    worker.check_passes += 1u64
+    if worker.check_prove && worker.check_passes < 2u64 {
+        let fence_hex = cached_work_fence(mut engine, worker.cwd)
+        let started = begin_check(worker.check, worker.cwd, engine.config, fence_hex)
+        match move started {
+            .Running { shell } => {
+                replace_shell(mut worker, move shell)
+                worker.stage = .Checking
+            },
+            .Complete { result: second } => {
+                if second.ok {
+                    worker.check_passes = 0u64
+                    finish_worker(mut worker, mut engine, true, "", true)
+                } else {
+                    worker.check_passes = 0u64
+                    let output = second.output.clone()
+                    handle_check_failure(mut worker, mut engine, output, second.code)
+                }
+            },
+        }
+        return
+    }
+    worker.check_passes = 0u64
+    finish_worker(mut worker, mut engine, true, "", true)
+}
+
+priv fn handle_agent_done(mut worker: Worker, mut engine: Engine) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.os.Libc } {
+    worker.check_passes = 0u64
+    if engine.check_command.is_empty() {
+        finish_worker(mut worker, mut engine, true, "", true)
+        return
+    }
+    worker.check_prove = engine.prove
+    let fence_hex = cached_work_fence(mut engine, worker.cwd)
+    let started = begin_check(worker.check, worker.cwd, engine.config, fence_hex)
+    match move started {
+        .Running { shell } => {
+            replace_shell(mut worker, move shell)
+            worker.stage = .Checking
+        },
+        .Complete { result } => evaluate_check(mut worker, mut engine, result),
+    }
+}
+
+priv fn poll_shell_worker(mut worker: Worker, mut engine: Engine) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.os.Libc } {
+    let shell_opt = std.mem.replace(mut worker.shell, .None)
+    match move shell_opt {
+        .Some(shell) => {
+            let (next_shell, poll) = harness.tools.ShellSession.poll(move shell)
+            match move poll {
+                .Pending => {
+                    replace_shell(mut worker, move next_shell)
+                    false
+                },
+                .Complete { content, uncertain } => {
+                    next_shell.abort()
+                    let result = parse_check(content, uncertain)
+                    evaluate_check(mut worker, mut engine, result)
+                    true
+                },
+            }
+        },
+        .None => {
+            finish_worker(mut worker, mut engine, false, "check session missing", true)
+            true
+        },
+    }
+}
+
+priv fn poll_agent_worker(mut worker: Worker, mut engine: Engine, now_ms: u64) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let agent_opt = std.mem.replace(mut worker.agent, .None)
+    let session_opt = std.mem.replace(mut worker.session, .None)
+    match move agent_opt {
+        .Some(agent) => {
+            let session = match move session_opt {
+                .Some(value) => value,
+                .None => harness.provider.ProviderSession.inactive(),
+            }
+            let (next_agent, next_session, event) = harness.agent.Agent.poll(move agent, move session, now_ms)
+            let cost = next_agent.total_cost_micros
+            replace_agent(mut worker, move next_agent)
+            replace_session(mut worker, move next_session)
+            worker.cost_micros = cost
+            match move event {
+                .Pending => false,
+                .Thinking { .. } => true,
+                .Text { .. } => true,
+                .Retry { .. } => true,
+                .Usage { .. } => true,
+                .Compaction { .. } => true,
+                .ToolResult { .. } => {
+                    worker.steps += 1u64
+                    true
+                },
+                .Permission { action, .. } => {
+                    let agent_taken = std.mem.replace(mut worker.agent, .None)
+                    match move agent_taken {
+                        .Some(current) => {
+                            let decided = harness.agent.Agent.decide(move current, false)
+                            replace_agent(mut worker, move decided)
+                        },
+                        .None => (),
+                    }
+                    let display = head(action, 200u64)
+                    add_error(mut worker, "permission denied: ${display}")
+                    true
+                },
+                .Done { text } => {
+                    worker.output = text
+                    worker.steps += 1u64
+                    handle_agent_done(mut worker, mut engine)
+                    true
+                },
+                .Error { message } => {
+                    finish_worker(mut worker, mut engine, false, message, true)
+                    true
+                },
+                .Cancelled => {
+                    if worker.error.is_empty() {
+                        finish_worker(mut worker, mut engine, false, "cancelled", true)
+                    } else {
+                        finish_worker(mut worker, mut engine, false, "", true)
+                    }
+                    true
+                },
+            }
+        },
+        .None => {
+            match move session_opt {
+                .Some(session) => session.abort(),
+                .None => (),
+            }
+            finish_worker(mut worker, mut engine, false, "worker agent missing", true)
+            false
+        },
+    }
+}
+
+priv fn activate_worker(mut worker: Worker, mut engine: Engine, now_ms: u64) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    if engine.isolated {
+        let candidate = worker.candidate
+        let (prepare_error, _prepare_code) = engine.run.prepare(candidate)
+        if !prepare_error.is_empty() {
+            finish_worker(mut worker, mut engine, false, prepare_error, false)
+            return
+        }
+        worker.prepared = true
+        worker.cwd = engine.run.workdir(candidate)
+    } else {
+        worker.cwd = engine.workspace.clone()
+    }
+    if engine.prove && !engine.check_command.is_empty() {
+        let fence_hex = cached_work_fence(mut engine, worker.cwd)
+        let round = 0u64
+        while round < 2u64 {
+            let result = run_check_sync(worker.check, worker.cwd, engine.config, fence_hex)
+            if result.ok || result.code != 1i32 {
+                let message = "prove: base check did not fail with exit code 1 (exit ${result.code})"
+                let bounded = tail(result.output, ERROR_TEXT_MAX)
+                let detail = bounded.trim()
+                if !detail.is_empty() {
+                    message.push("\n")
+                    message.push(detail)
+                }
+                finish_worker(mut worker, mut engine, false, message, false)
+                return
+            }
+            round += 1u64
+        }
+    }
+    let prompt = std.mem.replace(mut worker.prompt, "")
+    let agent = harness.agent.Agent.new(engine.config.clone(), worker.cwd.clone(), move prompt)
+    replace_agent(mut worker, move agent)
+    let session = harness.provider.ProviderSession.inactive()
+    replace_session(mut worker, move session)
+    worker.tries = 1u64
+    worker.deadline_ms = if engine.options.timeout_ms > 0u64 { now_ms + engine.options.timeout_ms } else { 0u64 }
+    worker.stage = .Working
+}
+
+priv fn total_cost(workers: [Worker]) -> u64 {
+    let total = 0u64
+    for worker in workers {
+        total += worker.cost_micros
+    }
+    total
+}
+
+priv fn replay_failure(patch: str, message: str) -> Outcome {
+    let row = Row { item: "replay", ok: false, tries: 1u64, steps: 0u64, output: "", error: message.clone(), patch: patch.clone(), files_changed: 0u64, added: 0u64, removed: 0u64 }
+    let rows = Vec.new<Row>()
+    rows.push(row)
+    Outcome { ok: false, code: 1u8, rows, winner: -1i64, winner_patch: "", message: message.clone() }
+}
+
+priv fn replay(config: harness.provider.ProviderConfig, workspace: str, options: Options) -> Outcome needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let raw_patch = options.replay_patch.clone()
+    let resolved: Option<str> = try {
+        .Some(std.sys.Fs.resolve(raw_patch.clone())?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(patch_path) = resolved else {
+        return replay_failure(raw_patch.clone(), "cannot read replay patch: ${raw_patch}")
+    }
+    let present: bool = try {
+        std.sys.Fs.exists(patch_path.clone())?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !present {
+        return replay_failure(patch_path.clone(), "cannot read replay patch: ${raw_patch}")
+    }
+    let opened = harness.clone.open_registry(workspace.clone(), true)
+    let .Some(run) = opened else {
+        return replay_failure(patch_path.clone(), "cannot open isolated copy registry")
+    }
+    defer run.close()
+    let (prepare_error, _prepare_code) = run.prepare(0u64)
+    if !prepare_error.is_empty() {
+        return replay_failure(patch_path.clone(), prepare_error)
+    }
+    let folder = run.folder(0u64)
+    let cwd = run.workdir(0u64)
+    let fence_hex = if !(config.sandbox is .Off) { harness.sandbox.fence_spec(config.sandbox, .Work, cwd) } else { "" }
+    if options.prove {
+        let round = 0u64
+        while round < 2u64 {
+            let result = run_check_sync(options.check_command, cwd, config, fence_hex)
+            if result.ok || result.code != 1i32 {
+                let message = "prove: base check did not fail with exit code 1 (exit ${result.code})"
+                return replay_failure(patch_path.clone(), message)
+            }
+            round += 1u64
+        }
+    }
+    let script = "set -u\nPATCH="
+    script.push(shq(patch_path.clone()))
+    script.push("\n[ -s \"$$PATCH\" ] || { echo 'ERROR replay patch is empty or missing' >&2; exit 2; }\ncd -- ")
+    script.push(shq(folder.clone()))
+    script.push(" || exit 1\ngit apply --whitespace=nowarn -- \"$$PATCH\" || exit 1\n")
+    let (apply_code, apply_output) = harness.clone.run_script(script, folder.clone())
+    if apply_code != 0u8 {
+        let detail = apply_output.trim()
+        let message = "ERROR replay patch apply failed (exit ${apply_code}): ${detail}"
+        return replay_failure(patch_path.clone(), message)
+    }
+    let last_output = ""
+    let round = 0u64
+    while round < 2u64 {
+        let result = run_check_sync(options.check_command, cwd, config, fence_hex)
+        if !result.ok {
+            let bounded = tail(result.output, ERROR_TEXT_MAX)
+            let detail = bounded.trim()
+            let message = "replay check failed (exit ${result.code}): ${detail}"
+            return replay_failure(patch_path.clone(), message)
+        }
+        last_output = result.output
+        round += 1u64
+    }
+    let row = Row { item: "replay", ok: true, tries: 1u64, steps: 0u64, output: tail(last_output, ERROR_TEXT_MAX), error: "", patch: patch_path.clone(), files_changed: 0u64, added: 0u64, removed: 0u64 }
+    let rows = Vec.new<Row>()
+    rows.push(row)
+    Outcome { ok: true, code: 0u8, rows, winner: 0i64, winner_patch: patch_path.clone(), message: "replay passed" }
+}
+
+pub fn run(move config: harness.provider.ProviderConfig, workspace: str, move options: Options) -> Outcome needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    if workspace.is_empty() {
+        return invalid_outcome("workspace is empty")
+    }
+    let ws_exists: bool = try {
+        std.sys.Fs.exists(workspace.clone())?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !ws_exists {
+        return invalid_outcome("workspace does not exist")
+    }
+    if !options.replay_patch.is_empty() {
+        if options.check_command.trim().is_empty() {
+            return invalid_outcome("replay requires a check command")
+        }
+        return replay(config, workspace, options)
+    }
+    if options.prompt.trim().is_empty() {
+        return invalid_outcome("missing prompt")
+    }
+    if options.race && options.check_command.trim().is_empty() {
+        return invalid_outcome("race requires a check command")
+    }
+    let isolated = options.isolated || options.race || options.prove
+    let race = options.race
+    let smallest = options.smallest
+    let prove = options.prove
+    let race_jobs = if options.jobs == 0u64 { 3u64 } else { options.jobs }
+    if race {
+        if race_jobs > MAX_JOBS {
+            return invalid_outcome("jobs exceeds ${MAX_JOBS}")
+        }
+    } else {
+        if options.items.is_empty() {
+            return invalid_outcome("no items")
+        }
+        if options.jobs > MAX_JOBS {
+            return invalid_outcome("jobs exceeds ${MAX_JOBS}")
+        }
+    }
+    let each_jobs = if options.jobs == 0u64 { 8u64 } else { options.jobs }
+    let slots = if race { race_jobs } else { each_jobs }
+    let start_ms = std.sys.Clock.now() / 1_000_000u64
+    let check_command = options.check_command.clone()
+    let engine = Engine { config: move config, workspace: workspace.clone(), options: move options, run: harness.clone.Run {}, isolated, race, smallest, prove, start_ms, check_command }
+    if isolated {
+        let opened = harness.clone.open_registry(workspace.clone(), true)
+        let .Some(run_value) = opened else {
+            return failure_outcome("cannot open isolated copy registry")
+        }
+        engine.run = run_value
+    }
+    let workers = Vec.new_linear<Worker>()
+    if race {
+        let i = 0u64
+        while i < race_jobs {
+            let label = "try ${i + 1u64}"
+            let worker = Worker {
+                item: label,
+                candidate: i,
+                index: i,
+                prompt: engine.options.prompt.clone(),
+                check: engine.options.check_command.clone(),
+            }
+            workers.push_linear(move worker)
+            i += 1u64
+        }
+    } else {
+        let i = 0u64
+        while i < engine.options.items.len() {
+            let item = engine.options.items[i]
+            let prompt = prompt_for(engine.options, item, i)
+            let check = check_for(engine.options, item, i)
+            let worker = Worker {
+                item: item.clone(),
+                candidate: i,
+                index: i,
+                prompt,
+                check,
+            }
+            workers.push_linear(move worker)
+            i += 1u64
+        }
+    }
+    loop {
+        let now_ns = std.sys.Clock.now()
+        let now_ms = now_ns / 1_000_000u64
+        if engine.limit_code == 0u8 {
+            if !(race && !smallest && engine.winner >= 0i64) {
+                if engine.options.max_time_ms > 0u64 && now_ms >= engine.start_ms && now_ms - engine.start_ms >= engine.options.max_time_ms {
+                    engine.limit_code = 5u8
+                    engine.limit_message = "time limit reached after ${engine.options.max_time_ms} ms"
+                } else if engine.options.max_cost_micros > 0u64 {
+                    let spent = total_cost(workers.view_of())
+                    if spent >= engine.options.max_cost_micros {
+                        engine.limit_code = 4u8
+                        engine.limit_message = "cost limit reached (${spent} >= ${engine.options.max_cost_micros} micros)"
+                    }
+                }
+            }
+        }
+        let all_done = true
+        let active = 0u64
+        for worker in workers.view_of() {
+            if worker.stage is .Done { continue }
+            all_done = false
+            if worker.stage is .Working || worker.stage is .Checking {
+                active += 1u64
+            }
+        }
+        if all_done { break }
+        if engine.limit_code != 0u8 {
+            let j = 0u64
+            while j < workers.len_linear() {
+                if !(workers[j].stage is .Done) {
+                    let empty = Worker {}
+                    let w = std.mem.replace(mut workers[j], move empty)
+                    let reason = engine.limit_message.clone()
+                    cancel_worker(mut w, mut engine, reason, true, now_ms)
+                    let stale = std.mem.replace(mut workers[j], move w)
+                    discard_worker(move stale)
+                }
+                j += 1u64
+            }
+            continue
+        }
+        let progress = false
+        let k = 0u64
+        while k < workers.len_linear() && active < slots {
+            if workers[k].stage is .Queued {
+                let empty = Worker {}
+                let w = std.mem.replace(mut workers[k], move empty)
+                activate_worker(mut w, mut engine, now_ms)
+                if w.stage is .Working || w.stage is .Checking {
+                    active += 1u64
+                }
+                let stale = std.mem.replace(mut workers[k], move w)
+                discard_worker(move stale)
+                progress = true
+            }
+            k += 1u64
+        }
+        let stop_race = false
+        let i = 0u64
+        while i < workers.len_linear() && !stop_race {
+            if workers[i].stage is .Queued || workers[i].stage is .Done {
+                i += 1u64
+                continue
+            }
+            let empty = Worker {}
+            let w = std.mem.replace(mut workers[i], move empty)
+            let acted = false
+            if w.deadline_ms > 0u64 && now_ms >= w.deadline_ms {
+                let reason = "timed out after ${engine.options.timeout_ms} ms"
+                cancel_worker(mut w, mut engine, reason, true, now_ms)
+                acted = true
+            } else if w.stage is .Working {
+                if poll_agent_worker(mut w, mut engine, now_ms) { acted = true }
+            } else if w.stage is .Checking {
+                if poll_shell_worker(mut w, mut engine) { acted = true }
+            }
+            if acted { progress = true }
+            let stale = std.mem.replace(mut workers[i], move w)
+            discard_worker(move stale)
+            if race && !smallest && engine.winner >= 0i64 { stop_race = true }
+            i += 1u64
+        }
+        if race && !smallest && engine.winner >= 0i64 {
+            let j = 0u64
+            while j < workers.len_linear() {
+                if !(workers[j].stage is .Done) {
+                    let empty = Worker {}
+                    let w = std.mem.replace(mut workers[j], move empty)
+                    cancel_worker(mut w, mut engine, "cancelled: another try won", false, now_ms)
+                    let stale = std.mem.replace(mut workers[j], move w)
+                    discard_worker(move stale)
+                }
+                j += 1u64
+            }
+            continue
+        }
+        if !progress {
+            std.time.sleep(std.time.millis(3i64))
+        }
+    }
+    let leftover = 0u64
+    while leftover < workers.len_linear() {
+        if !(workers[leftover].stage is .Done) {
+            let empty = Worker {}
+            let w = std.mem.replace(mut workers[leftover], move empty)
+            finish_worker(mut w, mut engine, false, "run ended before worker finished", true)
+            let stale = std.mem.replace(mut workers[leftover], move w)
+            discard_worker(move stale)
+        }
+        leftover += 1u64
+    }
+    if race && smallest && engine.winner < 0i64 {
+        let best_index = -1i64
+        let best_size = std.u64.MAX
+        let i = 0u64
+        while i < workers.len_linear() {
+            if workers[i].ok {
+                let size = workers[i].added + workers[i].removed
+                if size < best_size {
+                    best_size = size
+                    best_index = i.to_i64()
+                }
+            }
+            i += 1u64
+        }
+        if best_index >= 0i64 {
+            let idx = best_index.to_u64()
+            engine.winner = best_index
+            engine.winner_patch = workers[idx].patch.clone()
+        }
+    }
+    let rows = Vec.new<Row>()
+    let passed = 0u64
+    let i = 0u64
+    while i < workers.len_linear() {
+        let row = Row {
+            item: workers[i].item.clone(),
+            ok: workers[i].ok,
+            tries: workers[i].tries,
+            steps: workers[i].steps,
+            output: workers[i].output.clone(),
+            error: workers[i].error.clone(),
+            patch: workers[i].patch.clone(),
+            files_changed: workers[i].files_changed,
+            added: workers[i].added,
+            removed: workers[i].removed,
+        }
+        if row.ok { passed += 1u64 }
+        rows.push(row)
+        i += 1u64
+    }
+    let old_run = std.mem.replace(mut engine.run, harness.clone.Run {})
+    old_run.close()
+    let limit_code = engine.limit_code
+    let winner = if race && engine.winner >= 0i64 { engine.winner } else { -1i64 }
+    let ok = if limit_code != 0u8 {
+        false
+    } else if race {
+        winner >= 0i64
+    } else {
+        rows.len() > 0u64 && passed == rows.len()
+    }
+    let code = if limit_code != 0u8 {
+        limit_code
+    } else if ok {
+        0u8
+    } else {
+        1u8
+    }
+    let message = if limit_code != 0u8 {
+        engine.limit_message.clone()
+    } else if race {
+        if winner >= 0i64 {
+            let idx = winner.to_u64()
+            let label = workers[idx].item.clone()
+            "${label} won"
+        } else {
+            "no try passed the check"
+        }
+    } else {
+        let failed = rows.len() - passed
+        "${passed} passed, ${failed} failed"
+    }
+    let winner_patch = if race && winner >= 0i64 { engine.winner_patch.clone() } else { "" }
+    consume_workers(move workers)
+    Outcome { ok, code, rows, winner, winner_patch, message }
+}

@@ -1,0 +1,774 @@
+namespace harness.provider
+
+/// Minimal loopback socket transport built on `std.os` syscalls. Opens a
+/// plain HTTP connection to 127.0.0.1, localhost, or ::1, writes the complete
+/// request, and returns the stream descriptor (or a negative status code).
+/// Reads are incremental and nonblocking-friendly: >0 bytes, 0 EOF,
+/// -1 not ready, -2 timed out, -3 transport error.
+pub const NATIVE_HTTP_READ_CHUNK: u64 = 16_384u64
+pub const NATIVE_HTTP_PENDING: i64 = -1i64
+pub const NATIVE_HTTP_TIMEOUT: i64 = -2i64
+
+priv const NATIVE_HTTP_ERROR: i64 = -3i64
+priv const NATIVE_HTTP_POLLNVAL: i16 = 32i16
+
+priv fn native_http_close_raw(raw: i32) needs { std.os.Libc } {
+    if raw >= 0i32 {
+        let fd: std.os.Fd = std.os.from_raw(raw)
+        std.os.close_quiet(move fd)
+    }
+}
+
+priv fn native_http_send_once(raw: i32, bytes: [u8]) -> Result<u64, std.os.Errno> needs { std.os.Libc } {
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    let result: Result<u64, std.os.Errno> = try {
+        .Ok(std.os.send(fd, bytes)?)
+    } catch {
+        err => .Err(err),
+    }
+    let _ = std.os.into_raw(move fd)
+    result
+}
+
+priv fn native_http_recv_once(raw: i32, mut buf: [u8]) -> Result<u64, std.os.Errno> needs { std.os.Libc } {
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    let result: Result<u64, std.os.Errno> = try {
+        .Ok(std.os.recv(fd, mut buf)?)
+    } catch {
+        err => .Err(err),
+    }
+    let _ = std.os.into_raw(move fd)
+    result
+}
+
+priv fn native_http_connect_finish(raw: i32) -> i64 needs { std.os.Libc } {
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    let result: Result<(), std.os.Errno> = try {
+        std.os.tcp_connect_finish(fd)?
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    let _ = std.os.into_raw(move fd)
+    match result {
+        .Ok(_) => 0i64,
+        .Err(_) => NATIVE_HTTP_ERROR,
+    }
+}
+
+priv fn native_http_set_nonblocking(raw: i32) -> i64 needs { std.os.Libc } {
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    let result: Result<(), std.os.Errno> = try {
+        std.os.set_nonblocking(fd)?
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    let _ = std.os.into_raw(move fd)
+    match result {
+        .Ok(_) => 0i64,
+        .Err(_) => NATIVE_HTTP_ERROR,
+    }
+}
+
+/// Waits for `events` on `fd`. Returns 0 ready, -1 nonblocking poll found
+/// nothing, -2 deadline expired, -3 socket error.
+priv fn native_http_wait(fd: i32, events: i16, nonblocking: bool, deadline_ns: u64, has_deadline: bool) -> i64 needs { std.os.Libc } {
+    if std.os.target() is .Windows | .Wasm { return NATIVE_HTTP_ERROR }
+    loop {
+        let timeout_ms: i32 = if nonblocking {
+            0i32
+        } else if !has_deadline {
+            -1i32
+        } else {
+            let now = std.perf.now_ns()
+            if now >= deadline_ns { return NATIVE_HTTP_TIMEOUT }
+            let rem = deadline_ns - now
+            let extra = if rem % 1_000_000u64 != 0u64 { 1u64 } else { 0u64 }
+            let ms = rem / 1_000_000u64 + extra
+            let clamped = if ms > 2_147_483_647u64 { 2_147_483_647u64 } else { ms }
+            clamped.to_i32()
+        }
+        let batch: std.os.PollBatch = std.os.poll_batch(fd, events)
+        let outcome: Result<i32, std.os.Errno> = try {
+            .Ok(std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1u64), timeout_ms)?)
+        } catch {
+            err => .Err(err),
+        }
+        match outcome {
+            .Err(err) => {
+                match err {
+                    std.os.Errno { code } => {
+                        if code == std.os.EINTR { continue }
+                        return NATIVE_HTTP_ERROR
+                    },
+                }
+            },
+            .Ok(ready) => {
+                if ready < 0i32 { return NATIVE_HTTP_ERROR }
+                if ready == 0i32 {
+                    if nonblocking { return NATIVE_HTTP_PENDING }
+                    return NATIVE_HTTP_TIMEOUT
+                }
+                let revents: i16 = batch.items[0].revents
+                if (revents & NATIVE_HTTP_POLLNVAL) != 0i16 { return NATIVE_HTTP_ERROR }
+                if (revents & events) != 0i16 || (revents & (std.os.POLLHUP | std.os.POLLERR)) != 0i16 {
+                    return 0i64
+                }
+                continue
+            },
+        }
+    }
+}
+
+priv fn native_http_connect_addr(addr: std.sys.SocketAddr, deadline_ns: u64, has_deadline: bool) -> i64 needs { std.os.Libc } {
+    if has_deadline && std.perf.now_ns() >= deadline_ns { return NATIVE_HTTP_TIMEOUT }
+    let started: Result<std.os.TcpConnectStart, std.os.Errno> = try {
+        .Ok(std.os.tcp_connect_start(addr)?)
+    } catch {
+        err => .Err(err),
+    }
+    let (raw, in_progress): (i32, bool) = match move started {
+        .Ok(connection) => match move connection {
+            .Connected { fd } => (std.os.into_raw(move fd), false),
+            .InProgress { fd } => (std.os.into_raw(move fd), true),
+        },
+        .Err(_) => return NATIVE_HTTP_ERROR,
+    }
+    if in_progress {
+        let waited = native_http_wait(raw, std.os.POLLOUT, false, deadline_ns, has_deadline)
+        if waited != 0i64 {
+            native_http_close_raw(raw)
+            return waited
+        }
+        if native_http_connect_finish(raw) < 0i64 {
+            native_http_close_raw(raw)
+            return NATIVE_HTTP_ERROR
+        }
+    }
+    if native_http_set_nonblocking(raw) < 0i64 {
+        native_http_close_raw(raw)
+        return NATIVE_HTTP_ERROR
+    }
+    raw.to_i64()
+}
+
+/// Returns the monotonic deadline for a timeout budget, or 0 when unbounded.
+pub fn native_http_deadline(timeout_ns: u64) -> u64 needs { std.os.Libc } {
+    if timeout_ns == 0u64 { return 0u64 }
+    let now = std.perf.now_ns()
+    if now > std.u64.MAX - timeout_ns { std.u64.MAX } else { now + timeout_ns }
+}
+
+pub fn native_http_send(host: str, port: u32, request: [u8], timeout_ns: u64) -> i64 needs { std.os.Libc } {
+    let has_deadline = timeout_ns > 0u64
+    let deadline_ns = native_http_deadline(timeout_ns)
+    native_http_send_until(host, port, request, deadline_ns, has_deadline)
+}
+
+/// Like `native_http_send`, but shares one absolute deadline with later reads.
+pub fn native_http_send_until(host: str, port: u32, request: [u8], deadline_ns: u64, has_deadline: bool) -> i64 needs { std.os.Libc } {
+    if std.os.target() is .Windows | .Wasm { return NATIVE_HTTP_ERROR }
+    if host.len() == 0u64 || port == 0u32 || port > 65535u32 {
+        return NATIVE_HTTP_ERROR
+    }
+    let is_localhost = native_ascii_lower_eq(host, "localhost")
+    let is_ipv4 = host == "127.0.0.1"
+    let is_ipv6 = host == "::1"
+    if !is_localhost && !is_ipv4 && !is_ipv6 { return NATIVE_HTTP_ERROR }
+    if has_deadline && std.perf.now_ns() >= deadline_ns { return NATIVE_HTTP_TIMEOUT }
+    let port16 = port.to_u16()
+    let raw: i64 = if is_localhost || is_ipv4 {
+        let v4 = native_http_connect_addr(std.sys.SocketAddr.localhost(port16), deadline_ns, has_deadline)
+        if v4 >= 0i64 {
+            v4
+        } else if v4 == NATIVE_HTTP_TIMEOUT {
+            return NATIVE_HTTP_TIMEOUT
+        } else if is_localhost {
+            let v6 = native_http_connect_addr(std.sys.SocketAddr.localhost_v6(port16), deadline_ns, has_deadline)
+            if v6 < 0i64 { return v6 }
+            v6
+        } else {
+            return NATIVE_HTTP_ERROR
+        }
+    } else {
+        let v6 = native_http_connect_addr(std.sys.SocketAddr.localhost_v6(port16), deadline_ns, has_deadline)
+        if v6 < 0i64 { return v6 }
+        v6
+    }
+    let fd = raw.to_i32()
+    let total = request.len()
+    let at: u64 = 0u64
+    loop {
+        if has_deadline && std.perf.now_ns() >= deadline_ns {
+            native_http_close_raw(fd)
+            return NATIVE_HTTP_TIMEOUT
+        }
+        if at >= total {
+            return fd.to_i64()
+        }
+        let tail: [u8] = request[at..std.os.io_end(at, total)]
+        let sent = native_http_send_once(fd, tail)
+        match sent {
+            .Ok(n) => {
+                if n == 0u64 {
+                    native_http_close_raw(fd)
+                    return NATIVE_HTTP_ERROR
+                }
+                at += n
+                continue
+            },
+            .Err(err) => {
+                match err {
+                    std.os.Errno { code } => {
+                        if code == std.os.EAGAIN {
+                            let waited = native_http_wait(fd, std.os.POLLOUT, false, deadline_ns, has_deadline)
+                            if waited == 0i64 { continue }
+                            native_http_close_raw(fd)
+                            return waited
+                        }
+                        native_http_close_raw(fd)
+                        return NATIVE_HTTP_ERROR
+                    },
+                }
+            },
+        }
+    }
+}
+
+pub fn native_http_read(fd: i32, mut buf: [u8], timeout_ns: u64) -> i64 needs { std.os.Libc } {
+    if fd < 0i32 || buf.len() == 0u64 { return NATIVE_HTTP_ERROR }
+    let nonblocking = timeout_ns == 0u64
+    let has_deadline = timeout_ns > 0u64
+    let deadline_ns = if has_deadline {
+        let now = std.perf.now_ns()
+        if now > std.u64.MAX - timeout_ns { std.u64.MAX } else { now + timeout_ns }
+    } else {
+        0u64
+    }
+    loop {
+        let got = native_http_recv_once(fd, mut buf)
+        match got {
+            .Ok(n) => {
+                if n == 0u64 { return 0i64 }
+                return n.to_i64()
+            },
+            .Err(err) => {
+                match err {
+                    std.os.Errno { code } => {
+                        if code == std.os.EINTR { continue }
+                        if code == std.os.EAGAIN {
+                            if nonblocking { return NATIVE_HTTP_PENDING }
+                            let waited = native_http_wait(fd, std.os.POLLIN, false, deadline_ns, has_deadline)
+                            if waited != 0i64 { return waited }
+                            continue
+                        }
+                        return NATIVE_HTTP_ERROR
+                    },
+                }
+            },
+        }
+    }
+}
+
+pub fn native_http_read_bytes(fd: i32, mut buf: std.bytes.Bytes, timeout_ns: u64) -> i64 needs { std.os.Libc } {
+    let len = buf.len()
+    if len == 0u64 { return NATIVE_HTTP_ERROR }
+    let slice: [u8] = buf.slice_mut(0u64, len)
+    native_http_read(fd, mut slice, timeout_ns)
+}
+
+pub fn native_http_close(fd: i32) needs { std.os.Libc } {
+    if fd >= 0i32 {
+        native_http_close_raw(fd)
+    }
+}
+
+@derive(Eq)
+pub struct NativeUrl {
+    pub host: str
+    pub host_header: str
+    pub port: u32
+    pub target: str
+}
+
+priv fn native_ascii_lower_eq(text: str, lower: str) -> bool {
+    if text.len() != lower.len() { return false }
+    for index in 0..text.len() {
+        let byte = text.byte(index)
+        let lowered = if byte >= 65u8 && byte <= 90u8 { byte + 32u8 } else { byte }
+        if lowered != lower.byte(index) { return false }
+    }
+    true
+}
+
+priv fn native_parse_port(text: str, from: u64, to: u64) -> Option<u32> {
+    let count = to - from
+    if count == 0u64 || count > 5u64 { return .None }
+    let value = 0u64
+    for index in from..to {
+        let byte = text.byte(index)
+        if byte < 48u8 || byte > 57u8 { return .None }
+        value = value * 10u64 + (byte - 48u8).to_u64()
+    }
+    if value == 0u64 || value > 65535u64 { return .None }
+    .Some(value.to_u32())
+}
+
+/// Parses a plain `http://` URL whose host is loopback (`127.0.0.1`,
+/// `localhost`, or `[::1]`). Returns origin-form connection coordinates, or
+/// None so the caller keeps the curl fallback for every other URL shape.
+pub fn native_loopback_url(url: str) -> Option<NativeUrl> {
+    if url.len() < 8u64 || url.len() > 8192u64 || !url.starts_with("http://") {
+        return .None
+    }
+    for index in 0..url.len() {
+        let byte = url.byte(index)
+        if byte < 33u8 || byte > 126u8 || byte == 92u8 || byte == 64u8 || byte == 35u8 {
+            return .None
+        }
+    }
+    let rest: view str = url[7..]
+    let end = rest.len()
+    for index in 0..rest.len() {
+        let byte = rest.byte(index)
+        if byte == 47u8 || byte == 63u8 { end = index; break }
+    }
+    let authority: view str = rest[0..end]
+    if authority.len() == 0u64 { return .None }
+    let suffix: view str = rest[end..]
+    let host_header: str = authority.to_owned()
+    let connect_host = ""
+    let port = 80u32
+    if authority.byte(0u64) == 91u8 {
+        let close = 0u64
+        for index in 1u64..authority.len() {
+            if authority.byte(index) == 93u8 { close = index; break }
+        }
+        if close == 0u64 { return .None }
+        let inner: view str = authority[1..close]
+        if !native_ascii_lower_eq(inner, "::1") { return .None }
+        if close + 1u64 < authority.len() {
+            if authority.byte(close + 1u64) != 58u8 { return .None }
+            let parsed = native_parse_port(authority, close + 2u64, authority.len()) ?? return .None
+            port = parsed
+        }
+        connect_host = "::1"
+    } else {
+        let colon = 0u64
+        let colons = 0u64
+        for index in 0..authority.len() {
+            if authority.byte(index) == 58u8 {
+                colon = index
+                colons += 1u64
+            }
+        }
+        if colons > 1u64 { return .None }
+        let host_end = if colons == 0u64 {
+            authority.len()
+        } else {
+            if colon == 0u64 || colon + 1u64 >= authority.len() { return .None }
+            let parsed = native_parse_port(authority, colon + 1u64, authority.len()) ?? return .None
+            port = parsed
+            colon
+        }
+        let raw_host: view str = authority[0..host_end]
+        if native_ascii_lower_eq(raw_host, "127.0.0.1") {
+            connect_host = "127.0.0.1"
+        } else if native_ascii_lower_eq(raw_host, "localhost") {
+            connect_host = "localhost"
+        } else {
+            return .None
+        }
+    }
+    let target: str = if suffix.len() == 0u64 {
+        "/"
+    } else if suffix.byte(0u64) == 63u8 {
+        let built = "/"
+        built.push(suffix.to_owned())
+        built
+    } else {
+        suffix.to_owned()
+    }
+    if !target.starts_with("/") { return .None }
+    .Some(NativeUrl { host: connect_host, host_header, port, target })
+}
+
+pub fn native_header_name_ok(name: str) -> bool {
+    if name.is_empty() { return false }
+    for index in 0..name.len() {
+        let byte = name.byte(index)
+        if byte <= 32u8 || byte >= 127u8 { return false }
+        if byte == 40u8 || byte == 41u8 || byte == 60u8 || byte == 62u8 || byte == 64u8 || byte == 44u8 || byte == 59u8 || byte == 58u8 || byte == 92u8 || byte == 34u8 || byte == 47u8 || byte == 91u8 || byte == 93u8 || byte == 63u8 || byte == 61u8 || byte == 123u8 || byte == 125u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn native_header_value_ok(value: str) -> bool {
+    for index in 0..value.len() {
+        let byte = value.byte(index)
+        if byte < 32u8 || byte == 127u8 { return false }
+    }
+    true
+}
+
+@derive(Copy, Eq)
+pub enum NativeHttpPhase {
+    Headers
+    Body
+    Done
+}
+
+@derive(Copy, Eq)
+pub enum NativeHttpMode {
+    None
+    Length
+    Chunked
+    Close
+}
+
+@derive(Copy, Eq)
+pub enum NativeHttpChunk {
+    Size
+    Data
+    DataEnd
+    Trailers
+}
+
+pub const NATIVE_MAX_HEADER_BYTES: u64 = 65_536u64
+pub const NATIVE_MAX_HEADER_LINE: u64 = 16_384u64
+pub const NATIVE_MAX_HEADER_COUNT: u64 = 256u64
+
+pub struct NativeHttpDecoder {
+    pub phase: NativeHttpPhase
+    pub status: u64
+    pub saw_status_line: bool
+    pub header_count: u64
+    pub header_bytes: u64
+    pub has_content_length: bool
+    pub content_length: u64
+    pub chunked: bool
+    pub body_mode: NativeHttpMode
+    pub chunk_state: NativeHttpChunk
+    pub remaining: u64
+    pub line: std.bytes.Bytes
+}
+
+pub fn NativeHttpDecoder.new() -> NativeHttpDecoder {
+    NativeHttpDecoder {
+        phase: .Headers,
+        status: 0u64,
+        saw_status_line: false,
+        header_count: 0u64,
+        header_bytes: 0u64,
+        has_content_length: false,
+        content_length: 0u64,
+        chunked: false,
+        body_mode: .None,
+        chunk_state: .Size,
+        remaining: 0u64,
+        line: std.bytes.Bytes.new(),
+    }
+}
+
+priv fn native_take_line(mut d: NativeHttpDecoder) -> str fails { std.Malformed } {
+    let raw = std.mem.take(mut d.line)
+    let n = raw.len()
+    let end = if n > 0u64 && raw.byte(n - 1u64) == 13u8 { n - 1u64 } else { n }
+    let text = std.text.from_utf8_slice(raw.view_of()[0..end])?
+    raw.clear()
+    d.line = raw
+    text
+}
+
+priv fn native_parse_chunk_size(line: str) -> u64 fails { std.sys.IoError } {
+    let text: view str = std.text.trim_view(line)
+    if text.len() == 0u64 {
+        fail std.sys.io(std.sys.IoKind.Invalid, "provider response chunk size is missing")
+    }
+    let end = text.len()
+    for index in 0..text.len() {
+        if text.byte(index) == 59u8 {
+            end = index
+            break
+        }
+    }
+    let part: view str = text[0..end]
+    let digits: view str = std.text.trim_view(part)
+    if digits.len() == 0u64 || digits.len() > 16u64 {
+        fail std.sys.io(std.sys.IoKind.Invalid, "provider response chunk size is invalid")
+    }
+    let value = 0u64
+    for index in 0..digits.len() {
+        let byte = digits.byte(index)
+        let digit = if byte >= 48u8 && byte <= 57u8 {
+            (byte - 48u8).to_u64()
+        } else if byte >= 97u8 && byte <= 102u8 {
+            (byte - 87u8).to_u64()
+        } else if byte >= 65u8 && byte <= 70u8 {
+            (byte - 55u8).to_u64()
+        } else {
+            fail std.sys.io(std.sys.IoKind.Invalid, "provider response chunk size is invalid")
+        }
+        if value > (std.u64.MAX - digit) / 16u64 {
+            fail std.sys.io(std.sys.IoKind.Invalid, "provider response chunk size overflows")
+        }
+        value = value * 16u64 + digit
+    }
+    value
+}
+
+priv fn NativeHttpDecoder.process_header_line(mut d: NativeHttpDecoder, move line: str) -> () fails { std.sys.IoError, std.Malformed } {
+    if !d.saw_status_line {
+        if line.len() < 12u64 || !line.starts_with("HTTP/1.") || (line.byte(7) != '0' && line.byte(7) != '1') || line.byte(8) != 32u8 {
+            fail std.sys.io(std.sys.IoKind.Invalid, "provider response status line is invalid")
+        }
+        let code = 0u64
+        for index in 9u64..12u64 {
+            let byte = line.byte(index)
+            if byte < 48u8 || byte > 57u8 {
+                fail std.sys.io(std.sys.IoKind.Invalid, "provider response status code is invalid")
+            }
+            code = code * 10u64 + (byte - 48u8).to_u64()
+        }
+        if code < 100u64 || code > 999u64 {
+            fail std.sys.io(std.sys.IoKind.Invalid, "provider response status code is invalid")
+        }
+        if line.len() > 12u64 && line.byte(12u64) != 32u8 {
+            fail std.sys.io(std.sys.IoKind.Invalid, "provider response status line is invalid")
+        }
+        d.status = code
+        d.saw_status_line = true
+        return
+    }
+    if line.is_empty() {
+        if d.status >= 100u64 && d.status < 200u64 {
+            if d.status == 101u64 {
+                fail std.sys.io(std.sys.IoKind.Invalid, "provider response protocol upgrade is unsupported")
+            }
+            d.status = 0u64
+            d.saw_status_line = false
+            d.header_count = 0u64
+            d.has_content_length = false
+            d.content_length = 0u64
+            d.chunked = false
+            d.body_mode = .None
+            d.chunk_state = .Size
+            d.remaining = 0u64
+            d.phase = .Headers
+            return
+        }
+        if d.status == 204u64 || d.status == 304u64 {
+            d.body_mode = .None
+        } else if d.chunked {
+            d.body_mode = .Chunked
+            d.chunk_state = .Size
+        } else if d.has_content_length {
+            d.body_mode = .Length
+            d.remaining = d.content_length
+        } else {
+            d.body_mode = .Close
+        }
+        if d.body_mode is .Length && d.remaining == 0u64 {
+            d.phase = .Done
+        } else if d.body_mode is .None {
+            d.phase = .Done
+        } else {
+            d.phase = .Body
+        }
+        return
+    }
+    d.header_count += 1u64
+    if d.header_count > NATIVE_MAX_HEADER_COUNT {
+        fail std.sys.io(std.sys.IoKind.Invalid, "provider response has too many headers")
+    }
+    let colon = 0u64
+    let found = false
+    for index in 0..line.len() {
+        if line.byte(index) == 58u8 {
+            colon = index
+            found = true
+            break
+        }
+    }
+    if !found || colon == 0u64 {
+        fail std.sys.io(std.sys.IoKind.Invalid, "provider response header is invalid")
+    }
+    let whole: view str = line
+    let name: view str = whole[0..colon]
+    if !native_header_name_ok(name) {
+        fail std.sys.io(std.sys.IoKind.Invalid, "provider response header name is invalid")
+    }
+    let raw_value: view str = whole[colon + 1u64..]
+    let value: view str = std.text.trim_view(raw_value)
+    if native_ascii_lower_eq(name, "content-length") {
+        let parsed: Option<u64> = try {
+            .Some(std.num.parse_u64(value)?)
+        } catch {
+            _ => .None,
+        }
+        let .Some(length) = parsed else {
+            fail std.sys.io(std.sys.IoKind.Invalid, "provider response content-length is invalid")
+        }
+        if d.has_content_length && d.content_length != length {
+            fail std.sys.io(std.sys.IoKind.Invalid, "provider response content-length conflicts")
+        }
+        d.content_length = length
+        d.has_content_length = true
+    } else if native_ascii_lower_eq(name, "transfer-encoding") {
+        if native_ascii_lower_eq(value, "chunked") {
+            d.chunked = true
+        } else if value.len() > 0u64 {
+            fail std.sys.io(std.sys.IoKind.Invalid, "provider response transfer encoding is unsupported")
+        }
+    } else if native_ascii_lower_eq(name, "content-encoding") {
+        if value.len() > 0u64 && !native_ascii_lower_eq(value, "identity") {
+            fail std.sys.io(std.sys.IoKind.Invalid, "provider response content encoding is unsupported")
+        }
+    }
+}
+
+/// Incrementally decodes one HTTP/1.1 response stream. Decoded body bytes are
+/// appended to `out`; status and phase advance as bytes arrive so callers can
+/// feed SSE chunks without buffering the whole response.
+pub fn NativeHttpDecoder.consume(mut d: NativeHttpDecoder, chunk: [u8], mut out: std.bytes.Bytes) fails { std.sys.IoError, std.Malformed } {
+    let index = 0u64
+    while index < chunk.len() {
+        if d.phase is .Done { return }
+        if d.phase is .Headers {
+            let start = index
+            let end = std.bytes.find_byte(chunk, start, chunk.len(), 10u8)
+            let has_newline = end < chunk.len()
+            let line_bytes = end - start
+            let segment_bytes = if has_newline { line_bytes + 1u64 } else { line_bytes }
+            let remaining_header = if d.header_bytes < NATIVE_MAX_HEADER_BYTES { NATIVE_MAX_HEADER_BYTES - d.header_bytes } else { 0u64 }
+            let remaining_line = if d.line.len() < NATIVE_MAX_HEADER_LINE { NATIVE_MAX_HEADER_LINE - d.line.len() } else { 0u64 }
+            let header_fail = segment_bytes > remaining_header
+            let line_fail = line_bytes > remaining_line
+            if header_fail || line_fail {
+                if header_fail && (!line_fail || remaining_header <= remaining_line) {
+                    fail std.sys.io(std.sys.IoKind.Invalid, "provider response headers exceed the size bound")
+                }
+                fail std.sys.io(std.sys.IoKind.Invalid, "provider response header line exceeds the size bound")
+            }
+            d.header_bytes += segment_bytes
+            if line_bytes > 0u64 {
+                d.line.push_bytes(chunk[start..end])
+            }
+            index = end
+            if has_newline {
+                index += 1u64
+                let line = native_take_line(mut d)?
+                d.process_header_line(move line)?
+            }
+            continue
+        }
+        if d.body_mode is .Close {
+            out.push_bytes(chunk[index..chunk.len()])
+            index = chunk.len()
+            continue
+        }
+        if d.body_mode is .Length {
+            if d.remaining == 0u64 {
+                d.phase = .Done
+                return
+            }
+            let available = chunk.len() - index
+            let take = if available < d.remaining { available } else { d.remaining }
+            out.push_bytes(chunk[index..index + take])
+            index += take
+            d.remaining -= take
+            if d.remaining == 0u64 {
+                d.phase = .Done
+                return
+            }
+            continue
+        }
+        if d.body_mode is .Chunked {
+            if d.chunk_state is .Data {
+                if d.remaining == 0u64 {
+                    d.chunk_state = .DataEnd
+                    continue
+                }
+                let available = chunk.len() - index
+                let take = if available < d.remaining { available } else { d.remaining }
+                out.push_bytes(chunk[index..index + take])
+                index += take
+                d.remaining -= take
+                if d.remaining == 0u64 { d.chunk_state = .DataEnd }
+                continue
+            }
+            let start = index
+            let end = std.bytes.find_byte(chunk, start, chunk.len(), 10u8)
+            let has_newline = end < chunk.len()
+            let line_bytes = end - start
+            if d.line.len() + line_bytes > NATIVE_MAX_HEADER_LINE {
+                fail std.sys.io(std.sys.IoKind.Invalid, "provider response framing line exceeds the size bound")
+            }
+            if line_bytes > 0u64 {
+                d.line.push_bytes(chunk[start..end])
+            }
+            index = end
+            if !has_newline {
+                continue
+            }
+            index += 1u64
+            let line = native_take_line(mut d)?
+            if d.chunk_state is .Size {
+                d.remaining = native_parse_chunk_size(line)?
+                if d.remaining == 0u64 {
+                    d.chunk_state = .Trailers
+                } else {
+                    d.chunk_state = .Data
+                }
+            } else if d.chunk_state is .DataEnd {
+                if !line.is_empty() {
+                    fail std.sys.io(std.sys.IoKind.Invalid, "provider response chunk terminator is invalid")
+                }
+                d.chunk_state = .Size
+            } else if d.chunk_state is .Trailers {
+                if line.is_empty() {
+                    d.phase = .Done
+                    return
+                }
+                let colon = 0u64
+                let found = false
+                for line_index in 0..line.len() {
+                    if line.byte(line_index) == 58u8 {
+                        colon = line_index
+                        found = true
+                        break
+                    }
+                }
+                if !found || colon == 0u64 {
+                    fail std.sys.io(std.sys.IoKind.Invalid, "provider response trailer is invalid")
+                }
+                d.header_count += 1u64
+                if d.header_count > NATIVE_MAX_HEADER_COUNT {
+                    fail std.sys.io(std.sys.IoKind.Invalid, "provider response has too many headers")
+                }
+            }
+            continue
+        }
+        d.phase = .Done
+    }
+}
+
+/// Completes connection-close framing when the peer shuts down. Fixed-length
+/// and chunked responses that end early fail as malformed.
+pub fn NativeHttpDecoder.finish_eof(mut d: NativeHttpDecoder) -> bool fails { std.sys.IoError } {
+    match d.phase {
+        .Done => true,
+        .Headers => fail std.sys.io(std.sys.IoKind.Invalid, "provider response headers ended early"),
+        .Body => {
+            if d.body_mode is .Close {
+                d.phase = .Done
+                true
+            } else {
+                fail std.sys.io(std.sys.IoKind.Invalid, "provider response body ended early")
+            }
+        },
+    }
+}

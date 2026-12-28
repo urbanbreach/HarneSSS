@@ -1,0 +1,353 @@
+namespace harness.subagent
+
+priv fn test_call_stream(name: str, arguments: str) -> str {
+    let out = ""
+    out.push(r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"#)
+    out.push(std.json.encode<str>(name))
+    out.push(r#","arguments":"#)
+    out.push(std.json.encode<str>(arguments))
+    out.push(r#"}}]},"finish_reason":"tool_calls"}]}"#)
+    out.push("\n\ndata: [DONE]\n\n")
+    out
+}
+
+priv fn test_final_stream(text: str) -> str {
+    let out = ""
+    out.push(r#"data: {"choices":[{"delta":{"content":"#)
+    out.push(std.json.encode<str>(text))
+    out.push(r#"},"finish_reason":"stop"}]}"#)
+    out.push("\n\ndata: [DONE]\n\n")
+    out
+}
+
+priv fn task_args_one(title: str, prompt: str, write: bool) -> str {
+    let out = "{\"tasks\":[{\"title\":"
+    out.push(std.json.encode<str>(title))
+    out.push(",\"prompt\":")
+    out.push(std.json.encode<str>(prompt))
+    if write { out.push(",\"write\":true") }
+    out.push("}]}")
+    out
+}
+
+priv fn task_args_two(first: str, second: str) -> str {
+    let out = "{\"tasks\":[{\"title\":"
+    out.push(std.json.encode<str>(first))
+    out.push(",\"prompt\":\"work\"},{\"title\":")
+    out.push(std.json.encode<str>(second))
+    out.push(",\"prompt\":\"work\"}]}")
+    out
+}
+
+priv fn many_task_args(n: u64) -> str {
+    let out = "{\"tasks\":["
+    let i = 0u64
+    while i < n {
+        if i > 0u64 { out.push(",") }
+        let title = "t${i + 1u64}"
+        out.push("{\"title\":")
+        out.push(std.json.encode<str>(title))
+        out.push(",\"prompt\":\"work\"}")
+        i += 1u64
+    }
+    out.push("]}")
+    out
+}
+
+priv fn start_error(args: str, workspace: str) -> Option<str> needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let config = harness.provider.ProviderConfig.fake([])
+    match Pool.start(args, config, workspace.clone(), 0u64) {
+        .Ok(pool) => {
+            Pool.close(move pool)
+            .None
+        },
+        .Err(message) => .Some(message),
+    }
+}
+
+priv fn poll_to_completion(mut pool: Pool) -> harness.tools.Completion needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let now_ms = std.sys.Clock.now() / 1_000_000u64
+    let tries = 0u64
+    let outcome = loop {
+        let completion = Pool.poll(mut pool, now_ms)
+        match move completion {
+            .Some(value) => break value,
+            .None => (),
+        }
+        tries += 1u64
+        if tries >= 500u64 {
+            break harness.tools.Completion { content: "ERROR subagent poll limit", uncertain: true }
+        }
+    }
+    outcome
+}
+
+priv fn finish_pool(move started: Result<Pool, str>) -> harness.tools.Completion needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    match move started {
+        .Err(message) => harness.tools.Completion { content: "ERROR start: ${message}", uncertain: true },
+        .Ok(pool) => {
+            let completion = poll_to_completion(mut pool)
+            Pool.close(move pool)
+            completion
+        },
+    }
+}
+
+priv fn drive_agent(move agent: harness.agent.Agent, move session: harness.provider.ProviderSession) -> (harness.agent.Agent, Vec<harness.agent.AgentEvent>) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let events = Vec.new<harness.agent.AgentEvent>()
+    let index = 0u64
+    loop {
+        let (next_agent, next_session, event) = harness.agent.Agent.next(move agent, move session)
+        agent = next_agent
+        session = next_session
+        let terminal = event is .Done || event is .Error || event is .Cancelled
+        events.push(event)
+        if terminal { break }
+        index += 1u64
+        if index >= 2000u64 { break }
+    }
+    session.abort()
+    (agent, events)
+}
+
+test "task schema and tool filters advertise task" {
+    provide { std.sys.Host, std.os.Libc } {
+        let caps = harness.tools.Capabilities.disabled()
+        let schemas = harness.tools.schemas_for(caps.clone())
+        let found = false
+        let description_ok = false
+        let parameters_ok = false
+        for schema in schemas.view_of() {
+            if schema.name == "task" {
+                found = true
+                description_ok = schema.description.contains("parallel subagents")
+                parameters_ok = schema.parameters.contains("\"tasks\"") && schema.parameters.contains("\"write\"") && schema.parameters.contains("\"model\"")
+            }
+        }
+        assert found && description_ok && parameters_ok
+        assert harness.tools.tool_filter_entry_valid("task")
+        assert harness.tools.tool_allowed(caps.clone(), "task")
+        let excluded = caps.clone()
+        excluded.tools_exclude.push("task")
+        assert !harness.tools.tool_allowed(excluded, "task")
+    }
+}
+
+test "subagent rejects invalid task arguments" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-subagent-parse")?
+        defer temp.close()?
+        let root = temp.path()
+
+        let malformed = start_error("{", root.clone()) ?? ""
+        assert malformed.contains("valid JSON")
+        let empty = start_error("{\"tasks\":[]}", root.clone()) ?? ""
+        assert empty.contains("not be empty")
+        let too_many = many_task_args(MAX_TASKS + 1u64)
+        let many_error = start_error(too_many, root.clone()) ?? ""
+        assert many_error.contains("task limit")
+        let missing_title = start_error(r#"{"tasks":[{"prompt":"p"}]}"#, root.clone()) ?? ""
+        assert missing_title.contains("requires title")
+        let empty_title = start_error(r#"{"tasks":[{"title":"","prompt":"p"}]}"#, root.clone()) ?? ""
+        assert empty_title.contains("title must not be empty")
+        let multiline_title = start_error(r#"{"tasks":[{"title":"a\nb","prompt":"p"}]}"#, root.clone()) ?? ""
+        assert multiline_title.contains("single line")
+        let empty_prompt = start_error(r#"{"tasks":[{"title":"a","prompt":""}]}"#, root.clone()) ?? ""
+        assert empty_prompt.contains("prompt must not be empty")
+        let unknown_task_field = start_error(r#"{"tasks":[{"title":"a","prompt":"p","extra":1}]}"#, root.clone()) ?? ""
+        assert unknown_task_field.contains("unknown field")
+        let unknown_root_field = start_error(r#"{"tasks":[{"title":"a","prompt":"p"}],"extra":1}"#, root.clone()) ?? ""
+        assert unknown_root_field.contains("unknown field")
+        let bad_write = start_error(r#"{"tasks":[{"title":"a","prompt":"p","write":"yes"}]}"#, root.clone()) ?? ""
+        assert bad_write.contains("write must be a boolean")
+        let bad_model = start_error(r#"{"tasks":[{"title":"a","prompt":"p"}],"model":""}"#, root.clone()) ?? ""
+        assert bad_model.contains("model")
+
+        let config = harness.provider.ProviderConfig.fake([])
+        let valid = task_args_one("ok", "do it", false)
+        match Pool.start(valid, config.clone(), root.clone(), 0u64) {
+            .Ok(pool) => Pool.close(move pool),
+            .Err(_) => { assert false },
+        }
+        match Pool.start(r#"{"tasks":[{"title":"ok","prompt":"do it"}],"model":"child-model"}"#, config, root.clone(), 0u64) {
+            .Ok(pool) => Pool.close(move pool),
+            .Err(_) => { assert false },
+        }
+    }
+}
+
+test "agent calls task tool and combines subagent reports" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-subagent-agent")?
+        defer temp.close()?
+        let root = temp.path()
+        let streams = Vec.new<str>()
+        streams.push(test_call_stream("task", task_args_two("Alpha", "Beta")))
+        streams.push(test_final_stream("Parent done"))
+        let config = harness.test_support.fake_config(move streams)
+        let agent = harness.agent.Agent.new(move config, root.clone(), "parent prompt")
+        let (agent, events) = drive_agent(move agent, harness.provider.ProviderSession.inactive())
+        let combined = ""
+        for event in events.view_of() {
+            match event {
+                .ToolResult { name, content } => {
+                    if name == "task" { combined = content.clone() }
+                },
+                _ => (),
+            }
+        }
+        assert combined.contains("Ran 2 agents")
+        assert combined.contains("## Alpha") && combined.contains("## Beta")
+        assert combined.contains("Parent done")
+        assert harness.agent.Agent.status(agent) is .Done
+        harness.agent.Agent.close(move agent)
+    }
+}
+
+test "subagent denies permissions and keeps read-only tasks from writing" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-subagent-denial")?
+        defer temp.close()?
+        let root = temp.path()
+        let streams = Vec.new<str>()
+        streams.push(test_call_stream("write_file", r#"{"path":"blocked.txt","content":"x"}"#))
+        streams.push(test_final_stream("recovered"))
+        let config = harness.test_support.fake_config(move streams)
+        let args = r#"{"tasks":[{"title":"Writer","prompt":"write","write":true},{"title":"Reader","prompt":"write"}]}"#
+        let completion = finish_pool(Pool.start(args, config, root.clone(), 0u64))
+        assert completion.content.starts_with("Ran 2 agents")
+        assert completion.content.contains("## Writer")
+        assert completion.content.contains("## Reader")
+        assert completion.content.contains("recovered")
+        assert completion.content.contains("permission denied")
+        assert !std.sys.Fs.exists(std.path.join(root.clone(), "blocked.txt"))?
+    }
+}
+
+test "nested task calls are rejected" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-subagent-nested")?
+        defer temp.close()?
+        let root = temp.path()
+        let streams = Vec.new<str>()
+        streams.push(test_call_stream("task", task_args_one("Inner", "do", false)))
+        streams.push(test_final_stream("outer done"))
+        let config = harness.test_support.fake_config(move streams)
+        let agent = harness.agent.Agent.new(move config, root.clone(), "nested")
+        agent.allow_subagents = false
+        let (agent, events) = drive_agent(move agent, harness.provider.ProviderSession.inactive())
+        let rejected = false
+        for event in events.view_of() {
+            match event {
+                .ToolResult { content, .. } => {
+                    if content.contains("ERROR nested subagents are not allowed") { rejected = true }
+                },
+                _ => (),
+            }
+        }
+        assert rejected
+        assert harness.agent.Agent.status(agent) is .Done
+        harness.agent.Agent.close(move agent)
+    }
+}
+
+test "pool queues beyond six running tasks and runs all eight" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-subagent-queue")?
+        defer temp.close()?
+        let root = temp.path()
+        let streams = Vec.new<str>()
+        streams.push(test_final_stream("done"))
+        let config = harness.test_support.fake_config(move streams)
+        let args = many_task_args(MAX_TASKS)
+        let completion = finish_pool(Pool.start(args, config, root.clone(), 0u64))
+        assert completion.content.starts_with("Ran 8 agents")
+        let i = 1u64
+        while i <= MAX_TASKS {
+            let heading = "## t${i}"
+            assert completion.content.contains(heading)
+            i += 1u64
+        }
+    }
+}
+
+test "pool truncates oversized subagent reports" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-subagent-report")?
+        defer temp.close()?
+        let root = temp.path()
+        let big = ""
+        let count = 0u64
+        while count < 9000u64 {
+            big.push("x")
+            count += 1u64
+        }
+        let streams = Vec.new<str>()
+        streams.push(test_final_stream(big.clone()))
+        let config = harness.test_support.fake_config(move streams)
+        let completion = finish_pool(Pool.start(task_args_one("Big", "report", false), config, root.clone(), 0u64))
+        assert completion.content.starts_with("Ran 1 agent")
+        assert completion.content.contains("## Big")
+        assert completion.content.contains("...")
+        assert completion.content.len() < 9000u64
+    }
+}
+
+test "pool timeout fails tasks and cancel cleans up" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-subagent-timeout")?
+        defer temp.close()?
+        let root = temp.path()
+
+        let timeout_config = harness.provider.ProviderConfig.fake([])
+        match Pool.start(task_args_one("Slow", "wait", false), timeout_config, root.clone(), 0u64) {
+            .Ok(pool) => {
+                let future = std.sys.Clock.now() / 1_000_000u64 + LIMIT_MS + 1u64
+                let completion = Pool.poll(mut pool, future)
+                let text = match completion {
+                    .Some(value) => value.content.clone(),
+                    .None => "",
+                }
+                assert text.starts_with("ERROR")
+                assert text.contains("timed out")
+                Pool.close(move pool)
+            },
+            .Err(_) => { assert false },
+        }
+
+        let streams = Vec.new<str>()
+        streams.push(test_final_stream("done"))
+        let cancel_config = harness.test_support.fake_config(move streams)
+        match Pool.start(many_task_args(MAX_TASKS), cancel_config, root.clone(), 0u64) {
+            .Ok(pool) => {
+                let now_ms = std.sys.Clock.now() / 1_000_000u64
+                let started = Pool.poll(mut pool, now_ms)
+                assert started.is_none()
+                Pool.cancel(mut pool)
+                let after = Pool.poll(mut pool, now_ms)
+                assert after.is_none()
+                Pool.close(move pool)
+            },
+            .Err(_) => { assert false },
+        }
+    }
+}
+
+test "pool stops a subagent at the tool step limit" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-subagent-steps")?
+        defer temp.close()?
+        let root = temp.path()
+        let streams = Vec.new<str>()
+        let i = 0u64
+        while i < MAX_STEPS {
+            streams.push(test_call_stream("list_files", r#"{"path":"."}"#))
+            i += 1u64
+        }
+        streams.push(test_final_stream("unreachable"))
+        let config = harness.test_support.fake_config(move streams)
+        let completion = finish_pool(Pool.start(task_args_one("Stepper", "list", false), config, root.clone(), 0u64))
+        assert completion.content.starts_with("ERROR")
+        assert completion.content.contains("step limit reached after 60")
+    }
+}

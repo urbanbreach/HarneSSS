@@ -1326,8 +1326,12 @@ extension descriptor discovery, and test accounting, and the full gate is
 exercised by `bench/gates.sh`; canonical evidence is the fresh
 `evidence/phase17/release-gate/`, `evidence/phase17/release-archive.md`,
 `evidence/phase16/release-reproducibility.json`,
-`evidence/phase17/release-gate/bootstrap-integration.json`, and
-`evidence/phase17/release-acceptance.json`.
+  `evidence/phase17/release-gate/bootstrap-integration.json`, and
+  `evidence/phase17/release-acceptance.json`.
+  Historical note: these 84-record/15,223,450-byte figures are superseded by
+  the Phase 18 final gate and finalization section below (**87/87 records**,
+  release archive 15,850,840 B sha256 `94c12ad2…`, lock_sha256
+  `d8906f46…`).
 
 ### Blood 0.0.24 upgrade
 
@@ -1594,4 +1598,210 @@ matches the Homebrew formula and AUR PKGBUILD, `tests/release_reproducibility.py
 passes 303 checks, `tests/bootstrap_integration.py` passes 74 checks, the
 curated catalog checksum/binary comparisons pass, and the fresh full release
 gate passes all 84 records with `evidence/phase17/release-gate/logs/gate-status.json`.
-Publication and hosted runner execution remain external operator steps.
+Publication and hosted runner execution remain external operator steps. These
+pre-retool 84-record and archive figures are historical; the current final gate
+is **87/87 records** with archive 15,850,840 B sha256 `94c12ad2…` and
+lock_sha256 `d8906f46…` (see Phase 18 performance hillclimb finalization
+below).
+
+### Phase 18 retool — kernel sandbox, cooperative runtime/fleet, and reference-harness hillclimb
+
+**Scope.** Completed the six-phase retool: (0) baseline/spike, (1) Linux
+kernel command sandbox, (2) cooperative agent runtime, (3) cooperative
+fleet/race/subagent engine with CLI/TUI/RPC/ACP surfaces, (4) hardening,
+leanness, docs/parity/ceilings, (5) reference-harness benchmark hillclimb,
+and (6) an independent verifier audit with fixes. Existing surfaces and tests
+were preserved; no new external runtime dependencies were added.
+
+- **Kernel sandbox (`core/sandbox.blood`, `core/fence.c`,
+  `manager/doctor.blood`).** Policy and placement live in Blood; enforcement
+  is a C11 FFI object linked into `core` (9,112-byte `.o`). Work uses
+  Landlock ABI ≥2 plus optional unprivileged user+mount namespaces to
+  read-only bind-mount Git config/hooks and hide sensitive/socket paths;
+  Strict requires ABI ≥3, read-only workspace with secret/symlink exclusions
+  (overflow keeps accumulated conservative rules instead of granting a
+  blanket read), and blocks all sockets except `AF_NETLINK`; `offline` blocks
+  `AF_INET`/`AF_INET6` via seccomp BPF while allowing local Unix sockets.
+  `io_uring_setup`, x32 syscalls, and non-x86-64 audit arches are rejected.
+  After applying namespace mounts, the wrapper drops the capability bounding
+  set, locks securebits, clears ambient capabilities, and clears
+  effective/permitted/inheritable capabilities via `capset`; partial user/
+  mount namespace setup fails closed (126) instead of exec'ing with namespace
+  root. `outside: true` always requires explicit approval; invalid specs,
+  missing wrappers, or Landlock/seccomp/exec failures exit 126 with no
+  unfenced fallback. CLI `--sandbox`, `HARNESS_SANDBOX`, config `sandbox`,
+  TUI `/sandbox [LEVEL]`, doctor readiness, and refusal notes are wired.
+  Tests: `core/sandbox_tests.blood` (5) and
+  `tests/sandbox_integration.py` (31 checks including home/network/env
+  isolation, mount/git protections, Auto Strict no-prompt, outside denial
+  exit 3 and approved execution, and invalid fence exit 126).
+- **Cooperative runtime (`app/agent_runtime.blood`, `core/provider`,
+  `core/agent`).** `ProviderSession.poll` is the canonical nonblocking poll
+  (timeout 0) and `Agent.poll` is deadline-based with no wall-clock sleep in
+  poll mode. `AgentRuntime` owns agent, linear provider session, and session
+  store and centralizes stepping, redaction, persistence/snapshots,
+  permission decisions, cancellation, and shutdown across ask/json_v2/RPC/
+  ACP/TUI; no duplicated `Agent.next_with_hooks` turn loops remain in app
+  code. Cooperative/fleet paths use raw allow hooks and never invoke
+  synchronous extension hook dispatch; interactive surfaces retain bounded
+  synchronous hooks (no async bridge claimed). `core/agent/tick_tests.blood`
+  drives 8 fake agents manually in one loop with deterministic order and
+  measured max tick latency ~1.01 ms (bound 50 ms), plus retry-deadline and
+  cancellation checks; `app/agent_runtime_tests.blood` covers shared
+  step/redaction/poll behavior.
+- **Fleet, race, subagents (`core/fleet.blood`, `core/clone.blood`,
+  `core/subagent.blood`, `app/fleet_cli.blood`).** One cooperative loop drives
+  workers with per-attempt/global time and cost limits, retry feedback,
+  shared-isolated modes, and typed `Stage` progression. Clone support uses
+  reflink copies, a private canonical Git directory per candidate, base-tree
+  snapshots, binary/numstat patch collection, `--prove` (base fail twice,
+  patched pass twice with test-file mutation rejection), and `--replay`.
+  CLI `each`/`race` add placeholders, stdin/NUL item splitting, isolated
+  copies, `--continue` journaling, root-relative patch application from
+  repository subdirectories, and confirmation/`--yes` application (journal
+  entries are appended only after successful apply). TUI `/race [N] CHECK --
+  PROMPT` executes in the worker (never auto-applies, blocks overlap, queues
+  ordinary prompts). RPC `fleet` emits redacted `fleet_start`/`fleet_result`
+  events plus a response and validates mode/prompt; ACP exposes custom
+  `harness/fleet` with idle/busy/invalid/unknown-session handling. The
+  `task` tool supports up to 8 subagents (6 running), 60 tool steps and
+  10-minute limits, read-only default, write only where the parent would
+  allow it, no nesting, auto-denied prompts, and 8 KiB report bounds.
+  Tests: `core/fleet_tests.blood` (13), `core/clone_tests.blood` (5),
+  `core/subagent_tests.blood` (9), `tests/fleet_cli_integration.py` (12,
+  including subdir apply and journal-after-apply failure), RPC/ACP
+  integration fleet cases, and `app/ui/run_tests.blood` `/race`.
+- **Catalog hillclimb (load_provider 370 ms test / 243.8 ms ask baseline).**
+  The 950,896-byte bundled model catalog was decoded and parsed repeatedly
+  during startup (JSON parser ~108 ms per parse); the single-pass bundled
+  parser, Set duplicate check, zero-copy `key_eq`/`key_raw` parsing, raw
+  compact `{"provider":...,"id":...}` lookup, shared payload for virtual/chat
+  pair lookup, combined `resolve_model_with_entries_in`, and a 4-gram Bloom
+  bitset (5,668 base64 chars; 65,536 bits; snapshot contract guard + test)
+  cut `load_provider` to ~5.8 ms for unknown/literal models and skipped
+  redundant virtual-model catalog decoding via `any_virtual_models_in`
+  (pinned snapshot has no virtual rows; constant guarded by the snapshot
+  test). `modelOverrides` fall back to the full resolver so overridden bundled
+  names remain correct; fast-path equivalence tests cover exact/fuzzy/
+  stencil/alias/literal/overridden cases. Attempts rejected: UTF-8 lossy
+  conversion was slower (4.7 ms vs 3.9 ms) and reverted; naive raw byte
+  casefold scan was slower (15 ms) than lower+contains (2.3 ms).
+  Final quick reference-harness run (5 reps, seed 20261228; baseline was the
+  earlier quick run): ask turn **18.03 ms vs 243.76 ms** (reference 17.85
+  ms; ratio 0.990×), 8-item `each` **26.77 ms vs 184.38 ms** (reference
+  49.35 ms; 1.843×), sandbox shell probe **36.09 ms vs 258.58 ms** (reference
+  38.51 ms; 1.067×), sandbox on-off overhead **0.87 ms** vs reference
+  15.16 ms. Full table and evidence are in
+  `evidence/benchmarks/reference-vs-harness.json` and
+  `docs/benchmarking.md`. (Final 15-rep figures in the Phase 18
+  finalization subsection below supersede these quick-run numbers.)
+- **Budgets.** Runtime ceiling re-baselined from 4.5 MiB to **5 MiB
+  (5,242,880 B)** for the new sandbox/fleet/subagent/runtime modules; harness
+  keeps **2 MiB (2,097,152 B)** and ACP **2.5 MiB (2,621,440 B)**. LOC ceiling
+  re-baselined from 155,000 to **175,000** code lines (final 163,066 lines
+  across 455 files: Blood 123,545, Python 37,520, Shell 1,039, C 962; 11,934
+  headroom; production 109,118 / test 53,948). Final optimized sizes/hashes
+  (static musl full-z except glibc dynamic manager/native): `harness`
+  2,059,016 B `f857a22d…` (38,136 headroom), `harness-runtime` 4,950,312 B
+  `62c73e47…` (292,568 headroom), `harness-acp` 2,600,328 B `fbad39b9…`
+  (21,112 headroom), `harness-manager` 3,694,592 B `f1d91a81…`,
+  `harness-native` 2,692,064 B `919e8ea3…`; deterministic release archive
+  `harness-0.1.0-linux-x86_64-v3.tar.gz` 15,850,840 B
+  `94c12ad26cdbd592e480646617fc78cdbf9fa2ce7768d069093d8370b5c9e8d2`
+  (lock_sha256
+  `d8906f46af79b4a89ca61d1aa84be577d721a2c9c108881968889fe200d7ce66`).
+  Historical superseded pre-verifier-fix figures: 162,599 LOC, archive
+  15,847,846 B `7129d9ce…`, lock `0f917ee1…`, harness 2,058,408 B `53a5def2…`.
+- **Independent verifier audit and fixes.** A reviewer agent audited the
+  uncommitted retool diff and found: benchmark naming-audit forbidden tokens;
+  user-namespace root/CAP_SYS_ADMIN retaining mount-removal capability;
+  subdirectory patch-apply mismatch; journal recording before apply; stale
+  parity/security claims; `modelOverrides` rename bypass in fast resolution;
+  strict workspace overflow dropping exclusions; missing RPC/ACP/TUI fleet
+  end-to-end tests; missing fast-path equivalence coverage; fragile raw
+  snapshot lookup; and doctor mount wording. All findings were fixed in code
+  and tests (neutral `bench/compare_reference.py`/sanitized JSON; capability
+  drop and partial userns fail-closed; apply at Git top-level with subdir
+  test; journal after apply with failure/continue test; expanded sandbox
+  integration to 31 checks and corrected parity notes; override fallback +
+  equivalence tests; fail-closed strict overflow; RPC/ACP/TUI fleet tests and
+  gate wiring; snapshot format guard/contract test; explicit `capset`
+  constant; doctor wording). A follow-up verifier pass confirmed the
+  must-fix items addressed; its two residual notes (partial userns capability
+  skip and raw syscall constant) were also fixed before the final gate.
+- **Final gate/evidence.** See `evidence/phase17/release-gate/` (refreshed
+  latest gate) and `evidence/benchmarks/reference-vs-harness.json` /
+  `reference-vs-harness-baseline.json`; release lock and Homebrew/AUR pins
+  match the new archive digest above. Final gate passes all **87/87 records**
+  with Blood check/lint rc 0 (5,673 visible advisories), debug **1107/1107**
+  (1,038 executed, 69 cached) and release **1098/1098** tests, LOC
+  **163,066/175,000** over 455 files (production 109,118 / test 53,948),
+  clean-room **58 checks + 206 ACP checks**, release reproducibility **303**,
+  bootstrap **74**, parity **139 rows** (132 complete, 7 external), and
+  archive pin 15,850,840 B sha256 `94c12ad2…` / lock_sha256 `d8906f46…`.
+  Historical superseded pre-verifier-fix gate figures were debug 1101 /
+  release 1092 tests, LOC 162,599, archive 15,847,846 B `7129d9ce…`, lock
+  `0f917ee1…`.
+
+### Phase 18 performance hillclimb finalization
+
+**Final reference comparison (post-verifier-fix release gate).** Full 15-rep
+interleaved comparison (`quick=False`, `reps=15`, `agent_reps=15`, seed
+20261228, warm page cache, Linux x86-64 `7.3.11-1-omarchy`, CPU pinned to 0,
+generated 2026-12-28T07:58:51Z), recorded in
+`evidence/benchmarks/reference-vs-harness.json` and summarized in
+`docs/benchmarking.md`: harness `harness 0.1.0` 2,059,016 B sha256
+`f857a22d43c04a137f0b0b98e08dfcee1b16bbe8acb566d4b0802ce8bbb0abc7`,
+runtime `harness-runtime` 4,950,312 B sha256
+`62c73e47383ceb7d6d6151d25d738d84e6a4c8363284adaf4e837501b901e4ba`,
+vs reference `reference 0.2.2` 300,897 B sha256
+`e4ac04ef1252b6c46f8e15a1971e913b69a3dd9a24540334cc998d6219644008`.
+HarneSSS wins on version warm (0.1386 ms vs 4.8475 ms; 34.975×),
+fresh-HOME version (0.1319 ms vs 4.9481 ms; 37.514×), help warm (0.1301 ms vs
+4.8038 ms; 36.924×), startup peak RSS (1,692 vs 2,568 KiB), TUI first frame
+(7.4116 vs 12.1593 ms; 1.641×), ask turn (4.1288 vs 11.1653 ms; 2.704×),
+8-item `each` fleet (11.4017 vs 47.1512 ms; 4.135×; peak RSS 4,608 vs
+9,724 KiB), and sandbox shell probe (10.1426 vs 19.6172 ms; 1.934×; on-off
+median delta 0.2432 ms ratio 1.025 vs reference 5.0453 ms ratio 1.346, with
+benchmark noise in on-off deltas). Remaining structural losses: TUI idle RSS
+5,008 vs 3,116 KiB (ratio 0.622204) and binary size 2,059,016 vs 300,897 B
+(ratio 0.146136); both require feature/compiler-level changes rather than
+startup-path fixes. Historical superseded pre-verifier-fix 15-rep capture
+(2026-12-28T07:06:24Z; harness 2,058,408 B `53a5def2…`, TUI idle 4,568 vs
+3,152 KiB, ask 4.7544 vs 10.9081 ms, fleet 11.6076 vs 47.9426 ms) is retained
+as provenance only; the post-fix capture above supersedes it.
+
+**Adopted changes.** Pure-Blood `std.os` native loopback HTTP transport with
+curl fallback preserved for HTTPS, non-loopback, cloud, and extension-stream
+paths; catalog/config startup fast paths avoiding 950 KB bundled decompression
+on unknown models and duplicate scans; ask/agent hook no-extension fast path
+(canonical allow plus skipped payload encoding); direct static tool-schema
+emitters and request-encoder allocation reductions; launcher exec-hop fast
+path/open; provider header no-rewrite identical check; TUI MCP-drain absence
+fast path, TUI MCP presence check avoiding the extension registry walk while
+remaining fail-closed (final measured TUI idle RSS 5,008 vs 3,116 KiB, an
+honest loss), and duplicate settings/config clone removal. Measured outcomes
+above are cited from `evidence/benchmarks/reference-vs-harness.json`.
+
+**Rejected changes.** Static-musl manager: `tests/extension_integration.py`'s
+`LD_PRELOAD` swap interposer requires the glibc dynamic loader, so the manager
+stays glibc dynamic. `--opt 2` runtime: A/B showed no `agent_turn`/fleet gain
+while adding +1.2 MB TUI RSS and +3 MB runtime size. PGO and SIMD were not
+adopted (earlier profiling already found the bottleneck in allocation/copy
+rather than vector compute; see Phase 5 PGO/SIMD rulings above). Native search
+remains glibc for the search A/B gate.
+
+**Final independent verifier fixes.** The refreshed final release gate passed
+all **87/87 records** after these fixes: launcher returns the resolved path via
+the `/proc/self/fd` link with a parent-symlink test; malformed or unreadable
+catalog sources fail closed; native HTTP framing/EOF errors route to retryable
+`ClosedSession` and share one timeout deadline; late extension locks during
+extension-free ask steps abort fail-closed via sentinel; and a curl fallback
+credential-protection regression test was added. Final measurements: debug
+**1107/1107** (1,038 executed, 69 cached), release **1098/1098**, lint rc 0
+with **5,673** visible advisories, LOC **163,066** code lines over 455 files
+(production 109,118 / test 53,948; Blood 123,545, Python 37,520, Shell 1,039,
+C 962; ceiling 175,000, headroom 11,934), archive
+`harness-0.1.0-linux-x86_64-v3.tar.gz` 15,850,840 B sha256 `94c12ad2…`,
+lock_sha256 `d8906f46…`, clean-room 58 checks + 206 ACP checks, release
+reproducibility 303, bootstrap 74, parity 139 rows (132 complete, 7 external).

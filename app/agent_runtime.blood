@@ -1,0 +1,210 @@
+namespace harness.app
+
+/// Shared cooperative agent runtime for ask, RPC, ACP, and TUI turns.
+///
+/// Owns the three pieces of one live turn: the agent, its linear provider
+/// session, and the session store. Every interactive surface steps through this
+/// driver so next-event stepping, persistence ordering, forced snapshot policy,
+/// redaction, cancellation, permission decisions, and shutdown stay identical.
+///
+/// Fleet-safe hook invariant: cooperative/polling paths (`core/fleet.blood`,
+/// `core/subagent.blood`, and `AgentRuntime.poll`) are nonblocking and use raw
+/// allow hooks (`Agent.poll`); they MUST NOT invoke synchronous extension hook
+/// dispatch (`extension_hook_decision_in` / `dispatch_extension_hooks`). Only
+/// blocking stdio turn surfaces pass the extension hook callback to
+/// `AgentRuntime.step`. Never route a cooperative poll through a hook-dispatched
+/// step.
+pub struct AgentRuntime {
+    pub agent: harness.agent.Agent
+    pub session: harness.provider.ProviderSession
+    pub store: SessionStore
+}
+
+pub fn AgentRuntime.new(move agent: harness.agent.Agent, move session: harness.provider.ProviderSession, move store: SessionStore) -> AgentRuntime {
+    AgentRuntime { agent, session, store }
+}
+
+priv fn store_is_disabled(store: SessionStore) -> bool {
+    store.log_path().is_empty() && store.snapshot_path().is_empty()
+}
+
+/// Consume the runtime into its three owned pieces for callers that must hand
+/// the agent and store back across turns (ACP sessions, UI worker loops).
+pub fn AgentRuntime.parts(move runtime: AgentRuntime) -> (harness.agent.Agent, harness.provider.ProviderSession, SessionStore) {
+    let AgentRuntime { agent, session, store } = move runtime
+    (agent, session, store)
+}
+
+pub fn AgentRuntime.cancel(move runtime: AgentRuntime) -> AgentRuntime {
+    let AgentRuntime { agent, session, store } = move runtime
+    AgentRuntime { agent: harness.agent.Agent.cancel(move agent), session, store }
+}
+
+/// Apply a permission decision to the agent's pending tool permission.
+pub fn AgentRuntime.decide(move runtime: AgentRuntime, approve: bool) -> AgentRuntime {
+    let AgentRuntime { agent, session, store } = move runtime
+    AgentRuntime { agent: harness.agent.Agent.decide(move agent, approve), session, store }
+}
+
+pub fn AgentRuntime.with_thinking(move runtime: AgentRuntime, move level: str) -> AgentRuntime {
+    let AgentRuntime { agent, session, store } = move runtime
+    AgentRuntime { agent: harness.agent.Agent.with_thinking(move agent, move level), session, store }
+}
+
+pub fn AgentRuntime.with_permission_mode(move runtime: AgentRuntime, mode: harness.tools.PermissionMode) -> AgentRuntime {
+    let AgentRuntime { agent, session, store } = move runtime
+    AgentRuntime { agent: harness.agent.Agent.with_permission_mode(move agent, mode), session, store }
+}
+
+pub fn AgentRuntime.with_model(move runtime: AgentRuntime, move model: str) -> AgentRuntime {
+    let AgentRuntime { agent, session, store } = move runtime
+    AgentRuntime { agent: harness.agent.Agent.with_model(move agent, move model), session, store }
+}
+
+pub fn AgentRuntime.snapshot(runtime: AgentRuntime) -> harness.session.AgentState {
+    harness.agent.Agent.snapshot(runtime.agent)
+}
+
+/// Record new messages and flush the store. `snapshot_now` forces a snapshot;
+/// blocking surfaces use the event-derived policy in `step`.
+pub fn AgentRuntime.persist(move runtime: AgentRuntime, snapshot_now: bool) -> (AgentRuntime, bool) needs { std.sys.Fs, std.os.Libc } {
+    let AgentRuntime { agent, session, store } = move runtime
+    if store_is_disabled(store) { return (AgentRuntime { agent, session, store }, true) }
+    let next_store = store.record(agent)
+    let (next_store, flushed) = next_store.flush(agent, snapshot_now)
+    (AgentRuntime { agent, session, store: next_store }, flushed)
+}
+
+/// Advance one blocking turn: `Agent.next_with_hooks`, then record and flush
+/// using the shared snapshot policy (terminal events, permission asks, and tool
+/// results snapshot immediately).
+pub fn AgentRuntime.step(move runtime: AgentRuntime, hooks: (str, str) -> str) -> (AgentRuntime, harness.agent.AgentEvent, bool) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    step_impl(move runtime, hooks, false, true)
+}
+
+/// Blocking step with an explicit extension-presence flag. When
+/// `extensions_present` is false the surface has verified no extension lock is
+/// present, so the agent takes its extension-free fast path: no hook payloads
+/// are built, oversized deniable payloads remain fail-closed, and the callback
+/// is only probed so a lock appearing mid-step fails the step closed. When true,
+/// the supplied hook callback dispatches dynamically as before.
+pub fn AgentRuntime.step_with_extensions(move runtime: AgentRuntime, hooks: (str, str) -> str, extensions_present: bool) -> (AgentRuntime, harness.agent.AgentEvent, bool) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    step_impl(move runtime, hooks, false, extensions_present)
+}
+
+/// Advance one blocking turn and always snapshot on flush. Used after a denied
+/// permission decision, where the following event is typically a denial
+/// tool-result that must be durably snapshotted before the surface exits.
+pub fn AgentRuntime.step_snapshot(move runtime: AgentRuntime, hooks: (str, str) -> str) -> (AgentRuntime, harness.agent.AgentEvent, bool) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    step_impl(move runtime, hooks, true, true)
+}
+
+/// Forced-snapshot variant of `AgentRuntime.step_with_extensions`.
+pub fn AgentRuntime.step_snapshot_with_extensions(move runtime: AgentRuntime, hooks: (str, str) -> str, extensions_present: bool) -> (AgentRuntime, harness.agent.AgentEvent, bool) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    step_impl(move runtime, hooks, true, extensions_present)
+}
+
+priv fn step_impl(move runtime: AgentRuntime, hooks: (str, str) -> str, snapshot_always: bool, extensions_present: bool) -> (AgentRuntime, harness.agent.AgentEvent, bool) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let AgentRuntime { agent, session, store } = move runtime
+    let (next_agent, next_session, event) = if extensions_present {
+        harness.agent.Agent.next_with_hooks(move agent, move session, hooks)
+    } else {
+        harness.agent.Agent.next_extension_free(move agent, move session, hooks)
+    }
+    if store_is_disabled(store) {
+        return (AgentRuntime { agent: next_agent, session: next_session, store }, event, true)
+    }
+    let next_store = store.record(next_agent)
+    let force = snapshot_always || event_forces_snapshot(event)
+    let (next_store, flushed) = next_store.flush(next_agent, force)
+    (AgentRuntime { agent: next_agent, session: next_session, store: next_store }, event, flushed)
+}
+
+/// Cooperative poll step for fleet/subagent-style loops. Uses `Agent.poll`,
+/// whose raw allow hooks never dispatch extension hooks synchronously, and
+/// leaves persistence to the owning surface because polls may tick many times
+/// per turn. See the fleet-safe hook invariant on `AgentRuntime`.
+pub fn AgentRuntime.poll(move runtime: AgentRuntime, now_ms: u64) -> (AgentRuntime, harness.agent.AgentEvent) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let AgentRuntime { agent, session, store } = move runtime
+    let (next_agent, next_session, event) = harness.agent.Agent.poll(move agent, move session, now_ms)
+    (AgentRuntime { agent: next_agent, session: next_session, store }, event)
+}
+
+/// Raw-hook blocking step used only for error recovery (persistence failure).
+/// `Agent.next` supplies raw allow hooks and never calls extension dispatch.
+pub fn AgentRuntime.raw_step(move runtime: AgentRuntime) -> (AgentRuntime, harness.agent.AgentEvent) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let AgentRuntime { agent, session, store } = move runtime
+    let (next_agent, next_session, event) = harness.agent.Agent.next(move agent, move session)
+    (AgentRuntime { agent: next_agent, session: next_session, store }, event)
+}
+
+/// Persistence-failure recovery: cancel, take one raw-hook step, abort the
+/// provider session, and return the runtime with an inactive session.
+pub fn AgentRuntime.degrade(move runtime: AgentRuntime) -> AgentRuntime needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let cancelled = runtime.cancel()
+    let (stepped, _event) = cancelled.raw_step()
+    let AgentRuntime { agent, session, store } = move stepped
+    session.abort()
+    AgentRuntime { agent, session: harness.provider.ProviderSession.inactive(), store }
+}
+
+/// Queue a follow-up user turn on the active provider session, record the new
+/// message, and flush. Callers surface a flush failure through `flushed`.
+pub fn AgentRuntime.follow_up(move runtime: AgentRuntime, move input: str, snapshot_now: bool) -> (AgentRuntime, bool) needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
+    let AgentRuntime { agent, session, store } = move runtime
+    let (next_agent, next_session) = harness.agent.Agent.follow_up(move agent, move input, move session)
+    if store_is_disabled(store) {
+        return (AgentRuntime { agent: next_agent, session: next_session, store }, true)
+    }
+    let next_store = store.record(next_agent)
+    let (next_store, flushed) = next_store.flush(next_agent, snapshot_now)
+    (AgentRuntime { agent: next_agent, session: next_session, store: next_store }, flushed)
+}
+
+/// Abort the provider session and close the agent, returning the store for
+/// callers that still need to report session state.
+pub fn AgentRuntime.shutdown(move runtime: AgentRuntime) -> SessionStore needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
+    let AgentRuntime { agent, session, store } = move runtime
+    session.abort()
+    harness.agent.Agent.close(move agent)
+    store
+}
+
+pub fn event_is_terminal(event: harness.agent.AgentEvent) -> bool {
+    event is .Done || event is .Error || event is .Cancelled
+}
+
+pub fn event_forces_snapshot(event: harness.agent.AgentEvent) -> bool {
+    event_is_terminal(event) || event is .Permission || event is .ToolResult
+}
+
+/// Shared approval predicate for extension-hook dispatch. Network-permission
+/// hooks require the caller's approval flag; auto permission mode implies it.
+pub fn permission_hooks_approved(approve_all: bool, config: harness.provider.ProviderConfig) -> bool {
+    approve_all || config.permission_mode is .Auto
+}
+
+pub fn redacted_text(move value: str, secrets: [str]) -> str {
+    if secrets.len() == 0u64 { return value }
+    harness.session.redact_text(move value, secrets)
+}
+
+/// Redact every user-visible string carried by an agent event. Surfaces either
+/// render this event or serialize it (ask NDJSON, UI projection) from the same
+/// redacted copy.
+pub fn redact_event(move event: harness.agent.AgentEvent, secrets: [str]) -> harness.agent.AgentEvent {
+    if secrets.len() == 0u64 { return event }
+    match move event {
+        .Pending => .Pending,
+        .Thinking { delta } => .Thinking { delta: redacted_text(move delta, secrets) },
+        .Text { delta } => .Text { delta: redacted_text(move delta, secrets) },
+        .Retry { attempt, message } => .Retry { attempt, message: redacted_text(move message, secrets) },
+        .Usage { input, output, cache_read, cache_write } => .Usage { input, output, cache_read, cache_write },
+        .Compaction { reason, summary_upto, changed } => .Compaction { reason: redacted_text(move reason, secrets), summary_upto, changed },
+        .Permission { id, action } => .Permission { id: redacted_text(move id, secrets), action: redacted_text(move action, secrets) },
+        .ToolResult { name, content } => .ToolResult { name: redacted_text(move name, secrets), content: redacted_text(move content, secrets) },
+        .Done { text } => .Done { text: redacted_text(move text, secrets) },
+        .Error { message } => .Error { message: redacted_text(move message, secrets) },
+        .Cancelled => .Cancelled,
+    }
+}

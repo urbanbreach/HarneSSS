@@ -84,11 +84,11 @@ manager_size=$(stat -c %s harness-manager)
 manager_sha=$(sha256sum harness-manager | cut -d' ' -f1)
 printf '{\n  "path": "harness-manager",\n  "size_bytes": %s,\n  "sha256": "%s",\n  "build_command": "blood build --lto full --opt z harness.manager.main -o harness-manager",\n  "blood_version": "%s"\n}\n' "$manager_size" "$manager_sha" "$version" > "$out/manager-binary.json"
 runtime_size=$(stat -c %s harness-runtime)
-# Runtime and ACP ceilings were measured re-baselined for the extension
-# protocol v3/dynamic-registry/rich-UI increment (see docs/decisions.md);
-# launcher keeps the 2 MiB ceiling; the image codec is a separate helper.
-if [ "$runtime_size" -gt 4718592 ]; then
-    printf 'runtime binary exceeds 4.5 MiB: %s bytes\n' "$runtime_size" >&2
+# Runtime ceiling re-baselined to 5 MiB for the kernel command sandbox,
+# cooperative fleet/race/subagent engine, and shared agent runtime increment
+# (see docs/decisions.md); launcher keeps the 2 MiB ceiling and ACP keeps 2.5 MiB.
+if [ "$runtime_size" -gt 5242880 ]; then
+    printf 'runtime binary exceeds 5 MiB: %s bytes\n' "$runtime_size" >&2
     exit 1
 fi
 runtime_sha=$(sha256sum harness-runtime | cut -d' ' -f1)
@@ -137,7 +137,7 @@ if [ "$size" -gt 2097152 ]; then
 fi
 sha=$(sha256sum harness | cut -d' ' -f1)
 printf '{\n  "path": "harness",\n  "size_bytes": %s,\n  "sha256": "%s",\n  "build_command": "blood build --target x86_64-unknown-linux-musl --lto full --opt z harness.app.main -o harness",\n  "blood_version": "%s"\n}\n' "$size" "$sha" "$version" > "$out/binary.json"
-run loc env TOKEI="${TOKEI:-tokei}" python3 bench/loc.py --output "$out/loc.json" --max-code "${HARNESS_LOC_LIMIT:-155000}"
+run loc env TOKEI="${TOKEI:-tokei}" python3 bench/loc.py --output "$out/loc.json" --max-code "${HARNESS_LOC_LIMIT:-175000}"
 run core-reachability python3 tests/core_reachability.py ./harness --runtime ./harness-runtime --acp ./harness-acp --output "$out/core-reachability.json"
 {
     for file in bootstrap.sh bench/*.sh tests/*.sh; do sh -n "$file"; done
@@ -148,8 +148,11 @@ run core-reachability python3 tests/core_reachability.py ./harness --runtime ./h
 } > "$out/logs/syntax.log" 2>&1
 run ask-integration tests/ask_integration.sh ./harness
 run runtime-integration python3 tests/runtime_integration.py ./harness ./harness-runtime --output "$out/runtime-integration.json"
+run rpc-integration python3 tests/rpc_integration.py ./harness
 run harness-integration env HARNESS_EVIDENCE_DIR="$out/logs" python3 tests/harness_integration.py ./harness
 run capability-tools-integration env HARNESS_EVIDENCE_DIR="$out/logs" python3 tests/capability_tools_integration.py ./harness "$out/capability-tools-integration.json"
+run sandbox-integration python3 tests/sandbox_integration.py ./harness
+run fleet-cli-integration python3 tests/fleet_cli_integration.py ./harness
 run echo-plugin blood build --target x86_64-unknown-linux-musl --lto full --opt z harness.plugin_echo.main -o "$plugin_dir/echo"
 run extension-integration env HARNESS_EVIDENCE_DIR="$out/logs" HARNES_ECHO_PLUGIN="$plugin_dir/echo" python3 tests/extension_integration.py ./harness
 run extension-v2-integration python3 tests/extension_v2_integration.py ./harness ./harness-tool-echo
@@ -233,7 +236,7 @@ cat > "$out/logs/gate-status.json" <<EOF
   "build": {"command": ["blood", "build", "--target", "x86_64-unknown-linux-musl", "--lto", "full", "--opt", "z", "harness.app.main", "-o", "harness"], "returncode": 0, "log": "$out/logs/build.log"},
   "release_bundle": {"returncode": 0, "log": "$out/logs/release-bundle.log", "evidence": "$out/release-bundle.json"},
   "bootstrap_integration": {"returncode": 0, "log": "$out/logs/bootstrap-integration.log", "evidence": "$out/bootstrap-integration.json"},
-  "loc": {"command": ["python3", "bench/loc.py", "--output", "$out/loc.json", "--max-code", "${HARNESS_LOC_LIMIT:-155000}"], "returncode": 0, "log": "$out/logs/loc.log", "evidence": "$out/loc.json"},
+  "loc": {"command": ["python3", "bench/loc.py", "--output", "$out/loc.json", "--max-code", "${HARNESS_LOC_LIMIT:-175000}"], "returncode": 0, "log": "$out/logs/loc.log", "evidence": "$out/loc.json"},
   "core_reachability": {"command": ["python3", "tests/core_reachability.py", "./harness", "--runtime", "./harness-runtime", "--acp", "./harness-acp", "--output", "$out/core-reachability.json"], "returncode": 0, "log": "$out/logs/core-reachability.log", "evidence": "$out/core-reachability.json"},
   "manager_build": {"command": ["blood", "build", "--lto", "full", "--opt", "z", "harness.manager.main", "-o", "harness-manager"], "returncode": 0, "log": "$out/logs/manager-build.log", "evidence": "$out/manager-binary.json"},
   "runtime_build": {"command": ["blood", "build", "--target", "x86_64-unknown-linux-musl", "--lto", "full", "--opt", "z", "harness.runtime.main", "-o", "harness-runtime"], "returncode": 0, "log": "$out/logs/runtime-build.log", "evidence": "$out/runtime-binary.json"},
@@ -259,6 +262,8 @@ cat > "$out/logs/gate-status.json" <<EOF
   "runtime_integration": {"returncode": 0, "log": "$out/logs/runtime-integration.log", "evidence": "$out/runtime-integration.json"},
   "harness_integration": {"returncode": 0, "log": "$out/logs/harness-integration.log"},
   "capability_tools_integration": {"returncode": 0, "log": "$out/logs/capability-tools-integration.log", "evidence": "$out/capability-tools-integration.json"},
+  "sandbox_integration": {"returncode": 0, "log": "$out/logs/sandbox-integration.log"},
+  "fleet_cli_integration": {"returncode": 0, "log": "$out/logs/fleet-cli-integration.log"},
   "echo_plugin": {"returncode": 0, "log": "$out/logs/echo-plugin.log"},
   "extension_integration": {"returncode": 0, "log": "$out/logs/extension-integration.log"},
   "extension_v2_integration": {"returncode": 0, "log": "$out/logs/extension-v2-integration.log"},
@@ -280,6 +285,7 @@ cat > "$out/logs/gate-status.json" <<EOF
   "content_integration": {"returncode": 0, "log": "$out/logs/content-integration.log"},
   "content_runtime_integration": {"returncode": 0, "log": "$out/logs/content-runtime-integration.log"},
   "acp_integration": {"returncode": 0, "log": "$out/logs/acp-integration.log", "evidence": "$out/acp-integration.json"},
+  "rpc_integration": {"returncode": 0, "log": "$out/logs/rpc-integration.log"},
   "external_acp_client": {"returncode": 0, "log": "$out/logs/external-acp-client.log", "evidence": "$out/external-acp-client.json"},
   "web_conformance": {"returncode": 0, "log": "$out/logs/web-conformance.log", "evidence": "$out/web-conformance.json"},
   "web_modular": {"returncode": 0, "log": "$out/logs/web-modular.log", "evidence": "$out/web-modular.json"},

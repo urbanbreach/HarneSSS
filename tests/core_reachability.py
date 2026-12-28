@@ -13,10 +13,11 @@ from pathlib import Path
 # Launcher keeps the 2 MiB ceiling; the heavy image codec is isolated in the
 # uncapped harness-bimg helper so core startup RSS and size stay bounded.
 CORE_LIMIT = 2_097_152
-# ACP and runtime ceilings re-baselined for the extension parity increment
-# (bench/gates.sh and docs/decisions.md): 2.5 MiB and 4.5 MiB.
+# ACP ceiling re-baselined to 2.5 MiB for the extension parity increment and
+# runtime to 5 MiB for the kernel sandbox / cooperative fleet / shared runtime
+# increment (bench/gates.sh and docs/decisions.md).
 ACP_LIMIT = 2_621_440
-RUNTIME_LIMIT = 4_718_592
+RUNTIME_LIMIT = 5_242_880
 REQUIRED = (
     b"installer/config.json",
     b"--harness-internal-manager-delegate",

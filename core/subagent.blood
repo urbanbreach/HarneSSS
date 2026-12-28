@@ -1,0 +1,477 @@
+namespace harness.subagent
+
+// Cooperative parallel subagents for the `task` tool. One event loop drives
+// every child through Agent.poll; children never prompt the user and never
+// spawn nested subagents.
+
+pub const MAX_TASKS: u64 = 8u64
+pub const MAX_RUN: u64 = 6u64
+pub const MAX_STEPS: u64 = 60u64
+pub const LIMIT_MS: u64 = 600_000u64
+pub const REPORT_MAX: u64 = 8192u64
+
+priv const SUBAGENT_INSTRUCTIONS: str = "You are a subagent working for another agent. Complete only the assigned task and reply with a compact report naming relevant paths and line numbers. Do not call the task tool or create nested agents."
+
+@derive(Eq, Copy)
+priv enum TaskState {
+    Queued
+    Running
+    Done
+    Failed
+}
+
+priv struct TaskSpec {
+    title: str = ""
+    prompt: str = ""
+    write: bool = false
+}
+
+priv struct Args {
+    tasks: Vec<TaskSpec> = []
+    model: str = ""
+}
+
+priv struct Slot {
+    title: str = ""
+    state: TaskState = .Queued
+    agent: Option<harness.agent.Agent> = .None
+    session: Option<harness.provider.ProviderSession> = .None
+    steps: u64 = 0u64
+    deadline_ms: u64 = 0u64
+    output: str = ""
+    error: str = ""
+}
+
+pub struct Pool {
+    priv slots: Vec<Slot>
+}
+
+priv struct ParseError {
+    detail: str
+}
+
+priv fn parse_error(move detail: str) -> ParseError {
+    ParseError { detail }
+}
+
+priv fn validate_fields(root: std.json.Cursor, allowed: [str], label: str) -> () fails { ParseError, std.json.Bad } {
+    if root.kind()? != .Object { fail parse_error("${label} must be a JSON object") }
+    let seen = Vec.new<str>()
+    let iter = root
+    loop {
+        let next = iter.next_field()?
+        let .Some(field) = next else { break }
+        let key = std.json.key_str(field.key_raw)?
+        let known = for candidate in allowed {
+            if candidate == key { break true }
+        } else {
+            false
+        }
+        if !known { fail parse_error("${label} has unknown field ${key}") }
+        if seen.contains(key.clone()) { fail parse_error("${label} has duplicate field ${key}") }
+        seen.push(key)
+    }
+}
+
+priv fn required_field(root: std.json.Cursor, key: str, label: str) -> std.json.Cursor fails { ParseError, std.json.Bad } {
+    match root.get_field(key)? {
+        .Some(cursor) => cursor,
+        .None => fail parse_error("${label} requires ${key}"),
+    }
+}
+
+priv fn require_string(root: std.json.Cursor, key: str, label: str) -> str fails { ParseError, std.json.Bad } {
+    let cursor = required_field(root, key, label)?
+    if cursor.kind()? != .Str { fail parse_error("${label}.${key} must be a string") }
+    cursor.as_str()?
+}
+
+priv fn has_line_break(text: str) -> bool {
+    let i = 0u64
+    while i < text.len() {
+        let byte = text.byte(i)
+        if byte == 10u8 || byte == 13u8 { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn parse_args_inner(text: str) -> Args fails { ParseError, std.json.Bad } {
+    let clean = text.trim()
+    let bytes = std.bytes.of_str(clean)
+    let root = std.json.Cursor.new(bytes.view_of())
+    if root.kind()? != .Object { fail parse_error("task arguments must be a JSON object") }
+    if root.raw()?.len() != bytes.len() { fail parse_error("task arguments must be exactly one JSON object") }
+    validate_fields(root, ["tasks", "model"], "task arguments")?
+    let tasks_cursor = required_field(root, "tasks", "task arguments")?
+    if tasks_cursor.kind()? != .Array { fail parse_error("task arguments.tasks must be an array") }
+    let tasks = Vec.new<TaskSpec>()
+    let iter = tasks_cursor
+    loop {
+        let next = iter.next_elem()?
+        let .Some(item) = next else { break }
+        if tasks.len() >= MAX_TASKS { fail parse_error("tasks exceed the ${MAX_TASKS} task limit") }
+        if item.kind()? != .Object { fail parse_error("each task must be a JSON object") }
+        validate_fields(item, ["title", "prompt", "write"], "task")?
+        let title = require_string(item, "title", "task")?
+        let prompt = require_string(item, "prompt", "task")?
+        if title.trim().is_empty() { fail parse_error("task title must not be empty") }
+        if has_line_break(title.clone()) { fail parse_error("task title must be a single line") }
+        if prompt.trim().is_empty() { fail parse_error("task prompt must not be empty") }
+        let write = false
+        match item.get_field("write")? {
+            .None => (),
+            .Some(cursor) => {
+                if cursor.kind()? != .Bool { fail parse_error("task write must be a boolean") }
+                write = cursor.as_bool()?
+            },
+        }
+        tasks.push(TaskSpec { title: title.trim().clone(), prompt, write })
+    }
+    if tasks.is_empty() { fail parse_error("tasks must not be empty") }
+    let model = ""
+    match root.get_field("model")? {
+        .None => (),
+        .Some(cursor) => {
+            if cursor.kind()? != .Str { fail parse_error("model must be a string") }
+            let value = cursor.as_str()?
+            if !harness.provider.ProviderConfig.valid_model(value.clone()) {
+                fail parse_error("model must be a valid non-empty single-line model id")
+            }
+            model = value
+        },
+    }
+    Args { tasks, model }
+}
+
+priv fn subagent_config(config: harness.provider.ProviderConfig, model: str, write: bool) -> harness.provider.ProviderConfig {
+    let next = config.clone()
+    if !model.is_empty() {
+        next = harness.provider.ProviderConfig.with_model(next, model.clone())
+    }
+    if !write {
+        next = harness.provider.ProviderConfig.with_permission_mode(next, .ReadOnly)
+    }
+    if next.append_system_prompt.is_empty() {
+        next.append_system_prompt = SUBAGENT_INSTRUCTIONS.clone()
+    } else {
+        let appended = next.append_system_prompt.clone()
+        appended.push("\n\n")
+        appended.push(SUBAGENT_INSTRUCTIONS)
+        next.append_system_prompt = appended
+    }
+    next
+}
+
+pub fn Pool.start(args: str, config: harness.provider.ProviderConfig, workspace: str, parent_depth: u64) -> Result<Pool, str> needs { std.sys.Clock } {
+    let parsed_result: Result<Args, str> = try {
+        Result.Ok(parse_args_inner(args)?)
+    } catch {
+        ParseError { detail } => Result.Err(detail),
+        std.json.Bad { .. } => Result.Err("task arguments must be valid JSON"),
+    }
+    let parsed = match move parsed_result {
+        .Ok(value) => value,
+        .Err(detail) => return .Err(detail),
+    }
+    let Args { tasks, model } = move parsed
+    let now_ms = std.sys.Clock.now() / 1_000_000u64
+    let slots = Vec.new_linear<Slot>()
+    let index = 0u64
+    for task in move tasks {
+        let TaskSpec { title, prompt, write } = move task
+        let sub_config = subagent_config(config, model.clone(), write)
+        let agent = harness.agent.Agent.new(move sub_config, workspace.clone(), move prompt)
+        agent.allow_subagents = false
+        agent.subagent_depth = parent_depth + 1u64
+        let state: TaskState = if index < MAX_RUN { .Running } else { .Queued }
+        let deadline_ms = if index < MAX_RUN { now_ms + LIMIT_MS } else { 0u64 }
+        slots.push_linear(Slot {
+            title,
+            state,
+            agent: .Some(agent),
+            deadline_ms,
+        })
+        index += 1u64
+    }
+    .Ok(Pool { slots })
+}
+
+priv fn add_error(mut slot: Slot, message: str) {
+    if message.is_empty() { return }
+    if slot.error.is_empty() {
+        slot.error = message.clone()
+    } else {
+        slot.error.push("\n")
+        slot.error.push(message)
+    }
+}
+
+priv fn release_pair(move agent: harness.agent.Agent, move session: harness.provider.ProviderSession) needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
+    session.abort()
+    let cancelled = harness.agent.Agent.cancel(move agent)
+    harness.agent.Agent.close(move cancelled)
+}
+
+priv fn release_resources(mut slot: Slot) needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
+    let session_opt = std.mem.replace(mut slot.session, .None)
+    match move session_opt {
+        .Some(session) => session.abort(),
+        .None => (),
+    }
+    let agent_opt = std.mem.replace(mut slot.agent, .None)
+    match move agent_opt {
+        .Some(agent) => {
+            let cancelled = harness.agent.Agent.cancel(move agent)
+            harness.agent.Agent.close(move cancelled)
+        },
+        .None => (),
+    }
+}
+
+priv fn discard_slot(move slot: Slot) needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
+    let Slot { agent, session, .. } = move slot
+    match move session {
+        .Some(session) => session.abort(),
+        .None => (),
+    }
+    match move agent {
+        .Some(agent) => {
+            let cancelled = harness.agent.Agent.cancel(move agent)
+            harness.agent.Agent.close(move cancelled)
+        },
+        .None => (),
+    }
+}
+
+pub fn Pool.cancel(mut pool: Pool) needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
+    let slots = std.mem.take(mut pool.slots)
+    slots.drain_with(|move slot: Slot| -> () {
+        discard_slot(move slot)
+    })
+}
+
+pub fn Pool.close(move pool: Pool) needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
+    let Pool { slots } = move pool
+    slots.drain_with(|move slot: Slot| -> () {
+        discard_slot(move slot)
+    })
+}
+
+priv fn store_pair(mut slot: Slot, move agent: harness.agent.Agent, move session: harness.provider.ProviderSession) needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
+    let previous_agent = move slot.agent
+    match move previous_agent {
+        .Some(previous) => {
+            let cancelled = harness.agent.Agent.cancel(move previous)
+            harness.agent.Agent.close(move cancelled)
+        },
+        .None => (),
+    }
+    let previous_session = move slot.session
+    match move previous_session {
+        .Some(previous) => previous.abort(),
+        .None => (),
+    }
+    slot.agent = .Some(agent)
+    slot.session = .Some(session)
+}
+
+priv fn store_slots(mut pool: Pool, move slots: Vec<Slot>) needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
+    let previous = move pool.slots
+    previous.drain_with(|move slot: Slot| -> () {
+        discard_slot(move slot)
+    })
+    pool.slots = slots
+}
+
+priv fn activate_slot(mut slot: Slot, now_ms: u64) needs { std.sys.Process, std.os.Libc } {
+    slot.state = .Running
+    slot.deadline_ms = now_ms + LIMIT_MS
+    let previous = move slot.session
+    match move previous {
+        .Some(session) => session.abort(),
+        .None => (),
+    }
+    slot.session = .Some(harness.provider.ProviderSession.inactive())
+}
+
+priv fn poll_slot(mut slot: Slot, now_ms: u64) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    if !(slot.state is .Running) { return }
+    if slot.deadline_ms > 0u64 && now_ms >= slot.deadline_ms {
+        release_resources(mut slot)
+        slot.state = .Failed
+        add_error(mut slot, "timed out after ${LIMIT_MS} ms")
+        return
+    }
+    let agent_opt = std.mem.replace(mut slot.agent, .None)
+    let session_opt = std.mem.replace(mut slot.session, .None)
+    match move agent_opt {
+        .Some(agent) => {
+            let session = match move session_opt {
+                .Some(value) => value,
+                .None => harness.provider.ProviderSession.inactive(),
+            }
+            let (next_agent, next_session, event) = harness.agent.Agent.poll(move agent, move session, now_ms)
+            match move event {
+                .Pending => {
+                    store_pair(mut slot, move next_agent, move next_session)
+                },
+                .Thinking { .. } => {
+                    store_pair(mut slot, move next_agent, move next_session)
+                },
+                .Retry { .. } => {
+                    store_pair(mut slot, move next_agent, move next_session)
+                },
+                .Usage { .. } => {
+                    store_pair(mut slot, move next_agent, move next_session)
+                },
+                .Compaction { .. } => {
+                    store_pair(mut slot, move next_agent, move next_session)
+                },
+                .Text { delta } => {
+                    slot.output.push(delta)
+                    store_pair(mut slot, move next_agent, move next_session)
+                },
+                .ToolResult { .. } => {
+                    slot.steps += 1u64
+                    if slot.steps >= MAX_STEPS {
+                        release_pair(move next_agent, move next_session)
+                        slot.state = .Failed
+                        add_error(mut slot, "step limit reached after ${MAX_STEPS} tool results")
+                    } else {
+                        store_pair(mut slot, move next_agent, move next_session)
+                    }
+                },
+                .Permission { id, action } => {
+                    let _ = id
+                    let denied = head(action, 200u64)
+                    add_error(mut slot, "permission denied: ${denied}")
+                    let decided = harness.agent.Agent.decide(move next_agent, false)
+                    store_pair(mut slot, move decided, move next_session)
+                },
+                .Done { text } => {
+                    if !text.is_empty() { slot.output = text }
+                    release_pair(move next_agent, move next_session)
+                    slot.state = .Done
+                },
+                .Error { message } => {
+                    release_pair(move next_agent, move next_session)
+                    slot.state = .Failed
+                    add_error(mut slot, message)
+                },
+                .Cancelled => {
+                    release_pair(move next_agent, move next_session)
+                    slot.state = .Failed
+                    if slot.error.is_empty() { slot.error = "cancelled" } else { add_error(mut slot, "cancelled") }
+                },
+            }
+        },
+        .None => {
+            match move session_opt {
+                .Some(session) => session.abort(),
+                .None => (),
+            }
+            slot.state = .Failed
+            add_error(mut slot, "subagent agent missing")
+        },
+    }
+}
+
+pub fn Pool.poll(mut pool: Pool, now_ms: u64) -> Option<harness.tools.Completion> needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let slots = std.mem.take(mut pool.slots)
+    if slots.is_empty_linear() {
+        store_slots(mut pool, move slots)
+        return .None
+    }
+    let i = 0u64
+    while i < slots.len_linear() {
+        if slots[i].state is .Running {
+            let empty = Slot {}
+            let slot = std.mem.replace(mut slots[i], move empty)
+            poll_slot(mut slot, now_ms)
+            let stale = std.mem.replace(mut slots[i], move slot)
+            discard_slot(move stale)
+        }
+        i += 1u64
+    }
+    let running = 0u64
+    for slot in slots.view_of() {
+        if slot.state is .Running { running += 1u64 }
+    }
+    let k = 0u64
+    while k < slots.len_linear() && running < MAX_RUN {
+        if slots[k].state is .Queued {
+            let empty = Slot {}
+            let slot = std.mem.replace(mut slots[k], move empty)
+            activate_slot(mut slot, now_ms)
+            running += 1u64
+            let stale = std.mem.replace(mut slots[k], move slot)
+            discard_slot(move stale)
+        }
+        k += 1u64
+    }
+    let remaining = false
+    for slot in slots.view_of() {
+        if slot.state is .Queued || slot.state is .Running { remaining = true }
+    }
+    if remaining {
+        store_slots(mut pool, move slots)
+        return .None
+    }
+    let completion = build_completion(slots.view_of())
+    store_slots(mut pool, move slots)
+    .Some(completion)
+}
+
+priv fn head(text: str, limit: u64) -> str {
+    if text.len() <= limit { return text.clone() }
+    let end = text.floor_char_boundary(limit)
+    text[0..end].clone()
+}
+
+priv fn truncate_report(text: str, limit: u64) -> str {
+    if text.len() <= limit { return text.clone() }
+    let keep = if limit > 3u64 { limit - 3u64 } else { 0u64 }
+    let end = text.floor_char_boundary(keep)
+    let out = text[0..end].clone()
+    out.push("...")
+    out
+}
+
+priv fn build_completion(slots: [Slot]) -> harness.tools.Completion {
+    let total = slots.len()
+    let succeeded = 0u64
+    let failed = 0u64
+    for slot in slots {
+        if slot.state is .Done { succeeded += 1u64 }
+        if slot.state is .Failed { failed += 1u64 }
+    }
+    let label = if total == 1u64 { "Ran 1 agent" } else { "Ran ${total} agents" }
+    let content = if failed == 0u64 {
+        label.clone()
+    } else {
+        "ERROR ${label}: ${succeeded} succeeded, ${failed} failed"
+    }
+    for slot in slots {
+        content.push("\n\n## ")
+        content.push(slot.title.clone())
+        content.push("\n")
+        let report = if slot.state is .Done {
+            let body = if slot.output.is_empty() { "(no output)" } else { slot.output.clone() }
+            if !slot.error.is_empty() {
+                body.push("\n\n")
+                body.push(slot.error.clone())
+            }
+            body
+        } else {
+            let body = if slot.error.is_empty() { "ERROR subagent failed" } else { "ERROR ${slot.error}" }
+            if !slot.output.is_empty() {
+                body.push("\n\n")
+                body.push(slot.output.clone())
+            }
+            body
+        }
+        content.push(truncate_report(report, REPORT_MAX))
+    }
+    harness.tools.Completion { content, uncertain: failed > 0u64 }
+}

@@ -93,6 +93,98 @@ later `prompt_run` failure. Events follow the v2 session lifecycle
 `compaction`, `queue_update`, `agent_end`, `agent_settled`, and session/model
 change events).
 
+## Fleet execution (`fleet`)
+
+`fleet` is an additive command that runs the cooperative fleet engine
+(`harness.fleet.run`) with the current workspace, provider/config snapshot,
+and session secrets. It does not modify the active session state.
+
+Request params:
+
+- `type` is `fleet`.
+- `mode` is `each` (default) or `race`; any other value fails the command.
+- `prompt` is a required non-empty string.
+- `items` is an optional array of strings used by `each` (`race` ignores it).
+- `check` is an optional shell check command (required by the engine for
+  `race`; optional for `each`).
+- `jobs` is an optional worker count; omitted or `0` selects the engine
+  default: `8` for `each`, `3` for `race` (the engine rejects values over
+  `300`).
+- `isolated`, `smallest`, and `prove` are optional booleans (default `false`);
+  `race` and `prove` imply isolation.
+- `replayPatch` is an optional patch path string (default empty).
+- `retries` is an optional repair-attempt count (default `1`; `0` disables).
+- `maxTimeMs` and `maxCostMicros` are optional `u64` limits (default `0`,
+  disabled). Per-attempt timeout stays at the fleet engine default of
+  600,000 ms.
+
+Semantic validation failures (missing/empty `prompt`, unsupported `mode`)
+return a normal `response` with `command:"fleet"`, `success:false`, and a
+redacted `error`, without emitting fleet events. Malformed JSON or wrong
+field types fail with the normal `parse` response. Engine validation and run
+failures (for example a missing `race` check or more than 300 jobs) complete
+successfully at the RPC layer and are reported in `outcome.ok` / `outcome.code`
+and the fleet exit code.
+
+Events and response:
+
+- Before execution, emit
+  `{"type":"fleet_start","id"?,"mode":"each"|"race","prompt","items",
+  "check","jobs","isolated","smallest","prove","replayPatch","retries",
+  "maxTimeMs","maxCostMicros"}`. `id` is omitted when the command has no id;
+  `isolated` reports effective isolation (`true` for `race`/`prove`).
+  `prompt`, `items`, `check`, and `replayPatch` are redacted.
+- After execution, emit
+  `{"type":"fleet_result","id"?,"result":{"outcome":{...},"rows":[...]}}`.
+  `outcome` has `ok`, `code`, `winner`, `winner_patch`, `message`, and `rows`
+  (row count); `rows` is the array of worker objects with `item`, `ok`,
+  `tries`, `steps`, `output`, `error`, `patch`, `files_changed`, `added`, and
+  `removed`. All dynamic strings are redacted with the active session secrets.
+- The command response is
+  `{"type":"response","id":...,"command":"fleet","success":true,"data":{"outcome":{...},"rows":[...]}}`
+  using the same redacted payload as `fleet_result.result`.
+
+Boundaries: `fleet` is handled only by the idle command loop. Because it is
+not a live control, a `fleet` command received while a prompt turn is active
+is queued in arrival order behind the active prompt (like other non-live
+commands) and runs once the turn settles; it never runs concurrently with a
+prompt turn. The fleet engine runs synchronously to completion on the server
+loop, so later stdin commands (including `abort`) are not processed until it
+returns; the bounded reader buffers up to 64 lines. Fleet workers never prompt
+for permissions and do not dispatch extension hooks; see
+[cli.md](cli.md#cooperative-fleets-each-and-race). Only `fleet_start` and
+`fleet_result` are emitted (no per-row streaming events).
+
+## ACP custom request: `harness/fleet`
+
+ACP exposes the same fleet operation as an additive JSON-RPC 2.0 request
+method `harness/fleet`, available after `initialize` to both v1 and v2
+clients. Standard ACP methods and notifications are unchanged.
+
+Request params are `sessionId` (required; an existing session id) plus the
+same fleet fields and defaults as RPC: `mode`, `prompt` (required non-empty),
+`items`, `check`, `jobs`, `isolated`, `smallest`, `prove`, `replayPatch`,
+`retries`, `maxTimeMs`, and `maxCostMicros`. The session supplies its `cwd`,
+its provider config (for loaded sessions whose `config` slot is empty, the
+active agent's config is used), and its secrets for redaction.
+
+The result is
+`{"jsonrpc":"2.0","id":...,"result":{"outcome":{...},"rows":[...]}}` with the
+same redacted outcome/rows shape as the RPC response. No separate
+`harness/fleet_result` notification is emitted; the response carries the
+result. Engine validation/run failures are returned as an outcome with
+`ok:false` inside the result, not as a JSON-RPC error.
+
+Errors: `-32600` before `initialize` (existing rule), `-32602` for missing or
+invalid params (`sessionId`, `prompt`, `mode`, wrong field types) and for a
+`harness/fleet` request received while a prompt turn is active, `-32002` for
+an unknown session, and `-32603` when the session has neither a config nor an
+active agent config. During an active prompt turn the request is refused
+deterministically with `-32602` (the same busy refusal as the existing known
+session requests). Fleet execution is synchronous on the idle server loop and
+blocks later inbound processing until it returns; the reader channel buffers
+up to 64 lines.
+
 ## Asynchronous control, steering, and cancellation
 
 While a prompt is streaming, the turn loop drains the input channel at each
