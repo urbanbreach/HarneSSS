@@ -1,18 +1,42 @@
 # Performance and leanness audit (Phase 17)
 
-> Note: this document preserves the pre-parity-completion scorecard snapshot.
-> The restored `evidence/phase17/release-gate/` records are the historical
-> Phase 17 baseline gate (60/60) and are **not** a fresh post-increment
-> full-gate run; a fresh gate attempt stopped at the pre-existing
-> `tests/harness_integration.py` TUI marker failure before producing a new
-> `gate-status.json`. Current canonical distribution evidence after the final
-> re-cut is in `evidence/phase17/release-archive.md`,
+> Note: this document preserves the historical pre-parity Phase 17 scorecard
+> snapshot below as provenance only. The restored
+> `evidence/phase17/release-gate/` records were the historical Phase 17
+> baseline gate (60/60), and the earlier failed fresh-gate attempt (stopped at
+> a pre-existing `tests/harness_integration.py` TUI marker failure) is also
+> historical and superseded.
+>
+> **Current final release gate:** the fresh post-verifier-fix gate passes
+> **87/87 records** with Blood check/lint rc 0 (**5,673** visible advisories),
+> debug **1107/1107** (1,038 executed, 69 cached), release **1098/1098**, LOC
+> **163,066/175,000** over 455 files (production 109,118 / test 53,948; Blood
+> 123,545, Python 37,520, Shell 1,039, C 962; headroom 11,934), clean-room
+> **58 checks + 206 ACP checks**, release reproducibility **303**, bootstrap
+> **74**, and parity **139 rows** (132 complete, 7 external). Current
+> final binaries: `harness` 2,059,016 B sha256 `f857a22d…`,
+> `harness-runtime` 4,950,312 B `62c73e47…`, `harness-acp` 2,600,328 B
+> `fbad39b9…`, `harness-manager` 3,694,592 B `f1d91a81…` (glibc dynamic),
+> `harness-native` 2,692,064 B `919e8ea3…` (glibc dynamic); release archive
+> `harness-0.1.0-linux-x86_64-v3.tar.gz` 15,850,840 B sha256 `94c12ad2…`,
+> lock_sha256 `d8906f46…`. Current canonical evidence is in
+> `evidence/phase17/release-gate/`, `evidence/phase17/release-archive.md`,
 > `evidence/phase17/release-acceptance.json`,
-> `release-gate/release-bundle.json`, and the regenerated
-> `release-gate/bootstrap-integration.json`; final extras/static-musl metrics
-> are in `docs/parity.md` and `docs/parity.json`.
+> `release-gate/release-bundle.json`, and
+> `release-gate/bootstrap-integration.json`; extras/static-musl metrics are in
+> `docs/parity.md` and `docs/parity.json`.
+>
+> **Current benchmark:** the final 15-rep interleaved reference comparison
+> (`quick=False`, `reps=15`, `agent_reps=15`, seed 20261228, warm page cache,
+> generated 2026-12-28T07:58:51Z) is recorded in
+> `evidence/benchmarks/reference-vs-harness.json` and summarized in
+> `docs/benchmarking.md` and `docs/decisions.md`. Honest remaining losses are
+> binary size 2,059,016 vs 300,897 B and TUI idle RSS 5,008 vs 3,116 KiB; the
+> TUI MCP presence check avoids walking the extension registry while remaining
+> fail-closed. The scorecard and caps below are retained only as historical
+> provenance of the pre-parity Phase 17 baseline, not as current gate results.
 
-Measured on Linux x86-64 (`7.3.10-6-omarchy`, 20 CPUs), Blood `0.0.23
+Historical Phase 17 snapshot (measured on Linux x86-64 `7.3.10-6-omarchy`, 20 CPUs), Blood `0.0.23
 (#304e45c1, store vintage #ce5d0f30)`, with `bench/scorecard.py --reps 30
 --sidecar-reps 10 --tool-runs 15 --idle-reps 30 --cold-reps 30`. Startup
 children are pinned to CPU 0, every run's stdout/stderr hash is checked, and the

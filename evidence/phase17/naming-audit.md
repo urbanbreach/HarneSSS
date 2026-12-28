@@ -12,7 +12,7 @@ Current run:
 
 ```sh
 python3 tests/naming_audit.py ./harness
-# ok: naming audit clean over 718 tracked text/commit/CLI inputs
+# ok: naming audit clean over 5523 tracked text/commit/CLI inputs
 ```
 
 Host-local benchmark captures under `evidence/phase17/performance/scorecard/`

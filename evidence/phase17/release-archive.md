@@ -17,24 +17,33 @@ from an explicitly `LC_ALL=C`-sorted member list with fixed mtime/owner modes
   SHA-256, and byte size; version/channel/platform metadata; core/helpers/
   catalog/license required; optional components marked `required: false`)
 
-Current canonical archive: **15,223,450 bytes**, SHA-256
-`132b8e8e6d38e81b2453c70adb575d8f493ed8804e86b221faf4d8ecf8ad0865`,
+Current canonical archive: **15,850,840 bytes**, SHA-256
+`94c12ad26cdbd592e480646617fc78cdbf9fa2ce7768d069093d8370b5c9e8d2`,
 matching `release.lock` (version `0.1.0`, platform `linux-x86_64-v3`, channel
-`stable`) and both Homebrew/AUR packaging pins. This re-cut archive supersedes
-the historical Phase 17 baseline archive (13,157,699 bytes, SHA-256
-`7a84c1c9c1c830109b8e7f38cfc5842773f0b10598bbe080cee24caa99698ab7`), the
-prior interim re-cut (`04b4e639...`, 15,222,367 bytes), and the prior final
-`b03a6bcb...` re-cut (15,221,882 bytes) after the TUI marker/Escape,
-stalled-refresh cancellation, extension descriptor discovery, and
-glibc-dynamic native search fixes.
+`stable`, lock SHA-256
+`d8906f46af79b4a89ca61d1aa84be577d721a2c9c108881968889fe200d7ce66`) and
+both Homebrew/AUR packaging pins. This final release-gate archive supersedes
+all earlier re-cuts, including the interim 15,847,846-byte
+`7129d9cef238...` archive, the prior final 15,223,450-byte
+`132b8e8e6d...` archive, the interim re-cut (`04b4e639...`, 15,222,367 bytes),
+the `b03a6bcb...` re-cut (15,221,882 bytes), and the historical Phase 17
+baseline archive (13,157,699 bytes, SHA-256
+`7a84c1c9c1c830109b8e7f38cfc5842773f0b10598bbe080cee24caa99698ab7`).
+The final gate includes the verifier-driven fixes: launcher resolved-path
+return through `/proc/self/fd` with parent-symlink test, fail-closed
+malformed/unreadable catalog sources, retryable ClosedSession native HTTP
+framing/EOF errors sharing one timeout deadline, fail-closed late extension
+lock during extension-free ask steps, and curl fallback credential protection
+regression coverage.
 
-Fresh-gate note: the `evidence/phase17/release-gate/` artifacts now contain a
-fresh post-increment full-gate pass of **84/84 records**
-(`evidence/phase17/release-gate/logs/gate-status.json`), including check/lint,
-debug 1028/1028 and release 1019/1019 tests, binary caps, LOC 149,253/155,000,
-search A/B within 1.05, startup/idle-RSS/cold-cache, contract freeze,
-clean-room 58 checks + 196 ACP checks, archive/lock bundle pin, and bootstrap
-integration 74 checks.
+Fresh-gate note: the `evidence/phase17/release-gate/` artifacts now contain the
+final full-gate pass of **87/87 records**
+(`evidence/phase17/release-gate/logs/gate-status.json`), including check/lint
+rc 0 with 5,673 visible advisories, debug 1107/1107 (1,038 executed, 69 cached)
+and release 1098/1098 tests, binary caps, LOC 163,066/175,000 across 455 files,
+search A/B within 1.05, startup/idle-RSS/cold-cache, contract freeze over 139
+parity rows, clean-room 58 checks + 206 ACP checks, archive/lock bundle pin,
+and bootstrap integration 74 checks.
 
 `bootstrap.sh` validates the lock's version/platform/channel, verifies the archive
 checksum before extraction, rejects absolute/parent-traversal/symlink/hardlink/
@@ -60,14 +69,14 @@ python3 tests/bootstrap_integration.py --project . \
 
 Observed: two consecutive bundle builds are byte-identical and match
 `release.lock` (canonical SHA-256
-`132b8e8e6d38e81b2453c70adb575d8f493ed8804e86b221faf4d8ecf8ad0865`); the
+`94c12ad26cdbd592e480646617fc78cdbf9fa2ce7768d069093d8370b5c9e8d2`); the
 manifest lists every archived file exactly once with matching SHA-256/size;
 **303 release reproducibility checks** passed (archive layout, gzip header,
 manifest, script/packaging/workflow static review); regenerated bootstrap
 integration passed **74 checks** against the canonical archive and lock
 (`evidence/phase17/release-gate/bootstrap-integration.json`: `archive_sha256`
-`132b8e8e...`, `archive_bytes` 15,223,450, `lock_sha256`
-`f5def45ad014fbcef9dded91d7c90666a523e8b19e28390d5ab777058a556130`), covering
+`94c12ad2...`, `archive_bytes` 15,850,840, `lock_sha256`
+`d8906f46af79b4a89ca61d1aa84be577d721a2c9c108881968889fe200d7ce66`), covering
 HTTPS/loopback download, local `--archive`, `--offline`, local-catalog plugin
 install, checksum/manifest/channel rejection, traversal/symlink/hardlink/FIFO
 rejection, clean-HOME dry-run/install/idempotence, installer failure rollback,

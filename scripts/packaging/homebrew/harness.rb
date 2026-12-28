@@ -2,7 +2,7 @@ class Harness < Formula
   desc "Small native coding harness"
   homepage "https://github.com/urbanbreach/HarneSSS"
   url "https://github.com/urbanbreach/HarneSSS/releases/download/v0.1.0/harness-0.1.0-linux-x86_64-v3.tar.gz"
-  sha256 "132b8e8e6d38e81b2453c70adb575d8f493ed8804e86b221faf4d8ecf8ad0865"
+  sha256 "94c12ad26cdbd592e480646617fc78cdbf9fa2ce7768d069093d8370b5c9e8d2"
   license "MIT"
   version "0.1.0"
 
