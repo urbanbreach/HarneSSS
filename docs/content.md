@@ -37,8 +37,13 @@ and respects workspace trust.
   RPC, and ACP; they load even when `--no-prompt-templates` disables discovery
   and never write to the content store. Invalid, unreadable, symlinked,
   malformed, or oversized explicit paths fail closed.
-- **Context:** workspace `AGENTS.md` files are discovered root-to-leaf and
-  injected with an untrusted-data label; project content requires trust.
+- **Context:** context files are loaded from the agent directory, the
+  working directory, and its parent directories (root-to-leaf); a file applies
+  when running in its directory or any descendant. Each directory selects the
+  first present candidate in precedence order (`AGENTS.override.md`,
+  `AGENTS.md`, `AGENTS.MD`, `CLAUDE.md`, `CLAUDE.MD`); child directories are
+  not scanned. Workspace context files require an exact workspace trust grant
+  and are injected with an untrusted-data label.
   `SYSTEM.md` / `APPEND_SYSTEM.md` load from `<config home>/harness/` (user)
   and `<workspace>/.harness/` (project); a present project file requires an
   exact workspace trust grant and overrides the corresponding user file rather

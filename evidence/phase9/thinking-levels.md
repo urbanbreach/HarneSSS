@@ -21,7 +21,8 @@ Model metadata now carries optional `thinkingLevelMap`, `samplingParams`, and
    they are opt-in.
 3. Honors `thinkingLevelMap`: a string is used as the provider reasoning value
    (`reasoning_effort` for OpenAI-compatible requests), while `null` or an
-   unmapped `xhigh`/`max` clamps down to the nearest supported lower level.
+   unmapped `xhigh`/`max` clamps to the nearest supported tier, searching
+   upward first and then downward.
 4. Merges `samplingParams` with the effective level's
    `samplingParamsByThinkingLevel` (`later values win per key`) and appends
    those fields to OpenAI-compatible request bodies.

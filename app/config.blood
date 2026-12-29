@@ -185,6 +185,35 @@ priv fn empty_user_snapshot() -> UserConfigSnapshot {
 
 pub fn user_config_schema() -> std.json.Value { UserConfig.json_schema() }
 
+/// Re-resolve a provider config's effective thinking level, mapped provider
+/// effort, and sampling parameters for the current model.
+pub fn apply_thinking_resolution(workspace: str, config: harness.provider.ProviderConfig, level: str) -> harness.provider.ProviderConfig needs { std.sys.Env, std.sys.Fs } {
+    let next = config.clone()
+    if !harness.provider.ProviderConfig.valid_thinking(level.clone()) { return next }
+    let provider = if !config.provider_id.is_empty() {
+        config.provider_id.clone()
+    } else {
+        harness.app.provider_kind_label(config.clone())
+    }
+    let model = harness.provider.ProviderConfig.model(config.clone())
+    let .Some(entry) = harness.app.model_lookup_in(workspace, provider, model) else {
+        next.thinking = level.clone()
+        return next
+    }
+    let resolution = harness.app.resolve_thinking_for_entry(entry, level)
+    next.thinking = resolution.level.clone()
+    next.thinking_effort = resolution.provider_value.clone()
+    next.sampling_params = resolution.sampling_params.clone()
+    next
+}
+
+/// Switch the active model and re-resolve thinking metadata for that model.
+pub fn apply_model_thinking_resolution(workspace: str, config: harness.provider.ProviderConfig, model: str, level: str) -> harness.provider.ProviderConfig needs { std.sys.Env, std.sys.Fs } {
+    if !harness.provider.ProviderConfig.valid_model(model.clone()) { return config.clone() }
+    let next = harness.provider.ProviderConfig.with_model(config.clone(), model.clone())
+    apply_thinking_resolution(workspace, next, level)
+}
+
 pub fn user_config_snapshot() -> UserConfigSnapshot needs { std.sys.Env, std.sys.Fs } {
     let snapshot = empty_user_snapshot()
     let path_opt = config_root_child("config.json")
@@ -378,6 +407,7 @@ priv fn provider_env_api_key(prefix: str, profile: Option<ProviderProfile>, incl
     if explicit is .Some(value) { return .Some(value) }
     let .Some(found) = profile else { return .None }
     if wire_is_cloud(found.wire.clone()) { return .None }
+    if !found.auth_modes.contains("api_key") { return .None }
     let primary = config_env(found.env_key)?
     if primary is .Some(value) { return .Some(value) }
     if include_cloudflare && (found.id == "cloudflare-workers-ai" || found.id == "cloudflare-ai-gateway") {
@@ -949,6 +979,95 @@ pub fn save_login(provider: str, model: str, api_key: str, base_url: str) -> boo
     true
 }
 
+priv fn provider_selection_known(workspace: str, provider: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if provider_profile(provider.clone()).is_some() { return true }
+    let custom: Option<harness.app.CustomProvider> = try {
+        harness.app.custom_provider_config_in(workspace.clone(), provider.clone())?
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    custom.is_some()
+}
+
+priv fn write_provider_selection_config(workspace: str, provider: str, model: str, allow_empty_model: bool) -> bool needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    if !provider_selection_known(workspace.clone(), provider.clone()) { return false }
+    if !model.is_empty() && !harness.provider.ProviderConfig.valid_model(model.clone()) { return false }
+    let .Some(existing) = read_user_config_bytes() else { return false }
+    let values = UserConfigValues { provider: "openai", base_url: "", model: "", timeout_ms: 30_000u64, thinking: "off", context_window: 128_000u64, compaction_reserve_tokens: 16_384u64, compaction_keep_tokens: 20_000u64, session_share_destination: "auto", permission_mode: "ask", sandbox: "on" }
+    let theme: Option<str> = .None
+    let prior_provider = "openai"
+    let prior_model = ""
+    let prior_base = ""
+    let prior_key = ""
+    if existing is .Some(bytes) {
+        let .Some(pair) = parse_user_config_with_theme(bytes.view_of()) else { return false }
+        let (config, parsed_theme) = pair
+        prior_provider = (config.provider ?? "openai").clone()
+        prior_model = (config.model ?? "").clone()
+        prior_base = (config.base_url ?? "").clone()
+        prior_key = (config.api_key ?? "").clone()
+        theme = parsed_theme
+        values = user_config_values(config)
+    }
+    let same = prior_provider == provider
+    let next_model = if !model.is_empty() { model.clone() } else if same { prior_model.clone() } else { "" }
+    if next_model.is_empty() && !allow_empty_model { return false }
+    if !next_model.is_empty() && !harness.provider.ProviderConfig.valid_model(next_model.clone()) { return false }
+    let base_url = if same { prior_base.clone() } else { "" }
+    let kept_key: Option<str> = if same && !prior_key.is_empty() { Option.Some(prior_key.clone()) } else { Option.None }
+    let json = build_user_config_json(provider, base_url, next_model, kept_key, theme, values.timeout_ms, values.thinking, values.context_window, values.compaction_reserve_tokens, values.compaction_keep_tokens, values.session_share_destination, values.permission_mode, values.sandbox)
+    write_user_config_private(json)
+}
+
+/// Write provider/model selection into config.json while preserving existing
+/// non-secret settings and keeping any API key only when the provider does not
+/// change. Unlike save_login, this does not write credentials or clear OAuth.
+pub fn save_provider_selection(workspace: str, provider: str, model: str) -> bool needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    if !harness.provider.ProviderConfig.valid_model(model.clone()) { return false }
+    write_provider_selection_config(workspace, provider, model, false)
+}
+
+/// Persist just the provider (leaving/clearing the model as appropriate)
+/// after an OAuth sign-in when no model was chosen yet.
+pub fn save_provider_pending(workspace: str, provider: str) -> bool needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    write_provider_selection_config(workspace, provider, "", true)
+}
+
+/// API-key login without a selected model: stores the provider, key, and
+/// private header, preserving an existing model only for the same provider.
+/// Used by the TUI onboarding flow; /model selects the model afterwards.
+pub fn save_login_pending(provider: str, api_key: str) -> bool needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let .Some(profile) = provider_profile(provider.clone()) else { return false }
+    if api_key.is_empty() || api_key.len() > 4096u64 || api_key.contains("\n") || api_key.contains("\r") { return false }
+    let .Some(existing) = read_user_config_bytes() else { return false }
+    let values = UserConfigValues { provider: "openai", base_url: "", model: "", timeout_ms: 30_000u64, thinking: "off", context_window: 128_000u64, compaction_reserve_tokens: 16_384u64, compaction_keep_tokens: 20_000u64, session_share_destination: "auto", permission_mode: "ask", sandbox: "on" }
+    let theme: Option<str> = .None
+    let prior_provider = "openai"
+    let prior_model = ""
+    let prior_base = ""
+    if existing is .Some(bytes) {
+        let .Some(pair) = parse_user_config_with_theme(bytes.view_of()) else { return false }
+        let (config, parsed_theme) = pair
+        prior_provider = (config.provider ?? "openai").clone()
+        prior_model = (config.model ?? "").clone()
+        prior_base = (config.base_url ?? "").clone()
+        theme = parsed_theme
+        values = user_config_values(config)
+    }
+    let same = prior_provider == provider
+    let model = if same { prior_model.clone() } else { "" }
+    let base_url = if same { prior_base.clone() } else { "" }
+    let dir_opt = config_root_child("providers")
+    let .Some(dir) = dir_opt else { return false }
+    let header = provider_header_line(profile.id.clone(), profile.wire.clone(), api_key.clone())
+    let header_ok: Option<str> = try write_header_at(dir, provider, header)
+    if header_ok is .None { return false }
+    let json = build_user_config_json(provider, base_url, model, Option.Some(api_key.clone()), theme, values.timeout_ms, values.thinking, values.context_window, values.compaction_reserve_tokens, values.compaction_keep_tokens, values.session_share_destination, values.permission_mode, values.sandbox)
+    if !write_user_config_private(json) { return false }
+    if !harness.app.remove_oauth_store_local() { return false }
+    true
+}
+
 /// Remove saved API keys from the user configuration (preserving provider,
 /// model, base_url, theme, and bounds), and overwrite stored provider header
 /// files so no prior secret remains on disk. Returns false on validation or
@@ -1097,6 +1216,126 @@ pub fn load_provider_for_task(workspace: str, provider: str, model: str, model_t
 
 pub fn load_provider_for_turn(workspace: str, context: str, router_state: str) -> (harness.provider.ProviderConfig, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
     load_provider_routed_state(workspace, .Some(context.clone()), .Some(router_state.clone()))?
+}
+
+/// True when a provider load failed only because the user has not selected a
+/// model or credential yet. Other configuration errors stay fatal.
+pub fn provider_setup_incomplete(message: str) -> bool {
+    if message == "a valid model is required" { return true }
+    if message == "a valid API key is required" { return true }
+    if message == "provider credentials are empty" { return true }
+    if message == "missing Google credentials" { return true }
+    if message == "missing AWS Bedrock credentials" { return true }
+    if message == "missing Google AI Ultra credentials" { return true }
+    if message == "missing OpenAI Codex credentials" { return true }
+    false
+}
+
+/// TUI startup provider loader: opens with a bootstrap config when only the
+/// model or credential is missing, while hard configuration errors (malformed
+/// JSON, bad permissions, invalid provider/settings) still fail closed.
+pub fn load_provider_tui(workspace: str) -> harness.provider.ProviderConfig needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
+    let loaded: Option<harness.provider.ProviderConfig> = try {
+        .Some(load_provider(workspace.clone())?)
+    } catch {
+        std.sys.IoError { kind, path } => {
+            if !provider_setup_incomplete(path.clone()) { fail std.sys.io(kind, path) }
+            .None
+        },
+    }
+    match loaded {
+        .Some(config) => config,
+        .None => unconfigured_provider_config(workspace)?,
+    }
+}
+
+/// Whether the config can issue provider requests: a valid model plus
+/// provider credentials or a fake provider.
+pub fn provider_config_ready(config: harness.provider.ProviderConfig) -> bool needs { std.sys.Fs } {
+    if !harness.provider.ProviderConfig.valid_model(harness.provider.ProviderConfig.model(config)) { return false }
+    if harness.provider.ProviderConfig.kind(config) is .Fake { return true }
+    let loaded: Option<Vec<str>> = try {
+        .Some(harness.provider.ProviderConfig.secrets(config)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(secrets) = loaded else { return false }
+    !secrets.is_empty()
+}
+
+/// Build a bootstrap ProviderConfig from current settings without requiring a
+/// model or credential. No requests run until the config is ready.
+pub fn unconfigured_provider_config(workspace: str) -> harness.provider.ProviderConfig needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let loaded = try {
+        load_settings_loaded(workspace.clone())?
+    } catch {
+        std.json.Bad { .. } => fail std.sys.io(std.sys.IoKind.Invalid, "invalid configuration JSON"),
+        err => fail err,
+    }
+    let settings = loaded.settings
+    let provider = settings.provider.clone()
+    let profile_opt = provider_profile(provider.clone())
+    let custom_opt: Option<harness.app.CustomProvider> = if profile_opt.is_some() { Option.None } else { harness.app.custom_provider_config_in(workspace.clone(), provider.clone())? }
+    if profile_opt.is_none() && custom_opt.is_none() {
+        fail std.sys.io(std.sys.IoKind.Invalid, "unsupported provider '${provider}'; configure a built-in, models.json, package, or discovered extension provider")
+    }
+    let base_url = settings.base_url.clone()
+    let wire = ""
+    if profile_opt is .Some(profile) {
+        if base_url.is_empty() { base_url = profile.default_base.clone() }
+        wire = profile.wire.clone()
+        if provider == "stencil" {
+            if settings.model.starts_with("anthropic/") { wire = "anthropic" } else if settings.model.starts_with("openai/") { wire = "responses" }
+        }
+    }
+    if profile_opt is .None {
+        if custom_opt is .Some(custom) {
+            if base_url.is_empty() { base_url = custom.base_url.clone() }
+            if !custom.api.is_empty() {
+                wire = custom_wire_or_fail(custom.api.clone(), "unsupported provider API")?
+            }
+        }
+    }
+    if base_url.contains("{") { base_url = expand_env_placeholders(base_url.clone())? }
+    if settings.timeout_ms == 0u64 || settings.timeout_ms > 300_000u64 { fail std.sys.io(std.sys.IoKind.Invalid, "timeout_ms out of range") }
+    if !harness.provider.ProviderConfig.valid_thinking(settings.thinking.clone()) { fail std.sys.io(std.sys.IoKind.Invalid, "invalid thinking level") }
+    let permission_opt = harness.tools.PermissionMode.parse(settings.permission_mode.clone())
+    let .Some(permission_mode) = permission_opt else { fail std.sys.io(std.sys.IoKind.Invalid, "invalid permission_mode") }
+    let sandbox_opt = harness.sandbox.parse_level(settings.sandbox.clone())
+    let .Some(sandbox_level) = sandbox_opt else { fail std.sys.io(std.sys.IoKind.Invalid, "invalid sandbox level") }
+    if settings.context_window < 1024u64 || settings.context_window > 10_000_000u64 { fail std.sys.io(std.sys.IoKind.Invalid, "invalid context_window") }
+    if settings.compaction_reserve_tokens > 10_000_000u64 || settings.compaction_keep_tokens > 10_000_000u64 { fail std.sys.io(std.sys.IoKind.Invalid, "invalid compaction thresholds") }
+    if settings.session_share_destination != "auto" && settings.session_share_destination != "gist" && settings.session_share_destination != "radius" { fail std.sys.io(std.sys.IoKind.Invalid, "invalid sessionShareDestination") }
+    let model = if harness.provider.ProviderConfig.valid_model(settings.model.clone()) { settings.model.clone() } else { "" }
+    let config = if wire == "anthropic" {
+        harness.provider.ProviderConfig.anthropic(base_url.clone(), "", model.clone())
+    } else if wire == "responses" {
+        harness.provider.ProviderConfig.openai_responses(base_url.clone(), "", model.clone())
+    } else if wire == "google" {
+        harness.provider.ProviderConfig.google(base_url.clone(), "", model.clone())
+    } else if wire == "vertex" {
+        harness.provider.ProviderConfig.vertex(base_url.clone(), "", model.clone())
+    } else if wire == "bedrock" {
+        harness.provider.ProviderConfig.bedrock(base_url.clone(), "", model.clone())
+    } else {
+        harness.provider.ProviderConfig.openai(base_url.clone(), "", model.clone())
+    }
+    config.timeout_ns = settings.timeout_ms * 1_000_000u64
+    config.thinking = settings.thinking.clone()
+    config.context_window = settings.context_window
+    config.compaction_reserve_tokens = settings.compaction_reserve_tokens
+    config.compaction_keep_tokens = settings.compaction_keep_tokens
+    config.permission_mode = permission_mode
+    config.sandbox = sandbox_level
+    config.provider_id = provider
+    config
+}
+
+/// Load a specific provider/model selection, validating credentials and model.
+/// Used by the TUI /model flow before persisting a provider switch.
+pub fn load_provider_for_selection(workspace: str, provider: str, model: str) -> harness.provider.ProviderConfig needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
+    let (config, _) = load_provider_routed_state_with_selection(workspace, .None, .None, .Some(TaskSelection { provider: provider.clone(), model: model.clone(), model_type: "" }))?
+    config
 }
 
 pub fn configured_virtual_selection(workspace: str) -> Option<(str, str)> needs { std.sys.Env, std.sys.Fs } {
@@ -1353,6 +1592,16 @@ priv fn load_provider_routed_state_with_selection(workspace: str, context_overri
             vertex_project = vertex_project_resolve(auth_material.project_id.clone())?
             vertex_location = vertex_location_resolve()?
         }
+    } else if provider == "openai-codex" {
+        if api_key.is_empty() {
+            fail std.sys.io(std.sys.IoKind.Denied, "missing OpenAI Codex credentials")
+        }
+        let account_id = harness.provider.openai_codex_account_id(api_key.clone())
+        if account_id.is_empty() {
+            fail std.sys.io(std.sys.IoKind.Denied, "OpenAI Codex access token is missing chatgpt_account_id")
+        }
+        header = provider_header_line(provider.clone(), wire.clone(), api_key.clone())
+        header.push("chatgpt-account-id: ${account_id}\n")
     } else if wire == "bedrock" {
         let zone = harness.provider.resolve_bedrock_region()
         if zone.is_empty() {

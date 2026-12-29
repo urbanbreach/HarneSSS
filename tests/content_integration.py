@@ -366,7 +366,7 @@ def write_agents(root, relative, body):
 
 
 def test_agents_precedence_trust_and_bounds():
-    case = Case("nested AGENTS")
+    case = Case("agent context discovery")
     selected = fixture(case, "selected", b"SELECTED\n")
     case.install(selected, "--json")
     case.select("selected")
@@ -388,15 +388,15 @@ def test_agents_precedence_trust_and_bounds():
     case.resolve(code=1)
     case.trust_add(f"{workspace}/./")
     blocks = resolved(case)
-    require(blocks == [
-        (1, b"SELECTED\n"),
-        (3, b"ROOT\n"),
-        (3, b"A\n"),
-        (3, b"NESTED\n"),
-        (3, b"B\n"),
-    ], blocks)
+    require(blocks == [(1, b"SELECTED\n"), (3, b"ROOT\n")], blocks)
+    # Running in a nested directory loads ancestor plus working-directory files.
+    case.trust_add(workspace / "a")
+    nested = resolved(case, workspace / "a")
+    require(nested == [(1, b"SELECTED\n"), (3, b"ROOT\n"), (3, b"A\n")], nested)
+    case.trust_remove(workspace / "a")
     case.trust_remove(workspace)
     case.resolve(code=1)
+    # Nested files are not scanned at all, regardless of count or size.
     for name, count, pattern, body in (
         ("many agents", 33, "d{index:02d}", b"x\n"),
         ("large agents", 5, "d{index}", b"x" * 65536),
@@ -404,18 +404,20 @@ def test_agents_precedence_trust_and_bounds():
         root = case.root / name
         for index in range(count):
             write_agents(root, f"{pattern.format(index=index)}/AGENTS.md", body)
-        case.trust_add(root)
-        case.resolve(root, code=1)
+        require(resolved(case, root) == [(1, b"SELECTED\n")], f"nested files leaked from {name}")
+    # A huge workspace root is never listed; only named candidates are probed.
     entries = case.root / "bounded entries"
     entries.mkdir()
     for index in range(4097):
         (entries / f"f{index:04d}").touch()
-    case.resolve(entries, code=1)
+    write_agents(entries, "AGENTS.md", b"BOUND\n")
+    case.trust_add(entries)
+    require(resolved(case, entries) == [(1, b"SELECTED\n"), (3, b"BOUND\n")], "bounded root context")
     invalid = case.root / "invalid agents"
     write_agents(invalid, "AGENTS.md", b"\xff")
     case.trust_add(invalid)
     case.resolve(invalid, code=1)
-    passed("nested AGENTS precedence, symlink/.git skipping, exact trust, revocation, and walk/frame bounds")
+    passed("agent-directory/workspace/ancestor context precedence, exact trust, revocation, and unbounded sibling trees")
 
 
 def test_content_count_and_aggregate_caps():

@@ -292,9 +292,19 @@ def test_agents_trust_and_label():
     case.trust("add", case.workspace)
     case.ask("hello")
     systems = last_systems()
-    check("trusted root then nested AGENTS carry the fixed untrusted label in order",
-          systems == [AGENT_PROMPT, UNTRUSTED_LABEL + "ROOT-AGENTS\n", UNTRUSTED_LABEL + "NESTED-AGENTS\n"],
+    check("trusted root AGENTS injects while nested child AGENTS is not loaded",
+          systems == [AGENT_PROMPT, UNTRUSTED_LABEL + "ROOT-AGENTS\n"],
           systems)
+    # Context discovery: running inside a subdirectory loads ancestors plus
+    # the working directory's own file, in root-to-leaf order.
+    case.trust("add", case.workspace / "sub")
+    result = case.runtime(*ask_args("hello"), provider="openai", cwd=case.workspace / "sub")
+    systems = last_systems()
+    check("subdirectory cwd loads parent and cwd AGENTS in root-to-leaf order",
+          result.returncode == 0
+          and systems == [AGENT_PROMPT, UNTRUSTED_LABEL + "ROOT-AGENTS\n", UNTRUSTED_LABEL + "NESTED-AGENTS\n"],
+          systems)
+    case.trust("remove", case.workspace / "sub")
     case.trust("remove", case.workspace)
     before = len(REQUESTS)
     result = case.ask("hello again", code=1)
@@ -428,7 +438,7 @@ def copy_runtime(directory):
 
 def test_manager_missing_fallback():
     case = Case("manager missing")
-    # With the manager present, empty startup still resolves nested AGENTS but
+    # With the manager present, empty startup still resolves workspace AGENTS but
     # must not create content state merely to return an empty frame.
     before = len(REQUESTS)
     case.ask("hello")

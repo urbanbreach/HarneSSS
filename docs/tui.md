@@ -10,6 +10,10 @@ paste, clipboard, modes, image entry, and terminal setup are documented in
 ## Modes and entry points
 
 - `harness tui` starts the alternate-screen fullscreen UI with mouse tracking.
+  When no valid provider/model credentials are configured yet (for example a
+  fresh profile), it opens in a setup state with a status row instead of
+  failing: run `/login` to authenticate a provider, then `/model` to choose a
+  model. Hard configuration errors still fail closed before the UI starts.
 - `harness tui --regular` (alias `--inline`) starts the inline UI with a
   bounded 16-row frame and no alternate screen or mouse tracking.
 - `harness tui --fake` uses the deterministic local provider for offline
@@ -32,10 +36,16 @@ help/hotkeys/changelog/session info, and error rows.
 
 ## Pickers and overlays
 
-- `/model` — current/scoped and catalog chat models with context/output limits,
-  reasoning/image flags, pricing/cache/compat/request caps, and auth hints;
-  accepts exact IDs, provider/id, fuzzy names, and `:thinking` suffixes.
-- `/thinking` — all thinking levels with descriptions.
+- `/model` — current/scoped models plus catalog chat models for authenticated
+  providers, with context/output limits, reasoning/image flags,
+  pricing/cache/compat/request caps, and auth hints; accepts exact IDs,
+  provider/id, fuzzy names, and `:thinking` suffixes. Selecting a model from
+  another authenticated provider switches provider and persists the
+  provider/model selection in `config.json` (mode 0600); selecting the first
+  model after login completes setup.
+- `/thinking` — supported thinking levels for the active model with
+  descriptions; cycling and `/thinking LEVEL` only accept levels the model
+  supports, and unsupported requests clamp to the nearest supported level.
 - `/resume` (session picker) — type-to-filter, `ctrl+p` path toggle, `ctrl+s`
   sort, `ctrl+n` named-only filter, `ctrl+r` rename, two-step `ctrl+d` delete
   and `ctrl+backspace` non-invasive delete for inactive sessions; current
@@ -57,8 +67,12 @@ help/hotkeys/changelog/session info, and error rows.
   cycles modes. Changes are session-local and blocked while a permission
   prompt or prompt request is pending.
 - `/theme` — built-in and user/workspace/package themes with live preview.
-- `/login [PROVIDER [MODEL]]` — masked API-key entry stored mode 0600; input is
-  never added to prompt history. `/logout` removes saved credentials.
+- `/login [PROVIDER [MODEL]]` — with no arguments opens a searchable provider
+  chooser; `/login PROVIDER` opens account (OAuth browser/device flow) or API
+  key login without requiring a model, and `/login PROVIDER MODEL` also saves
+  that model selection. API-key input is masked and never added to prompt
+  history; credentials are stored mode 0600. Without a model, run `/model`
+  after login to choose one. `/logout` removes saved credentials.
 - `/mcp` — configured server rows (including source when present), tools/log
   tails, reconnect, enable/disable, OAuth status/sign-in/sign-out, and exposure
   mutation. Sign-in begins host OAuth (`mcp auth begin --json`), opens the

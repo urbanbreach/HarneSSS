@@ -2,6 +2,7 @@
 """OAuth device/PKCE login, refresh, revocation, and multi-account checks."""
 from __future__ import annotations
 
+import base64
 import json
 import os
 import subprocess
@@ -15,6 +16,13 @@ from pathlib import Path
 from harness_support import pkce_challenge, running_http_server
 
 BIN = Path(sys.argv[1] if len(sys.argv) > 1 else "./harness").resolve()
+
+
+def jwt_with_claims(claims: dict) -> str:
+    def enc(value: dict) -> str:
+        raw = json.dumps(value, separators=(",", ":")).encode()
+        return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+    return f"{enc({'alg': 'none', 'typ': 'JWT'})}.{enc(claims)}.sig"
 
 
 def token_payload(access: str, *, refresh: str | None = None, expires_in: int = 3600,
@@ -97,12 +105,19 @@ class OAuthHandler(BaseHTTPRequestHandler):
             grant = form.get("grant_type", [""])[0]
             if grant == "authorization_code":
                 code = form.get("code", [""])[0]
-                self.reply(200, token_payload(
+                payload = token_payload(
                     f"access-{code}",
                     refresh="refresh-revoked" if "revoked" in code else f"refresh-{code}",
                     expires_in=0 if "expired" in code or "revoked" in code else 3600,
                     scope=form.get("scope", ["granted-scope"])[0] if form.get("scope") else "granted-scope",
-                ))
+                )
+                if code == "codex-code":
+                    payload["access_token"] = jwt_with_claims(
+                        {"https://api.openai.com/auth": {"chatgpt_account_id": "acct-codex-1"}})
+                    payload["id_token"] = jwt_with_claims({"email": "codex.user@example.com"})
+                    payload["refresh_token"] = "refresh-codex"
+                    payload["scope"] = "openid profile email offline_access"
+                self.reply(200, payload)
                 return
             if grant == "refresh_token":
                 OAuthHandler.refresh_calls += 1
@@ -111,6 +126,12 @@ class OAuthHandler(BaseHTTPRequestHandler):
                 refresh = form.get("refresh_token", [""])[0]
                 if refresh == "refresh-revoked":
                     self.reply(400, {"error": "invalid_grant"})
+                    return
+                if refresh == "refresh-codex":
+                    self.reply(200, token_payload(
+                        jwt_with_claims({"https://api.openai.com/auth": {"chatgpt_account_id": "acct-codex-1"},
+                                         "nonce": OAuthHandler.refresh_calls}),
+                        refresh="refresh-codex-2"))
                     return
                 self.reply(200, token_payload(f"access-refreshed-{OAuthHandler.refresh_calls}", refresh=refresh))
                 return
@@ -456,6 +477,74 @@ def main() -> int:
             assert revoked_stencil.returncode == 0, revoked_stencil.stderr
             assert handler.revocations[-1]["token"] == ["refresh-code-stencil-explicit"]
             assert handler.revocations[-1]["client_id"] == ["omp"]
+
+            # OpenAI Codex subscription login uses the preset client, stores
+            # the account label from id_token, and derives the request account
+            # header from the access-token claims (including after refresh).
+            codex_env = env.copy()
+            codex_env["OPENAI_CODEX_AUTH_URL"] = base
+            codex_proc = subprocess.Popen(
+                [str(BIN), "auth", "oauth", "login", "openai-codex", "--json"],
+                cwd=ws, env=codex_env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, text=True,
+            )
+            assert codex_proc.stderr is not None and codex_proc.stdin is not None and codex_proc.stdout is not None
+            codex_open = codex_proc.stderr.readline()
+            codex_prompt = codex_proc.stderr.readline()
+            assert codex_open.startswith("Open "), (codex_open, codex_prompt)
+            assert "Paste the redirect URL" in codex_prompt, (codex_open, codex_prompt)
+            codex_auth_url = codex_open[len("Open "):].strip()
+            codex_query = urllib.parse.parse_qs(urllib.parse.urlsplit(codex_auth_url).query)
+            assert urllib.parse.urlsplit(codex_auth_url).path == "/oauth/authorize", codex_auth_url
+            assert codex_query["client_id"] == ["app_EMoamEEZ73f0CkXaXp7hrann"]
+            assert codex_query["redirect_uri"] == ["http://localhost:1455/auth/callback"]
+            assert codex_query["scope"] == ["openid profile email offline_access"]
+            assert codex_query["id_token_add_organizations"] == ["true"]
+            assert codex_query["codex_cli_simplified_flow"] == ["true"]
+            assert codex_query["originator"] == ["harness"]
+            assert codex_query["code_challenge_method"] == ["S256"]
+            codex_state = codex_query["state"][0]
+            codex_proc.stdin.write(
+                f"http://localhost:1455/auth/callback?code=codex-code&state={codex_state}\n")
+            codex_proc.stdin.close()
+            codex_stdout, codex_stderr = codex_proc.communicate(timeout=45)
+            assert codex_proc.returncode == 0, (codex_stdout, codex_stderr)
+            codex_result = json.loads(codex_stdout)
+            assert codex_result["provider"] == "openai-codex"
+            assert codex_result["account"] == "codex.user@example.com"
+            codex_exchange = [f for f in OAuthHandler.token_calls if f.get("code") == ["codex-code"]][-1]
+            assert codex_exchange["client_id"] == ["app_EMoamEEZ73f0CkXaXp7hrann"]
+            assert codex_exchange["redirect_uri"] == ["http://localhost:1455/auth/callback"]
+            assert "scope" not in codex_exchange and "state" not in codex_exchange
+            assert len(codex_exchange["code_verifier"][0]) == 43
+            accounts = run_auth(["accounts", "--json"], ws, codex_env)
+            codex_rows = [p for p in json.loads(accounts.stdout)["providers"]
+                          if p["provider"] == "openai-codex"]
+            assert len(codex_rows) == 1 and codex_rows[0]["active"] == "codex.user@example.com"
+            assert "access_token" not in accounts.stdout and "refresh-codex" not in accounts.stdout
+            config_path.write_text(json.dumps({"provider": "openai-codex", "model": "gpt-6.3-astra"}))
+            config_path.chmod(0o600)
+            codex_header_path = config_home / "providers" / "openai-codex.header"
+            checked = run_auth(["check"], ws, codex_env)
+            assert checked.returncode == 0, checked.stderr
+            assert checked.stdout.strip() == "ok provider=openai model=gpt-6.3-astra"
+            first_codex_token = jwt_with_claims(
+                {"https://api.openai.com/auth": {"chatgpt_account_id": "acct-codex-1"}})
+            first_codex_header = codex_header_path.read_text()
+            assert first_codex_header == (
+                f"Authorization: Bearer {first_codex_token}\nchatgpt-account-id: acct-codex-1\n")
+            refreshed_codex = run_auth(["oauth", "refresh", "openai-codex", "--json"], ws, codex_env)
+            assert refreshed_codex.returncode == 0, refreshed_codex.stderr
+            codex_refresh = [f for f in OAuthHandler.token_calls
+                             if f.get("grant_type") == ["refresh_token"]][-1]
+            assert codex_refresh["client_id"] == ["app_EMoamEEZ73f0CkXaXp7hrann"]
+            assert codex_refresh["refresh_token"] == ["refresh-codex"]
+            assert "scope" not in codex_refresh
+            checked = run_auth(["check"], ws, codex_env)
+            assert checked.returncode == 0, checked.stderr
+            refreshed_codex_header = codex_header_path.read_text()
+            assert refreshed_codex_header != first_codex_header
+            assert refreshed_codex_header.endswith("chatgpt-account-id: acct-codex-1\n")
 
             # API-key login clears OAuth store; logout also clears it locally.
             key_login = run_auth(["login", "deepseek", "deepseek-chat"], ws, env, stdin="sk-api-key\n")

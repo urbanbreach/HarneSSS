@@ -359,6 +359,19 @@ pub fn oauth_store_list_accounts(store: OAuthStore, provider_id: str) -> Vec<OAu
     out
 }
 
+/// True when auth.json holds a stored account for the provider. This is a
+/// presence-only hint: it never refreshes or validates tokens and never
+/// exposes credential material.
+pub fn oauth_has_active_account(provider: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let store_opt: Option<OAuthStore> = try {
+        .Some(load_oauth_store()?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(store) = store_opt else { return false }
+    oauth_active_account(store, provider).is_some()
+}
+
 pub fn oauth_set_active_account(provider_id: str, account_id: str) -> bool needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
     let .Some((guard, store)) = oauth_locked_store() else { return false }
     defer oauth_release_guard(move guard)
@@ -554,6 +567,30 @@ priv fn oauth_env_override(name: str) -> Option<str> needs { std.sys.Env } {
 }
 
 priv fn oauth_provider_preset(provider: str) -> Option<OAuthProviderPreset> needs { std.sys.Env } {
+    if provider == "openai-codex" {
+        let auth_base = trim_trailing_slashes((oauth_env_override("OPENAI_CODEX_AUTH_URL") ?? "https://auth.openai.com").clone())
+        let client_id = oauth_env_override("OPENAI_CODEX_CLIENT_ID") ?? "app_EMoamEEZ73f0CkXaXp7hrann"
+        let redirect_uri = oauth_env_override("OPENAI_CODEX_REDIRECT_URI") ?? "http://localhost:1455/auth/callback"
+        let authorize_url = oauth_env_override("OPENAI_CODEX_AUTHORIZE_URL") ?? "${auth_base}/oauth/authorize"
+        let token_url = oauth_env_override("OPENAI_CODEX_TOKEN_URL") ?? "${auth_base}/oauth/token"
+        let authorize_extra = oauth_env_override("OPENAI_CODEX_AUTHORIZE_EXTRA") ?? "id_token_add_organizations=true&codex_cli_simplified_flow=true&originator=harness"
+        return .Some(OAuthProviderPreset {
+            issuer: auth_base,
+            client_id,
+            scope: "openid profile email offline_access",
+            redirect_uri,
+            authorize_url,
+            token_url,
+            userinfo_url: "",
+            revoke_url: "",
+            device_url: "",
+            flow: "pkce",
+            token_encoding: "form",
+            authorize_extra,
+            device_extra: "",
+            state_is_verifier: false,
+        })
+    }
     if provider == "stencil" {
         let auth_base = trim_trailing_slashes((oauth_env_override("STENCIL_AUTH_URL") ?? "https://auth.stencil.so").clone())
         let client_id = oauth_env_override("STENCIL_CLIENT_ID") ?? "omp"
@@ -803,6 +840,43 @@ priv fn oauth_parse_openrouter_key(body: str) -> Option<OAuthTokenResult> {
     .Some(OAuthTokenResult { access_token: key, refresh_token: "", token_type: "Bearer", scope: "", expires_at: 0u64 })
 }
 
+priv fn oauth_jwt_payload_text(token: str) -> Option<str> {
+    if token.is_empty() { return .None }
+    let parts = std.text.split(token.clone(), ".")
+    if parts.len() != 3u64 { return .None }
+    let decoded: Option<Vec<u8>> = try harness.crypto.base64url_decode(parts[1].clone())
+    let .Some(bytes) = decoded else { return .None }
+    let text_opt: Option<str> = try std.text.from_utf8_slice(bytes.view_of())
+    text_opt
+}
+
+priv fn oauth_jwt_claim(token: str, field: str) -> Option<str> {
+    let .Some(text) = oauth_jwt_payload_text(token) else { return .None }
+    let payload = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(payload.view_of())
+    let value_opt: Option<str> = try {
+        root.opt_str(field.clone())?
+    } catch {
+        std.json.Bad { .. } => Option.None,
+    }
+    value_opt
+}
+
+priv fn oauth_json_string_field(body: str, key: str) -> str {
+    let .Some(root) = json_value_parse(body) else { return "" }
+    json_value_str(root, key) ?? ""
+}
+
+priv fn oauth_openai_codex_label(id_token: str, access_token: str) -> Option<str> {
+    let email_opt = oauth_jwt_claim(id_token, "email")
+    if email_opt is .Some(email) {
+        if oauth_valid_id(email.clone()) { return .Some(email) }
+    }
+    let account_id = harness.provider.openai_codex_account_id(access_token)
+    if !account_id.is_empty() && oauth_valid_id(account_id.clone()) { return .Some(account_id) }
+    .None
+}
+
 priv fn oauth_parse_token(body: str, now_secs: u64) -> Option<OAuthTokenResult> {
     let .Some(root) = json_value_parse(body) else { return .None }
     let .Some(access_token) = json_value_str(root, "access_token") else { return .None }
@@ -903,7 +977,7 @@ priv fn oauth_read_identity_token(path: str) -> Option<str> needs { std.sys.Fs }
 }
 
 priv fn oauth_refresh_skew(provider_id: str) -> u64 {
-    if provider_id == "stencil" || provider_id == "anthropic" { return 300u64 }
+    if provider_id == "stencil" || provider_id == "anthropic" || provider_id == "openai-codex" { return 300u64 }
     30u64
 }
 
@@ -919,7 +993,7 @@ priv fn oauth_refresh_body(provider_id: str, encoding: str, account: OAuthAccoun
             body.push(",\"client_secret\":")
             body.push(std.json.encode<str>(secret))
         }
-        if !account.scope.is_empty() && provider_id != "anthropic" {
+        if !account.scope.is_empty() && provider_id != "anthropic" && provider_id != "openai-codex" {
             body.push(",\"scope\":")
             body.push(std.json.encode<str>(account.scope.clone()))
         }
@@ -931,7 +1005,7 @@ priv fn oauth_refresh_body(provider_id: str, encoding: str, account: OAuthAccoun
     oauth_form_add(mut form, "refresh_token", account.refresh_token.clone())
     oauth_form_add(mut form, "client_id", account.client_id.clone())
     if !secret.is_empty() { oauth_form_add(mut form, "client_secret", secret) }
-    if !account.scope.is_empty() { oauth_form_add(mut form, "scope", account.scope.clone()) }
+    if !account.scope.is_empty() && provider_id != "openai-codex" { oauth_form_add(mut form, "scope", account.scope.clone()) }
     (form, "application/x-www-form-urlencoded")
 }
 
@@ -1396,6 +1470,7 @@ pub fn oauth_main(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Pr
     if endpoints.token_url.is_empty() { std.sys.Stdio.eprintln("auth oauth: token endpoint is required"); return 2u8 }
     let access = ""
     let refresh = ""
+    let id_token = ""
     let expires_at = 0u64
     let granted_scope = scope.clone()
     let account_token_endpoint = endpoints.token_url.clone()
@@ -1579,10 +1654,19 @@ pub fn oauth_main(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Pr
             refresh = token.refresh_token
             expires_at = token.expires_at
             if !token.scope.is_empty() { granted_scope = token.scope.clone() }
+            if provider == "openai-codex" {
+                id_token = oauth_json_string_field(response.body.clone(), "id_token")
+            }
         }
     }
     if !workload_flow && !account_explicit && !endpoints.userinfo_url.is_empty() {
         let label_opt = oauth_userinfo_label(endpoints.userinfo_url.clone(), access.clone())
+        if label_opt is .Some(label) {
+            if oauth_valid_id(label.clone()) { account_label = label }
+        }
+    }
+    if !workload_flow && !account_explicit && provider == "openai-codex" {
+        let label_opt = oauth_openai_codex_label(id_token.clone(), access.clone())
         if label_opt is .Some(label) {
             if oauth_valid_id(label.clone()) { account_label = label }
         }

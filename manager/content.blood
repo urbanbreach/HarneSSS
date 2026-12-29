@@ -12,9 +12,6 @@ pub const MAX_CONTENT_TRUST_BYTES: u64 = 65_536u64
 pub const MAX_CONTENT_BLOCKS: u64 = 16u64
 pub const MAX_AGENTS_BLOCKS: u64 = 32u64
 pub const MAX_FRAME_BODY_BYTES: u64 = 262_144u64
-pub const MAX_AGENTS_DIRECTORY_ENTRIES: u64 = 4096u64
-pub const MAX_AGENTS_TOTAL_ENTRIES: u64 = 65_536u64
-pub const MAX_AGENTS_DEPTH: u64 = 64u64
 pub const MAX_WORKSPACE_BYTES: u64 = 4096u64
 pub const MAX_CONTENT_LIST_ROWS: u64 = 64u64
 pub const MAX_CONTENT_LIST_ROW_BYTES: u64 = 256u64
@@ -87,43 +84,6 @@ priv struct AgentDiscovery {
     root_ino: u64
 }
 
-/// One child directory found while scanning a walk frame: the leaf name plus
-/// the device/inode identity fstatat reported at listing time, so a
-/// rename-swap between listing and open is detected instead of followed.
-priv struct AgentChild {
-    name: str
-    dev: u64
-    ino: u64
-}
-
-/// One level of the iterative descriptor walk. The matching open directory fd
-/// is held alongside (one fd per depth level, bounded by MAX_AGENTS_DEPTH).
-priv struct AgentFrame {
-    directory: str
-    relative: str
-    depth: u64
-    names: Vec<str>
-    next_entry: u64
-    children: Vec<AgentChild>
-    next_child: u64
-    agent_rank: u8
-    agent_file: Option<AgentFile>
-}
-
-/// A buried walk level: its open directory fd plus its frame metadata.
-priv struct AgentAncestor {
-    dir: std.os.DirFd
-    frame: AgentFrame
-}
-
-priv fn close_walk_ancestor(move ancestor: AgentAncestor) needs { std.os.Libc } {
-    match move ancestor {
-        AgentAncestor { dir, frame } => {
-            harness.tools.close_dir(move dir)
-            let _ = frame
-        },
-    }
-}
 
 priv enum ContentFileState { Missing, Match, Differ }
 priv enum ContentMutation { Select, Deselect, Enable, Disable, Remove }
@@ -566,8 +526,8 @@ priv fn read_workspace_agents_body(workspace: str, root_dev: u64, root_ino: u64,
     }
     if std.sys.stat_dev(reopened) != root_dev || std.sys.stat_ino(reopened) != root_ino {
         harness.tools.close_dir(move root)
-        // The same Invalid/listing-bound taxonomy used for a listing-to-open
-        // identity mismatch in open_walk_child; no new error string is added.
+        // Keep the existing Invalid/listing-bound error string for a
+        // discovery-root identity mismatch.
         fail std.sys.io(std.sys.IoKind.Invalid, "workspace directory listing failed or exceeded its bound")
     }
     let components: Vec<str> = std.text.split(relative, "/")
@@ -960,59 +920,6 @@ priv fn encode_content_frame(blocks: [ContentBlock]) -> std.bytes.Bytes fails { 
     encoded
 }
 
-/// Enumerate at most MAX_AGENTS_DIRECTORY_ENTRIES names from an already open
-/// directory with a fixed-size streaming buffer. Descriptor-relative: the
-/// caller holds the directory fd, so no path resolution happens here.
-priv fn list_agents_names_fd_os(dir: std.os.DirFd) -> Vec<str> needs { std.os.Libc } fails { std.os.Errno, std.sys.IoError } {
-    let cursor = std.os.DirCursor.new()
-    let buffer = std.bytes.Bytes.new()
-    let names = Vec.new<str>()
-    loop {
-        let next = cursor.next(dir, mut buffer, 4096u64)?
-        let .Some(raw) = next else { break }
-        if names.len() >= MAX_AGENTS_DIRECTORY_ENTRIES { fail std.sys.io(std.sys.IoKind.Invalid, "workspace directory has too many entries") }
-        let name_bytes = buffer.view_of()[raw.name_off..raw.name_off + raw.name_len]
-        let decoded: Option<str> = try std.text.from_utf8_slice(name_bytes)
-        let .Some(name) = decoded else { fail std.sys.io(std.sys.IoKind.Invalid, "workspace contains a non-UTF-8 directory entry") }
-        names.push(name)
-    }
-    names.sort()
-    names
-}
-
-priv fn list_agents_names_fd(dir: std.os.DirFd) -> Option<Vec<str>> needs { std.os.Libc } {
-    try list_agents_names_fd_os(dir)
-}
-
-/// Open one child directory no-follow beneath `parent`, verify the opened
-/// descriptor still is the entry `child` identified at listing time (a
-/// rename-swap between listing and open fails closed instead of being
-/// traversed), and list its names. Every failure surfaces as the existing
-/// listing-bound error, matching what the path-based walk reported when a
-/// pending directory could not be opened at visit time.
-priv fn open_walk_child(parent: std.os.DirFd, child: AgentChild) -> (std.os.DirFd, Vec<str>) needs { std.os.Libc } fails { std.sys.IoError } {
-    let leaf: Vec<u8> = std.bytes.of_str(child.name)
-    let validated: Option<()> = try std.os.validate_single_leaf_bytes_in(std.os.windows(), leaf.view_of())
-    if validated.is_none() { fail std.sys.io(std.sys.IoKind.Invalid, "workspace directory listing failed or exceeded its bound") }
-    let opened: Option<std.os.DirFd> = try parent.open_dir_at_nofollow_bytes(leaf.view_of())
-    let .Some(fd) = opened else { fail std.sys.io(std.sys.IoKind.Invalid, "workspace directory listing failed or exceeded its bound") }
-    let verified: bool = try {
-        let st: std.sys.CStat = harness.tools.fstat_borrowed(fd.borrow())?
-        std.sys.stat_dev(st) == child.dev && std.sys.stat_ino(st) == child.ino
-    } catch {
-        std.os.Errno { .. } => false,
-    }
-    if !verified {
-        harness.tools.close_dir(move fd)
-        fail std.sys.io(std.sys.IoKind.Invalid, "workspace directory listing failed or exceeded its bound")
-    }
-    let listed: Option<Vec<str>> = list_agents_names_fd(fd)
-    let .Some(names) = listed else {
-        harness.tools.close_dir(move fd)
-        fail std.sys.io(std.sys.IoKind.Invalid, "workspace directory listing failed or exceeded its bound")
-    }
-    (fd, names)
-}
 
 /// Open a workspace root no-follow and pin its device/inode identity. The
 /// lstat keeps the existing root refusal and its error strings exactly; open
@@ -1039,14 +946,6 @@ priv fn open_workspace_root_identity(workspace: str) -> (std.os.DirFd, u64, u64)
     (root, root_dev, root_ino)
 }
 
-priv fn context_candidate_rank(name: str) -> Option<u8> {
-    if name == "AGENTS.override.md" { return .Some(0u8) }
-    if name == "AGENTS.md" { return .Some(1u8) }
-    if name == "AGENTS.MD" { return .Some(2u8) }
-    if name == "CLAUDE.md" { return .Some(3u8) }
-    if name == "CLAUDE.MD" { return .Some(4u8) }
-    .None
-}
 
 priv const CONTEXT_CANDIDATES: [str; 5] = ["AGENTS.override.md", "AGENTS.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD"]
 
@@ -1110,105 +1009,44 @@ priv fn append_external_context_blocks(workspace: str, mut blocks: Vec<ContentBl
     next_total
 }
 
-/// Discover context files in deterministic depth-first root-to-leaf order.
-/// Each directory selects the first present candidate in precedence order
-/// (`AGENTS.override.md`, AGENTS.md, AGENTS.MD, CLAUDE.md, CLAUDE.MD).
-/// Each directory's own file precedes child directories, and siblings are
-/// visited in sorted relative-path order. The walk is iterative and
-/// component-wise beneath a workspace root opened no-follow: one directory fd
-/// per depth level (bounded by MAX_AGENTS_DEPTH), fstatat(AT_SYMLINK_NOFOLLOW)
-/// per entry, and no-follow opens for child directories, so no intermediate
-/// component is ever followed and a rename-swap between listing and open fails
-/// closed. AgentFile.path strings are retained for display/diagnostics only.
+/// Discover the workspace directory's context file, selecting the first
+/// present candidate in precedence order (`AGENTS.override.md`, AGENTS.md,
+/// AGENTS.MD, CLAUDE.md, CLAUDE.MD`). Discovery covers only the
+/// agent directory, the working directory, and its parent directories:
+/// child directories are never scanned, so large trees need no walk bounds.
+/// Parent and agent-directory files are loaded by
+/// append_external_context_blocks. The workspace root is opened no-follow and
+/// each candidate is probed with fstatat(AT_SYMLINK_NOFOLLOW); symlinked and
+/// non-regular candidates are skipped. AgentFile.path strings are retained
+/// for display/diagnostics only.
 priv fn discover_agents(workspace: str) -> AgentDiscovery needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
     let (root, root_dev, root_ino) = open_workspace_root_identity(workspace)?
-    let files: Vec<AgentFile> = Vec.new<AgentFile>()
-    let ancestors: Vec<AgentAncestor> = Vec.new<AgentAncestor>()
-    let total_entries: u64 = 0u64
-    let cur_dir: std.os.DirFd = root
-    let cur_frame: AgentFrame = AgentFrame { directory: workspace.clone(), relative: "", depth: 0u64, names: Vec.new<str>(), next_entry: 0u64, children: Vec.new<AgentChild>(), next_child: 0u64, agent_rank: 255u8, agent_file: .None }
     let outcome: std.Result<Vec<AgentFile>, std.sys.IoError> = try {
-        let root_names: Option<Vec<str>> = list_agents_names_fd(cur_dir)
-        let .Some(names) = root_names else { fail std.sys.io(std.sys.IoKind.Invalid, "workspace directory listing failed or exceeded its bound") }
-        total_entries += names.len()
-        if total_entries > MAX_AGENTS_TOTAL_ENTRIES { fail std.sys.io(std.sys.IoKind.Invalid, "workspace walk has too many entries") }
-        cur_frame.names = names
-        loop {
-            if cur_frame.next_entry < cur_frame.names.len() {
-                // Phase A: scan one entry of the current directory. Every entry
-                // of a directory is scanned before any child is descended into.
-                let name: str = cur_frame.names[cur_frame.next_entry].clone()
-                cur_frame.next_entry += 1u64
-                if name == ".git" { continue }
-                let entry_path: str = std.path.join(cur_frame.directory, name)
-                let leaf: Vec<u8> = std.bytes.of_str(name)
-                let st: std.sys.CStat = try {
-                    harness.tools.fstatat_raw(cur_dir, leaf.view_of(), std.os.AT_SYMLINK_NOFOLLOW)?
-                } catch {
-                    std.os.Errno { code } => fail std.sys.io_of(code, entry_path),
-                }
-                let meta: std.sys.Stat = std.sys.stat_meta(st)
-                if meta.kind is std.sys.FileKind.Symlink { continue }
-                let relative: str = if cur_frame.relative.is_empty() { name.clone() } else { "${cur_frame.relative}/${name}" }
-                if meta.kind is std.sys.FileKind.Dir {
-                    if cur_frame.depth >= MAX_AGENTS_DEPTH { fail std.sys.io(std.sys.IoKind.Invalid, "workspace AGENTS walk is too deep") }
-                    cur_frame.children.push(AgentChild { name, dev: std.sys.stat_dev(st), ino: std.sys.stat_ino(st) })
-                } else if meta.kind is std.sys.FileKind.File {
-                    let candidate_rank: Option<u8> = context_candidate_rank(name.clone())
-                    if candidate_rank is .Some(rank) && rank < cur_frame.agent_rank {
-                        cur_frame.agent_rank = rank
-                        cur_frame.agent_file = .Some(AgentFile { path: entry_path, relative })
-                    }
-                }
-                continue
+        let files = Vec.new<AgentFile>()
+        for name in CONTEXT_CANDIDATES {
+            let leaf: Vec<u8> = std.bytes.of_str(name.clone())
+            let entry_path: str = std.path.join(workspace.clone(), name.clone())
+            let st_opt: Option<std.sys.CStat> = try {
+                Option.Some(harness.tools.fstatat_raw(root, leaf.view_of(), std.os.AT_SYMLINK_NOFOLLOW)?)
+            } catch {
+                std.os.Errno { code } => {
+                    if code == std.os.ENOENT { Option.None } else { fail std.sys.io_of(code, entry_path) }
+                },
             }
-            if cur_frame.agent_file is .Some(selected_agent) {
-                let .Some(selected) = cur_frame.agent_file else { fail std.sys.io(std.sys.IoKind.Invalid, "workspace directory listing failed or exceeded its bound") }
-                files.push(selected)
-                cur_frame.agent_file = .None
-            }
-            if cur_frame.next_child < cur_frame.children.len() {
-                // Phase B: descend into the next child directory, in sorted
-                // order, holding the parent fd open beneath the child fd.
-                let child: AgentChild = cur_frame.children[cur_frame.next_child].clone()
-                cur_frame.next_child += 1u64
-                let child_path: str = std.path.join(cur_frame.directory, child.name)
-                let child_relative: str = if cur_frame.relative.is_empty() { child.name.clone() } else { "${cur_frame.relative}/${child.name}" }
-                let child_depth: u64 = cur_frame.depth + 1u64
-                let (child_fd, child_names): (std.os.DirFd, Vec<str>) = open_walk_child(cur_dir, child)?
-                ancestors.push(AgentAncestor { dir: move cur_dir, frame: move cur_frame })
-                cur_dir = child_fd
-                cur_frame = AgentFrame { directory: child_path, relative: child_relative, depth: child_depth, names: child_names, next_entry: 0u64, children: Vec.new<AgentChild>(), next_child: 0u64, agent_rank: 255u8, agent_file: .None }
-                total_entries += cur_frame.names.len()
-                if total_entries > MAX_AGENTS_TOTAL_ENTRIES { fail std.sys.io(std.sys.IoKind.Invalid, "workspace walk has too many entries") }
-                continue
-            }
-            // The current directory is fully walked: ascend to its parent.
-            if ancestors.len() == 0u64 { break }
-            let popped: Option<AgentAncestor> = try ancestors.pop()
-            let .Some(ancestor) = popped else { fail std.sys.io(std.sys.IoKind.Invalid, "workspace directory listing failed or exceeded its bound") }
-            let (parent_dir, parent_frame): (std.os.DirFd, AgentFrame) = match move ancestor {
-                AgentAncestor { dir, frame } => (dir, frame),
-            }
-            harness.tools.close_dir(move cur_dir)
-            cur_dir = parent_dir
-            cur_frame = parent_frame
-            continue
+            let .Some(st) = st_opt else { continue }
+            let meta: std.sys.Stat = std.sys.stat_meta(st)
+            if meta.kind is std.sys.FileKind.Symlink { continue }
+            if !(meta.kind is std.sys.FileKind.File) { continue }
+            files.push(AgentFile { path: entry_path, relative: name.clone() })
+            break
         }
         .Ok(files)
     } catch {
         err => .Err(err),
     }
-    // Unwind every still-open directory fd on both the success and error paths.
-    harness.tools.close_dir(move cur_dir)
-    Vec.drain_with(move ancestors, |move ancestor: AgentAncestor| {
-        close_walk_ancestor(move ancestor)
-    })
+    harness.tools.close_dir(move root)
     match move outcome {
-        .Ok(found) => {
-            if found.len() > MAX_AGENTS_BLOCKS { fail std.sys.io(std.sys.IoKind.Invalid, "too many workspace AGENTS.md files") }
-            AgentDiscovery { files: found, root_dev, root_ino }
-        },
+        .Ok(found) => AgentDiscovery { files: found, root_dev, root_ino },
         .Err(err) => fail err,
     }
 }
