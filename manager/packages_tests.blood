@@ -5,6 +5,160 @@ priv fn packages_test_write(path: str, text: str) needs { std.sys.Fs } fails { s
     std.sys.Fs.write(path, std.bytes.of_str(text))?
 }
 
+priv fn packages_test_manifest_text(id: str, version: str, dependencies: str) -> str {
+    "{\"format_version\":1,\"id\":${std.json.encode(id.clone())},\"version\":${std.json.encode(version.clone())},\"api_version\":1,\"description\":\"test package\",\"dependencies\":${dependencies},\"extensions\":[],\"resources\":[]}"
+}
+
+priv fn packages_test_prompt_manifest(id: str, version: str, body: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let body_bytes = std.bytes.of_str(body.clone())
+    let digest = sha256_bytes(body_bytes.view_of())?
+    "{\"format_version\":1,\"id\":${std.json.encode(id.clone())},\"version\":${std.json.encode(version.clone())},\"api_version\":1,\"description\":\"test package\",\"dependencies\":[],\"extensions\":[],\"resources\":[{\"kind\":\"prompt\",\"id\":\"note\",\"files\":[{\"source\":\"prompts/note.md\",\"target\":\"prompts/note.md\",\"sha256\":\"${digest}\"}]}]}"
+}
+
+priv fn packages_test_write_prompt_package(root: str, id: str, version: str, body: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    packages_test_write(std.path.join(root.clone(), "prompts/note.md"), body)?
+    packages_test_write(std.path.join(root.clone(), "harness-package.json"), packages_test_prompt_manifest(id, version, body))?
+}
+
+test "git package updates reconstruct valid origin URLs and preserve refs" {
+    assert package_git_origin_spec("/tmp/repo", "") == .Some("git+file:///tmp/repo@HEAD")
+    assert package_git_origin_spec("/tmp/repo", "v1") == .Some("git+file:///tmp/repo@v1")
+    assert package_git_origin_spec("https://host.test/team/repo.git", "main") == .Some("git+https://host.test/team/repo.git@main")
+    assert package_git_origin_spec("http://127.0.0.1:9000/repo.git", "") == .Some("git+http://127.0.0.1:9000/repo.git@HEAD")
+    assert package_git_origin_spec("ssh://git@host.test/team/repo", "v2") == .Some("git+ssh://git@host.test/team/repo@v2")
+    assert package_git_origin_spec("file:///tmp/repo", "HEAD") == .Some("git+file:///tmp/repo@HEAD")
+    assert package_git_origin_spec("relative/repo", "HEAD").is_none()
+    assert package_git_origin_spec("", "HEAD").is_none()
+
+    let zero64 = "0000000000000000000000000000000000000000000000000000000000000000"
+    let zero40 = "0000000000000000000000000000000000000000"
+    let git_lock = "{\"format_version\":1,\"packages\":[{\"id\":\"gitpkg\",\"version\":\"1.0.0\",\"api_version\":1,\"manifest_sha256\":\"${zero64}\",\"tree_sha256\":\"${zero64}\",\"source_kind\":\"git\",\"source_origin\":\"https://host.test/team/repo.git\",\"source_ref\":\"main\",\"git_commit\":\"${zero40}\",\"scope\":\"user\",\"workspace\":\"\",\"trusted\":true,\"dependencies\":[],\"extensions\":[],\"resources\":[]}]}"
+    let decoded = decode_package_lock(std.bytes.of_str(git_lock.clone()).view_of())?
+    assert decoded.packages[0].source_ref == "main"
+    let legacy_git = git_lock.replace(",\"source_ref\":\"main\"", "")
+    let legacy = decode_package_lock(std.bytes.of_str(legacy_git).view_of())?
+    assert legacy.packages[0].source_ref.is_empty()
+    let bad_ref_lock = git_lock.replace("\"main\"", "\"../bad\"")
+    let bad_ref: Option<PackageLock> = try decode_package_lock(std.bytes.of_str(bad_ref_lock).view_of())
+    assert bad_ref.is_none()
+}
+
+test "dependency prefetch rejects implicit upgrades and rolls back on failure" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.FsSys, std.sys.Env.Test, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-package-deps")?
+        defer temp.close()?
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", temp.path())
+        std.sys.Env.Test.unset("HARNESS_PACKAGE_CATALOG")
+        let scope = PackageScope { scope: "user", workspace: "", project: false }
+
+        let base_v1_dir = temp.join("base v1")?
+        packages_test_write(std.path.join(base_v1_dir.clone(), "harness-package.json"), packages_test_manifest_text("base", "1.0.0", "[]"))?
+        let base_v1_prepared = package_prepare(package_resolve_source(base_v1_dir.clone())?, "", "")?
+        let _ = package_install_or_update(move base_v1_prepared, .Install, package_scope_copy(scope), false)?
+
+        let base_v2_dir = temp.join("base v2")?
+        packages_test_write(std.path.join(base_v2_dir.clone(), "harness-package.json"), packages_test_manifest_text("base", "2.0.0", "[]"))?
+        let base_v2_prepared = package_prepare(package_resolve_source(base_v2_dir.clone())?, "", "")?
+        let base_v2_manifest_sha = base_v2_prepared.manifest_sha256.clone()
+        let base_v2_tree = base_v2_prepared.tree_sha256.clone()
+
+        let extra_dir = temp.join("extra")?
+        packages_test_write(std.path.join(extra_dir.clone(), "harness-package.json"), packages_test_manifest_text("extra", "1.0.0", "[]"))?
+        let extra_prepared = package_prepare(package_resolve_source(extra_dir.clone())?, "", "")?
+        let extra_manifest_sha = extra_prepared.manifest_sha256.clone()
+        let extra_tree = extra_prepared.tree_sha256.clone()
+
+        let catalog_path = temp.join("catalog.json")?
+        let catalog_text = "{\"format_version\":1,\"packages\":[{\"id\":\"extra\",\"version\":\"1.0.0\",\"source\":${std.json.encode(extra_dir.clone())},\"manifest_sha256\":\"${extra_manifest_sha}\",\"tree_sha256\":\"${extra_tree}\"},{\"id\":\"base\",\"version\":\"2.0.0\",\"source\":${std.json.encode(base_v2_dir.clone())},\"manifest_sha256\":\"${base_v2_manifest_sha}\",\"tree_sha256\":\"${base_v2_tree}\"}]}"
+        packages_test_write(catalog_path.clone(), catalog_text)?
+
+        let app_dependencies = "[{\"id\":\"extra\",\"version\":\"1.0.0\",\"tree_sha256\":\"${extra_tree}\"},{\"id\":\"base\",\"version\":\"2.0.0\",\"tree_sha256\":\"${base_v2_tree}\"}]"
+        let app_bytes = std.bytes.of_str(packages_test_manifest_text("app", "1.0.0", app_dependencies))
+        let app_manifest = package_decode_manifest_strict(app_bytes.view_of())?
+        let fetch_outcome: Option<Vec<str>> = try {
+            .Some(package_fetch_catalog_dependencies(app_manifest.clone(), package_scope_copy(scope), false, "", catalog_path.clone())?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        assert fetch_outcome.is_none()
+        let lock_after_reject = load_package_lock()?
+        assert lock_after_reject.packages.len() == 1u64
+        assert lock_after_reject.packages[0].id == "base" && lock_after_reject.packages[0].version == "1.0.0"
+        assert !std.sys.Fs.exists(package_directory_for("user", "", "extra")?)?
+
+        let main_v1_dir = temp.join("main v1")?
+        packages_test_write(std.path.join(main_v1_dir.clone(), "harness-package.json"), packages_test_manifest_text("main", "1.0.0", "[]"))?
+        let main_v1_prepared = package_prepare(package_resolve_source(main_v1_dir.clone())?, "", "")?
+        let _ = package_install_or_update(move main_v1_prepared, .Install, package_scope_copy(scope), false)?
+
+        let main_v2_dir = temp.join("main v2")?
+        let main_v2_dependencies = "[{\"id\":\"extra\",\"version\":\"1.0.0\",\"tree_sha256\":\"${extra_tree}\"}]"
+        packages_test_write(std.path.join(main_v2_dir.clone(), "harness-package.json"), packages_test_manifest_text("main", "2.0.0", main_v2_dependencies))?
+        let main_v2_prepared = package_prepare(package_resolve_source(main_v2_dir.clone())?, "", "")?
+        let fetched = package_fetch_catalog_dependencies(main_v2_prepared.manifest.clone(), package_scope_copy(scope), false, "", catalog_path.clone())?
+        assert fetched.len() == 1u64 && fetched[0] == "extra"
+        let apply_outcome: Option<PackageApplyResult> = try {
+            .Some(package_install_with_dependency_rollback(move main_v2_prepared, .Install, package_scope_copy(scope), false, fetched.view_of())?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        assert apply_outcome.is_none()
+        let lock_after_failed_apply = load_package_lock()?
+        assert lock_after_failed_apply.packages.len() == 2u64
+        let has_extra = false
+        let main_version = ""
+        for row in lock_after_failed_apply.packages.view_of() {
+            if row.id == "extra" { has_extra = true }
+            if row.id == "main" { main_version = row.version.clone() }
+        }
+        assert !has_extra && main_version == "1.0.0"
+        assert !std.sys.Fs.exists(package_directory_for("user", "", "extra")?)?
+    }
+}
+
+test "project package updates require explicit trust while user updates stay unchanged" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.FsSys, std.sys.Env.Test, std.sys.Stdio.Capture, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-package-trust")?
+        defer temp.close()?
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", temp.path())
+        std.sys.Env.Test.unset("HARNESS_PACKAGE_CATALOG")
+        let workspace = temp.join("workspace")?
+        std.sys.Fs.make_dir_all(workspace.clone())?
+        let source = temp.join("source")?
+        packages_test_write_prompt_package(source.clone(), "demo", "1.0.0", "---\ndescription: note\n---\nONE\n")?
+        assert package_main(["package", "install", source.clone(), "--project", workspace.clone(), "--trust-project", "--json"]) == 0u8
+        let lock1 = load_package_lock()?
+        let .Some(row1) = locked_package(lock1, "demo") else { assert false; return }
+        assert row1.scope == "project" && row1.version == "1.0.0"
+
+        packages_test_write_prompt_package(source.clone(), "demo", "2.0.0", "---\ndescription: note\n---\nTWO\n")?
+        let payload = std.path.join(std.path.join(workspace.clone(), ".harness/packages/demo"), "prompts/note.md")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert package_main(["package", "update", "demo", source.clone(), "--project", workspace.clone(), "--json"]) != 0u8
+        let lock2 = load_package_lock()?
+        let .Some(row2) = locked_package(lock2, "demo") else { assert false; return }
+        assert row2.version == "1.0.0"
+        let payload_before = std.sys.Fs.read_text(payload.clone())?
+        assert payload_before.contains("ONE\n")
+        assert package_main(["package", "update", "demo", source.clone(), "--project", workspace.clone(), "--trust-project", "--json"]) == 0u8
+        let lock3 = load_package_lock()?
+        let .Some(row3) = locked_package(lock3, "demo") else { assert false; return }
+        assert row3.version == "2.0.0"
+        let payload_after = std.sys.Fs.read_text(payload)?
+        assert payload_after.contains("TWO\n")
+
+        let user_source = temp.join("user source")?
+        packages_test_write_prompt_package(user_source.clone(), "usertool", "1.0.0", "---\ndescription: note\n---\nU1\n")?
+        assert package_main(["package", "install", user_source.clone(), "--json"]) == 0u8
+        packages_test_write_prompt_package(user_source.clone(), "usertool", "2.0.0", "---\ndescription: note\n---\nU2\n")?
+        assert package_main(["package", "update", "usertool", user_source.clone(), "--json"]) == 0u8
+        let lock4 = load_package_lock()?
+        let .Some(user_row) = locked_package(lock4, "usertool") else { assert false; return }
+        assert user_row.version == "2.0.0" && user_row.scope == "user"
+    }
+}
+
 test "remote package source specs parse strictly" {
     let scoped = package_parse_npm_spec("npm:@example/tools@1.2.3")
     let .Some((scoped_name, scoped_version)) = scoped else { assert false; return }

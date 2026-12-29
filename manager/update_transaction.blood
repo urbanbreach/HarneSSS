@@ -9,6 +9,8 @@ namespace harness.manager
 
 pub const MAX_UPDATE_MANIFEST_BYTES: u64 = 2u64 * 1024u64 * 1024u64
 pub const MAX_UPDATE_LISTING_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+pub const MAX_UPDATE_ARCHIVE_BYTES: u64 = 256u64 * 1024u64 * 1024u64
+const UPDATE_SNAPSHOT_CHUNK_BYTES: u64 = 65_536u64
 const UPDATE_TOOL_TIMEOUT_NS: u64 = 120_000_000_000u64
 
 @derive(std.Json, Eq)
@@ -179,6 +181,46 @@ fn verify_archive_members(archive_path: str) -> Option<()> needs { std.sys.Proce
         if kind != '-' && kind != 'd' { return .None }
     }
     .Some(())
+}
+
+priv fn copy_update_archive_snapshot(archive_path: str, snapshot_path: str) -> () needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let source = std.sys.Fs.open(archive_path.clone(), std.sys.OpenHow.ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move source)
+    let stat: std.sys.Stat = std.sys.Fs.stat_fd(source)?
+    if !(stat.kind is std.sys.FileKind.File) { fail std.sys.io(std.sys.IoKind.Invalid, "archive is not a regular file") }
+    if stat.len > MAX_UPDATE_ARCHIVE_BYTES { fail std.sys.io(std.sys.IoKind.Invalid, "archive exceeds the snapshot size limit") }
+    let dest = std.sys.Fs.open(snapshot_path.clone(), std.sys.OpenHow.ReadWriteCreateNew)?
+    defer std.sys.Fs.close_quiet(move dest)
+    std.sys.set_file_mode(dest, 384u32)?
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.zeroed(UPDATE_SNAPSHOT_CHUNK_BYTES)
+    let offset = 0u64
+    loop {
+        let slice: [u8] = chunk.slice_mut(0u64, UPDATE_SNAPSHOT_CHUNK_BYTES)
+        let got: u64 = try {
+            source.pread(mut slice, offset)?
+        } catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, archive_path.clone()),
+        }
+        if got == 0u64 { break }
+        if got > MAX_UPDATE_ARCHIVE_BYTES - offset { fail std.sys.io(std.sys.IoKind.Invalid, "archive exceeds the snapshot size limit") }
+        std.sys.Fs.write_all(dest, slice[0..got])?
+        offset += got
+    }
+    if offset == 0u64 { fail std.sys.io(std.sys.IoKind.Invalid, "archive is empty") }
+}
+
+/// Copy the release archive once into a private bounded regular-file snapshot.
+/// The source is opened without following a final symlink, checked as a regular
+/// file within `MAX_UPDATE_ARCHIVE_BYTES`, and copied chunk by chunk so all
+/// later verification and extraction operate on the same immutable bytes.
+priv fn snapshot_update_archive(archive_path: str, snapshot_path: str) -> Option<()> needs { std.sys.Fs, std.os.Libc } {
+    let outcome: Option<()> = try {
+        copy_update_archive_snapshot(archive_path, snapshot_path)?
+        .Some(())
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    outcome
 }
 
 fn verify_archive_sha256(archive_path: str, expected: str) -> bool needs { std.sys.Process } {
@@ -511,13 +553,25 @@ pub fn perform_self_update(prefix: str, lock_dir: str, version: str, platform: s
 
     let stage = "${prefix}.stage.${std.sys.Process.pid()}"
     let backup = "${prefix}.backup.${std.sys.Process.pid()}"
+    let snapshot_dir = "${prefix}.stage.${std.sys.Process.pid()}.snapshot"
+    let snapshot_path = std.path.join(snapshot_dir.clone(), "release.tar.gz")
     if std.sys.Fs.exists(stage.clone()) ?? false { return failure("update staging directory already exists: ${stage}") }
     if std.sys.Fs.exists(backup.clone()) ?? false { return failure("update backup directory already exists: ${backup}") }
+    if std.sys.Fs.exists(snapshot_dir.clone()) ?? false { return failure("update snapshot directory already exists: ${snapshot_dir}") }
 
-    if !verify_archive_sha256(archive_path.clone(), expected_sha256) {
+    try {
+        std.sys.Fs.create_dir_mode(snapshot_dir.clone(), 448u32)?
+    } catch {
+        err => return failure("update archive snapshot directory could not be created: ${store_error_detail(err)}"),
+    }
+    defer remove_tree_quiet(snapshot_dir.clone())
+    if snapshot_update_archive(archive_path.clone(), snapshot_path.clone()) is .None {
+        return failure("self-update archive could not be snapshotted as a bounded regular file")
+    }
+    if !verify_archive_sha256(snapshot_path.clone(), expected_sha256) {
         return failure("archive SHA-256 verification failed for ${archive_name}")
     }
-    if verify_archive_members(archive_path.clone()) is .None {
+    if verify_archive_members(snapshot_path.clone()) is .None {
         return failure("release archive contains unsafe, missing, or invalid members")
     }
     try {
@@ -529,7 +583,7 @@ pub fn perform_self_update(prefix: str, lock_dir: str, version: str, platform: s
 
     let extract_args = Vec.new<str>()
     extract_args.push("-xzf")
-    extract_args.push(archive_path.clone())
+    extract_args.push(snapshot_path.clone())
     extract_args.push("-C")
     extract_args.push(stage.clone())
     extract_args.push("--no-same-owner")

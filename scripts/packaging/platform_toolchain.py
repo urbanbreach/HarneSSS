@@ -28,13 +28,15 @@ def load_lane(project: Path, name: str) -> dict:
     raise SystemExit(f"unknown platform lane: {name}")
 
 
+def normalize_arch(value: str) -> str:
+    return {"amd64": "x86_64", "arm64": "aarch64"}.get(value.lower(), value.lower())
+
+
 def host_matches(lane: dict) -> bool:
-    machine = platform.machine().lower()
-    arch_ok = lane["runtime_arch"] in (
-        ("aarch64", "arm64") if lane["runtime_arch"] == "aarch64" else ("x86_64", "amd64")
-    )
+    machine = normalize_arch(platform.machine())
+    arch_ok = normalize_arch(lane["runtime_arch"]) == machine
     os_ok = (platform.system().lower() == lane["runtime_os"])
-    if not (machine in arch_ok and os_ok):
+    if not (arch_ok and os_ok):
         return False
     termux = bool(os.environ.get("TERMUX_VERSION")) or "/com.termux/" in os.environ.get("PREFIX", "")
     return termux == bool(lane["termux"])

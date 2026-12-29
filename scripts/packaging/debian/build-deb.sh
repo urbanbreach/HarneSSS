@@ -93,8 +93,8 @@ Depends: libc6
 Description: Small native coding harness
  HarneSSS release archive for Linux x86-64-v3 with pinned catalog artifacts.
 EOF
-find "$root/usr" -type f -exec chmod 0644 {} +
 find "$root/usr/lib/harness" -type f -perm /111 -exec chmod 0755 {} +
+find "$root/usr" -type f ! -perm /111 -exec chmod 0644 {} +
 chmod 0755 "$root/usr/bin/harness"
 chmod -R g-w,o-w "$root"
 

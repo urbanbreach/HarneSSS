@@ -193,10 +193,6 @@ priv fn empty_side() -> SideReference {
     SideReference { path: "", len: 0u64, crc32c: 0u32 }
 }
 
-priv fn invalid_payload() -> Error {
-    Error.InvalidPayload
-}
-
 priv fn supported_version(version: u8) -> bool {
     version == FORMAT_VERSION || version == LEGACY_FORMAT_VERSION
 }
@@ -905,10 +901,10 @@ priv fn valid_after(data: [u8], start: u64) -> bool {
     false
 }
 
-priv fn inspection_at(data: [u8], offset: u64, valid_after: bool, last_sequence: u64, last_frame_len: u64, crc: u32, issue: Issue) -> Inspection {
+priv fn inspection_of(total_bytes: u64, offset: u64, valid_after: bool, last_sequence: u64, last_frame_len: u64, crc: u32, issue: Issue) -> Inspection {
     Inspection {
         valid_bytes: offset,
-        total_bytes: data.len(),
+        total_bytes,
         valid_after_error: valid_after,
         last_sequence,
         last_frame_len,
@@ -916,6 +912,10 @@ priv fn inspection_at(data: [u8], offset: u64, valid_after: bool, last_sequence:
         issue,
         error_offset: offset,
     }
+}
+
+priv fn inspection_at(data: [u8], offset: u64, valid_after: bool, last_sequence: u64, last_frame_len: u64, crc: u32, issue: Issue) -> Inspection {
+    inspection_of(data.len(), offset, valid_after, last_sequence, last_frame_len, crc, issue)
 }
 
 priv fn stopped(data: [u8], offset: u64, last_sequence: u64, last_frame_len: u64, crc: u32, issue: Issue) -> Inspection {
@@ -963,6 +963,159 @@ priv fn scan(data: [u8], initial_sequence: u64, initial_frame_len: u64) -> Inspe
 
 pub fn inspect_bytes(data: [u8]) -> Inspection {
     scan(data, 0u64, 0u64)
+}
+
+priv const INSPECT_CHUNK_BYTES: u64 = 64u64 * 1024u64
+priv const RECORD_PREFIX_MAX: u64 = RECORD_HEADER_LEN + REFERENCE_HEADER_LEN + MAX_SIDE_PATH
+
+priv enum FrameCheck {
+    Valid { sequence: u64, consumed: u64, next_crc: u32 }
+    UnsupportedVersion
+    InvalidFrame
+    InvalidTail
+}
+
+priv enum RecordCheck {
+    Valid { sequence: u64 }
+    UnsupportedVersion
+    Invalid
+}
+
+priv fn fd_fill(fd: std.os.Fd, at: u64, want: u64, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
+    out.clear()
+    while out.len() < want {
+        let got = std.sys.Fs.read_at(fd, at + out.len(), want - out.len(), mut out)?
+        if got == 0u64 { fail std.sys.io(std.sys.IoKind.UnexpectedEof, "") }
+    }
+}
+
+priv fn record_check(payload_len: u64, prefix: [u8]) -> RecordCheck {
+    if payload_len < RECORD_HEADER_LEN || prefix.len() < RECORD_HEADER_LEN { return .Invalid }
+    let sequence = std.bytes.load_u64_le(prefix, 0u64)
+    if sequence == 0u64 { return .Invalid }
+    let kind = prefix[8]
+    if kind == 0u8 || kind == 2u8 { return .Valid { sequence } }
+    if kind != 1u8 { return .Invalid }
+    if payload_len < RECORD_HEADER_LEN + REFERENCE_HEADER_LEN { return .Invalid }
+    if payload_len > RECORD_PREFIX_MAX {
+        let head = prefix[9u64..RECORD_HEADER_LEN + REFERENCE_HEADER_LEN]
+        if head[0] != 72u8 || head[1] != 78u8 || head[2] != 83u8 || head[3] != 82u8 { return .Invalid }
+        if !supported_version(head[4]) { return .UnsupportedVersion }
+        return .Invalid
+    }
+    let decoded: Result<SideReference, Error> = try {
+        .Ok(decode_reference(prefix[9u64..])?)
+    } catch {
+        err => .Err(err)
+    }
+    match move decoded {
+        .Ok(_) => .Valid { sequence },
+        .Err(err) => match err {
+            .UnsupportedVersion => .UnsupportedVersion,
+            _ => .Invalid,
+        },
+    }
+}
+
+priv fn frame_check_fd(fd: std.os.Fd, at: u64, size: u64, base_crc: u32, mut header: std.bytes.Bytes, mut chunk: std.bytes.Bytes, mut prefix: std.bytes.Bytes) -> FrameCheck needs { std.sys.Fs } fails { std.sys.IoError } {
+    if at > size || size - at < harness.frame.HEADER_LEN { return .InvalidTail }
+    fd_fill(fd, at, harness.frame.HEADER_LEN, mut header)?
+    let h = header.view_of()
+    if h[0] != harness.frame.MAGIC[0] || h[1] != harness.frame.MAGIC[1] || h[2] != harness.frame.MAGIC[2] || h[3] != harness.frame.MAGIC[3] {
+        return .InvalidTail
+    }
+    if h[4] != harness.frame.VERSION { return .UnsupportedVersion }
+    if h[5] != 0u8 || h[6] != 0u8 || h[7] != 0u8 { return .InvalidTail }
+    let payload_len = std.bytes.load_u64_le(h, 8u64)
+    if payload_len > harness.frame.MAX_PAYLOAD { return .InvalidFrame }
+    let frame_len = harness.frame.HEADER_LEN + payload_len
+    if frame_len > size - at { return .InvalidTail }
+    let expected_crc = std.bytes.load_u32_le(h, 16u64)
+    let payload_crc = std.hash.crc32c([])
+    let frame_crc = std.hash.crc32c_from(base_crc, h)
+    let prefix_want = if payload_len < RECORD_PREFIX_MAX { payload_len } else { RECORD_PREFIX_MAX }
+    prefix.clear()
+    let done = 0u64
+    while done < payload_len {
+        let remaining = payload_len - done
+        let want = if remaining > INSPECT_CHUNK_BYTES { INSPECT_CHUNK_BYTES } else { remaining }
+        fd_fill(fd, at + harness.frame.HEADER_LEN + done, want, mut chunk)?
+        let view = chunk.view_of()
+        payload_crc = std.hash.crc32c_from(payload_crc, view)
+        frame_crc = std.hash.crc32c_from(frame_crc, view)
+        if prefix.len() < prefix_want {
+            let room = prefix_want - prefix.len()
+            let take = if want < room { want } else { room }
+            prefix.push_bytes(view[0..take])
+        }
+        done += want
+    }
+    if payload_crc != expected_crc { return .InvalidTail }
+    match record_check(payload_len, prefix.view_of()) {
+        .Valid { sequence } => .Valid { sequence, consumed: frame_len, next_crc: frame_crc },
+        .UnsupportedVersion => .UnsupportedVersion,
+        .Invalid => .InvalidFrame,
+    }
+}
+
+priv fn valid_after_fd(fd: std.os.Fd, size: u64, start: u64, mut scan_buf: std.bytes.Bytes, mut header: std.bytes.Bytes, mut chunk: std.bytes.Bytes, mut prefix: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if start >= size || size < harness.frame.HEADER_LEN { return false }
+    let last_candidate = size - harness.frame.HEADER_LEN
+    let base = start
+    while base <= last_candidate {
+        let remaining = last_candidate - base + 1u64
+        let want = if remaining > INSPECT_CHUNK_BYTES { INSPECT_CHUNK_BYTES } else { remaining }
+        fd_fill(fd, base, want, mut scan_buf)?
+        let view = scan_buf.view_of()
+        for index in 0..want {
+            if view[index] != harness.frame.MAGIC[0] { continue }
+            let status = frame_check_fd(fd, base + index, size, 0u32, mut header, mut chunk, mut prefix)?
+            if status is .Valid { return true }
+        }
+        base += want
+    }
+    false
+}
+
+priv fn scan_fd(fd: std.os.Fd, size: u64, initial_sequence: u64, initial_frame_len: u64) -> Inspection needs { std.sys.Fs } fails { std.sys.IoError } {
+    let header = std.bytes.Bytes.with_capacity(harness.frame.HEADER_LEN)
+    let chunk = std.bytes.Bytes.with_capacity(INSPECT_CHUNK_BYTES)
+    let prefix = std.bytes.Bytes.with_capacity(RECORD_PREFIX_MAX)
+    let scan_buf = std.bytes.Bytes.with_capacity(INSPECT_CHUNK_BYTES)
+    let offset = 0u64
+    let last_sequence = initial_sequence
+    let last_frame_len = initial_frame_len
+    let crc = std.hash.crc32c([])
+    while offset < size {
+        if last_sequence == std.u64.MAX {
+            return inspection_of(size, offset, false, last_sequence, last_frame_len, crc, .SequenceMismatch)
+        }
+        let status = frame_check_fd(fd, offset, size, crc, mut header, mut chunk, mut prefix)?
+        match status {
+            .Valid { sequence, consumed, next_crc } => {
+                if sequence != last_sequence + 1u64 {
+                    return inspection_of(size, offset, false, last_sequence, last_frame_len, crc, .SequenceMismatch)
+                }
+                crc = next_crc
+                offset += consumed
+                last_sequence = sequence
+                last_frame_len = consumed
+            },
+            .UnsupportedVersion => {
+                let later = valid_after_fd(fd, size, offset + 1u64, mut scan_buf, mut header, mut chunk, mut prefix)?
+                return inspection_of(size, offset, later, last_sequence, last_frame_len, crc, if later { .AmbiguousCorruption } else { .UnsupportedVersion })
+            },
+            .InvalidFrame => {
+                let later = valid_after_fd(fd, size, offset + 1u64, mut scan_buf, mut header, mut chunk, mut prefix)?
+                return inspection_of(size, offset, later, last_sequence, last_frame_len, crc, if later { .AmbiguousCorruption } else { .InvalidFrame })
+            },
+            .InvalidTail => {
+                let later = valid_after_fd(fd, size, offset + 1u64, mut scan_buf, mut header, mut chunk, mut prefix)?
+                return inspection_of(size, offset, later, last_sequence, last_frame_len, crc, if later { .AmbiguousCorruption } else { .InvalidTail })
+            },
+        }
+    }
+    inspection_of(size, offset, false, last_sequence, last_frame_len, crc, .Clean)
 }
 
 /// Open a relative session directory beneath one no-follow `.` anchor. Empty
@@ -1171,8 +1324,7 @@ priv fn unlock_file(move first: std.os.Fd, move second: std.os.Fd) needs { std.s
 
 priv fn inspect_fd(fd: std.os.Fd) -> Inspection needs { std.sys.Fs } fails { std.sys.IoError } {
     let size = std.sys.Fs.size(fd)?
-    let data = std.sys.Fs.read_exact_at(fd, 0u64, size)?
-    inspect_bytes(data)
+    scan_fd(fd, size, 0u64, 0u64)?
 }
 
 priv fn issue_error(issue: Issue) -> Error {

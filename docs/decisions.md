@@ -1805,3 +1805,104 @@ C 962; ceiling 175,000, headroom 11,934), archive
 `harness-0.1.0-linux-x86_64-v3.tar.gz` 15,850,840 B sha256 `94c12ad2…`,
 lock_sha256 `d8906f46…`, clean-room 58 checks + 206 ACP checks, release
 reproducibility 303, bootstrap 74, parity 139 rows (132 complete, 7 external).
+
+### Blood 0.0.25 upgrade and code-quality pass
+
+**Toolchain and dependencies.** Updated from Blood `0.0.24` (`41b020de0f82`) to
+`0.0.25` (`427981f4d5a5`). `workspace.blood` pins `toolchain: "0.0.25"`;
+`toolchain.lock` pins `blood-0.0.25-linux-x86_64.tar.gz` SHA-256
+`0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84`;
+`blood pkg update` moved all 10 source dependencies to commit
+`427981f4d5a53da52eaa1f70b75170bd23c2de46` / `refs/tags/v0.0.25`, and
+`blood pkg fetch` verified them with `package.lock` byte-stable. CI/release
+workflows, platform matrix/lane scripts/tests, README, and active docs now pin
+0.0.25; `platform-lane.py` reads the expected version from the matrix and
+`tests/platform_matrix_integration.py` cross-validates workspace, toolchain.lock,
+matrix archives/source/digest, workflow `BLOOD_VERSION`, and package.lock refs
+(45 checks). The 0.0.25 API diff is 0 removed / 0 changed / 0 added and no
+rewrite rules matched.
+
+**0.0.25 relevance.** The cold-check TypeMemo/batched layout fixes benefit this
+workspace directly. ThinLTO cold trap-section globals matter to platform-lane
+and benchmark thin builds; platform-lane keeps `--lto thin`. `test_caps` for
+`test_deps` derives needs no manifest change (no current derive chain targets
+`verify`). The loop-body `view_escapes` fix does not warrant restoring the old
+`manager/mcp.blood` tuple array: the direct field emission remains clearer and
+avoids a temporary array. The stale 64 MiB VM-cap comment in
+`core/tools/walk_property_tests.blood` now says 0.0.25.
+
+**Code-quality review and fixes.** A workflowz reviewer pool covered app,
+manager, core, codemode/SDK, build/release tooling, 0.0.25 opportunities, and
+lint/dead-code diagnostics; fixes then landed in disjoint worker slices.
+
+- Tooling/packaging: CI and release LOC ceiling aligned to 175,000; platform-lane
+  repository digests mapped into job env; Windows run blocks no longer use
+  POSIX backslashes; arm64 alias normalization in both platform scripts; musl
+  sysroot version marker (avoids stale cache reuse); Debian archive executable
+  bits preserved before non-executable 0644 normalization; sidecar output
+  directory created before logging; pin consistency test hardened.
+- App: extension action drain fails closed when emptying the queue fails; RPC
+  prompt store/flush failures set `failed`; resident/daemon UI callbacks and
+  notifications require trusted manifest `ui` capability; `ui.document` and
+  `ui.render` forwarded; extension-host readiness uses 4s nanoseconds not 4µs;
+  prompt-positional stop for extension flag capture; ACP virtual-router prompt
+  files resolved like startup; model-level baseUrl overrides expand placeholders
+  and validate HTTPS/URL rules; `no_extensions` gates extension tools, UI
+  refresh, bridge polling, and action draining.
+- Manager: self-update snapshots archive into private 0600 staging (bounded
+  no-follow copy) before verify/extract; MCP daemon replies get fresh deadlines;
+  OAuth tokens refresh proactively/after one 401 under the credential guard and
+  persist rotated tokens; OAuth access/refresh/client secrets are redacted from
+  MCP output; remote git package updates reconstruct valid git+https/ssh/file
+  URLs and preserve refs; failing dependency installs roll back new deps and
+  reject implicit pin upgrades; project-scoped updates require explicit
+  `--trust-project`.
+- Core/codemode/SDK: bimg helper resolution drops cwd-relative `./harness-bimg`;
+  sidecars spawn with stderr Null; session redaction preserves `router_state`;
+  WebP VP8/VP8L/VP8X dimensions supported; extension encoders enforce final
+  encoded byte limits and shared capability limits; deferred MCP tool discovery
+  applies `tool_allowed`; session log inspection scans bounded 64 KiB chunks
+  (~132 KiB cap) instead of reading the whole file; codemode caches per-call
+  large host replies so vendored psychoscript >64 KiB retries cannot repeat
+  side effects, resolves runtime before catalog fetch, truncates audit args on
+  UTF-8 boundaries, fails closed at the 64-round async resume limit, and uses
+  atomic 0600 private writes; SDK registry validators match v3; all six
+  previously dropped whitelisted extension actions execute/reject visibly.
+- Lint hygiene: private unused `needs`/`fails` entries trimmed with cascading
+  callers updated; 12 unreferenced private helpers deleted; narrow whole-value
+  RPC clones removed. Final lint exits 0 with 0 warnings/errors and 5,839
+  visible advisories (up from the 5,673 baseline because new guards/tests were
+  added; remaining are mostly deliberate `.clone()` borrow advice, public
+  effect signatures, and style/noise rules not bulk-rewritten).
+
+**Artifact refresh.** Blood 0.0.25 rebuild changed the catalog plugin
+binaries, so `harness-echo` (`173,248 B` sha256
+`6ce0442c…`), `harness-web-search` (`451,600 B` sha256 `d2349215…`), both
+manifests, `catalog/SHA256SUMS`, and the embedded x86_64 catalog digests in
+`manager/catalog.blood` were refreshed (manifests remain byte-exact without a
+trailing newline). All release binaries were rebuilt with 0.0.25: `harness`
+2,063,912 B `8d44a94e…` (≤2 MiB), `harness-runtime` 4,960,200 B `c7d5bb80…`
+(≤5 MiB), `harness-acp` 2,597,448 B `4a371d34…` (≤2.5 MiB), glibc-dynamic
+`harness-manager` 3,716,304 B `64c44b9c…`, and `harness-native` 2,698,384 B
+`e696a7a5…`. The deterministic release archive is 15,925,031 B SHA-256
+`d6f3e7ae712b3b44dc6a0e491680c6e3458a6d84629f9b6145dc00593eabb7ff`;
+`release.lock` SHA-256 is
+`003194ffb929fbd0bed78ebb864c724c7015304f6c5099db14a9c0dd70e7c603`.
+Homebrew/AUR pins, active docs, the tracked release archive/release-bundle
+evidence, and release acceptance/parity notes were updated to match.
+
+**Verification.** Full `bench/gates.sh` passed **87/87** records under Blood
+0.0.25 with the pre-change HEAD baseline for search A/B (all outputs verified,
+within 1.05): check/lint rc 0, debug **1138/1138** (816 executed, 322 cached),
+release **1129/1129**, LOC **165,011/175,000** over 458 files (production
+109,899 / tests 55,112), clean-room 58 checks + 206 ACP checks, contracts-v2
+0 failures, release reproducibility 303, bootstrap 74, curated catalog cmp,
+and all integration/conformance/benchmark gates. `tests/platform_matrix_integration.py`
+45 checks and `tests/parity_closure_audit.py` 18/18 checks pass.
+
+**Deferred design items.** JPEG quality remains unwired because
+`image.normalize` exposes no quality parameter and its internals are private
+(documented in `bimgcodec/codec.blood`); catalog min-version/PATH checks versus
+plugin exact-version adapters require one coordinated contract change; session
+log appends remain O(n) I/O after bounded-memory scanning; public effect
+signatures and blanket needless-clone advice were intentionally not changed.

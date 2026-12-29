@@ -1729,11 +1729,128 @@ priv fn sdk_persist_session(mut session: AgentSession) -> bool needs { std.sys.F
     flushed
 }
 
+priv fn sdk_action_reject(mut session: AgentSession, message: str) {
+    session_emit(mut session, SessionEvent.Agent { event: .Error { message: message.clone() } })
+}
+
+priv fn sdk_memory_manager(label: str, move secrets: Vec<str>) -> SessionManager {
+    let store = harness.app.SessionStore.disabled_with_secrets(secrets.clone())
+    SessionManager {
+        store,
+        storage: .Memory,
+        label: label.clone(),
+        session_dir: .None,
+        secrets,
+        resume_state: .None,
+        initialized: false,
+        resumed: false,
+    }
+}
+
+priv fn sdk_adopt_session(mut session: AgentSession, move next_manager: SessionManager, move agent: harness.agent.Agent, move loaded: LoadedResources) -> bool needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
+    let skip_initialize = next_manager.initialized() || next_manager.resumed()
+    let (manager, initialized) = if skip_initialize { (next_manager, true) } else { next_manager.initialize(agent) }
+    if !initialized {
+        harness.agent.Agent.close(move agent)
+        return false
+    }
+    let _ = sdk_persist_session(mut session)
+    let old_provider = move session.provider_session
+    old_provider.abort()
+    let old_agent = move session.agent
+    harness.agent.Agent.close(move old_agent)
+    session.manager = manager
+    session.agent = agent
+    session.loaded_resources = loaded
+    session.provider_session = harness.provider.ProviderSession.inactive()
+    session.steering_queue = []
+    session.follow_up_queue = []
+    session.run_active = false
+    session.turn_active = false
+    session.abort_requested = false
+    session.persistence_failed = false
+    true
+}
+
+priv fn sdk_session_transition(mut session: AgentSession, move next_manager: SessionManager, move state_opt: Option<harness.session.AgentState>) -> bool needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.os.Libc } {
+    let loaded = session.resource_loader.load(session.workspace.clone())
+    if !loaded.resolve_ok { return false }
+    let mut_config = session.agent.config.clone()
+    match state_opt.clone() {
+        .Some(state) => {
+            if harness.provider.ProviderConfig.valid_model(state.model.clone()) {
+                mut_config = harness.provider.ProviderConfig.with_model(mut_config, state.model.clone())
+            }
+            if harness.provider.ProviderConfig.valid_thinking(state.thinking.clone()) {
+                mut_config = sdk_apply_thinking(session.workspace.clone(), mut_config, state.thinking.clone())
+            }
+        },
+        .None => (),
+    }
+    mut_config.instructions = loaded.blocks.clone()
+    let hook_name = if next_manager.label().is_empty() { "sdk" } else { next_manager.label() }
+    let agent = match move state_opt {
+        .Some(state) => {
+            let restored = harness.agent.Agent.resume(move mut_config, session.workspace.clone(), state)
+            harness.agent.Agent.with_hook_session(move restored, hook_name)
+        },
+        .None => {
+            let created = harness.agent.Agent.new(move mut_config, session.workspace.clone(), "")
+            let keep = created.messages[0u64].clone()
+            created.messages.clear()
+            created.messages.push(keep)
+            harness.agent.Agent.with_hook_session(move created, hook_name)
+        },
+    }
+    sdk_adopt_session(mut session, move next_manager, move agent, move loaded)
+}
+
+priv fn sdk_replace_agent_state(mut session: AgentSession, move state: harness.session.AgentState) needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
+    let config = session.agent.config.clone()
+    let hook_name = if session.manager.label().is_empty() { "sdk" } else { session.manager.label() }
+    let restored = harness.agent.Agent.resume(move config, session.workspace.clone(), state)
+    let next_agent = harness.agent.Agent.with_hook_session(move restored, hook_name)
+    let old_provider = move session.provider_session
+    old_provider.abort()
+    let old_agent = move session.agent
+    harness.agent.Agent.close(move old_agent)
+    session.agent = next_agent
+    session.provider_session = harness.provider.ProviderSession.inactive()
+    session.steering_queue = []
+    session.follow_up_queue = []
+}
+
+priv fn sdk_fork_state(session: AgentSession, entry: str) -> Result<harness.session.AgentState, str> {
+    let snapshot = harness.agent.Agent.snapshot(session.agent)
+    let normalized: Option<harness.session.AgentState> = try {
+        .Some(harness.session.ensure_agent_tree(move snapshot)?)
+    } catch {
+        _ => .None,
+    }
+    let .Some(state) = normalized else { return .Err("session state cannot be forked") }
+    let (tree, leaf) = sdk_session_tree(session)
+    if !tree.is_empty() {
+        state.tree = tree.clone()
+        if entry.is_empty() && !leaf.is_empty() { state.leaf = leaf.clone() }
+    }
+    if !entry.is_empty() {
+        let messages_opt = harness.session.branch_messages(state.tree.view_of(), entry.clone())
+        let .Some(messages) = messages_opt else { return .Err("unknown session tree entry") }
+        state.leaf = entry.clone()
+        state.messages = messages.clone()
+        state.router_state = harness.session.router_state_for_leaf(state.tree.view_of(), entry.clone()) ?? ""
+    }
+    Result.Ok(state)
+}
+
 priv fn sdk_drain_extension_actions(mut session: AgentSession) needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.os.Libc } {
     let actions = harness.app.extension_action_drain(session.workspace.clone())
     for action in actions.view_of() {
         let parsed = harness.app.rpc_action_payload(action.payload.clone())
-        let .Some(root) = parsed else { continue }
+        let .Some(root) = parsed else {
+            sdk_action_reject(mut session, "extension action rejected: payload is not a JSON object")
+            continue
+        }
         let operation = action.operation.clone()
         if operation == "model.set" {
             let model_opt = harness.app.rpc_action_first_str(root.clone(), ["model", "id"])
@@ -1782,8 +1899,170 @@ priv fn sdk_drain_extension_actions(mut session: AgentSession) needs { std.sys.E
             let _ = sdk_session_hook_decision(session, "reload", reload_payload)
             let discover_payload = std.json.encode(harness.extension.HookResourcesDiscover { workspace: session.workspace.clone(), resources: [] })
             let _ = sdk_session_hook_decision(session, "resources_discover", discover_payload)
+        } else if operation == "session.new" {
+            let requested = harness.app.rpc_action_first_str(root.clone(), ["name", "target"]) ?? ""
+            let target = if requested.is_empty() { "session-${std.perf.now_ns()}" } else { requested.clone() }
+            if !harness.session.valid_session_name(target.clone()) {
+                sdk_action_reject(mut session, "extension action rejected: session name must be 1..64 letters, digits, '-' or '_'")
+            } else {
+                let resume = harness.app.rpc_action_bool(root.clone(), "resume", false)
+                let session_dir = session.manager.session_dir.clone()
+                let secrets = session.manager.secrets.clone()
+                let next_manager_opt: Option<SessionManager> = if resume || session.manager.is_persistent() {
+                    SessionManager.persistent(target.clone(), resume, session_dir, secrets)
+                } else {
+                    .Some(sdk_memory_manager(target.clone(), secrets))
+                }
+                match next_manager_opt {
+                    .Some(next_manager) => {
+                        if !sdk_session_transition(mut session, move next_manager, .None) {
+                            sdk_action_reject(mut session, "extension action rejected: session.new failed")
+                        }
+                    },
+                    .None => sdk_action_reject(mut session, "extension action rejected: session.new failed"),
+                }
+            }
+        } else if operation == "session.switch" {
+            let target = harness.app.rpc_action_first_str(root.clone(), ["target", "name", "session"]) ?? ""
+            if target.is_empty() || !harness.session.valid_session_name(target.clone()) {
+                sdk_action_reject(mut session, "extension action rejected: session.switch requires a valid target session")
+            } else if target == session.manager.label() {
+                sdk_action_reject(mut session, "extension action rejected: already on session ${target}")
+            } else {
+                let resume = harness.app.rpc_action_bool(root.clone(), "resume", true)
+                let opened = SessionManager.persistent(target.clone(), resume, session.manager.session_dir.clone(), session.manager.secrets.clone())
+                match opened {
+                    .Some(next_manager) => {
+                        let resume_state = next_manager.take_resume_state()
+                        if !sdk_session_transition(mut session, move next_manager, resume_state) {
+                            sdk_action_reject(mut session, "extension action rejected: session.switch failed")
+                        }
+                    },
+                    .None => sdk_action_reject(mut session, "extension action rejected: session switch target is unavailable: ${target}"),
+                }
+            }
+        } else if operation == "session.fork" {
+            let requested = harness.app.rpc_action_first_str(root.clone(), ["name", "target"]) ?? ""
+            let entry = harness.app.rpc_action_first_str(root.clone(), ["entry", "entryId", "id"]) ?? ""
+            let target = if requested.is_empty() { "session-${std.perf.now_ns()}" } else { requested.clone() }
+            if !harness.session.valid_session_name(target.clone()) {
+                sdk_action_reject(mut session, "extension action rejected: session name must be 1..64 letters, digits, '-' or '_'")
+            } else if target == session.manager.label() {
+                sdk_action_reject(mut session, "extension action rejected: fork target matches current session")
+            } else {
+                let fork_state = sdk_fork_state(session, entry)
+                match fork_state {
+                    .Ok(state) => {
+                        let session_dir = session.manager.session_dir.clone()
+                        let secrets = session.manager.secrets.clone()
+                        let persistent = session.manager.is_persistent()
+                        let exists = if persistent {
+                            let paths_opt = harness.app.resolve_session_paths(target.clone(), session_dir.clone())
+                            if paths_opt is .Some(paths) { std.sys.Fs.exists(paths.log) ?? false } else { false }
+                        } else {
+                            false
+                        }
+                        if exists {
+                            sdk_action_reject(mut session, "extension action rejected: session already exists: ${target}")
+                        } else if persistent {
+                            let paths_opt = harness.app.resolve_session_paths(target.clone(), session_dir.clone())
+                            match paths_opt {
+                                .Some(paths) => {
+                                    if !harness.app.write_initial_session_state(paths.log.clone(), paths.snapshot.clone(), state.clone()) {
+                                        sdk_action_reject(mut session, "extension action rejected: session.fork failed")
+                                    } else {
+                                        let opened = SessionManager.persistent(target.clone(), true, session_dir, secrets)
+                                        match opened {
+                                            .Some(next_manager) => {
+                                                let resume_state = next_manager.take_resume_state()
+                                                if !sdk_session_transition(mut session, move next_manager, resume_state) {
+                                                    sdk_action_reject(mut session, "extension action rejected: session.fork failed")
+                                                }
+                                            },
+                                            .None => sdk_action_reject(mut session, "extension action rejected: session.fork failed"),
+                                        }
+                                    }
+                                },
+                                .None => sdk_action_reject(mut session, "extension action rejected: session.fork failed"),
+                            }
+                        } else {
+                            let next_manager = sdk_memory_manager(target.clone(), secrets)
+                            if !sdk_session_transition(mut session, move next_manager, .Some(state)) {
+                                sdk_action_reject(mut session, "extension action rejected: session.fork failed")
+                            }
+                        }
+                    },
+                    .Err(message) => sdk_action_reject(mut session, "extension action rejected: ${message}"),
+                }
+            }
+        } else if operation == "session.navigateTree" {
+            let target = harness.app.rpc_action_first_str(root.clone(), ["entry", "id", "leaf", "target"]) ?? ""
+            if target.is_empty() {
+                sdk_action_reject(mut session, "extension action rejected: session.navigateTree requires entry")
+            } else {
+                let (tree, leaf) = sdk_session_tree(session)
+                let approved = harness.app.permission_hooks_approved(session.approve_all, session.agent.config.clone())
+                let before = harness.app.rpc_session_before_switch_in(session.workspace.clone(), "session_before_tree", leaf.clone(), target, approved)
+                if !before.allowed {
+                    let reason = if before.message.is_empty() { "session_before_tree denied" } else { before.message.clone() }
+                    sdk_action_reject(mut session, "extension action rejected: ${reason}")
+                } else {
+                    let target_leaf = before.target
+                    let messages_opt = harness.session.branch_messages(tree.view_of(), target_leaf.clone())
+                    match messages_opt {
+                        .Some(messages) => {
+                            let selected = if session.manager.is_persistent() {
+                                session.manager.select_leaf(target_leaf.clone())
+                            } else {
+                                true
+                            }
+                            if !selected {
+                                sdk_action_reject(mut session, "extension action rejected: unknown session tree target")
+                            } else {
+                                let snapshot = harness.agent.Agent.snapshot(session.agent)
+                                let normalized: Option<harness.session.AgentState> = try {
+                                    .Some(harness.session.ensure_agent_tree(move snapshot)?)
+                                } catch {
+                                    _ => .None,
+                                }
+                                match normalized {
+                                    .Some(state) => {
+                                        state.tree = tree.clone()
+                                        state.leaf = target_leaf.clone()
+                                        state.messages = messages.clone()
+                                        state.router_state = harness.session.router_state_for_leaf(tree.view_of(), target_leaf.clone()) ?? ""
+                                        sdk_replace_agent_state(mut session, move state)
+                                        let _ = sdk_persist_session(mut session)
+                                        harness.app.rpc_emit_session_switch_in(session.workspace.clone(), "session_tree", leaf, target_leaf, approved)
+                                    },
+                                    .None => sdk_action_reject(mut session, "extension action rejected: session tree state is invalid"),
+                                }
+                            }
+                        },
+                        .None => sdk_action_reject(mut session, "extension action rejected: unknown session tree target"),
+                    }
+                }
+            }
+        } else if operation == "tools.execute" {
+            let approved = harness.app.permission_hooks_approved(session.approve_all, session.agent.config.clone())
+            let result = harness.app.rpc_action_tools_execute(session.workspace.clone(), root.clone(), approved, session.agent.config.permission_mode, session.agent.config.capabilities.clone(), session.agent.config.capability_spawn.clone())
+            if result.ok {
+                let tool_name = harness.app.rpc_action_first_str(root.clone(), ["tool", "name"]) ?? ""
+                session_emit(mut session, SessionEvent.Agent { event: .ToolResult { name: tool_name, content: result.content.clone() } })
+            } else {
+                let message = if result.error.is_empty() { "tool execution failed" } else { result.error.clone() }
+                sdk_action_reject(mut session, "extension action rejected: ${message}")
+            }
+        } else if operation == "process.exec" {
+            let result = harness.app.rpc_action_process_exec(session.workspace.clone(), root.clone(), session.approve_all, session.agent.config.permission_mode, session.agent.config.capabilities.clone(), session.agent.config.capability_spawn.clone())
+            if result.ok {
+                session_emit(mut session, SessionEvent.Agent { event: .ToolResult { name: "process.exec", content: result.content.clone() } })
+            } else {
+                let message = if result.error.is_empty() { "process execution failed" } else { result.error.clone() }
+                sdk_action_reject(mut session, "extension action rejected: ${message}")
+            }
         } else {
-            let _ = operation
+            sdk_action_reject(mut session, "extension action rejected: unsupported operation ${operation}")
         }
     }
 }

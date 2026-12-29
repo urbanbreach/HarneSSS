@@ -22,7 +22,9 @@ esac
 
 multiarch="$root/usr/lib/$arch-linux-musl"
 arch_include="$root/usr/include/$arch-linux-musl"
-if [ -f "$multiarch/crt1.o" ] && [ -f "$multiarch/libc.a" ] && [ -f "$multiarch/libm.a" ] \
+marker="$root/.musl-version"
+if [ -f "$marker" ] && [ "$(cat "$marker")" = "$version" ] \
+    && [ -f "$multiarch/crt1.o" ] && [ -f "$multiarch/libc.a" ] && [ -f "$multiarch/libm.a" ] \
     && [ -f "$root/usr/include/stdio.h" ]; then
     if [ ! -e "$arch_include/stdlib.h" ]; then
         mkdir -p "$root/usr/include"
@@ -78,4 +80,5 @@ if [ ! -f "$multiarch/libc.a" ] || [ ! -f "$multiarch/crt1.o" ]; then
     echo "musl sysroot build did not produce libc.a/crt1.o" >&2
     exit 1
 fi
+printf '%s\n' "$version" > "$marker"
 printf '%s\n' "$root"

@@ -91,7 +91,7 @@ bounded protocol payload with mux/SSH fallback tests.
 
 `scripts/packaging/platform-matrix.json` declares lanes for Linux x64, Linux
 arm64, macOS arm64, Windows x64, and Termux aarch64 with pinned Blood version
-`0.0.24`, expected toolchain archive names, runner labels, probe expectations,
+`0.0.25`, expected toolchain archive names, runner labels, probe expectations,
 test lists, and explicit blockers. `.github/workflows/ci.yml` runs the Linux
 x64 baseline lane (full gate, platform probe, matrix validation) and exposes a
 separate `platform-lanes` job gated by the repository variable

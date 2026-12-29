@@ -17,11 +17,11 @@ from an explicitly `LC_ALL=C`-sorted member list with fixed mtime/owner modes
   SHA-256, and byte size; version/channel/platform metadata; core/helpers/
   catalog/license required; optional components marked `required: false`)
 
-Current canonical archive: **15,850,840 bytes**, SHA-256
-`94c12ad26cdbd592e480646617fc78cdbf9fa2ce7768d069093d8370b5c9e8d2`,
+Current canonical archive: **15,925,031 bytes**, SHA-256
+`d6f3e7ae712b3b44dc6a0e491680c6e3458a6d84629f9b6145dc00593eabb7ff`,
 matching `release.lock` (version `0.1.0`, platform `linux-x86_64-v3`, channel
 `stable`, lock SHA-256
-`d8906f46af79b4a89ca61d1aa84be577d721a2c9c108881968889fe200d7ce66`) and
+`003194ffb929fbd0bed78ebb864c724c7015304f6c5099db14a9c0dd70e7c603`) and
 both Homebrew/AUR packaging pins. This final release-gate archive supersedes
 all earlier re-cuts, including the interim 15,847,846-byte
 `7129d9cef238...` archive, the prior final 15,223,450-byte
@@ -69,14 +69,14 @@ python3 tests/bootstrap_integration.py --project . \
 
 Observed: two consecutive bundle builds are byte-identical and match
 `release.lock` (canonical SHA-256
-`94c12ad26cdbd592e480646617fc78cdbf9fa2ce7768d069093d8370b5c9e8d2`); the
+`d6f3e7ae712b3b44dc6a0e491680c6e3458a6d84629f9b6145dc00593eabb7ff`); the
 manifest lists every archived file exactly once with matching SHA-256/size;
 **303 release reproducibility checks** passed (archive layout, gzip header,
 manifest, script/packaging/workflow static review); regenerated bootstrap
 integration passed **74 checks** against the canonical archive and lock
 (`evidence/phase17/release-gate/bootstrap-integration.json`: `archive_sha256`
-`94c12ad2...`, `archive_bytes` 15,850,840, `lock_sha256`
-`d8906f46af79b4a89ca61d1aa84be577d721a2c9c108881968889fe200d7ce66`), covering
+`d6f3e7ae...`, `archive_bytes` 15,925,031, `lock_sha256`
+`003194ffb929fbd0bed78ebb864c724c7015304f6c5099db14a9c0dd70e7c603`), covering
 HTTPS/loopback download, local `--archive`, `--offline`, local-catalog plugin
 install, checksum/manifest/channel rejection, traversal/symlink/hardlink/FIFO
 rejection, clean-HOME dry-run/install/idempotence, installer failure rollback,

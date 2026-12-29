@@ -4,14 +4,14 @@ HarneSSS targets **Linux x86-64-v3 (glibc)** only. Linux arm64, macOS arm64, Win
 
 ## Prerequisites
 
-- **Blood `0.0.24`** and its matching precompiled std-store (the `blood` binary and `std-store/` directory must stay together). `workspace.blood` pins `toolchain: "0.0.24"`; `toolchain.lock` records the pinned `linux-x86_64` release archive digest verified by CI; `package.lock` pins all 12 source dependencies.
+- **Blood `0.0.25`** and its matching precompiled std-store (the `blood` binary and `std-store/` directory must stay together). `workspace.blood` pins `toolchain: "0.0.25"`; `toolchain.lock` records the pinned `linux-x86_64` release archive digest verified by CI; `package.lock` pins all 10 source dependencies.
 - **Clang 16+** (`$BLOOD_CC` may point to a specific compiler) and the system C toolchain/libc required by Blood.
 - **Pinned musl sysroot** for static release builds: `sh scripts/fetch_musl_sysroot.sh` downloads the pinned musl `1.2.6` source (SHA-256 `d585fd3b613c66151fc3249e8ed44f77020cb5e6c1e635a616d3f9f82460512a`), verifies it, builds a `--disable-shared` sysroot under `${XDG_CACHE_HOME:-$HOME/.cache}/harness-musl-sysroot` (or `$HARNESS_MUSL_SYSROOT`/an explicit path argument), and prints the root. Static builds require `BLOOD_MUSL_SYSROOT=<that path>` plus `make`, `cc`/`gcc`, `tar`, and `curl` or `wget`.
 - **Python 3** (integration tests, benchmark/evidence tooling).
 - Host tools for classic/conformance paths: `rg` (ripgrep ≥ 14), `fd` (≥ 10.5.2), GNU `/usr/bin/stat` (≥ 9.12 for `find` with `fd`), `jq`, `fzf`, `git`, `curl` (≥ 8), and `tokei` for LOC reports. The native core alone does not require `rg`, `fd`, `stat`, `jq`, `fzf`, or `git`.
 - Linux `x86-64-v3` CPU (AVX2/BMI2 etc.), as required by the Blood compiler/runtime.
 
-For CI and reproducible installs, use the pinned Blood release archive and verify `SHA256SUMS.txt` (the workflow in [ci.md](ci.md) does this). `package.lock` pins all 12 Blood source dependencies by URL, commit `41b020de0f8213cccfbd1d538d937ca0eb4b9c1a` (tag `v0.0.24`), and `blake3:` hash; run `blood pkg why NAME` to inspect them.
+For CI and reproducible installs, use the pinned Blood release archive and verify `SHA256SUMS.txt` (the workflow in [ci.md](ci.md) does this). `package.lock` pins all 10 Blood source dependencies by URL, commit `427981f4d5a53da52eaa1f70b75170bd23c2de46` (tag `v0.0.25`), and `blake3:` hash; run `blood pkg why NAME` to inspect them.
 
 ## Build the release binaries
 
@@ -42,7 +42,7 @@ Entry points and sizes:
 | `harness-bimg` | `bimgcodec.main` | Bounded image codec/resize helper (uncapped) | helper |
 | `harness-native` | `harness.native.main` | Native search/delegation helper | uncapped |
 
-Helper binaries used by backend/plugin conformance and installed catalog plugins are built from their own entries: `harness.find.main` → `harness-find`, `harness.find_fd.main` → `harness-find-fd`, `harness.json.main` → `harness-json`, `harness.json_jq.main` → `harness-json-jq`, `harness.pick.main` → `harness-pick`, `harness.pick_fzf.main` → `harness-pick-fzf`, `harness.diff.main` → `harness-diff`, `harness.web_search.main` → `harness-web-search`, `harness.plugin_echo.main` → `harness-echo` (plus the optional rpc/tool/codemode/command-echo/sdk-demo entries). `bench/gates.sh` first ensures the pinned musl sysroot via `scripts/fetch_musl_sysroot.sh` (exporting `BLOOD_MUSL_SYSROOT`), then builds all of them with `--target x86_64-unknown-linux-musl --lto full --opt z` (statically linked) except `harness-manager` and `harness-native`, which are built with `--lto full --opt z` glibc dynamic, and runs the curated catalog checksum/binary comparisons. Final measured release binaries: `harness` 2,059,016 B (sha256 `f857a22d…`), `harness-runtime` 4,950,312 B (`62c73e47…`), `harness-acp` 2,600,328 B (`fbad39b9…`), `harness-manager` 3,694,592 B (`f1d91a81…`, glibc dynamic), `harness-native` 2,692,064 B (`919e8ea3…`, glibc dynamic, uncapped), `harness-bimg` 754,336 B, `harness-echo` 177,120 B (`c0c48ef0…`), `harness-web-search` 455,344 B (`ce04e545…`). Catalog plugins were rebuilt static musl and updated with matching manifests/`SHA256SUMS`; the gate's `sha256sum -c` and `cmp` checks pass. `file harness` reports `statically linked`; `file harness-manager` and `file harness-native` report the glibc dynamic interpreter by design.
+Helper binaries used by backend/plugin conformance and installed catalog plugins are built from their own entries: `harness.find.main` → `harness-find`, `harness.find_fd.main` → `harness-find-fd`, `harness.json.main` → `harness-json`, `harness.json_jq.main` → `harness-json-jq`, `harness.pick.main` → `harness-pick`, `harness.pick_fzf.main` → `harness-pick-fzf`, `harness.diff.main` → `harness-diff`, `harness.web_search.main` → `harness-web-search`, `harness.plugin_echo.main` → `harness-echo` (plus the optional rpc/tool/codemode/command-echo/sdk-demo entries). `bench/gates.sh` first ensures the pinned musl sysroot via `scripts/fetch_musl_sysroot.sh` (exporting `BLOOD_MUSL_SYSROOT`), then builds all of them with `--target x86_64-unknown-linux-musl --lto full --opt z` (statically linked) except `harness-manager` and `harness-native`, which are built with `--lto full --opt z` glibc dynamic, and runs the curated catalog checksum/binary comparisons. Final measured release binaries: `harness` 2,063,912 B (sha256 `8d44a94e…`), `harness-runtime` 4,960,200 B (`c7d5bb80…`), `harness-acp` 2,597,448 B (`4a371d34…`), `harness-manager` 3,716,304 B (`64c44b9c…`, glibc dynamic), `harness-native` 2,698,384 B (`e696a7a5…`, glibc dynamic, uncapped), `harness-bimg` 754,880 B, `harness-echo` 173,248 B (`6ce0442c…`), `harness-web-search` 451,600 B (`d2349215…`). Catalog plugins were rebuilt static musl and updated with matching manifests/`SHA256SUMS`; the gate's `sha256sum -c` and `cmp` checks pass. `file harness` reports `statically linked`; `file harness-manager` and `file harness-native` report the glibc dynamic interpreter by design.
 
 Keep the binaries as siblings in one directory (for example the repository root or an install directory); the launcher resolves fixed sibling names rather than `PATH` names. For a clean user install, put the sibling binaries on a private path and invoke `harness` by absolute path or put that directory first in `PATH`.
 
@@ -57,9 +57,9 @@ SHA-256, version, platform, channel, and HTTPS release URL. The member list is e
 sorted with `LC_ALL=C`; tar metadata (mtime `0`, owner/group `0`, numeric owner) and gzip
 headers (no mtime or embedded filename) are fixed, so identical inputs produce
 byte-identical archives. The current re-cut release pin is SHA-256
-`94c12ad26cdbd592e480646617fc78cdbf9fa2ce7768d069093d8370b5c9e8d2`
-(15,850,840 bytes; `release.lock` file SHA-256
-`d8906f46af79b4a89ca61d1aa84be577d721a2c9c108881968889fe200d7ce66`;
+`d6f3e7ae712b3b44dc6a0e491680c6e3458a6d84629f9b6145dc00593eabb7ff`
+(15,925,031 bytes; `release.lock` file SHA-256
+`003194ffb929fbd0bed78ebb864c724c7015304f6c5099db14a9c0dd70e7c603`;
 Homebrew formula and AUR `PKGBUILD` pinned to the same archive digest).
 `tests/release_reproducibility.py` rebuilds twice, compares the bytes and
 `release.lock` digest, validates the manifest and archive layout, and statically
@@ -257,9 +257,9 @@ env -i PATH="$PWD:/usr/local/bin:/usr/bin:/bin" \
 
 ## Dependencies and store
 
-- `package.lock` is the source-dependency pin list (12 entries; see [security.md](security.md)).
-- The Blood compiler/std-store (`~/.blood` or the CI-installed directory) is **not** vendored in this repository; `toolchain.lock` pins the official `blood-0.0.24-linux-x86_64.tar.gz` archive SHA-256, CI verifies it against both the release `SHA256SUMS.txt` and `toolchain.lock`, and checks `blood --version`. Local builds must use the same Blood `0.0.24` release archive.
-- Blood `0.0.24` stores workspace caches under the user cache (`~/.cache/blood` or `$BLOOD_CACHE_DIR`) instead of `<repo>/.blood/`; legacy repository-local `.blood/` directories are ignored. Set `BLOOD_DB` if an explicit store location is required.
+- `package.lock` is the source-dependency pin list (10 entries; see [security.md](security.md)).
+- The Blood compiler/std-store (`~/.blood` or the CI-installed directory) is **not** vendored in this repository; `toolchain.lock` pins the official `blood-0.0.25-linux-x86_64.tar.gz` archive SHA-256, CI verifies it against both the release `SHA256SUMS.txt` and `toolchain.lock`, and checks `blood --version`. Local builds must use the same Blood `0.0.25` release archive.
+- Blood `0.0.25` stores workspace caches under the user cache (`~/.cache/blood` or `$BLOOD_CACHE_DIR`) instead of `<repo>/.blood/`; legacy repository-local `.blood/` directories are ignored. Set `BLOOD_DB` if an explicit store location is required.
 - If a fresh environment reports a missing package provenance receipt, run `blood pkg fetch` with the same XDG/store environment used for the build (or use the pinned CI store).
 - Releases are Linux x86-64-v3 only. The release archive and bootstrap downloader are
   SHA-256 pinned by `release.lock` and verify against fixed host `/usr/bin/sha256sum`;

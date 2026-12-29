@@ -8,6 +8,7 @@ import argparse
 import json
 import os
 import platform
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -34,10 +35,45 @@ def main() -> int:
     matrix_path = project / "scripts/packaging/platform-matrix.json"
     matrix = json.loads(matrix_path.read_text())
     check("platform matrix format_version is 1", matrix.get("format_version") == 1, matrix)
-    check("platform matrix pins Blood 0.0.24", matrix.get("toolchain_version") == "0.0.24", matrix)
+    check("platform matrix pins Blood 0.0.25", matrix.get("toolchain_version") == "0.0.25", matrix)
+    version = matrix["toolchain_version"]
     lanes = {lane["name"]: lane for lane in matrix["lanes"]}
     expected = ("linux-x86_64-v3", "linux-arm64", "macos-arm64", "windows-x86_64", "termux-aarch64")
     check("platform matrix defines every claimed lane", tuple(lanes) == expected, tuple(lanes))
+
+    lock = {}
+    for line in (project / "toolchain.lock").read_text().splitlines():
+        if line and not line.startswith("#") and "=" in line:
+            key, value = line.split("=", 1)
+            lock[key] = value
+    workspace = (project / "workspace.blood").read_text()
+    workspace_match = re.search(r'toolchain:\s*"([^"]+)"', workspace)
+    workspace_version = workspace_match.group(1) if workspace_match else None
+    check("workspace pins the platform matrix Blood version", workspace_version == version, workspace_version)
+    check("toolchain.lock pins the platform matrix Blood version", lock.get("blood_version") == version, lock)
+    expected_archive = f"blood-{version}-linux-x86_64.tar.gz"
+    check("toolchain.lock archive/source/digest are internally consistent",
+          lock.get("platform") == "linux-x86_64"
+          and lock.get("archive") == expected_archive
+          and lock.get("source") == f"https://github.com/anomalyco/blood/releases/download/v{version}/{expected_archive}"
+          and re.fullmatch(r"[0-9a-f]{64}", lock.get("sha256", "")) is not None,
+          lock)
+    check("platform matrix source matches the pinned Blood version",
+          matrix.get("source") == f"https://github.com/anomalyco/blood/releases/download/v{version}", matrix.get("source"))
+    for name, lane in lanes.items():
+        archive = lane.get("toolchain_archive", "")
+        if archive:
+            check(f"{name} archive matches pinned Blood version", f"-{version}-" in archive, archive)
+    for workflow_name in ("ci.yml", "release.yml"):
+        workflow_text = (project / ".github/workflows" / workflow_name).read_text()
+        check(f"{workflow_name} pins BLOOD_VERSION {version}", f"BLOOD_VERSION: {version}" in workflow_text, workflow_name)
+    package_lock = (project / "package.lock").read_text()
+    refs = set(re.findall(r'ref:\s*"([^"]+)"', package_lock))
+    commits = set(re.findall(r'commit:\s*"([^"]+)"', package_lock))
+    check("package.lock refs match the pinned Blood version", refs == {f"refs/tags/v{version}"}, refs)
+    check("package.lock commits are consistent 40-hex SHAs",
+          len(commits) == 1 and all(re.fullmatch(r"[0-9a-f]{40}", commit) for commit in commits),
+          commits)
     for name, lane in lanes.items():
         check(f"{name} lane records runner and archive metadata",
               bool(lane.get("runner")) and bool(lane.get("runtime_os")) and bool(lane.get("runtime_arch"))
@@ -47,6 +83,9 @@ def main() -> int:
     baseline = lanes["linux-x86_64-v3"]
     check("baseline lane has a pinned toolchain digest and local verification",
           len(baseline["toolchain_sha256"]) == 64 and baseline["status"] == "local-verified", baseline)
+    check("baseline lane matches toolchain.lock archive and digest",
+          baseline["toolchain_archive"] == lock.get("archive")
+          and baseline["toolchain_sha256"] == lock.get("sha256"), baseline)
     for name in ("linux-arm64", "macos-arm64", "windows-x86_64"):
         check(f"{name} lane requires an external pinned digest variable",
               bool(lanes[name]["toolchain_sha256_env"]) and lanes[name]["toolchain_sha256"] == "",

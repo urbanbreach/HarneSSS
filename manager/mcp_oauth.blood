@@ -823,9 +823,16 @@ pub fn mcp_oauth_exchange_code(metadata: McpAuthorizationServerMetadata, client:
     mcp_oauth_parse_token_response(response.body, mcp_oauth_now_secs())
 }
 
-pub fn mcp_oauth_refresh_session(session: McpOAuthSession, requested_scope: str, now_secs: u64) -> Option<McpOAuthSession> needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.os.Libc } {
+/// Whether a stored session should proactively refresh before use. `expires_at == 0`
+/// means the server supplied no expiry and is consistently treated as unknown /
+/// non-expiring (use the access token until the server rejects it).
+pub fn mcp_oauth_session_needs_refresh(session: McpOAuthSession, now_secs: u64) -> bool {
+    session.expires_at != 0u64 && now_secs + MCP_OAUTH_REFRESH_SKEW_SECS >= session.expires_at
+}
+
+priv fn mcp_oauth_refresh_session_with_policy(session: McpOAuthSession, requested_scope: str, now_secs: u64, force: bool) -> Option<McpOAuthSession> needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.os.Libc } {
     let wants_scope = !requested_scope.is_empty() && mcp_oauth_scope_escalates(session.scope.clone(), requested_scope.clone())
-    if !wants_scope && (session.expires_at == 0u64 || now_secs + MCP_OAUTH_REFRESH_SKEW_SECS < session.expires_at) {
+    if !force && !wants_scope && !session.access_token.is_empty() && !mcp_oauth_session_needs_refresh(session.clone(), now_secs) {
         return .Some(session.clone())
     }
     if session.refresh_token.is_empty() || session.client_id.is_empty() { return .None }
@@ -857,6 +864,10 @@ pub fn mcp_oauth_refresh_session(session: McpOAuthSession, requested_scope: str,
     updated.expires_at = tokens.expires_at
     updated.scope = scope
     .Some(updated)
+}
+
+pub fn mcp_oauth_refresh_session(session: McpOAuthSession, requested_scope: str, now_secs: u64) -> Option<McpOAuthSession> needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.os.Libc } {
+    mcp_oauth_refresh_session_with_policy(session, requested_scope, now_secs, false)
 }
 
 pub fn mcp_oauth_revoke_session(session: McpOAuthSession) -> bool needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.os.Libc } {
@@ -922,7 +933,7 @@ priv fn mcp_oauth_acquire_guard(server_name: str, server_url: str) -> Option<std
     locked
 }
 
-priv fn mcp_oauth_ensure_private_dir(path: str) -> bool needs { std.sys.Fs, std.os.Libc } {
+priv fn mcp_oauth_ensure_private_dir(path: str) -> bool needs { std.os.Libc } {
     if path.is_empty() || !path.starts_with("/") { return false }
     let outcome: Option<()> = try {
         let fd = harness.session.ensure_session_dir(path.clone())?
@@ -957,7 +968,7 @@ priv fn mcp_oauth_cred_str(cursor: std.json.Cursor, key: str, limit: u64, requir
     value
 }
 
-priv fn mcp_oauth_cred_u64(cursor: std.json.Cursor, key: str) -> u64 fails { std.sys.IoError, std.json.Bad } {
+priv fn mcp_oauth_cred_u64(cursor: std.json.Cursor, key: str) -> u64 fails { std.json.Bad } {
     (harness.tools.json_optional_u64_nullable(cursor, key)?) ?? 0u64
 }
 
@@ -1160,6 +1171,36 @@ pub fn mcp_oauth_refresh_stored(options: McpOAuthOptions, resolved: McpOAuthReso
     .Some(refreshed)
 }
 
+/// Refresh a stored session for an HTTP request under the credential guard.
+/// When `force` is set (after a single 401), a session that another caller
+/// already rotated away from `stale_access_token` is returned without a second
+/// refresh; expiry-less sessions refresh only when forced.
+pub fn mcp_oauth_refresh_request_session(options: McpOAuthOptions, stale_access_token: str, force: bool) -> Option<McpOAuthSession> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let guard_opt = mcp_oauth_acquire_guard(options.server_name.clone(), options.server_url.clone())
+    let .Some(guard) = guard_opt else { return .None }
+    defer mcp_oauth_release_guard(move guard)
+    let loaded = mcp_oauth_load_session(options.server_name.clone(), options.server_url.clone())
+    let .Some(session) = loaded else { return .None }
+    if mcp_oauth_trim_slash(session.server_url.clone()) != mcp_oauth_trim_slash(options.server_url.clone()) { return .None }
+    if std.text.ascii_lower_str(session.token_type.clone()) != "bearer" { return .None }
+    let now = mcp_oauth_now_secs()
+    if force && !stale_access_token.is_empty() && !session.access_token.is_empty() && session.access_token != stale_access_token {
+        return .Some(session)
+    }
+    if !force && !session.access_token.is_empty() && !mcp_oauth_session_needs_refresh(session.clone(), now) {
+        return .Some(session)
+    }
+    if session.refresh_token.is_empty() { return .None }
+    let refreshed_opt = mcp_oauth_refresh_session_with_policy(session.clone(), "", now, force)
+    let .Some(refreshed) = refreshed_opt else { return .None }
+    let unchanged = refreshed.access_token == session.access_token
+        && refreshed.refresh_token == session.refresh_token
+        && refreshed.expires_at == session.expires_at
+        && refreshed.scope == session.scope
+    if !unchanged && !mcp_oauth_save_session(refreshed.clone()) { return .None }
+    .Some(refreshed)
+}
+
 pub fn mcp_oauth_escalate_scope(options: McpOAuthOptions, resolved: McpOAuthResolved, requested_scope: str) -> Option<McpOAuthSession> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
     if requested_scope.is_empty() { return .None }
     mcp_oauth_refresh_stored(options, resolved, requested_scope)
@@ -1170,7 +1211,7 @@ pub fn mcp_oauth_authorized_bearer(options: McpOAuthOptions, resolved: McpOAuthR
     let loaded = mcp_oauth_load_session_for(options.clone(), resolved.clone())
     let .Some(session) = loaded else { return .None }
     let now = mcp_oauth_now_secs()
-    let expired = session.expires_at == 0u64 || now + MCP_OAUTH_REFRESH_SKEW_SECS >= session.expires_at
+    let expired = mcp_oauth_session_needs_refresh(session.clone(), now)
     if !expired && !session.access_token.is_empty() { return .Some(session) }
     if session.refresh_token.is_empty() { return .None }
     mcp_oauth_refresh_stored(options, resolved, "")

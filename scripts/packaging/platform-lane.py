@@ -22,17 +22,19 @@ def load_lane(project: Path, name: str) -> dict:
     data = json.loads((project / "scripts/packaging/platform-matrix.json").read_text())
     for lane in data["lanes"]:
         if lane["name"] == name:
-            return lane
+            return {"version": data["toolchain_version"], "source": data["source"], "lane": lane}
     raise SystemExit(f"unknown platform lane: {name}")
 
 
+def normalize_arch(value: str) -> str:
+    return {"amd64": "x86_64", "arm64": "aarch64"}.get(value.lower(), value.lower())
+
+
 def host_matches(lane: dict) -> bool:
-    machine = platform.machine().lower()
-    arch_ok = lane["runtime_arch"] in (
-        ("aarch64", "arm64") if lane["runtime_arch"] == "aarch64" else ("x86_64", "amd64")
-    )
+    machine = normalize_arch(platform.machine())
+    arch_ok = normalize_arch(lane["runtime_arch"]) == machine
     termux = bool(os.environ.get("TERMUX_VERSION")) or "/com.termux/" in os.environ.get("PREFIX", "")
-    return platform.system().lower() == lane["runtime_os"] and machine in arch_ok and termux == bool(lane["termux"])
+    return platform.system().lower() == lane["runtime_os"] and arch_ok and termux == bool(lane["termux"])
 
 
 def run(argv, cwd: Path, env=None, timeout=600, capture=True):
@@ -61,7 +63,8 @@ def main() -> int:
     parser.add_argument("--skip-host-check", action="store_true")
     args = parser.parse_args()
     project = args.project.resolve()
-    lane = load_lane(project, args.lane)
+    resolved = load_lane(project, args.lane)
+    lane = resolved["lane"]
     if not args.skip_host_check and not host_matches(lane):
         raise SystemExit(
             f"lane {lane['name']} expects {lane['runtime_os']}/{lane['runtime_arch']}"
@@ -78,7 +81,7 @@ def main() -> int:
         print(f"ok: {name}", flush=True)
 
     version = run(["blood", "--version"], project).stdout.strip()
-    record("pinned Blood version matches lane", "0.0.24" in version, version)
+    record("pinned Blood version matches lane", resolved["version"] in version, version)
     check = run(["blood", "check", "--all-errors"], project, timeout=900)
     record("blood check --all-errors passes", check.returncode == 0)
     tests = [str(project / item) for item in lane["tests"]]
