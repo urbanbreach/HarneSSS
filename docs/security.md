@@ -62,7 +62,7 @@ Model shell commands are fenced on Linux x86-64 by a native Landlock + seccomp f
 - **Extension-free ask recheck:** an extension-free headless ask rechecks the extension lock during agent steps; if the lock appears after the initial snapshot, the sentinel aborts the step fail-closed before side effects.
 - **Curl fallback credentials:** the PTY curl fallback regression test verifies the mode-0600 provider header file is used and no secret appears in the child argv or environment.
 
-- **Unit-test fence hook:** Blood unit tests that spawn in-process extension sidecars set the explicit `HARNESS_TEST_FENCE_BYPASS=1` test flag because generated test binaries cannot dispatch wrapper markers. Production launchers never set it; operators must not set it.
+- **Test wrapper:** Blood unit tests that spawn in-process extension sidecars set `HARNESS_FENCE_WRAPPER` to the built `harness` binary because generated test binaries cannot dispatch wrapper markers; the wrapper still runs the Landlock+seccomp probe and applies the same fence (an invalid wrapper fails closed).
 
 ## Reporting
 

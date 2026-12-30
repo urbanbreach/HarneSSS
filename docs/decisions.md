@@ -2048,9 +2048,9 @@ host-context/action/UI/hook/SDK/Code Mode surface without deleting safety
 coverage or tests; the measured draft is 185,467 code lines across 459 files
 (production 128,744, tests 56,723; Blood 142,888, Python 40,574, Shell 1,043,
 C 962), leaving 4,533 lines of headroom. Measured static-musl full-z binaries
-are `harness` 2,762,024 B (cap 2,883,584; 68,248 headroom), `harness-runtime`
-6,485,800 B (cap 6,815,744; 194,840 headroom), and `harness-acp` 3,481,000 B
-(cap 3,670,016; 129,048 headroom); glibc-dynamic `harness-manager` is
+are `harness` 2,762,024 B (cap 2,883,584; 68,728 headroom), `harness-runtime`
+6,485,800 B (cap 6,815,744; 194,616 headroom), and `harness-acp` 3,481,000 B
+(cap 3,670,016; 129,496 headroom); glibc-dynamic `harness-manager` is
 4,456,232 B and `harness-native` 3,397,928 B (both recorded uncapped).
 `bench/gates.sh`, CI/release `HARNESS_LOC_LIMIT`, and the benchmarking,
 conformance, installation, README, and troubleshooting docs record the same
@@ -2083,26 +2083,26 @@ adds TUI customization parity, interactive extension UI/renderers, extension
 publisher signatures and a permission-derived sidecar fence, cloud token
 refresh and Bedrock reasoning/guardrail coverage, MCP secret-safe ingestion and
 private temp directories, SDK packaging/templates, and release consistency and
-attestation tooling. Measured LOC is **193,846 code lines across 484 files**
-(production 133,367, tests 60,479; Blood 146,965, Python 44,744, Shell 1,175,
-C 962), 6,155 below the 200,000 ceiling. The binary caps remain `harness`
+attestation tooling. Measured LOC is **193,848 code lines across 484 files**
+(production 133,364, tests 60,484; Blood 146,967, Python 44,744, Shell 1,175,
+C 962), 6,152 below the 200,000 ceiling. The binary caps remain `harness`
 2,883,584 B, `harness-acp` 3,670,016 B, and `harness-runtime` 6,815,744 B.
 
-**Measured final artifacts.** `harness` 2,815,336 B
-(`e1eb51fe0549bfb79b8e9c687971576c21240cb7a868cde4698bcdf88240f3fb`),
-`harness-runtime` 6,620,904 B
-(`09590a40f1c7385f070eb2cc8b2adbd09d90c6505254cf5a0d53243097d1fc7d`),
-`harness-acp` 3,540,968 B
-(`2220c0b3c9f3e87ef4cae5b83d038ed02e359b9f860bee8b9b4e8bcc75a88af1`),
-`harness-manager` 4,561,080 B
-(`a648ce9889f0f220d0901333fe7b2076b9931df5e399926816bf7b947c376058`),
-and `harness-native` 3,451,272 B
-(`2ad6f310143a3de8540b5e16334c75caa9d219762c0c6a1ef3cb53b87a6be2ee`).
+**Measured final artifacts.** `harness` 2,814,856 B
+(`fbd527e3df9557c5b92bd5fbecff275ae46a926974eed68017f8bfdb5ab14f73`),
+`harness-runtime` 6,621,128 B
+(`5031f249747410a21e845fd881edc03f958656ed978096cdf15b23e195eff5e8`),
+`harness-acp` 3,540,520 B
+(`19676cc1819766526114330dca2c4f1b77dea6ebec18d2207d918b8098e18dd3`),
+`harness-manager` 4,560,616 B
+(`b67df6807d4bf8497f6d2b4eb53ec3a1ce4672defaaa9d1c20a00dfebe6ab9d2`),
+and `harness-native` 3,450,856 B
+(`764f66ee52e563615bee7566fefce816c73aa509a70e5a35e98ba82de297c079`).
 The deterministic archive is `harness-0.1.0-linux-x86_64-v3.tar.gz` at
-19,744,485 bytes, SHA-256
-`ff32d7369dec1d7acdea72e642f55cd9830f373d4eb6e0a2f138fd83fd41e723`;
+19,742,693 bytes, SHA-256
+`57f3cc10b831c2b0d9e1efb5ac9f6b71d5ebf4134ab208bacb6749726e8d5681`;
 `release.lock` SHA-256 is
-`a3530c608bc51402306555ce948f49d5e76b545d08a5eadc0718fcf3d080f03c`.
+`63ffb3085dc06b4c1c6364a8992fc059b42958114ecba6bb6db339dce7d9144f`.
 
 **Verification.** Full release gate passed **96/96 records** under Blood
 0.0.28 (debug 1242/1242 with 875 executed and 367 cached, release 1233/1233,

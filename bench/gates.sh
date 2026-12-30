@@ -116,12 +116,12 @@ PY
 }
 run check blood check --all-errors
 run lint blood lint
+run build blood build --target x86_64-unknown-linux-musl --lto full --opt z harness.app.main -o harness
 run test-debug blood test --timeout 20
 run test-release blood test --release --timeout 20 --skip-tag vm
 run extension-flags-tests blood test app/extension_flags_tests.blood --timeout 20
 run extension-events-tests blood test app/extension_events_tests.blood --timeout 20
 run extension-extras-ui-tests blood test app/ui/extension_extras_tests.blood --timeout 20
-run build blood build --target x86_64-unknown-linux-musl --lto full --opt z harness.app.main -o harness
 run manager-build blood build --lto full --opt z harness.manager.main -o harness-manager
 run runtime-build blood build --target x86_64-unknown-linux-musl --lto full --opt z harness.runtime.main -o harness-runtime
 run acp-build blood build --target x86_64-unknown-linux-musl --lto full --opt z harness.acp.main -o harness-acp
