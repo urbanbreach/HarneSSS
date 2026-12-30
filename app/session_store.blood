@@ -27,8 +27,11 @@ pub struct SessionPaths {
 pub struct SessionMeta {
     pub cwd: str = ""
     pub name: str = ""
+    pub provider: str = ""
     pub model: str = ""
     pub thinking: str = ""
+    pub context_unknown: bool = false
+    pub context_tokens: u64 = 0u64
 }
 
 pub fn session_meta_path(paths: SessionPaths) -> str {
@@ -37,7 +40,7 @@ pub fn session_meta_path(paths: SessionPaths) -> str {
 }
 
 pub fn read_session_meta(paths: SessionPaths) -> SessionMeta needs { std.sys.Fs } {
-    let empty = SessionMeta { cwd: "", name: "", model: "", thinking: "" }
+    let empty = SessionMeta { cwd: "", name: "", provider: "", model: "", thinking: "" }
     let path = session_meta_path(paths)
     let bytes: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded_nofollow(path, 4096u64)
     let .Some(raw) = bytes else { return empty }
@@ -161,6 +164,9 @@ pub struct SessionStore {
     priv batches_since_snapshot: u64
     priv deltas: Vec<SessionDelta>
     priv secrets: Vec<str>
+    priv id_sources: Vec<str>
+    priv id_mapped: Vec<str>
+    priv needs_scrub: bool
     priv enabled: bool
     priv tree: Vec<harness.session.TreeEntry>
     priv leaf: str
@@ -184,6 +190,9 @@ priv fn session_store(move log: str, move snapshot: str, move secrets: Vec<str>)
         batches_since_snapshot: 0u64,
         deltas: [],
         secrets,
+        id_sources: [],
+        id_mapped: [],
+        needs_scrub: false,
         enabled: true,
         tree: [],
         leaf: "",
@@ -221,6 +230,189 @@ pub fn SessionStore.snapshot_path(store: SessionStore) -> str {
 
 pub fn SessionStore.secrets(store: SessionStore) -> [str] {
     store.secrets.view_of()
+}
+
+priv fn rewrite_redacted_snapshot(store: SessionStore) -> bool needs { std.sys.Fs, std.os.Libc } {
+    if !store.enabled || store.snapshot_path.is_empty() || store.log_path.is_empty() { return false }
+    let stat: Option<std.sys.Stat> = try {
+        Option.Some(std.sys.Fs.lstat(store.snapshot_path.clone())?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    let .Some(info) = stat else { return false }
+    if !(info.kind is std.sys.FileKind.File) { return false }
+    let opened: Option<(SessionStore, Option<harness.session.AgentState>)> = try {
+        Option.Some(SessionStore.open(store.log_path.clone(), store.snapshot_path.clone(), store.secrets.clone())?)
+    } catch {
+        _ => Option.None,
+    }
+    let .Some((_disk_store, state_opt)) = opened else { return false }
+    let .Some(state) = state_opt else { return false }
+    if !store.tree.is_empty() {
+        state.tree = clone_tree(store.tree.view_of())
+        state.leaf = store.leaf.clone()
+        match harness.session.branch_messages(state.tree.view_of(), state.leaf.clone()) {
+            .Some(messages) => state.messages = messages,
+            .None => (),
+        }
+    } else if !store.leaf.is_empty() {
+        state.leaf = store.leaf.clone()
+    }
+    state.router_state = store.router_state.clone()
+    state.custom_entries = store.custom_entries.clone()
+    state.custom_messages = store.custom_messages.clone()
+    state.session_name = store.extension_session_name.clone()
+    state.labels = store.labels.clone()
+    let state = harness.session.redact_agent_state(state, store.secrets.view_of())
+    let encoded = harness.session.encode_agent_state(state)
+    let payload = session_envelope(b"A"[0], encoded.view_of())
+    let written: Option<bool> = try {
+        let dir_path: str = std.path.parent(store.log_path.clone()) ?? "."
+        let leaf: str = std.path.file_name(store.log_path.clone()) ?? "session.log"
+        let temp_leaf = "${leaf}.redacted"
+        let temp_path = std.path.join(dir_path, temp_leaf.clone())
+        let _: Option<()> = try {
+            std.sys.Fs.remove(temp_path.clone())?
+            Option.Some(())
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        let session_dir = harness.session.open_session_dir(store.log_path.clone())?
+        defer harness.tools.close_dir(move session_dir)
+        harness.session.append_payload_at(session_dir, temp_leaf.clone(), store.log_path.clone(), 1u64, payload.view_of())?
+        std.sys.Fs.rename(temp_path, store.log_path.clone())?
+        harness.session.write_snapshot(store.snapshot_path.clone(), store.log_path.clone(), encoded.view_of())?
+        let keep_side = if payload.len() > harness.session.SIDE_FILE_THRESHOLD {
+            let identity = std.text.fmt_hex_u64(std.hash.crc32c(std.bytes.of_str(store.log_path.clone())).to_u64(), 8u64)
+            let checksum = std.text.fmt_hex_u64(std.hash.crc32c(payload.view_of()).to_u64(), 8u64)
+            "payload-${identity}-1-${checksum}.blob"
+        } else {
+            ""
+        }
+        let listed: Option<Vec<std.sys.DirEntry>> = try {
+            Option.Some(std.sys.Fs.list(dir_path.clone())?)
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        match listed {
+            .Some(entries) => for entry in entries.view_of() {
+                if entry.kind is std.sys.FileKind.File && entry.name.starts_with("payload-") && entry.name.ends_with(".blob") && (keep_side.is_empty() || entry.name != keep_side) {
+                    let stale = std.path.join(dir_path.clone(), entry.name.clone())
+                    let _: Option<()> = try {
+                        std.sys.Fs.remove(stale)?
+                        Option.Some(())
+                    } catch {
+                        std.sys.IoError { .. } => Option.None,
+                    }
+                }
+            },
+            .None => (),
+        }
+        Option.Some(true)
+    } catch {
+        _ => Option.None,
+    }
+    written == Option.Some(true)
+}
+
+/// Perform the deferred on-disk scrub for stores opened with secrets.
+pub fn SessionStore.scrub_if_needed(move store: SessionStore) -> SessionStore needs { std.sys.Fs, std.os.Libc } {
+    if !store.enabled || !store.needs_scrub { return store }
+    let values = Vec.new<str>()
+    for value in store.secrets.view_of() { values.push(value.clone()) }
+    with_secrets(move store, values.view_of())
+}
+
+/// Update the active virtual-router cursor and persist it immediately so an
+/// offline refusal still advances the branch to a later local route.
+pub fn SessionStore.persist_router_state(move store: SessionStore, value: str) -> (SessionStore, bool) needs { std.sys.Fs, std.os.Libc } {
+    if !value.is_empty() && !harness.session.valid_router_state(value) { return (store, false) }
+    store.router_state = value.clone()
+    if store.enabled && !store.snapshot_path.is_empty() && !store.tree.is_empty() {
+        if rewrite_redacted_snapshot(store) {
+            store.sequence = 1u64
+            store.batches_since_snapshot = 0u64
+            store.deltas.clear()
+            store.needs_scrub = false
+        }
+    }
+    (store, true)
+}
+
+/// Merge newly loaded credentials into the redaction set while retaining
+/// prior secrets so previously captured session data remains redacted.
+pub fn SessionStore.with_secrets(move store: SessionStore, secrets: [str]) -> SessionStore needs { std.sys.Fs, std.os.Libc } {
+    let learned = false
+    for value in secrets {
+        if !value.is_empty() && !store.secrets.contains(value.clone()) {
+            store.secrets.push(value.clone())
+            learned = true
+        }
+    }
+    let should_scrub = learned || store.needs_scrub
+    if should_scrub {
+        let prior_ids = Vec.new<str>()
+        for entry in store.tree.view_of() { prior_ids.push(entry.message.id.clone()) }
+        let view = extension_state_view(store)
+        let redacted = harness.session.redact_agent_state(move view, store.secrets.view_of())
+        store.tree = clone_tree(redacted.tree.view_of())
+        store.leaf = redacted.leaf.clone()
+        store.router_state = redacted.router_state.clone()
+        store.custom_entries = redacted.custom_entries.clone()
+        store.custom_messages = redacted.custom_messages.clone()
+        store.extension_session_name = redacted.session_name.clone()
+        store.labels = redacted.labels.clone()
+        let live_ids = tree_message_ids(store.tree.view_of(), store.secrets.view_of())
+        let renamed = Vec.new<str>()
+        if prior_ids.len() == store.tree.len() {
+            for index in 0..prior_ids.len() {
+                let old_id = prior_ids[index].clone()
+                let new_id = store.tree[index].message.id.clone()
+                if !old_id.is_empty() && old_id != new_id && !new_id.is_empty() {
+                    renamed.push(old_id)
+                    renamed.push(new_id)
+                }
+            }
+        }
+        let kept_sources = Vec.new<str>()
+        let kept_mapped = Vec.new<str>()
+        for index in 0..store.id_sources.len() {
+            let source = store.id_sources[index].clone()
+            let mapped = store.id_mapped[index].clone()
+            let followed = mapped.clone()
+            for at in 0..renamed.len() / 2u64 {
+                if renamed[at * 2u64] == mapped { followed = renamed[at * 2u64 + 1u64].clone() }
+            }
+            if live_ids.contains(followed.clone()) && !kept_sources.contains(source.clone()) {
+                kept_sources.push(source)
+                kept_mapped.push(followed)
+            }
+        }
+        store.id_sources = kept_sources
+        store.id_mapped = kept_mapped
+        if prior_ids.len() == store.tree.len() {
+            for index in 0..prior_ids.len() {
+                let old_id = prior_ids[index].clone()
+                let new_id = store.tree[index].message.id.clone()
+                if !old_id.is_empty() && old_id != new_id && !store.id_sources.contains(old_id.clone()) && !new_id.is_empty() {
+                    store.id_sources.push(old_id)
+                    store.id_mapped.push(new_id)
+                }
+            }
+        }
+        seed_redacted_aliases(mut store)
+        if store.enabled {
+            if rewrite_redacted_snapshot(store) {
+                store.sequence = 1u64
+                store.batches_since_snapshot = 0u64
+                store.deltas.clear()
+                store.needs_scrub = false
+            }
+        } else {
+            store.needs_scrub = false
+        }
+    }
+    store
 }
 
 /// Select a persisted in-file tree leaf for the next turn. Rejects unknown or
@@ -449,7 +641,9 @@ pub fn SessionStore.open_beneath(log_dir: std.os.DirFd, log: str, snapshot: str,
         }
     }
     state = harness.session.ensure_agent_tree(move state)?
+    state = harness.session.redact_agent_state(move state, secrets.view_of())
     let store = session_store(log.clone(), snapshot.clone(), move secrets)
+    store.needs_scrub = !store.secrets.is_empty()
     store.sequence = last_sequence
     store.tree = clone_tree(state.tree.view_of())
     store.leaf = state.leaf.clone()
@@ -464,6 +658,7 @@ pub fn SessionStore.open_beneath(log_dir: std.os.DirFd, log: str, snapshot: str,
     store.log_offset = log_offset
     store.end_offset = end_offset
     store.tail_bytes = tail_bytes
+    seed_redacted_aliases(mut store)
     (store, .Some(state))
 }
 
@@ -478,6 +673,7 @@ priv fn extension_state_view(store: SessionStore) -> harness.session.AgentState 
         uncertain: [],
         tree: store.tree.clone(),
         leaf: store.leaf.clone(),
+        router_state: store.router_state.clone(),
         custom_entries: store.custom_entries.clone(),
         custom_messages: store.custom_messages.clone(),
         session_name: store.extension_session_name.clone(),
@@ -572,6 +768,54 @@ pub fn SessionStore.initialize(move store: SessionStore, agent: harness.agent.Ag
     store
 }
 
+priv fn store_alias_lookup(store: SessionStore, id: str) -> Option<str> {
+    for index in 0..store.id_sources.len() {
+        if store.id_sources[index] == id { return .Some(store.id_mapped[index].clone()) }
+    }
+    .None
+}
+
+priv fn tree_message_ids(tree: [harness.session.TreeEntry], secrets: [str]) -> Vec<str> {
+    let out = Vec.new<str>()
+    for entry in tree {
+        if !entry.message.id.is_empty() && !out.contains(entry.message.id.clone()) {
+            out.push(harness.session.redact_text(entry.message.id.clone(), secrets))
+        }
+    }
+    out
+}
+
+priv fn seed_redacted_aliases(mut store: SessionStore) {
+    for entry in store.tree.view_of() {
+        let id = entry.message.id.clone()
+        if id.is_empty() || !id.contains("[REDACTED]") { continue }
+        if store.id_sources.contains(id.clone()) || store.id_mapped.contains(id.clone()) { continue }
+        store.id_sources.push(id.clone())
+        store.id_mapped.push(id)
+    }
+}
+
+priv fn map_store_operations(mut store: SessionStore, move operations: Vec<harness.session.Operation>, existing_ids: [str]) -> Vec<harness.session.Operation> {
+    let out = Vec.new<harness.session.Operation>()
+    for operation in move operations {
+        let original_id = operation.id.clone()
+        match store_alias_lookup(store, original_id) {
+            .Some(mapped) => out.push(harness.session.redact_operation_with_id(move operation, store.secrets.view_of(), mapped)),
+            .None => {
+                let (source, alias) = harness.session.redact_id_unique(original_id.clone(), store.secrets.view_of(), existing_ids)
+                if source.is_empty() {
+                    out.push(harness.session.redact_operation_with_id(move operation, store.secrets.view_of(), original_id))
+                } else {
+                    store.id_sources.push(source)
+                    store.id_mapped.push(alias.clone())
+                    out.push(harness.session.redact_operation_with_id(move operation, store.secrets.view_of(), alias))
+                }
+            },
+        }
+    }
+    out
+}
+
 pub fn SessionStore.record(move store: SessionStore, agent: harness.agent.Agent) -> SessionStore {
     if !store.enabled { return store }
     let messages = harness.agent.Agent.messages(agent)
@@ -579,9 +823,30 @@ pub fn SessionStore.record(move store: SessionStore, agent: harness.agent.Agent)
         let message = messages[store.message_count].clone()
         let node = harness.session.tree_node_for(store.tree.view_of(), store.leaf, message.clone())
         node.router_state = store.router_state.clone()
+        let existing_ids = tree_message_ids(store.tree.view_of(), store.secrets.view_of())
+        let original_id = message.id.clone()
+        match store_alias_lookup(store, original_id) {
+            .Some(mapped) => node.message = harness.session.redact_message_with_id(message.clone(), store.secrets.view_of(), mapped),
+            .None => {
+                let (redacted_message, source, alias) = harness.session.redact_message_unique(message.clone(), store.secrets.view_of(), existing_ids.view_of())
+                node.message = redacted_message
+                if !source.is_empty() {
+                    store.id_sources.push(source)
+                    store.id_mapped.push(alias)
+                }
+            },
+        }
         store.leaf = node.id.clone()
-        store.tree.push(harness.session.redact_tree_entry(node.clone(), store.secrets.view_of()))
-        store.deltas.push(session_delta(agent, move node, store.leaf.clone()))
+        store.tree.push(harness.session.TreeEntry {
+            id: node.id.clone(),
+            parent: node.parent.clone(),
+            message: node.message.clone(),
+            router_state: harness.session.redact_router_state_text(store.router_state.clone(), store.secrets.view_of()),
+        })
+        let delta = session_delta(agent, move node, store.leaf.clone())
+        delta.pending = map_store_operations(mut store, move delta.pending, existing_ids.view_of())
+        delta.uncertain = map_store_operations(mut store, move delta.uncertain, existing_ids.view_of())
+        store.deltas.push(delta)
         store.message_count += 1u64
     }
     store
@@ -618,6 +883,13 @@ pub fn SessionStore.flush(move store: SessionStore, agent: harness.agent.Agent, 
             } else {
                 base.tree = clone_tree(store.tree.view_of())
                 base.leaf = store.leaf.clone()
+                match harness.session.branch_messages(base.tree.view_of(), base.leaf.clone()) {
+                    .Some(messages) => base.messages = messages,
+                    .None => (),
+                }
+                let existing_ids = tree_message_ids(base.tree.view_of(), store.secrets.view_of())
+                base.pending = map_store_operations(mut store, move base.pending, existing_ids.view_of())
+                base.uncertain = map_store_operations(mut store, move base.uncertain, existing_ids.view_of())
                 let state = harness.session.redact_agent_state_preserving_tree(move base, store.secrets.view_of())
                 let encoded = harness.session.encode_agent_state(state)
                 harness.session.write_snapshot(store.snapshot_path, store.log_path, encoded.view_of())?

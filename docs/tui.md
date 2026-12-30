@@ -11,9 +11,10 @@ paste, clipboard, modes, image entry, and terminal setup are documented in
 
 - `harness tui` starts the alternate-screen fullscreen UI with mouse tracking.
   When no valid provider/model credentials are configured yet (for example a
-  fresh profile), it opens in a setup state with a status row instead of
-  failing: run `/login` to authenticate a provider, then `/model` to choose a
-  model. Hard configuration errors still fail closed before the UI starts.
+  fresh profile), it opens in a setup state with a warning notice above the
+  composer instead of failing: run `/login` to authenticate a provider, then
+  `/model` to choose a model. The notice clears once setup completes. Hard
+  configuration errors still fail closed before the UI starts.
 - `harness tui --regular` (alias `--inline`) starts the inline UI with a
   bounded 16-row frame and no alternate screen or mouse tracking.
 - `harness tui --fake` uses the deterministic local provider for offline
@@ -26,23 +27,28 @@ paste, clipboard, modes, image entry, and terminal setup are documented in
 
 Startup/banner (`HarneSSS` wordmark, version, hint line, expandable help and
 loaded resource sections), transcript rows (user, assistant markdown, thinking,
-tool call/result with diff coloring and collapse hint, permission prompt,
+tool call/result titled with the tool name and call path/command plus diff
+coloring and collapse hint, permission prompt,
 error, status), composer (multiline, undo/redo, history, external editor,
 selection/copy/paste, pending image chip), autocomplete (slash commands,
 extension commands/arguments, prompts, skills, `@files`), queue/steering
 indicators, spinner/status, footer (cwd, branch, session, model, thinking,
-context/token/cost usage and active permission mode), notices, transcript search, scrollbar, copy,
-help/hotkeys/changelog/session info, and error rows.
+current-context occupancy, cumulative token/cache/cost totals and active
+permission mode), notices, transcript search, scrollbar, copy,
+help/hotkeys/changelog/session info, and error rows. Menu surfaces show their
+own notices, titles, and action-specific hints, and `/hotkeys` lists every active
+chord alternative (including `unbound` actions) from the loaded keybinding matrix.
 
 ## Pickers and overlays
 
 - `/model` — current/scoped models plus catalog chat models for authenticated
   providers, with context/output limits, reasoning/image flags,
   pricing/cache/compat/request caps, and auth hints; accepts exact IDs,
-  provider/id, fuzzy names, and `:thinking` suffixes. Selecting a model from
-  another authenticated provider switches provider and persists the
-  provider/model selection in `config.json` (mode 0600); selecting the first
-  model after login completes setup.
+  provider/id, fuzzy names, and `:thinking` suffixes. Selecting a model
+  persists the provider/model selection in `config.json` (mode 0600), both for
+  same-provider switches and for switching to another authenticated provider;
+  selecting the first model after login completes setup. Same-provider switches
+  reload pricing, context window, and thinking metadata in place.
 - `/thinking` — supported thinking levels for the active model with
   descriptions; cycling and `/thinking LEVEL` only accept levels the model
   supports, and unsupported requests clamp to the nearest supported level.

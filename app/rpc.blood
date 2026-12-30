@@ -1049,12 +1049,17 @@ priv fn rpc_write_branch_meta(paths: SessionPaths, parent: str, kind: str) -> bo
     harness.tools.atomic_private_write_quiet(path, payload, 384u32, false, false)
 }
 
-priv fn rpc_write_session_meta(paths: SessionPaths, workspace: str, display_name: str, config: harness.provider.ProviderConfig) -> bool needs { std.sys.Fs, std.os.Libc } {
+priv fn rpc_write_session_meta(paths: SessionPaths, workspace: str, display_name: str, config: harness.provider.ProviderConfig) -> bool needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let existing = read_session_meta(paths)
+    let (provider_name, model_name) = harness.app.session_meta_selection(workspace.clone(), config.clone())
     write_session_meta(paths, SessionMeta {
         cwd: workspace.clone(),
         name: display_name.clone(),
-        model: harness.provider.ProviderConfig.model(config),
+        provider: provider_name,
+        model: model_name,
         thinking: config.thinking.clone(),
+        context_unknown: existing.context_unknown,
+        context_tokens: existing.context_tokens,
     })
 }
 
@@ -1237,9 +1242,9 @@ priv fn rpc_decode_command(line: str) -> Option<RpcCommand> {
 
 // ---------- provider/config setup -----------------------------------------
 
-priv fn rpc_turn_config(workspace: str, requested_thinking: str, system_override: Option<str>, append_system: Option<str>, no_context_files: bool, context: str, router_state: str, no_skills: bool, explicit_skills: [str]) -> Result<(harness.provider.ProviderConfig, str), std.sys.IoError> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
+priv fn rpc_turn_config(workspace: str, requested_thinking: str, system_override: Option<str>, append_system: Option<str>, no_context_files: bool, context: str, router_state: str, no_skills: bool, explicit_skills: [str], offline: bool) -> Result<(harness.provider.ProviderConfig, str), std.sys.IoError> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
     let routed_result: Result<(harness.provider.ProviderConfig, str), std.sys.IoError> = try {
-        Result.Ok(load_provider_for_turn(workspace.clone(), context, router_state)?)
+        Result.Ok(load_provider_for_turn_policy(workspace.clone(), context, router_state, offline)?)
     } catch {
         std.sys.IoError { kind, path } => Result.Err(std.sys.io(kind, path)),
     }
@@ -1365,6 +1370,18 @@ priv fn rpc_start_agent_with_contexts(config: harness.provider.ProviderConfig, w
     }
 }
 
+priv fn rpc_update_context_meta(store: SessionStore, workspace: str, context_unknown: bool, context_tokens: u64) needs { std.sys.Fs, std.os.Libc } {
+    let log_path = store.log_path()
+    if log_path.is_empty() { return }
+    let paths = SessionPaths { log: log_path, snapshot: store.snapshot_path() }
+    let existing = read_session_meta(paths)
+    let cwd = if existing.cwd.is_empty() { workspace.clone() } else { existing.cwd.clone() }
+    let name = existing.name.clone()
+    let model = existing.model.clone()
+    let thinking = existing.thinking.clone()
+    let _ = write_session_meta(paths, SessionMeta { cwd, name, provider: existing.provider.clone(), model, thinking, context_unknown, context_tokens })
+}
+
 priv fn rpc_run_prompt(config: harness.provider.ProviderConfig, workspace: str, move prompt: str, move images: Vec<harness.provider.ImageBlock>, move contexts: Vec<str>, approve_all: bool, move store: SessionStore, move resume_state: Option<harness.session.AgentState>, initialized: bool, secrets: [str], input: std.sync.Channel<RpcInput>, mut control: RpcControl) -> (Option<harness.session.AgentState>, SessionStore, bool, bool, str) needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
     let pre_aborted = control.aborted || harness.app.extension_action_take_abort(workspace.clone())
     control.aborted = false
@@ -1438,9 +1455,12 @@ priv fn rpc_run_prompt(config: harness.provider.ProviderConfig, workspace: str, 
             },
             .Usage { input: usage_in, output, cache_read, cache_write } => {
                 let _ = cli_write_line(cli_usage_line(config, usage_in, output, cache_read, cache_write))
+                let context_tokens = if harness.provider.ProviderConfig.cache_in_input(config.clone()) { usage_in + output } else { usage_in + output + cache_read + cache_write }
+                rpc_update_context_meta(runtime.store.clone(), workspace.clone(), false, context_tokens)
             },
             .Compaction { reason, summary_upto, changed } => {
                 let _ = cli_write_line(cli_compaction_line(reason, summary_upto, changed, secrets))
+                if changed { rpc_update_context_meta(runtime.store.clone(), workspace.clone(), true, 0u64) }
             },
             .Permission { action, .. } => {
                 if approve_all {
@@ -1458,7 +1478,7 @@ priv fn rpc_run_prompt(config: harness.provider.ProviderConfig, workspace: str, 
                     break
                 }
             },
-            .ToolResult { name, content } => {
+            .ToolResult { name, content, .. } => {
                 let _ = cli_write_line(cli_tool_result_line(name, content, secrets))
             },
             .Done { text } => {
@@ -2226,22 +2246,23 @@ pub fn rpc_main(args: [str]) -> u8 needs { std.sys.Env, std.sys.Process, std.sys
             },
         }
     }
-    let startup = cli_load_provider_config(fake, workspace.clone(), false, no_session, session_name.clone(), resume, session_dir.clone())
+    let virtual_mode = !fake && harness.app.configured_virtual_selection(workspace.clone()) is .Some(_)
+    let startup = cli_load_provider_config(fake, workspace.clone(), virtual_mode, no_session, session_name.clone(), resume, session_dir.clone(), resources.offline)
     let .Some(start) = startup else { return 1u8 }
     let config = start.config
     if cli_finish_provider_config(mut config, thinking, prompts, resources, tool_filters, workspace.clone(), session_name.clone(), "") is .Some(code) {
         return code
     }
     config = apply_permission_mode_override(config, permission_options, approve_all)
-    let secrets: Vec<str> = harness.provider.ProviderConfig.secrets(config) ?? Vec.new<str>()
+    let secrets: Vec<str> = harness.app.redaction_secrets_for_config(config.clone()) ?? Vec.new<str>()
     let opened = open_session_at(session_name.clone(), resume, session_dir.clone(), secrets.clone())
     let .Some((initial_store, initial_resume)) = opened else {
         std.sys.Stdio.eprintln("session open failed or session state does not match --resume")
         return 1u8
     }
-    let store = initial_store
+    let store = initial_store.scrub_if_needed()
     let resume_state = initial_resume
-    let virtual_base = !fake && harness.app.configured_virtual_selection(workspace.clone()) is .Some(_)
+    let virtual_base = virtual_mode
     let session_label = match session_name {
         .Some(value) => value.clone(),
         .None => "",
@@ -2275,7 +2296,7 @@ pub fn rpc_main(args: [str]) -> u8 needs { std.sys.Env, std.sys.Process, std.sys
         let task = fork {
             rpc_reader_loop(input)
         }
-        code = rpc_server_loop(mut config, workspace, mut session_label, session_dir, no_session, virtual_base, prompts.system.clone(), prompts.append.clone(), resources.no_skills, resources.no_prompt_templates, resources.no_extensions, resources.no_themes, resources.explicit_skills.clone(), resources.explicit_prompt_templates.clone(), mut steering_mode, mut follow_up_mode, mut auto_compaction, mut auto_retry, mut extension_interactive, mut ui_counter, mut initialized, mut last_text, mut store, mut resume_state, secrets, approve_all, input, mut control)
+        code = rpc_server_loop(mut config, workspace, mut session_label, session_dir, no_session, virtual_base, prompts.system.clone(), prompts.append.clone(), resources.no_skills, resources.no_prompt_templates, resources.no_extensions, resources.no_themes, resources.explicit_skills.clone(), resources.explicit_prompt_templates.clone(), mut steering_mode, mut follow_up_mode, mut auto_compaction, mut auto_retry, mut extension_interactive, mut ui_counter, mut initialized, mut last_text, mut store, mut resume_state, secrets, approve_all, resources.offline, input, mut control)
         input.close()
         std.tasks.Task.join_ok(move task)
     }
@@ -2392,11 +2413,25 @@ pub fn rpc_compact_session(move config: harness.provider.ProviderConfig, workspa
     let (next_agent, compacted) = harness.agent.Agent.compact_now_with_hooks(move agent, instructions, { event, payload => harness.app.extension_hook_decision_in(workspace.clone(), event, payload, approved) })
     let snapshot = harness.agent.Agent.snapshot(next_agent)
     let next_store = store.record(next_agent)
-    let (flushed_store, _ok) = next_store.flush(next_agent, true)
+    let (flushed_store, ok) = next_store.flush(next_agent, true)
     let summary_upto = snapshot.summary_upto
     harness.agent.Agent.close(move next_agent)
-    let merged = rpc_merge_compaction_state(.Some(previous), snapshot)
-    (flushed_store, .Some(merged), compacted, summary_upto)
+    if compacted && ok {
+        let merged = rpc_merge_compaction_state(.Some(previous.clone()), snapshot)
+        let log_path = flushed_store.log_path()
+        if !log_path.is_empty() {
+            let paths = harness.app.SessionPaths { log: log_path, snapshot: flushed_store.snapshot_path() }
+            let existing = read_session_meta(paths)
+            let cwd = if existing.cwd.is_empty() { workspace } else { existing.cwd.clone() }
+            let name = existing.name.clone()
+            let model = existing.model.clone()
+            let thinking = existing.thinking.clone()
+            let _ = write_session_meta(paths, SessionMeta { cwd, name, provider: existing.provider.clone(), model, thinking, context_unknown: true, context_tokens: 0u64 })
+        }
+        (flushed_store, .Some(merged), true, summary_upto)
+    } else {
+        (flushed_store, .Some(previous), false, summary_upto)
+    }
 }
 
 priv fn rpc_action_fail(move action: ExtensionActionRequest, move message: str, secrets: [str]) needs { std.sys.Stdio } {
@@ -2491,7 +2526,7 @@ priv fn rpc_drain_extension_actions(mut config: harness.provider.ProviderConfig,
             let paths = SessionPaths { log: log_path.clone(), snapshot: store.snapshot_path() }
             let existing = read_session_meta(paths)
             let cwd_value = if existing.cwd.is_empty() { workspace.clone() } else { existing.cwd.clone() }
-            let meta = SessionMeta { cwd: cwd_value, name: name.clone(), model: existing.model.clone(), thinking: existing.thinking.clone() }
+            let meta = SessionMeta { cwd: cwd_value, name: name.clone(), provider: existing.provider.clone(), model: existing.model.clone(), thinking: existing.thinking.clone(), context_unknown: existing.context_unknown, context_tokens: existing.context_tokens }
             if !write_session_meta(paths, meta) {
                 rpc_action_fail(move request, "session metadata write failed", secrets)
                 continue
@@ -2721,7 +2756,7 @@ priv fn rpc_drain_extension_actions(mut config: harness.provider.ProviderConfig,
     }
 }
 
-priv fn rpc_server_loop(mut config: harness.provider.ProviderConfig, workspace: str, mut session_label: str, session_dir: Option<str>, no_session: bool, virtual_base: bool, system_override: Option<str>, append_system: Option<str>, no_skills: bool, no_prompt_templates: bool, no_extensions: bool, no_themes: bool, explicit_skills: Vec<str>, explicit_prompt_templates: Vec<str>, mut steering_mode: str, mut follow_up_mode: str, mut auto_compaction: bool, mut auto_retry: bool, mut extension_interactive: bool, mut ui_counter: u64, mut initialized: bool, mut last_text: str, mut store: SessionStore, mut resume_state: Option<harness.session.AgentState>, secrets: Vec<str>, approve_all: bool, input: std.sync.Channel<RpcInput>, mut control: RpcControl) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+priv fn rpc_server_loop(mut config: harness.provider.ProviderConfig, workspace: str, mut session_label: str, session_dir: Option<str>, no_session: bool, virtual_base: bool, system_override: Option<str>, append_system: Option<str>, no_skills: bool, no_prompt_templates: bool, no_extensions: bool, no_themes: bool, explicit_skills: Vec<str>, explicit_prompt_templates: Vec<str>, mut steering_mode: str, mut follow_up_mode: str, mut auto_compaction: bool, mut auto_retry: bool, mut extension_interactive: bool, mut ui_counter: u64, mut initialized: bool, mut last_text: str, mut store: SessionStore, mut resume_state: Option<harness.session.AgentState>, secrets: Vec<str>, approve_all: bool, offline: bool, input: std.sync.Channel<RpcInput>, mut control: RpcControl) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
     loop {
         rpc_drain_extension_actions(mut config, workspace.clone(), mut session_label, no_session, no_extensions, mut store, mut resume_state, mut initialized, mut last_text, secrets.view_of(), approve_all, mut control)
         let next: Option<RpcInput> = if !control.pending.is_empty() {
@@ -2779,10 +2814,31 @@ priv fn rpc_server_loop(mut config: harness.provider.ProviderConfig, workspace: 
                 } else {
                     store.router_state()
                 }
-                let routed = rpc_turn_config(workspace.clone(), config.thinking.clone(), system_override.clone(), append_system.clone(), false, context, branch_state, no_skills, explicit_skills.view_of())
+                if offline && !harness.app.provider_turn_is_local(workspace.clone(), .Some(context.clone()), .Some(branch_state.clone())) {
+                    if !no_session {
+                        match harness.app.provider_turn_next_router_state(workspace.clone(), .Some(context), .Some(branch_state)) {
+                            .Some(next_state) => {
+                                let (advanced_store, _) = store.clone().persist_router_state(next_state)
+                                store = advanced_store
+                            },
+                            .None => (),
+                        }
+                    }
+                    let _ = cli_write_line(rpc_response("prompt_run", id.clone(), false, "", "offline mode refuses a non-local provider", secrets.view_of()))
+                    continue
+                }
+                let routed = rpc_turn_config(workspace.clone(), config.thinking.clone(), system_override.clone(), append_system.clone(), false, context, branch_state, no_skills, explicit_skills.view_of(), offline)
                 match routed {
                     .Ok(pair) => {
                         let (next_config, next_router_state) = pair
+                        if offline && !harness.app.provider_config_is_local(next_config.clone()) {
+                            if !no_session {
+                                let (advanced_store, _) = store.clone().persist_router_state(next_router_state.clone())
+                                store = advanced_store
+                            }
+                            let _ = cli_write_line(rpc_response("prompt_run", id.clone(), false, "", "offline mode refuses a non-local provider", secrets.view_of()))
+                            continue
+                        }
                         harness.app.copy_tool_filter(mut next_config, config.clone())
                         next_config = harness.provider.ProviderConfig.with_permission_mode(next_config, config.permission_mode)
                         harness.app.filter_instruction_resources_with_explicit(mut next_config, no_skills, no_prompt_templates, no_extensions, no_themes, explicit_skills.len() > 0u64)
@@ -2899,7 +2955,7 @@ priv fn rpc_server_loop(mut config: harness.provider.ProviderConfig, workspace: 
                 }
                 let existing = read_session_meta(paths)
                 let event = "{\"type\":\"session_info_changed\",\"name\":${std.json.encode<str>(command.name.clone())}}\n"
-                let _ = write_session_meta(paths, SessionMeta { cwd: existing.cwd, name: command.name.clone(), model: existing.model.clone(), thinking: existing.thinking.clone() })
+                let _ = write_session_meta(paths, SessionMeta { cwd: existing.cwd, name: command.name.clone(), provider: existing.provider.clone(), model: existing.model.clone(), thinking: existing.thinking.clone(), context_unknown: existing.context_unknown, context_tokens: existing.context_tokens })
                 let _ = cli_write_line(event)
             }
             rpc_emit_session_info_changed(session_label.clone(), command.name.clone(), workspace.clone(), rpc_hooks_approved(approve_all, config.clone()))
@@ -3232,7 +3288,7 @@ priv fn rpc_server_loop(mut config: harness.provider.ProviderConfig, workspace: 
             let previous_label = session_label.clone()
             let loaded_text = rpc_last_assistant_text(next_state, secrets.view_of())
             session_label = target_label.clone()
-            store = pair.0
+            store = pair.0.scrub_if_needed()
             resume_state = .Some(next_state)
             initialized = false
             last_text = loaded_text

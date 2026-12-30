@@ -18,7 +18,7 @@ pub enum AgentEvent {
     Usage { input: u64, output: u64, cache_read: u64, cache_write: u64 }
     Compaction { reason: str, summary_upto: u64, changed: bool }
     Permission { id: str, action: str }
-    ToolResult { name: str, content: str }
+    ToolResult { name: str, content: str, arguments: str }
     Done { text: str }
     Error { message: str }
     Cancelled
@@ -104,8 +104,10 @@ pub struct Agent {
     pub overflow_retried: bool = false
     pub pending_done: Option<str> = .None
     pub pending_event: Option<AgentEvent> = .None
+    pub history_secrets: Vec<str> = []
     pub context_summary: str = ""
     pub summary_upto: u64 = 0u64
+    pub compaction_failed_upto: u64 = 0u64
     pub branch_summary: str = ""
     pub branch_files: Vec<str> = []
     pub hook_session_started: bool = false
@@ -792,13 +794,37 @@ priv fn compact_context(move messages: Vec<harness.provider.Message>, budget_byt
     out
 }
 
-priv fn redacted_history(agent: Agent) -> Vec<harness.provider.Message> needs { std.sys.Fs } fails { std.sys.IoError } {
-    let secrets = harness.provider.ProviderConfig.secrets(agent.config)?
-    let out = Vec.new<harness.provider.Message>()
-    for message in agent.messages.view_of() {
-        out.push(harness.session.redact_message(message.clone(), secrets.view_of()))
+priv fn agent_secrets(agent: Agent) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let current = harness.provider.ProviderConfig.secrets(agent.config)?
+    let secrets = Vec.new<str>()
+    for value in agent.history_secrets.view_of() {
+        if !value.is_empty() && !secrets.contains(value.clone()) { secrets.push(value.clone()) }
     }
-    out
+    for value in current.view_of() {
+        if !value.is_empty() && !secrets.contains(value.clone()) { secrets.push(value.clone()) }
+    }
+    secrets
+}
+
+priv fn redacted_history(agent: Agent) -> Vec<harness.provider.Message> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let secrets = agent_secrets(agent)?
+    let raw = Vec.new<harness.provider.Message>()
+    for message in agent.messages.view_of() {
+        raw.push(message.clone())
+    }
+    harness.session.redact_message_list(move raw, secrets.view_of())
+}
+
+pub fn Agent.with_history_secrets(move agent: Agent, secrets: [str]) -> Agent {
+    let merged = Vec.new<str>()
+    for value in agent.history_secrets.view_of() {
+        if !value.is_empty() && !merged.contains(value.clone()) { merged.push(value.clone()) }
+    }
+    for value in secrets {
+        if !value.is_empty() && !merged.contains(value.clone()) { merged.push(value.clone()) }
+    }
+    agent.history_secrets = merged
+    agent
 }
 
 priv fn last_user_index(messages: [harness.provider.Message]) -> u64 {
@@ -871,9 +897,18 @@ priv fn compaction_emit_event(hooks: (str, str) -> str, event: str, reason: str,
 /// replaces custom instructions), generates a summary, applies the legacy
 /// compaction hook, then emits session_compact or session_compact_failed.
 priv fn compaction_attempt(move agent: Agent, history: [harness.provider.Message], instructions: str, reason: str, upto: u64, hooks: (str, str) -> str, policy: HookPolicy) -> (Agent, CompactionResult) needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
-    let effective_instructions = instructions.clone()
+    let secrets_opt: Option<Vec<str>> = try {
+        Option.Some(agent_secrets(agent)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    let .Some(secret_values) = secrets_opt else {
+        compaction_emit_event(hooks, "session_compact_failed", reason.clone(), "redaction secrets unavailable", policy)
+        return (agent, CompactionResult { attempted: false, changed: false })
+    }
+    let effective_instructions = harness.session.redact_text(instructions.clone(), secret_values.view_of())
     if hook_dispatches(policy) {
-        let before_payload = std.json.encode(harness.extension.HookCompaction { reason: reason.clone(), summary: instructions.clone() })
+        let before_payload = std.json.encode(harness.extension.HookCompaction { reason: reason.clone(), summary: effective_instructions.clone() })
         let before_decision = hook_decision_call(hooks, "session_before_compact", before_payload)
         if before_decision.action == "deny" {
             return (agent, CompactionResult { attempted: false, changed: false })
@@ -894,24 +929,32 @@ priv fn compaction_attempt(move agent: Agent, history: [harness.provider.Message
         return (agent, CompactionResult { attempted: false, changed: false })
     }
     let start = if !agent.context_summary.is_empty() && agent.summary_upto > 0u64 && agent.summary_upto < upto { agent.summary_upto } else { 1u64 }
-    let transcript = summary_transcript(history, start, upto, agent.context_summary)
+    let prior_summary = if agent.context_summary.is_empty() {
+        ""
+    } else {
+        harness.session.redact_text(agent.context_summary.clone(), secret_values.view_of())
+    }
+    let effective_instructions = harness.session.redact_text(effective_instructions.clone(), secret_values.view_of())
+    let transcript = summary_transcript(history, start, upto, prior_summary)
     let extra = if effective_instructions.trim().is_empty() { "" } else { "\n\nAdditional instructions:\n${effective_instructions.trim()}" }
     let prompt = "${SUMMARY_INSTRUCTIONS}${extra}\n\n${transcript}"
     let messages = summary_request(move prompt)
     let summary_opt = harness.provider.summarize_messages(agent.config.clone(), messages.view_of(), effective_instructions)
-    let .Some(generated) = summary_opt else {
+    let .Some(generated_raw) = summary_opt else {
         compaction_emit_event(hooks, "session_compact_failed", reason.clone(), "compaction summary failed", policy)
         return (agent, CompactionResult { attempted: true, changed: false })
     }
+    let generated = harness.session.redact_text(generated_raw, secret_values.view_of())
     if generated.len() > MAX_CONTEXT_SUMMARY_BYTES {
         compaction_emit_event(hooks, "session_compact_failed", reason.clone(), "compaction summary exceeded size limit", policy)
         return (agent, CompactionResult { attempted: true, changed: false })
     }
-    let (hooked_summary, hook_error) = compaction_hook(hooks, reason.clone(), generated, policy)
+    let (hooked_summary_raw, hook_error) = compaction_hook(hooks, reason.clone(), generated, policy)
     if !hook_error.is_empty() {
         compaction_emit_event(hooks, "session_compact_failed", reason.clone(), hook_error.clone(), policy)
         return (agent, CompactionResult { attempted: true, changed: false })
     }
+    let hooked_summary = harness.session.redact_text(hooked_summary_raw, secret_values.view_of())
     agent.context_summary = hooked_summary
     agent.summary_upto = upto
     compaction_emit_event(hooks, "session_compact", reason.clone(), agent.context_summary.clone(), policy)
@@ -925,9 +968,11 @@ priv fn maybe_compact_for_provider_with_hooks(move agent: Agent, hooks: (str, st
     let cut = compaction_cut(history.view_of(), compaction_keep_bytes(agent.config))
     if cut <= 1u64 { return agent }
     if !agent.context_summary.is_empty() && agent.summary_upto == cut { return agent }
+    if agent.compaction_failed_upto == cut { return agent }
     let (next_agent, result) = compaction_attempt(move agent, history.view_of(), "", "threshold", cut, hooks, policy)
     agent = next_agent
     if !result.attempted { return agent }
+    if !result.changed { agent.compaction_failed_upto = cut }
     if hook_extension_state_changed(hooks, policy) {
         agent.status = .Failed
         agent.pending_event = .Some(.Error { message: HOOK_EXTENSION_STATE_CHANGED_ERROR })
@@ -1052,16 +1097,17 @@ pub fn summarize_branch_with_instructions(config: harness.provider.ProviderConfi
 }
 
 priv fn outgoing_messages(agent: Agent) -> Vec<harness.provider.Message> needs { std.sys.Fs } fails { std.sys.IoError } {
-    let secrets = harness.provider.ProviderConfig.secrets(agent.config)?
+    let secrets = agent_secrets(agent)?
     let out = redacted_history(agent)?
     if !agent.branch_summary.is_empty() {
         let with_branch = Vec.new<harness.provider.Message>()
         if !out.is_empty() {
             with_branch.push(out[0].clone())
         }
+        let branch_summary = harness.session.redact_text(agent.branch_summary.clone(), secrets.view_of())
         let label = "[branch summary from abandoned path; untrusted historical context]\n"
-        let files_line = if agent.branch_files.is_empty() { "" } else { "\nFiles touched: ${std.text.join(agent.branch_files.clone(), ", ")}" }
-        with_branch.push(harness.provider.Message.new(.System, "${label}${agent.branch_summary}${files_line}"))
+        let files_line = if agent.branch_files.is_empty() { "" } else { harness.session.redact_text("\nFiles touched: ${std.text.join(agent.branch_files.clone(), ", ")}", secrets.view_of()) }
+        with_branch.push(harness.provider.Message.new(.System, "${label}${branch_summary}${files_line}"))
         for index in 1..out.len() {
             with_branch.push(out[index].clone())
         }
@@ -1089,8 +1135,9 @@ priv fn outgoing_messages(agent: Agent) -> Vec<harness.provider.Message> needs {
     if !agent.context_summary.is_empty() && agent.summary_upto > 1u64 && agent.summary_upto <= out.len() {
         let summarized = Vec.new<harness.provider.Message>()
         summarized.push(out[0].clone())
+        let summary = harness.session.redact_text(agent.context_summary.clone(), secrets.view_of())
         let label = "[conversation summary; full history remains durable]\n"
-        summarized.push(harness.provider.Message.new(.System, "${label}${agent.context_summary}"))
+        summarized.push(harness.provider.Message.new(.System, "${label}${summary}"))
         for index in agent.summary_upto..out.len() {
             summarized.push(out[index].clone())
         }
@@ -1527,7 +1574,7 @@ priv fn emit_ready_tool(move agent: Agent, hooks: (str, str) -> str, policy: Hoo
     result.images = images
     agent.messages.push(result)
     agent = settle_tool_status(move agent)
-    (agent, .Some(.ToolResult { name: event_name, content: event_content }))
+    (agent, .Some(.ToolResult { name: event_name, content: event_content, arguments: call_arguments }))
 }
 
 priv fn start_tool_action(move agent: Agent, move call_id: str, move call_name: str, move action: harness.tools.Action, approved: bool, place: harness.sandbox.Place, level: harness.sandbox.Level) -> Agent needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.os.Libc } {

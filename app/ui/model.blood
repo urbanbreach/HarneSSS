@@ -45,6 +45,7 @@ pub struct Row {
     pub text: str
     pub title: str = ""
     pub body: str = ""
+    pub tool_name: str = ""
     pub state: ToolState = .None
 }
 
@@ -77,6 +78,8 @@ pub enum UiEvent {
     Notice { text: str, error: bool }
     ExtensionDone { request_id: u64, text: str, error: bool }
     RaceDone { request_id: u64, lines: Vec<RaceLine> }
+    Wire { cache_in_input: bool, context_window: u64, pricing_known: bool, input_price_micros: u64, output_price_micros: u64, cache_read_price_micros: u64, cache_write_price_micros: u64 }
+    ContextReset
 }
 
 @derive(Eq, Copy)
@@ -119,6 +122,17 @@ pub struct ViewState {
     pub provider: str
     pub model: str
     pub unconfigured: bool = false
+    pub offline: bool = false
+    pub setup_notice: str = ""
+    pub provider_config_dirty: bool = false
+    pub retained_secrets: Vec<str> = []
+    pub cache_in_input: bool = false
+    pub context_known: bool = true
+    pub live_provider_config: Option<harness.provider.ProviderConfig> = .None
+    pub virtual_routing: bool = false
+    pub session_renamed_to: str = ""
+    pub virtual_provider: str = ""
+    pub virtual_model: str = ""
     pub picker: PickerState
     pub notice: str
     pub persistence_disabled: bool
@@ -178,6 +192,7 @@ pub struct ViewState {
     pub tokens_out: u64
     pub actual_tokens_in: u64
     pub actual_tokens_out: u64
+    pub context_tokens: u64 = 0u64
     pub actual_cache_read: u64
     pub actual_cache_write: u64
     pub pricing_known: bool = false
@@ -215,6 +230,7 @@ pub struct ViewState {
     pub rendered: Vec<Vec<StyledLine>>
     pub rendered_width: u16
     pub viewport_rows: u16
+    pub completion_rows: u64 = 0u64
     pub ctrl_c_armed: bool
     pub extension_host_active: bool = false
     pub ctrl_c_armed_ns: u64 = 0u64
@@ -310,6 +326,7 @@ pub fn ViewState.new() -> ViewState {
         tokens_out: 0u64,
         actual_tokens_in: 0u64,
         actual_tokens_out: 0u64,
+        context_tokens: 0u64,
         actual_cache_read: 0u64,
         actual_cache_write: 0u64,
         session_name: "",
@@ -330,6 +347,7 @@ pub fn ViewState.new() -> ViewState {
         rendered: [],
         rendered_width: 0u16,
         viewport_rows: 1u16,
+        completion_rows: 0u64,
         ctrl_c_armed: false,
         search_editing: false,
         search_input: tui.TextInputState.single_line(),
@@ -500,8 +518,58 @@ pub fn append_text(mut s: ViewState, move delta: str) {
     refresh_rendered_row(mut s, at)
 }
 
-priv fn push_tool_row(mut s: ViewState, kind: RowKind, move title: str, move body: str, state: ToolState, move combined: str) {
-    push_row_entry(mut s, Row { kind, text: combined, title, body, state })
+@derive(std.Json)
+priv struct ToolArgsDoc {
+    path: str = ""
+    file_path: str = ""
+    command: str = ""
+}
+
+priv fn tool_result_title(name: str, arguments: str, secrets: [str]) -> str {
+    let redacted_name = harness.session.redact_text(name.clone(), secrets)
+    let safe_arguments = harness.session.redact_json_text(arguments.clone(), secrets)
+    if safe_arguments.trim().is_empty() { return redacted_name }
+    let decoded: Option<ToolArgsDoc> = try {
+        Option.Some(std.json.decode<ToolArgsDoc>(safe_arguments.clone())?)
+    } catch {
+        std.json.Bad { .. } => Option.None,
+    }
+    if decoded is .None {
+        // Unparseable JSON is not safe to render as a raw title: escape
+        // spellings can hide a credential. Only valid JSON scalars/maps fall
+        // through to the condensed fallback.
+        let parsed: Option<std.json.Value> = try {
+            Option.Some(std.json.Value.parse(safe_arguments.clone())?)
+        } catch {
+            _ => Option.None,
+        }
+        if parsed is .None { return redacted_name }
+    }
+    let args = decoded ?? ToolArgsDoc {}
+    let path = harness.session.redact_text(if !args.path.is_empty() { args.path.clone() } else { args.file_path.clone() }, secrets)
+    if !path.is_empty() { return harness.session.redact_text("${redacted_name} ${path}", secrets) }
+    let command = harness.session.redact_text(args.command.clone(), secrets)
+    if !command.is_empty() { return harness.session.redact_text("${redacted_name} ${command}", secrets) }
+    let clean = safe_arguments.trim()
+    if harness.session.is_empty_json_object(clean.clone()) || clean == "null" { return redacted_name }
+    let raw_title = "${redacted_name} ${clean}"
+    let safe_full = harness.session.redact_text(raw_title.clone(), secrets)
+    if safe_full != raw_title {
+        let prefix = "${redacted_name} "
+        if safe_full.starts_with(prefix.clone()) {
+            let redacted_args = safe_full[prefix.len()..].clone()
+            let capped = if redacted_args.len() > 60u64 { "${redacted_args[0u64..redacted_args.floor_char_boundary(60u64)]}…" } else { redacted_args }
+            return harness.session.redact_text("${redacted_name} ${capped}", secrets)
+        }
+        let capped = if safe_full.len() > 60u64 { "${safe_full[0u64..safe_full.floor_char_boundary(60u64)]}…" } else { safe_full }
+        return harness.session.redact_text(capped, secrets)
+    }
+    let capped = if clean.len() > 60u64 { "${clean[0u64..clean.floor_char_boundary(60u64)]}…" } else { clean }
+    harness.session.redact_text("${redacted_name} ${capped}", secrets)
+}
+
+priv fn push_tool_row(mut s: ViewState, kind: RowKind, tool_name: str, move title: str, move body: str, state: ToolState, move combined: str) {
+    push_row_entry(mut s, Row { kind, text: combined, title, body, tool_name: tool_name.clone(), state })
 }
 
 priv fn end_turn(mut s: ViewState) {
@@ -510,7 +578,7 @@ priv fn end_turn(mut s: ViewState) {
     s.permission = false
 }
 
-priv fn resolve_permission_row(mut s: ViewState, title: str, body: str, state: ToolState) -> bool {
+priv fn resolve_permission_row(mut s: ViewState, tool_name: str, title: str, body: str, state: ToolState) -> bool {
     let at_opt: Option<u64> = match s.pending_permission_row {
         .Some(at) if at < s.rows.len() => .Some(at),
         _ => .None,
@@ -519,6 +587,7 @@ priv fn resolve_permission_row(mut s: ViewState, title: str, body: str, state: T
     let .Some(at) = at_opt else { return false }
     let resolved_title = if title.is_empty() { "tool" } else { title.clone() }
     s.rows[at].title = resolved_title.clone()
+    s.rows[at].tool_name = tool_name.clone()
     s.rows[at].state = state
     s.rows[at].body = body.clone()
     s.rows[at].text = "${resolved_title}\n${body}"
@@ -540,6 +609,8 @@ pub fn apply_event(mut s: ViewState, move event: harness.agent.AgentEvent) {
         .Usage { input, output, cache_read, cache_write } => {
             s.actual_tokens_in += input
             s.actual_tokens_out += output
+            s.context_known = true
+            s.context_tokens = if s.cache_in_input { input + output } else { input + output + cache_read + cache_write }
             s.actual_cache_read += cache_read
             s.actual_cache_write += cache_write
             if s.pricing_known {
@@ -550,6 +621,10 @@ pub fn apply_event(mut s: ViewState, move event: harness.agent.AgentEvent) {
             }
         },
         .Compaction { reason, summary_upto, changed } => {
+            if changed {
+                s.context_tokens = 0u64
+                s.context_known = false
+            }
             let status = if changed {
                 "context compacted (${reason}, summary up to ${summary_upto})"
             } else {
@@ -563,17 +638,19 @@ pub fn apply_event(mut s: ViewState, move event: harness.agent.AgentEvent) {
             s.busy = true
             s.permission = true
             let combined = "permission ${id}\n${action}\ny approve | n reject | esc cancel"
-            push_tool_row(mut s, .Tool, "permission ${id}", move action, .Permission, move combined)
+            push_tool_row(mut s, .Tool, "", "permission ${id}", move action, .Permission, move combined)
             s.pending_permission_row = .Some(s.rows.len() - 1u64)
         },
-        .ToolResult { name, content } => {
+        .ToolResult { name, content, arguments } => {
             s.streaming = false
             s.permission = false
             let state = if content.starts_with("ERROR") { ToolState.Error } else { ToolState.Success }
-            let resolved = resolve_permission_row(mut s, name, content, state)
+            let safe_name = harness.session.redact_text(name.clone(), s.retained_secrets.view_of())
+            let display = tool_result_title(safe_name.clone(), arguments.clone(), s.retained_secrets.view_of())
+            let resolved = resolve_permission_row(mut s, safe_name.clone(), display.clone(), content, state)
             if !resolved {
-                let combined = "${name}\n${content}"
-                push_tool_row(mut s, .Tool, move name, move content, state, move combined)
+                let combined = "${display}\n${content}"
+                push_tool_row(mut s, .Tool, safe_name.clone(), move display, move content, state, move combined)
             }
             s.session_messages += 1u64
         },
@@ -593,11 +670,11 @@ pub fn apply_event(mut s: ViewState, move event: harness.agent.AgentEvent) {
             end_turn(mut s)
             s.turn_outcome = 3u8
             s.turn_outcome_seq += 1u64
-            let _ = resolve_permission_row(mut s, "action", "cancelled", .Error)
+            let _ = resolve_permission_row(mut s, "action", "action", "cancelled", .Error)
             push_row(mut s, .Status, "cancelled")
             match take_queued_text(mut s) {
                 .Some(text) => {
-                    s.input.set_text(text)
+                    let _ = restore_queued_into_editor(mut s, move text)
                     s.notice = "cancelled; queued messages returned to editor"
                 },
                 .None => (),
@@ -617,7 +694,10 @@ priv fn hydrate_assistant_text(mut s: ViewState, content: str, secrets: [str]) {
 }
 
 pub fn hydrate_transcript(mut s: ViewState, state: harness.session.AgentState, secrets: [str]) {
-    let pending_name = ""
+    // Tool calls can overlap: multiple AssistantTool messages may precede
+    // their results. Match each ToolResult by call id, with a last-pending
+    // fallback for legacy transcripts that omit ids.
+    let pending_calls = Vec.new<(str, str, str)>()
     for msg in state.messages.view_of() {
         match msg.role {
             .System => (),
@@ -633,20 +713,48 @@ pub fn hydrate_transcript(mut s: ViewState, state: harness.session.AgentState, s
             },
             .AssistantTool => {
                 hydrate_assistant_text(mut s, msg.content, secrets)
-                pending_name = msg.name.clone()
+                let safe_call_name = harness.session.redact_text(msg.name.clone(), secrets)
+                pending_calls.push((msg.id.clone(), safe_call_name, msg.arguments.clone()))
             },
             .ToolResult => {
-                let title = if pending_name.is_empty() { "tool" } else { pending_name.clone() }
+                let matched: Option<u64> = .None
+                if !msg.id.is_empty() {
+                    for index in 0..pending_calls.len() {
+                        if pending_calls[index].0 == msg.id {
+                            matched = .Some(index)
+                            break
+                        }
+                    }
+                }
+                let chosen_index: Option<u64> = match matched {
+                    .Some(index) => Option.Some(index),
+                    .None => if !msg.id.is_empty() || pending_calls.is_empty() { Option.None } else { Option.Some(pending_calls.len() - 1u64) },
+                }
+                let call_name = ""
+                let call_arguments = ""
+                match chosen_index {
+                    .Some(index) => {
+                        call_name = pending_calls[index].1.clone()
+                        call_arguments = pending_calls[index].2.clone()
+                        let _removed: Option<(str, str, str)> = try pending_calls.remove(index)
+                    },
+                    .None => (),
+                }
+                let title = if call_name.is_empty() { "tool" } else { tool_result_title(call_name.clone(), call_arguments.clone(), secrets) }
                 let body = harness.session.redact_text(msg.content.clone(), secrets)
                 let status = if body.starts_with("ERROR") { ToolState.Error } else { ToolState.Success }
                 let combined = "${title}\n${body}"
                 s.session_messages += 1u64
-                push_tool_row(mut s, .Tool, move title, move body, status, move combined)
-                pending_name = ""
+                push_tool_row(mut s, .Tool, call_name.clone(), move title, move body, status, move combined)
             },
         }
     }
     hydrate_assistant_text(mut s, state.current, secrets)
+    s.actual_tokens_in += state.usage_input
+    s.actual_tokens_out += state.usage_output
+    s.actual_cache_read += state.usage_cache_read
+    s.actual_cache_write += state.usage_cache_write
+    if state.cost_micros > s.actual_cost_micros { s.actual_cost_micros = state.cost_micros }
     end_turn(mut s)
     s.list.set_follow_tail(true, viewport(s))
 }
@@ -722,6 +830,28 @@ pub fn transcript_html(s: ViewState) -> str {
     }
     out.push("</body></html>\n")
     out
+}
+
+pub fn redact_transcript_rows(mut s: ViewState, secrets: [str]) {
+    if secrets.len() == 0u64 { return }
+    for index in 0..s.rows.len() {
+        let row = s.rows[index]
+        let next_text = harness.session.redact_text(row.text.clone(), secrets)
+        let next_title = harness.session.redact_text(row.title.clone(), secrets)
+        let next_body = harness.session.redact_text(row.body.clone(), secrets)
+        let next_tool_name = harness.session.redact_text(row.tool_name.clone(), secrets)
+        if next_text != row.text || next_title != row.title || next_body != row.body || next_tool_name != row.tool_name {
+            s.rows[index].text = next_text
+            s.rows[index].title = next_title
+            s.rows[index].body = next_body
+            s.rows[index].tool_name = next_tool_name
+            if s.width > 0u16 {
+                refresh_rendered_row(mut s, index)
+            } else {
+                s.rendered_width = 0u16
+            }
+        }
+    }
 }
 
 pub fn clear_transcript(mut s: ViewState) {
@@ -890,6 +1020,21 @@ pub fn apply_ui_event(mut s: ViewState, move event: UiEvent) -> bool {
             }
             true
         },
+        .Wire { cache_in_input, context_window, pricing_known, input_price_micros, output_price_micros, cache_read_price_micros, cache_write_price_micros } => {
+            s.cache_in_input = cache_in_input
+            if context_window >= 1024u64 { s.context_window = context_window }
+            s.pricing_known = pricing_known
+            s.input_price_micros = input_price_micros
+            s.output_price_micros = output_price_micros
+            s.cache_read_price_micros = cache_read_price_micros
+            s.cache_write_price_micros = cache_write_price_micros
+            true
+        },
+        .ContextReset => {
+            s.context_tokens = 0u64
+            s.context_known = false
+            true
+        },
     }
 }
 
@@ -1029,6 +1174,19 @@ pub fn take_follow_up_text(mut s: ViewState) -> Option<str> {
     .Some(std.text.join(parts, "\n"))
 }
 
+/// Restore queued prompts ahead of any draft already in the editor without
+/// discarding that draft's text or paste markers.
+pub fn restore_queued_into_editor(mut s: ViewState, move text: str) -> bool {
+    if text.is_empty() { return false }
+    let current = s.input.text()
+    if current.is_empty() {
+        s.input.set_text(text)
+    } else {
+        s.input.set_text("${text}\n${current}")
+    }
+    true
+}
+
 pub fn take_queued_text(mut s: ViewState) -> Option<str> {
     if s.steering.is_empty() && s.queued.is_empty() { return .None }
     let parts = Vec.new<str>()
@@ -1118,11 +1276,8 @@ pub fn selection_mouse_position(s: ViewState, col: u32, row: u32) -> Option<Sele
 pub fn selection_line_bytes(s: ViewState, row: u64, line: u64, line_len: u64) -> Option<(u64, u64)> {
     let bounds_opt = selection_bounds(s)
     let .Some((start, end)) = bounds_opt else { return .None }
-    let here = SelectionPoint { row, line, byte: 0u64 }
-    if selection_point_less(here, start) { return .None }
-    // A line after the end line is outside the selection.
-    let end_line = SelectionPoint { row: end.row, line: end.line, byte: 0u64 }
-    if selection_point_less(end_line, here) { return .None }
+    if row < start.row || (row == start.row && line < start.line) { return .None }
+    if row > end.row || (row == end.row && line > end.line) { return .None }
     let from = if row == start.row && line == start.line { start.byte } else { 0u64 }
     let to = if row == end.row && line == end.line { end.byte } else { line_len }
     let clamped_from = if from > line_len { line_len } else { from }

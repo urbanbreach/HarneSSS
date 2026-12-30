@@ -53,7 +53,7 @@ pub fn event_json_with_secrets(move event: harness.agent.AgentEvent, secrets: [s
             push_json(mut out, move action)
             out.push("}\n")
         }
-        .ToolResult { name, content } => {
+        .ToolResult { name, content, .. } => {
             out.push("{\"event\":\"tool_result\",\"name\":")
             push_json(mut out, move name)
             out.push(",\"content\":")
@@ -171,7 +171,7 @@ priv fn ask_drain_extension_actions_inner(move config: harness.provider.Provider
                 let paths = SessionPaths { log: log_path.clone(), snapshot: store.snapshot_path() }
                 let existing = read_session_meta(paths)
                 let cwd_value = if existing.cwd.is_empty() { workspace.clone() } else { existing.cwd.clone() }
-                let meta = SessionMeta { cwd: cwd_value, name: name.clone(), model: existing.model.clone(), thinking: existing.thinking.clone() }
+                let meta = SessionMeta { cwd: cwd_value, name: name.clone(), provider: existing.provider.clone(), model: existing.model.clone(), thinking: existing.thinking.clone(), context_unknown: existing.context_unknown, context_tokens: existing.context_tokens }
                 let _ = write_session_meta(paths, meta)
             }
             let (next_store, ok) = store.set_session_name(name.clone())
@@ -302,6 +302,14 @@ pub fn ask_json(move config: harness.provider.ProviderConfig, workspace: str, mo
             let _ = store
             return ask_fail(move agent, move session, "session persistence failed")
         }
+        match event.clone() {
+            .Usage { input, output, cache_read, cache_write } => {
+                let tokens = if harness.provider.ProviderConfig.cache_in_input(config.clone()) { input + output } else { input + output + cache_read + cache_write }
+                cli_update_context_meta(runtime.store.clone(), workspace.clone(), false, tokens)
+            },
+            .Compaction { changed, .. } => if changed { cli_update_context_meta(runtime.store.clone(), workspace.clone(), true, 0u64) },
+            _ => (),
+        }
         let AgentRuntime { agent: drained_agent, session: drained_session, store: drained_store } = move runtime
         let action_outcome = ask_drain_extension_actions_inner(move config, move drained_store, move drained_agent, workspace, session_label, session_dir, secrets.view_of(), approve_all, extensions_present)
         let AskActionOutcome { config: next_config, store: next_store, agent: next_agent } = action_outcome
@@ -397,7 +405,12 @@ priv fn session_path_input(name: str) -> bool {
 }
 
 priv fn session_paths_from_path(path: str) -> SessionPaths {
-    let log = if path.ends_with(".log") { path.clone() } else { std.path.join(path, "session.log") }
+    let cleaned = path.clone()
+    while cleaned.contains("//") { cleaned = cleaned.replace("//", "/") }
+    while cleaned.starts_with("./") { cleaned = cleaned[2u64..].clone() }
+    while cleaned.contains("/./") { cleaned = cleaned.replace("/./", "/") }
+    while cleaned.contains("//") { cleaned = cleaned.replace("//", "/") }
+    let log = if cleaned.ends_with(".log") { cleaned.clone() } else { std.path.join(cleaned, "session.log") }
     let directory = std.path.parent(log) ?? "."
     SessionPaths { log, snapshot: std.path.join(directory, "snapshot.bin") }
 }
@@ -690,10 +703,65 @@ pub fn filter_instruction_resources_with_explicit(mut config: harness.provider.P
     config.instructions = out
 }
 
+priv fn digits_only(text: str) -> bool {
+    if text.is_empty() { return false }
+    for index in 0..text.len() {
+        let byte = text.byte(index)
+        if byte < 48u8 || byte > 57u8 { return false }
+    }
+    true
+}
+
+/// True only when the URL's parsed authority is exactly a loopback host.
+/// Prefix matching would accept `localhost.example.com` or
+/// `127.0.0.1.example.com`, which must stay remote.
+pub fn provider_url_is_local(url: str) -> bool {
+    if url.is_empty() { return false }
+    let sep_opt: Option<u64> = try { Option.Some(url.find("://")?) } catch { std.NotFound { .. } => Option.None }
+    let .Some(sep) = sep_opt else { return false }
+    let scheme = std.text.ascii_lower_str(url[0u64..sep].clone()).clone()
+    if scheme != "http" && scheme != "https" { return false }
+    let rest = url[sep + 3u64..]
+    if rest.is_empty() { return false }
+    let end = rest.len()
+    for index in 0..rest.len() {
+        let byte = rest.byte(index)
+        if byte == 47u8 || byte == 63u8 || byte == 35u8 {
+            end = index
+            break
+        }
+    }
+    if end == 0u64 { return false }
+    let authority = rest[0u64..end]
+    if authority.contains("@") { return false }
+    let host = ""
+    if authority.byte(0u64) == 91u8 {
+        let close_opt: Option<u64> = try { Option.Some(authority.find("]")?) } catch { std.NotFound { .. } => Option.None }
+        let .Some(close) = close_opt else { return false }
+        host = authority[1u64..close].clone()
+        let tail = authority[close + 1u64..]
+        if !tail.is_empty() {
+            if !tail.starts_with(":") { return false }
+            if !digits_only(tail[1u64..]) { return false }
+        }
+    } else {
+        let colon_opt: Option<u64> = try { Option.Some(authority.find(":")?) } catch { std.NotFound { .. } => Option.None }
+        match colon_opt {
+            .Some(colon) => {
+                host = authority[0u64..colon].clone()
+                if !digits_only(authority[colon + 1u64..]) { return false }
+            },
+            .None => host = authority.clone(),
+        }
+    }
+    if host.is_empty() { return false }
+    let lower = std.text.ascii_lower_str(host).clone()
+    lower == "127.0.0.1" || lower == "localhost" || lower == "::1"
+}
+
 pub fn provider_config_is_local(config: harness.provider.ProviderConfig) -> bool {
     if harness.provider.ProviderConfig.kind(config.clone()) is .Fake { return true }
-    let url = harness.provider.ProviderConfig.base_url(config)
-    url.starts_with("http://127.0.0.1") || url.starts_with("http://localhost") || url.starts_with("http://[::1]") || url.starts_with("https://127.0.0.1") || url.starts_with("https://localhost") || url.starts_with("https://[::1]")
+    provider_url_is_local(harness.provider.ProviderConfig.base_url(config))
 }
 
 pub fn provider_kind_label(config: harness.provider.ProviderConfig) -> str {
@@ -989,7 +1057,7 @@ pub fn ask_main(args: [str]) -> u8 needs { std.sys.Env, std.sys.Process, std.sys
     } else {
         false
     }
-    let startup = cli_load_provider_config(fake, workspace, virtual_mode, no_session, session_name, resume, session_dir)
+    let startup = cli_load_provider_config(fake, workspace, virtual_mode, no_session, session_name, resume, session_dir, resources.offline)
     let .Some(start) = startup else { return 1u8 }
     let routed_state = start.routed_state
     let config = start.config

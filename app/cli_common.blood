@@ -691,7 +691,7 @@ pub struct CliProviderStartup {
     pub routed_state: str = ""
 }
 
-pub fn cli_load_provider_config(fake: bool, workspace: str, virtual_mode: bool, no_session: bool, session_name: Option<str>, resume: bool, session_dir: Option<str>) -> Option<CliProviderStartup> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc } {
+pub fn cli_load_provider_config(fake: bool, workspace: str, virtual_mode: bool, no_session: bool, session_name: Option<str>, resume: bool, session_dir: Option<str>, offline: bool) -> Option<CliProviderStartup> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc } {
     if fake {
         return .Some(CliProviderStartup { config: with_runtime_capabilities(move fake_provider(), workspace), routed_state: "" })
     }
@@ -699,23 +699,40 @@ pub fn cli_load_provider_config(fake: bool, workspace: str, virtual_mode: bool, 
     let loaded: Option<harness.provider.ProviderConfig> = try {
         if virtual_mode && !no_session && session_name is .Some(_) {
             let router_state = ""
+            let peek_store: Option<harness.app.SessionStore> = .None
             let peek = open_session_at(session_name.clone(), resume, session_dir.clone(), Vec.new())
             match peek {
-                .Some((_, state_opt)) => match state_opt {
-                    .Some(state) => {
-                        let active = harness.session.active_router_state(state)
-                        if active is .Some(value) { router_state = value.clone() }
-                    },
-                    .None => (),
+                .Some((store, state_opt)) => {
+                    peek_store = Option.Some(store)
+                    match state_opt {
+                        .Some(state) => {
+                            let active = harness.session.active_router_state(state)
+                            if active is .Some(value) { router_state = value.clone() }
+                        },
+                        .None => (),
+                    }
                 },
                 .None => (),
             }
             let context = std.sys.Env.var("HARNESS_ROUTER_CONTEXT") ?? ""
-            let routed = load_provider_for_turn(workspace, context, router_state)?
+            if offline && !harness.app.provider_turn_is_local(workspace.clone(), .Some(context.clone()), .Some(router_state.clone())) {
+                if peek_store is .Some(existing_store) {
+                    match harness.app.provider_turn_next_router_state(workspace.clone(), .Some(context), .Some(router_state)) {
+                        .Some(next_state) => {
+                            let (advanced_store, _) = existing_store.persist_router_state(next_state)
+                            let _ = advanced_store
+                        },
+                        .None => (),
+                    }
+                }
+                std.sys.Stdio.eprintln("offline mode refuses a non-local provider")
+                return .None
+            }
+            let routed = load_provider_for_turn_policy(workspace, context, router_state, offline)?
             routed_state = routed.1.clone()
             .Some(routed.0)
         } else {
-            .Some(load_provider(workspace)?)
+            .Some(load_provider_policy(workspace, offline)?)
         }
     } catch {
         std.sys.IoError { path, .. } => {
@@ -821,6 +838,23 @@ pub fn cli_finish_provider_config(mut config: harness.provider.ProviderConfig, t
     .None
 }
 
+pub fn cli_update_context_meta(store: harness.app.SessionStore, workspace: str, context_unknown: bool, context_tokens: u64) needs { std.sys.Fs, std.os.Libc } {
+    let log_path = store.log_path()
+    if log_path.is_empty() { return }
+    let paths = harness.app.SessionPaths { log: log_path, snapshot: store.snapshot_path() }
+    let existing = harness.app.read_session_meta(paths)
+    let cwd = if existing.cwd.is_empty() { workspace } else { existing.cwd }
+    let _ = harness.app.write_session_meta(paths, harness.app.SessionMeta {
+        cwd,
+        name: existing.name,
+        provider: existing.provider,
+        model: existing.model,
+        thinking: existing.thinking,
+        context_unknown,
+        context_tokens,
+    })
+}
+
 pub fn cli_write_session_meta(session_name: Option<str>, session_dir: Option<str>, display_name: Option<str>, workspace: str, config: harness.provider.ProviderConfig) -> bool needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
     let .Some(label) = session_name else { return true }
     let paths_opt = resolve_session_paths(label, session_dir)
@@ -831,7 +865,8 @@ pub fn cli_write_session_meta(session_name: Option<str>, session_dir: Option<str
         .Some(value) => value.clone(),
         .None => existing.name.clone(),
     }
-    write_session_meta(paths, SessionMeta { cwd, name: display, model: harness.provider.ProviderConfig.model(config), thinking: config.thinking.clone() })
+    let (provider_name, model_name) = harness.app.session_meta_selection(workspace, config.clone())
+    write_session_meta(paths, SessionMeta { cwd, name: display, provider: provider_name, model: model_name, thinking: config.thinking.clone(), context_unknown: existing.context_unknown, context_tokens: existing.context_tokens })
 }
 
 pub struct CliSessionSelection {
@@ -948,7 +983,7 @@ pub fn cli_emit_resources_discover(workspace: str, instructions: [harness.provid
 
 pub fn cli_complete_startup_session(mut config: harness.provider.ProviderConfig, workspace: str, session_name: Option<str>, resume: bool, session_dir: Option<str>, display_name: Option<str>, no_session: bool, virtual_mode: bool, routed_state: str, resources: CliResourceOptions, move prompt: str) -> Option<CliStartupSession> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
     let secrets: Vec<str> = try {
-        harness.provider.ProviderConfig.secrets(config)?
+        harness.app.redaction_secrets_for_config(config.clone())?
     } catch {
         std.sys.IoError { path, .. } => {
             std.sys.Stdio.eprintln(path)
@@ -960,7 +995,7 @@ pub fn cli_complete_startup_session(mut config: harness.provider.ProviderConfig,
         std.sys.Stdio.eprintln("session open failed or session state does not match --resume")
         return .None
     }
-    let store = opened_store
+    let store = opened_store.scrub_if_needed()
     if virtual_mode && !no_session && !routed_state.is_empty() {
         let (next_store, ok) = store.set_router_state(routed_state.clone())
         if !ok {

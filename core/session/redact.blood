@@ -2,14 +2,180 @@ namespace harness.session
 
 pub const REDACTED: str = "[REDACTED]"
 
+priv fn secret_matches_at(text: str, index: u64, secret: str) -> bool {
+    if secret.is_empty() || index + secret.len() > text.len() { return false }
+    for offset in 0..secret.len() {
+        if text.byte(index + offset) != secret.byte(offset) { return false }
+    }
+    true
+}
+
+priv fn text_contains_secret(text: str, secrets: [str]) -> bool {
+    for index in 0..text.len() {
+        for secret in secrets {
+            if secret_matches_at(text, index, secret.clone()) { return true }
+        }
+    }
+    false
+}
+
+priv fn redact_text_variants(move text: str, secrets: [str]) -> str {
+    let out = ""
+    let length = text.len()
+    let index = 0u64
+    let segment_start = 0u64
+    while index < length {
+        let best = 0u64
+        for secret in secrets {
+            if secret.len() > best && secret_matches_at(text, index, secret.clone()) { best = secret.len() }
+        }
+        if best > 0u64 {
+            if index > segment_start { out.push(text[segment_start..index].clone()) }
+            out.push(REDACTED)
+            index += best
+            segment_start = index
+        } else {
+            index += 1u64
+            while index < length && (text.byte(index) & 0xC0u8) == 0x80u8 { index += 1u64 }
+        }
+    }
+    if segment_start < length { out.push(text[segment_start..length].clone()) }
+    out
+}
+
+
+priv fn normalize_terminal_text(text: str) -> str {
+    if !terminal.has_term_hazard(text.clone()) { return text.clone() }
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    terminal.push_sanitized(mut out, text, true)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn is_empty_json_object(text: str) -> bool {
+    let clean = text.trim()
+    if clean.len() < 2u64 || clean.byte(0u64) != 123u8 || clean.byte(clean.len() - 1u64) != 125u8 { return false }
+    for index in 1u64..(clean.len() - 1u64) {
+        let byte = clean.byte(index)
+        if byte != 32u8 && byte != 9u8 && byte != 10u8 && byte != 13u8 { return false }
+    }
+    true
+}
+
 pub fn redact_text(move text: str, secrets: [str]) -> str {
-    let out = text
+    if text.is_empty() || secrets.len() == 0u64 { return text }
+    if terminal.has_term_hazard(text.clone()) {
+        let normalized = normalize_terminal_text(text.clone())
+        if text_contains_secret(normalized.clone(), secrets) {
+            return redact_text_variants(normalized, secrets)
+        }
+    }
+    if !text_contains_secret(text, secrets) { return text }
+    redact_text_variants(move text, secrets)
+}
+
+/// Malformed or truncated JSON can still carry escaped secret characters.
+/// Redact both the literal secret and its JSON-escaped spelling, preferring
+/// the longest match in either form.
+priv fn redact_malformed_json_text(move text: str, secrets: [str]) -> str {
+    let variants = Vec.new<str>()
     for secret in secrets {
-        if !secret.is_empty() {
-            out = out.replace(secret, REDACTED)
+        if secret.is_empty() { continue }
+        if !variants.contains(secret.clone()) { variants.push(secret.clone()) }
+        let encoded = std.json.encode<str>(secret.clone())
+        if encoded.len() >= 3u64 && encoded.starts_with("\"") && encoded.ends_with("\"") {
+            let inner = encoded[1u64..encoded.len() - 1u64].clone()
+            if inner != secret && !variants.contains(inner.clone()) { variants.push(inner) }
+        }
+    }
+    if variants.is_empty() || !text_contains_secret(text, variants.view_of()) { return text }
+    redact_text_variants(move text, variants.view_of())
+}
+
+priv fn redact_json_scalar_tokens(text: str, secrets: [str]) -> str {
+    let out = ""
+    let index = 0u64
+    while index < text.len() {
+        let byte = text.byte(index)
+        if byte == 34u8 {
+            let start = index
+            index += 1u64
+            while index < text.len() {
+                let current = text.byte(index)
+                if current == 92u8 {
+                    if index + 1u64 < text.len() { index += 2u64 } else { index += 1u64 }
+                    continue
+                }
+                index += 1u64
+                if current == 34u8 { break }
+            }
+            out.push(text[start..index].clone())
+            continue
+        }
+        let structural = byte == 32u8 || byte == 9u8 || byte == 10u8 || byte == 13u8
+            || byte == 123u8 || byte == 125u8 || byte == 91u8 || byte == 93u8 || byte == 44u8 || byte == 58u8
+        if structural {
+            out.push(text[index..index + 1u64].clone())
+            index += 1u64
+            continue
+        }
+        let start = index
+        while index < text.len() {
+            let current = text.byte(index)
+            let stop = current == 32u8 || current == 9u8 || current == 10u8 || current == 13u8
+                || current == 123u8 || current == 125u8 || current == 91u8 || current == 93u8
+                || current == 44u8 || current == 58u8 || current == 34u8
+            if stop { break }
+            index += 1u64
+        }
+        let token = text[start..index].clone()
+        let hit = false
+        for secret in secrets {
+            if !secret.is_empty() && token.contains(secret.clone()) {
+                hit = true
+                break
+            }
+        }
+        if hit {
+            out.push("\"[REDACTED]\"")
+        } else {
+            out.push(token)
         }
     }
     out
+}
+
+/// Redact decoded JSON string values, then re-encode. Serialized tool
+/// arguments escape quotes and newlines, so literal redaction on the JSON
+/// text misses secrets that contain such characters; this closes that gap and
+/// falls back to literal redaction for non-JSON payloads. Numeric/scalar
+/// tokens that match a secret are replaced with a quoted string so the
+/// result stays valid JSON.
+pub fn redact_json_text(move text: str, secrets: [str]) -> str {
+    if text.is_empty() || secrets.len() == 0u64 { return text }
+    let parsed: Option<std.json.Value> = try { Option.Some(std.json.Value.parse(text.clone())?) } catch { _ => Option.None }
+    let .Some(value) = parsed else { return redact_malformed_json_text(move text, secrets) }
+    let encoded = std.json.encode<std.json.Value>(redact_json_value(move value, secrets))
+    let final = redact_json_scalar_tokens(encoded, secrets)
+    if text_contains_secret(final, secrets) {
+        // A credential spanning JSON tokens (for example "[123]") cannot be
+        // removed while keeping the value intact. Replace the arguments with
+        // a safe valid object so resumed provider requests can still encode.
+        for prefix in ["", " ", "  ", "\t", "\n"] {
+            for inner in ["", " ", "  ", "\t", "\n"] {
+                let candidate = "${prefix}{${inner}}"
+                if !text_contains_secret(candidate.clone(), secrets) && !text_contains_secret(normalize_terminal_text(candidate.clone()), secrets) {
+                    return candidate
+                }
+            }
+        }
+        for candidate in ["{\"redacted\":true}", "{\"omitted\":true}", "{\"redacted\":\"[REDACTED]\"}"] {
+            if !text_contains_secret(candidate.clone(), secrets) && !text_contains_secret(normalize_terminal_text(candidate.clone()), secrets) {
+                return candidate.clone()
+            }
+        }
+        return "{}"
+    }
+    final
 }
 
 priv fn redact_images(move images: Vec<harness.provider.ImageBlock>, secrets: [str]) -> Vec<harness.provider.ImageBlock> {
@@ -25,8 +191,93 @@ priv fn redact_images(move images: Vec<harness.provider.ImageBlock>, secrets: [s
     out
 }
 
-pub fn redact_message(move message: harness.provider.Message, secrets: [str]) -> harness.provider.Message {
-    let harness.provider.Message { role, content, images, thinking, thinking_signature, redacted_thinking, id, name, arguments } = move message
+@derive(std.Json)
+priv struct ToolTitleArguments {
+    path: str = ""
+    file_path: str = ""
+    command: str = ""
+}
+
+priv fn tool_title_boundary_leaks(name: str, arguments: str, secrets: [str]) -> bool {
+    if name.is_empty() || arguments.trim().is_empty() { return false }
+    let decoded: Option<ToolTitleArguments> = try {
+        Option.Some(std.json.decode<ToolTitleArguments>(arguments.clone())?)
+    } catch {
+        std.json.Bad { .. } => Option.None,
+    }
+    if decoded is .Some(args) {
+        let path = if !args.path.is_empty() { args.path.clone() } else { args.file_path.clone() }
+        if !path.is_empty() {
+            if text_contains_secret(normalize_terminal_text("${name} ${path}"), secrets) { return true }
+            if text_contains_secret(normalize_terminal_text("${name} ${arguments.trim()}"), secrets) { return true }
+        }
+        if !args.command.is_empty() {
+            if text_contains_secret(normalize_terminal_text("${name} ${args.command}"), secrets) { return true }
+            if text_contains_secret(normalize_terminal_text("${name} ${arguments.trim()}"), secrets) { return true }
+        }
+    }
+    let clean = arguments.trim()
+    if is_empty_json_object(clean.clone()) || clean == "null" { return false }
+    if text_contains_secret(normalize_terminal_text("${name} ${clean}"), secrets) { return true }
+    let capped = if clean.len() > 60u64 {
+        "${clean[0u64..clean.floor_char_boundary(60u64)]}…"
+    } else {
+        clean.clone()
+    }
+    text_contains_secret(normalize_terminal_text("${name} ${capped}"), secrets)
+}
+
+priv fn safe_persisted_arguments(name: str, secrets: [str]) -> str {
+    for prefix in ["", " ", "  ", "\t", "\n"] {
+        for inner in ["", " ", "  ", "\t", "\n"] {
+            let candidate = "${prefix}{${inner}}"
+            if !text_contains_secret(candidate.clone(), secrets) && !text_contains_secret(normalize_terminal_text(candidate.clone()), secrets) && !tool_title_boundary_leaks(name.clone(), candidate.clone(), secrets) {
+                return candidate
+            }
+        }
+    }
+    for candidate in ["{\"redacted\":true}", "{\"omitted\":true}", "{\"redacted\":\"[REDACTED]\"}"] {
+        if !text_contains_secret(candidate.clone(), secrets) && !text_contains_secret(normalize_terminal_text(candidate.clone()), secrets) && !tool_title_boundary_leaks(name.clone(), candidate.clone(), secrets) {
+            return candidate.clone()
+        }
+    }
+    for field in ["path", "command"] {
+        for label in ["[REDACTED]", "omitted", "redacted", "-", "x"] {
+            let candidate = "{\"${field}\":\"${label}\"}"
+            if !text_contains_secret(candidate.clone(), secrets) && !text_contains_secret(normalize_terminal_text(candidate.clone()), secrets) && !tool_title_boundary_leaks(name.clone(), candidate.clone(), secrets) {
+                return candidate
+            }
+        }
+    }
+    ""
+}
+
+priv fn redaction_list_contains(values: [str], needle: str) -> bool {
+    for value in values {
+        if value == needle { return true }
+    }
+    false
+}
+
+priv fn redaction_alias(original_id: str, redacted_base: str, secrets: [str], reserved: [str], used: [str]) -> str {
+    let attempt = 0u64
+    while attempt < 1024u64 {
+        let input = if attempt == 0u64 { original_id.clone() } else { "${original_id}#${std.text.show(attempt)}" }
+        let digest = std.hash.crc32c(std.bytes.of_str(input)).to_u64()
+        let alias = "${redacted_base}-${std.text.show(digest)}"
+        if !redaction_list_contains(reserved, alias.clone()) && !redaction_list_contains(used, alias.clone()) && !text_contains_secret(alias.clone(), secrets) {
+            return alias
+        }
+        attempt += 1u64
+    }
+    redacted_base.clone()
+}
+
+priv fn redact_message_body(move message: harness.provider.Message, secrets: [str], id: str) -> harness.provider.Message {
+    let harness.provider.Message { role, content, images, thinking, thinking_signature, redacted_thinking, id: _, name, arguments } = move message
+    let safe_name = redact_text(move name, secrets)
+    let safe_arguments = redact_json_text(move arguments, secrets)
+    let persisted_arguments = if tool_title_boundary_leaks(safe_name.clone(), safe_arguments.clone(), secrets) { safe_persisted_arguments(safe_name.clone(), secrets) } else { safe_arguments }
     harness.provider.Message {
         role,
         content: redact_text(move content, secrets),
@@ -34,26 +285,137 @@ pub fn redact_message(move message: harness.provider.Message, secrets: [str]) ->
         thinking: redact_text(move thinking, secrets),
         thinking_signature: redact_text(move thinking_signature, secrets),
         redacted_thinking: redact_text(move redacted_thinking, secrets),
-        id: redact_text(move id, secrets),
-        name: redact_text(move name, secrets),
-        arguments: redact_text(move arguments, secrets),
+        id: id.clone(),
+        name: safe_name,
+        arguments: persisted_arguments,
     }
 }
 
-pub fn redact_operation(move operation: Operation, secrets: [str]) -> Operation {
-    let Operation { id, kind, detail, committed } = move operation
+priv fn redaction_build_aliases(ids: [str], secrets: [str]) -> (Vec<str>, Vec<str>) {
+    let reserved = Vec.new<str>()
+    for id in ids {
+        if id.is_empty() { continue }
+        let redacted = redact_text(id.clone(), secrets)
+        if redacted == id && !reserved.contains(id.clone()) { reserved.push(id.clone()) }
+    }
+    let sources = Vec.new<str>()
+    let mapped = Vec.new<str>()
+    let used = Vec.new<str>()
+    for id in ids {
+        if id.is_empty() { continue }
+        let redacted = redact_text(id.clone(), secrets)
+        if redacted == id { continue }
+        if sources.contains(id.clone()) { continue }
+        let alias = redaction_alias(id.clone(), redacted, secrets, reserved.view_of(), used.view_of())
+        sources.push(id.clone())
+        mapped.push(alias.clone())
+        used.push(alias.clone())
+    }
+    (sources, mapped)
+}
+
+priv fn redaction_lookup(sources: [str], mapped: [str], id: str) -> str {
+    for index in 0..sources.len() {
+        if sources[index] == id { return mapped[index].clone() }
+    }
+    id.clone()
+}
+
+pub fn redact_message_with_id(move message: harness.provider.Message, secrets: [str], mapped_id: str) -> harness.provider.Message {
+    redact_message_body(move message, secrets, mapped_id)
+}
+
+priv fn redact_message_with_map(move message: harness.provider.Message, secrets: [str], sources: [str], mapped: [str]) -> harness.provider.Message {
+    let mapped_id = redaction_lookup(sources, mapped, message.id.clone())
+    redact_message_body(move message, secrets, mapped_id)
+}
+
+pub fn redact_message(move message: harness.provider.Message, secrets: [str]) -> harness.provider.Message {
+    let ids = Vec.new<str>()
+    ids.push(message.id.clone())
+    let (sources, mapped) = redaction_build_aliases(ids.view_of(), secrets)
+    redact_message_with_map(move message, secrets, sources.view_of(), mapped.view_of())
+}
+
+priv fn redaction_alias_collides(existing_ids: [str], id: str) -> bool {
+    for value in existing_ids {
+        if value == id && value.contains(REDACTED) { return true }
+    }
+    false
+}
+
+pub fn redact_id_unique(id: str, secrets: [str], existing_ids: [str]) -> (str, str) {
+    if id.is_empty() { return ("", "") }
+    let redacted = redact_text(id.clone(), secrets)
+    let collides = redaction_alias_collides(existing_ids, id.clone())
+    if redacted == id && !collides { return ("", "") }
+    let reserved = Vec.new<str>()
+    for value in existing_ids {
+        if !value.is_empty() && !reserved.contains(value.clone()) { reserved.push(value.clone()) }
+    }
+    let base = if redacted == id { id.clone() } else { redacted }
+    let alias = redaction_alias(id.clone(), base, secrets, reserved.view_of(), [])
+    (id.clone(), alias)
+}
+
+pub fn redact_message_unique(move message: harness.provider.Message, secrets: [str], existing_ids: [str]) -> (harness.provider.Message, str, str) {
+    let original_id = message.id.clone()
+    let (source, alias) = redact_id_unique(original_id.clone(), secrets, existing_ids)
+    if source.is_empty() {
+        return (redact_message_body(move message, secrets, original_id), "", "")
+    }
+    let out = redact_message_body(move message, secrets, alias.clone())
+    (out, source, alias)
+}
+
+pub fn redact_operation_with_id(move operation: Operation, secrets: [str], mapped_id: str) -> Operation {
+    let Operation { id: _, kind, detail, committed } = move operation
     Operation {
-        id: redact_text(move id, secrets),
+        id: mapped_id.clone(),
         kind: redact_text(move kind, secrets),
         detail: redact_text(move detail, secrets),
         committed,
     }
 }
 
-priv fn redact_operations(move operations: Vec<Operation>, secrets: [str]) -> Vec<Operation> {
+pub fn redact_message_list(move messages: Vec<harness.provider.Message>, secrets: [str]) -> Vec<harness.provider.Message> {
+    let ids = Vec.new<str>()
+    for message in messages.view_of() { ids.push(message.id.clone()) }
+    let (sources, mapped) = redaction_build_aliases(ids.view_of(), secrets)
+    let out = Vec.new<harness.provider.Message>()
+    for message in move messages {
+        out.push(redact_message_with_map(move message, secrets, sources.view_of(), mapped.view_of()))
+    }
+    out
+}
+
+pub fn redact_operation(move operation: Operation, secrets: [str]) -> Operation {
+    let ids = Vec.new<str>()
+    ids.push(operation.id.clone())
+    let (sources, mapped) = redaction_build_aliases(ids.view_of(), secrets)
+    let Operation { id, kind, detail, committed } = move operation
+    Operation {
+        id: redaction_lookup(sources.view_of(), mapped.view_of(), id),
+        kind: redact_text(move kind, secrets),
+        detail: redact_text(move detail, secrets),
+        committed,
+    }
+}
+
+priv fn redact_operation_with_map(move operation: Operation, secrets: [str], sources: [str], mapped: [str]) -> Operation {
+    let Operation { id, kind, detail, committed } = move operation
+    Operation {
+        id: redaction_lookup(sources, mapped, id),
+        kind: redact_text(move kind, secrets),
+        detail: redact_text(move detail, secrets),
+        committed,
+    }
+}
+
+priv fn redact_operations(move operations: Vec<Operation>, secrets: [str], sources: [str], mapped: [str]) -> Vec<Operation> {
     let out = Vec.new<Operation>()
     for operation in move operations {
-        out.push(redact_operation(move operation, secrets))
+        out.push(redact_operation_with_map(move operation, secrets, sources, mapped))
     }
     out
 }
@@ -61,11 +423,32 @@ priv fn redact_operations(move operations: Vec<Operation>, secrets: [str]) -> Ve
 pub fn redact_tree_entry(move entry: TreeEntry, secrets: [str]) -> TreeEntry {
     let TreeEntry { id, parent, message, router_state } = move entry
     TreeEntry {
-        id: redact_text(move id, secrets),
-        parent: redact_text(move parent, secrets),
+        id,
+        parent,
         message: redact_message(move message, secrets),
         router_state: redact_router_state(move router_state, secrets),
     }
+}
+
+pub fn redact_tree_entries(move tree: Vec<TreeEntry>, secrets: [str]) -> Vec<TreeEntry> {
+    let flat = Vec.new<harness.provider.Message>()
+    for entry in tree.view_of() {
+        flat.push(entry.message.clone())
+    }
+    let redacted_messages = redact_message_list(move flat, secrets)
+    let out = Vec.new<TreeEntry>()
+    let index = 0u64
+    for entry in move tree {
+        let TreeEntry { id, parent, message: _, router_state } = move entry
+        out.push(TreeEntry {
+            id,
+            parent,
+            message: redacted_messages[index].clone(),
+            router_state: redact_router_state(move router_state, secrets),
+        })
+        index += 1u64
+    }
+    out
 }
 
 priv fn redact_json_value(move value: std.json.Value, secrets: [str]) -> std.json.Value {
@@ -93,6 +476,10 @@ priv fn redact_json_value(move value: std.json.Value, secrets: [str]) -> std.jso
     }
 }
 
+pub fn redact_router_state_text(move text: str, secrets: [str]) -> str {
+    redact_router_state(move text, secrets)
+}
+
 priv fn redact_router_state(move text: str, secrets: [str]) -> str {
     if text.is_empty() { return "" }
     let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(text.clone())?) } catch { _ => .None }
@@ -116,18 +503,29 @@ priv fn redact_custom_message(move message: CustomMessage, secrets: [str]) -> Cu
 
 priv fn redact_agent_state_inner(move state: AgentState, secrets: [str], redact_tree: bool) -> AgentState {
     let AgentState { messages, turn, provider_turn, status, current, pending, uncertain, context_summary, summary_upto, branch_summary, branch_files, model, thinking, cwd, usage_input, usage_output, usage_cache_read, usage_cache_write, usage_reasoning, cost_micros, tree, leaf, router_state, custom_entries, custom_messages, session_name, labels } = move state
+    let ids = Vec.new<str>()
+    for message in messages.view_of() { ids.push(message.id.clone()) }
+    for entry in tree.view_of() { ids.push(entry.message.id.clone()) }
+    for operation in pending.view_of() { ids.push(operation.id.clone()) }
+    for operation in uncertain.view_of() { ids.push(operation.id.clone()) }
+    let (alias_sources, alias_mapped) = redaction_build_aliases(ids.view_of(), secrets)
     let redacted_messages = Vec.new<harness.provider.Message>()
     for message in move messages {
-        redacted_messages.push(redact_message(move message, secrets))
+        redacted_messages.push(redact_message_with_map(move message, secrets, alias_sources.view_of(), alias_mapped.view_of()))
     }
-    let final_tree = if redact_tree {
-        let redacted_tree = Vec.new<TreeEntry>()
+    let final_tree = Vec.new<TreeEntry>()
+    if redact_tree {
         for entry in move tree {
-            redacted_tree.push(redact_tree_entry(move entry, secrets))
+            let TreeEntry { id, parent, message, router_state: tree_router } = move entry
+            final_tree.push(TreeEntry {
+                id,
+                parent,
+                message: redact_message_with_map(move message, secrets, alias_sources.view_of(), alias_mapped.view_of()),
+                router_state: redact_router_state(move tree_router, secrets),
+            })
         }
-        redacted_tree
     } else {
-        tree
+        for entry in move tree { final_tree.push(entry.clone()) }
     }
     let redacted_entries = Vec.new<CustomEntry>()
     for entry in move custom_entries {
@@ -141,14 +539,24 @@ priv fn redact_agent_state_inner(move state: AgentState, secrets: [str], redact_
     for file in move branch_files {
         redacted_branch_files.push(redact_text(move file, secrets))
     }
+    let safe_session_name = redact_text(move session_name, secrets)
+    let redacted_session_name = if valid_session_name(safe_session_name.clone()) { safe_session_name } else { "" }
+    let redacted_labels = Vec.new<SessionLabel>()
+    for label in move labels {
+        let SessionLabel { target, label: value } = move label
+        let safe_value = redact_text(move value, secrets)
+        if valid_label_value(safe_value.clone()) {
+            redacted_labels.push(SessionLabel { target, label: safe_value })
+        }
+    }
     AgentState {
         messages: redacted_messages,
         turn,
         provider_turn,
         status,
         current: redact_text(move current, secrets),
-        pending: redact_operations(move pending, secrets),
-        uncertain: redact_operations(move uncertain, secrets),
+        pending: redact_operations(move pending, secrets, alias_sources.view_of(), alias_mapped.view_of()),
+        uncertain: redact_operations(move uncertain, secrets, alias_sources.view_of(), alias_mapped.view_of()),
         context_summary: redact_text(move context_summary, secrets),
         summary_upto,
         model,
@@ -161,14 +569,14 @@ priv fn redact_agent_state_inner(move state: AgentState, secrets: [str], redact_
         usage_reasoning,
         cost_micros,
         tree: final_tree,
-        leaf: redact_text(move leaf, secrets),
+        leaf,
         router_state: redact_router_state(move router_state, secrets),
         branch_summary: redact_text(move branch_summary, secrets),
         branch_files: redacted_branch_files,
         custom_entries: redacted_entries,
         custom_messages: redacted_messages_custom,
-        session_name,
-        labels,
+        session_name: redacted_session_name,
+        labels: redacted_labels,
     }
 }
 
