@@ -612,7 +612,7 @@ try:
     fake.send(b"\x1b"); time.sleep(.1)
     submit(fake, b"/help\r", b"up/down history")
     submit(fake, b"\x1b[A", b"/help")
-    fake.send(b"\x1b"); time.sleep(.1)
+    fake.send(b"\x03"); time.sleep(.1)
     submit(fake, b"/pick\r", b"matches | enter insert | esc cancel")
     # The renderer may emit only the changed digit when the match count drops
     # from 9 to 2. Verify the second result behavior instead of requiring a
@@ -794,7 +794,7 @@ try:
     submit(live, b"/model bad model\r", b"usage: /model")
     assert len(STATE["requests"]) == before + 2
     mark = len(live.out); live.send(b"/model switched-model\r"); live.send(b"inspect\r")
-    for marker in (b"model switched-model | process local", b"read_file", b"MIT", b"Done"):
+    for marker in (b"model switched-model | saved", b"read_file", b"MIT", b"Done"):
         live.wait(marker, mark)
     live.wait_idle(mark)
     assert len(STATE["requests"]) == before + 4

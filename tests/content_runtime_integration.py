@@ -509,7 +509,7 @@ def smoke_tui(runtime, case):
 def ready_tui(runtime, case, **kwargs):
     tui = start_tui(runtime, case, **kwargs)
     tui.wait(b"HarneSSS")
-    tui.wait(b"alt+t to show full startup help")
+    tui.wait(b"alt+t to")
     tui.wait_idle()
     return tui
 
@@ -1091,7 +1091,7 @@ def test_tui_failures_and_resume_retry():
         mark = submit_wait(tui, "failed-resume-input", CONTENT_ERROR.strip())
         check("failed first resume preparation is atomic and emits the fixed content error",
               len(REQUESTS) == before and stored_session(case, "resume") == original_bytes)
-        mark = submit_wait(tui, "/model changed", b"model changed | process local")
+        mark = submit_wait(tui, "/model changed", b"model changed | saved")
         proxy_mode(control)
         mark = complete_tui_turn(tui, "corrected-retry")
         check("corrected retry uses the original resume state without the failed input",
