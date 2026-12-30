@@ -35,10 +35,10 @@ Entry points and sizes:
 
 | Binary | Entry | Role | Gate |
 |---|---|---|---|
-| `harness` | `harness.app.main` | Thin launcher/routes/status; hops to manager/runtime/ACP | ≤ 2,228,224 bytes |
-| `harness-runtime` | `harness.runtime.main` | TUI, headless `ask`/`resume` | ≤ 5,767,168 bytes |
+| `harness` | `harness.app.main` | Thin launcher/routes/status; hops to manager/runtime/ACP | ≤ 2,883,584 bytes |
+| `harness-runtime` | `harness.runtime.main` | TUI, headless `ask`/`resume` | ≤ 6,815,744 bytes |
 | `harness-manager` | `harness.manager.main` | Installer, doctor, catalog, extensions, content, web-search | uncapped |
-| `harness-acp` | `harness.acp.main` | ACP v1 stdio server | ≤ 2,883,584 bytes |
+| `harness-acp` | `harness.acp.main` | ACP v1 stdio server | ≤ 3,670,016 bytes |
 | `harness-bimg` | `bimgcodec.main` | Bounded image codec/resize helper (uncapped) | helper |
 | `harness-native` | `harness.native.main` | Native search/delegation helper | uncapped |
 

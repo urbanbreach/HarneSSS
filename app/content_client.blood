@@ -416,16 +416,17 @@ pub fn resolve_blocks_timeout_with_options(workspace: str, timeout_ns: u64, incl
 /// Existing config-mutating headless wrapper with its original 30-second
 /// per-manager-call deadline. Assignment happens only after a complete valid
 /// snapshot, so failure leaves the caller's previous config untouched.
-pub fn resolve_startup_instructions(mut config: harness.provider.ProviderConfig, workspace: str) -> Option<()> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
+pub fn resolve_startup_instructions(mut config: harness.provider.ProviderConfig, workspace: str) -> Option<()> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
     let include_context = !config.no_context_files
     resolve_startup_instructions_with_context(mut config, workspace, include_context)
 }
 
-pub fn resolve_startup_instructions_with_context(mut config: harness.provider.ProviderConfig, workspace: str, include_context: bool) -> Option<()> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
+pub fn resolve_startup_instructions_with_context(mut config: harness.provider.ProviderConfig, workspace: str, include_context: bool) -> Option<()> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
     resolve_startup_instructions_with_options(mut config, workspace, include_context, false, [])
 }
 
-pub fn resolve_startup_instructions_with_options(mut config: harness.provider.ProviderConfig, workspace: str, include_context: bool, no_skills: bool, explicit_skills: [str]) -> Option<()> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
+pub fn resolve_startup_instructions_with_options(mut config: harness.provider.ProviderConfig, workspace: str, include_context: bool, no_skills: bool, explicit_skills: [str]) -> Option<()> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let _ = project_trust_startup(workspace.clone())
     let .Some(blocks) = resolve_blocks_timeout_with_options(workspace, MANAGER_TIMEOUT_NS, include_context, no_skills, explicit_skills) else { return .None }
     config.instructions = blocks
     .Some(())
@@ -598,7 +599,8 @@ priv fn content_hook_text(value: str, limit: u64) -> str {
 pub fn project_trust_hook_payload(workspace: str, trusted: bool, reason: str) -> str {
     let bounded_workspace = content_hook_text(workspace, harness.extension.MAX_HOOK_PATH_BYTES)
     let bounded_reason = content_hook_text(reason, harness.extension.MAX_HOOK_MESSAGE_BYTES)
-    std.json.encode(harness.extension.HookProjectTrust { workspace: bounded_workspace, trusted, reason: bounded_reason })
+    let decision = if trusted { "yes" } else { "no" }
+    std.json.encode(harness.extension.HookProjectTrust { cwd: bounded_workspace.clone(), workspace: bounded_workspace, trusted, decision, reason: bounded_reason })
 }
 
 /// Apply a `project_trust` hook decision to the requested trust mutation.
@@ -606,6 +608,9 @@ pub fn project_trust_hook_payload(workspace: str, trusted: bool, reason: str) ->
 /// modification may flip the trusted flag for the same workspace only.
 priv fn project_trust_hook_effective_trust(workspace: str, add: bool, decision: HookDispatch) -> Option<bool> {
     if decision.decision == "deny" { return .None }
+    if decision.trusted == "yes" { return .Some(true) }
+    if decision.trusted == "no" { return .Some(false) }
+    if decision.trusted == "undecided" { return .Some(add) }
     if decision.decision == "modify" {
         let parsed: Option<harness.extension.HookProjectTrust> = try {
             .Some(std.json.decode<harness.extension.HookProjectTrust>(decision.payload)?)
@@ -613,7 +618,11 @@ priv fn project_trust_hook_effective_trust(workspace: str, add: bool, decision: 
             std.json.Bad { .. } => .None,
         }
         let .Some(modified) = parsed else { return .None }
-        if modified.workspace != workspace { return .None }
+        let path = if !modified.cwd.is_empty() { modified.cwd.clone() } else { modified.workspace.clone() }
+        if path != workspace { return .None }
+        if modified.decision == "yes" { return .Some(true) }
+        if modified.decision == "no" { return .Some(false) }
+        if modified.decision == "undecided" { return .Some(add) }
         return .Some(modified.trusted)
     }
     .Some(add)
@@ -632,12 +641,11 @@ priv fn resolve_workspace_trust(workspace: str, add: bool) -> Option<bool> needs
 /// a valid modification's `trusted` flag chooses add or remove. Success
 /// requires exit zero, no stderr, and the exact manager confirmation line;
 /// every other result is false (no claim of committed change).
-pub fn mutate_workspace_trust(workspace: str, add: bool) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+priv fn workspace_trust_apply_direct(workspace: str, add: bool) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
     if !workspace.starts_with("/") || workspace.len() > 4096u64 || workspace.contains("\0") { return false }
     let normalized = std.path.normalize(workspace)
     if !normalized.starts_with("/") || normalized.len() > 4096u64 { return false }
-    let .Some(effective_add) = resolve_workspace_trust(normalized.clone(), add) else { return false }
-    let operation = if effective_add { "add" } else { "remove" }
+    let operation = if add { "add" } else { "remove" }
     let args = Vec.new<str>()
     args.push("content")
     args.push("trust")
@@ -648,4 +656,42 @@ pub fn mutate_workspace_trust(workspace: str, add: bool) -> bool needs { std.sys
     let expected = "trust ${operation} ${normalized}\n"
     if stdout.view_of() != std.bytes.of_str(expected).view_of() { return false }
     true
+}
+
+/// Decide workspace trust at startup through `project_trust` hooks before the
+/// normal content-resolution path runs. Explicit yes decisions are applied;
+/// undecided/denied decisions fall through to normal trust resolution.
+pub fn project_trust_startup(workspace: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    if !workspace.starts_with("/") || workspace.len() > 4096u64 || workspace.contains("\0") { return false }
+    let normalized = std.path.normalize(workspace)
+    if !normalized.starts_with("/") || normalized.len() > 4096u64 { return false }
+    if !harness.app.extensions_lock_present() { return false }
+    let payload = std.json.encode(harness.extension.HookProjectTrust { cwd: normalized.clone(), workspace: normalized.clone(), trusted: false, decision: "undecided", reason: "startup workspace trust", remember: false })
+    let decision = harness.app.dispatch_extension_hooks_in(normalized.clone(), "project_trust", payload, false, harness.app.EXTENSION_HOOK_TIMEOUT_NS)
+    if decision.decision == "deny" { return false }
+    if decision.trusted == "yes" { return workspace_trust_apply_direct(normalized, true) }
+    if decision.trusted == "no" {
+        let _ = workspace_trust_apply_direct(normalized, false)
+        return false
+    }
+    if decision.trusted == "undecided" { return false }
+    if decision.decision == "modify" {
+        let parsed: Option<harness.extension.HookProjectTrust> = try {
+            .Some(std.json.decode<harness.extension.HookProjectTrust>(decision.payload)?)
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        let .Some(modified) = parsed else { return false }
+        if modified.decision == "yes" || modified.trusted { return workspace_trust_apply_direct(normalized, true) }
+        if modified.decision == "no" { let _ = workspace_trust_apply_direct(normalized, false) }
+    }
+    false
+}
+
+pub fn mutate_workspace_trust(workspace: str, add: bool) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    if !workspace.starts_with("/") || workspace.len() > 4096u64 || workspace.contains("\0") { return false }
+    let normalized = std.path.normalize(workspace)
+    if !normalized.starts_with("/") || normalized.len() > 4096u64 { return false }
+    let .Some(effective_add) = resolve_workspace_trust(normalized.clone(), add) else { return false }
+    workspace_trust_apply_direct(normalized, effective_add)
 }

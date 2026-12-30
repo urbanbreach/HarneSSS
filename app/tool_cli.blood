@@ -39,9 +39,16 @@ priv fn tool_cli_output(name: str, content: str, uncertain: bool, json: bool) ->
     if content.starts_with("ERROR permission denied") { 3u8 } else if content.starts_with("ERROR") { 1u8 } else { 0u8 }
 }
 
-priv fn tool_cli_extension_output(name: str, content: str, uncertain: bool, structured: str, move images: Vec<harness.provider.ImageBlock>, is_error: bool, json: bool) -> u8 needs { std.sys.Stdio } {
+priv fn tool_cli_raw_json_or_null(raw: str) -> str {
+    if raw.is_empty() { return "null" }
+    let parsed = json_value_parse(raw.clone())
+    let .Some(value) = parsed else { return "null" }
+    std.json.encode<std.json.Value>(value)
+}
+
+priv fn tool_cli_extension_output(name: str, content: str, uncertain: bool, structured: str, move images: Vec<harness.provider.ImageBlock>, is_error: bool, terminate: bool, usage: str, details: str, json: bool) -> u8 needs { std.sys.Stdio } {
     if json {
-        let payload = "{\"content\":${std.json.encode<str>(content)},\"uncertain\":${if uncertain { "true" } else { "false" }},\"isError\":${if is_error { "true" } else { "false" }},\"structured\":${std.json.encode<str>(structured)},\"images\":${std.json.encode<Vec<harness.provider.ImageBlock>>(images)}}"
+        let payload = "{\"content\":${std.json.encode<str>(content)},\"uncertain\":${if uncertain { "true" } else { "false" }},\"isError\":${if is_error { "true" } else { "false" }},\"structured\":${std.json.encode<str>(structured)},\"images\":${std.json.encode<Vec<harness.provider.ImageBlock>>(images)},\"terminate\":${if terminate { "true" } else { "false" }},\"usage\":${tool_cli_raw_json_or_null(usage.clone())},\"details\":${tool_cli_raw_json_or_null(details.clone())}}"
         let _ = tool_cli_write(payload, true)
     } else {
         let _ = tool_cli_write(content, false)
@@ -184,15 +191,45 @@ pub fn tool_catalog_json_for(workspace: str, schemas: [harness.tools.ToolSchema]
     out.push("[")
     let first = true
     for i in 0..schemas.len() {
+        let schema = schemas[i]
+        let duplicate = false
+        for tool in ext_tools {
+            if tool.exposed_name == schema.name { duplicate = true }
+        }
+        if duplicate { continue }
         if !first { out.push(",") }
         first = false
-        let schema = schemas[i]
-        out.push("{\"name\":${std.json.encode<str>(schema.name)},\"description\":${std.json.encode<str>(schema.description)},\"parameters\":${schema.parameters}}")
+        let entry = "{\"name\":${std.json.encode<str>(schema.name)},\"description\":${std.json.encode<str>(schema.description)},\"parameters\":${schema.parameters}}"
+        let trimmed = entry[0..entry.len() - 1u64].clone()
+        if schema.exposure != "direct" {
+            trimmed.push(",\"exposure\":${std.json.encode<str>(schema.exposure.clone())}")
+        }
+        if !schema.namespace_name.is_empty() {
+            if schema.namespace_aliases.is_empty() && schema.namespace_description.is_empty() && schema.namespace_instructions.is_empty() {
+                trimmed.push(",\"namespace\":${std.json.encode<str>(schema.namespace_name.clone())}")
+            } else {
+                trimmed.push(",\"namespace\":{\"name\":${std.json.encode<str>(schema.namespace_name.clone())},\"aliases\":${std.json.encode<Vec<str>>(schema.namespace_aliases.clone())},\"description\":${std.json.encode<str>(schema.namespace_description.clone())},\"instructions\":${std.json.encode<str>(schema.namespace_instructions.clone())}}")
+            }
+        }
+        if !schema.prompt_snippet.is_empty() {
+            trimmed.push(",\"promptSnippet\":${std.json.encode<str>(schema.prompt_snippet.clone())}")
+        }
+        if !schema.prompt_guidelines.is_empty() {
+            trimmed.push(",\"promptGuidelines\":${std.json.encode<Vec<str>>(schema.prompt_guidelines.clone())}")
+        }
+        if !schema.output_schema.is_empty() {
+            trimmed.push(",\"outputSchema\":${schema.output_schema.clone()}")
+        }
+        if !schema.reaches_tools.is_empty() {
+            trimmed.push(",\"reachesTools\":${schema.reaches_tools.clone()}")
+        }
+        trimmed.push("}")
+        out.push(trimmed)
     }
     for tool in ext_tools {
         if !first { out.push(",") }
         first = false
-        out.push("{\"name\":${std.json.encode<str>(tool.exposed_name)},\"description\":${std.json.encode<str>(tool.description)},\"parameters\":${tool.parameters},\"idempotent\":${if tool.idempotent { "true" } else { "false" }}}")
+        out.push(extension_tool_catalog_entry_json(tool.clone()))
     }
     let pending_rows = extension_registry_pending_rows(workspace.clone())
     let registrations = extension_registry_load(workspace.clone())
@@ -549,7 +586,7 @@ pub fn tool_main(args: [str]) -> u8 needs { std.sys.Env, std.sys.Process, std.sy
     if args.len() >= 1u64 && args[0] == "list" {
         return tool_list_main(args, 1u64)
     }
-    if args.len() >= 2u64 && args[0] == "tool" && args[1] == "list" {
+    if args.len() >= 2u64 && args[0] == "tool" && args[1] == "list" && (args.len() < 3u64 || !args[2].trim().starts_with("{")) {
         return tool_list_main(args, 2u64)
     }
     if args.len() >= 2u64 && args[0] == "tool" && args[1] == "--extensions" {
@@ -626,10 +663,23 @@ pub fn tool_main(args: [str]) -> u8 needs { std.sys.Env, std.sys.Process, std.sy
     }
     arguments = hooked_arguments
     tool_execution_update_emit(approve_all, workspace.clone(), name.clone(), hook_call_id.clone(), "running")
-    if name.starts_with("ext__") {
-        let tools = list_extension_tools_all_in(workspace)
-        let found = extension_tool_spec_lookup(tools.view_of(), name.clone())
+    let all_tools = if extension_lock_present() && (name.starts_with("ext__") || tool_builtin_name(name.clone())) { list_extension_tools_all_in(workspace.clone()) } else { Vec.new<ExtensionToolSpec>() }
+    let override_opt = extension_tool_spec_builtin_override_find(all_tools.view_of(), name.clone())
+    let ext_name = if name.starts_with("ext__") {
+        name.clone()
+    } else if override_opt is .Some(spec) {
+        spec.exposed_name.clone()
+    } else {
+        ""
+    }
+    if !ext_name.is_empty() {
+        let found = extension_tool_spec_lookup(all_tools.view_of(), ext_name.clone())
         let .Some(spec) = found else {
+            let message = "tool ${name} is disabled by configuration"
+            tool_execution_end_emit(approve_all, workspace.clone(), name.clone(), original_arguments.clone(), "ERROR ${message}", false, hook_call_id.clone())
+            return tool_model_error(message, json)
+        }
+        if extension_tool_spec_call_denied(spec.clone(), parent_call.clone()) {
             let message = "tool ${name} is disabled by configuration"
             tool_execution_end_emit(approve_all, workspace.clone(), name.clone(), original_arguments.clone(), "ERROR ${message}", false, hook_call_id.clone())
             return tool_model_error(message, json)
@@ -645,11 +695,17 @@ pub fn tool_main(args: [str]) -> u8 needs { std.sys.Env, std.sys.Process, std.sy
         let raw_structured = ""
         let raw_images = Vec.new<harness.provider.ImageBlock>()
         let raw_is_error = false
+        let raw_terminate = false
+        let raw_usage = ""
+        let raw_details = ""
         match move result_opt {
             .Some(result) => {
                 raw_structured = result.structured.clone()
                 raw_images = result.images.clone()
                 raw_is_error = result.is_error
+                raw_terminate = result.terminate
+                raw_usage = result.usage.clone()
+                raw_details = result.details.clone()
                 if result.content.is_empty() && !result.structured.is_empty() {
                     raw_content = result.structured.clone()
                 } else if !result.structured.is_empty() && !result.content.contains(result.structured.clone()) {
@@ -672,7 +728,7 @@ pub fn tool_main(args: [str]) -> u8 needs { std.sys.Env, std.sys.Process, std.sy
         tool_execution_end_emit(approve_all, workspace.clone(), name.clone(), original_arguments.clone(), raw_content.clone(), raw_uncertain, hook_call_id.clone())
         let hooked = tool_after_hooks(approve_all, workspace.clone(), name.clone(), original_arguments.clone(), raw_content, raw_uncertain, hook_call_id.clone(), idempotency_key.clone())
         let (content, uncertain) = hooked
-        return tool_cli_extension_output(name, content, uncertain, raw_structured, move raw_images, raw_is_error, json)
+        return tool_cli_extension_output(name, content, uncertain, raw_structured, move raw_images, raw_is_error, raw_terminate, raw_usage, raw_details, json)
     }
     let spawn = capability_spawn_config(workspace)
     let caps = if spawn.configured { load_runtime_capabilities(workspace.clone(), MCP_INDIRECT_WAIT_MS) } else { harness.tools.Capabilities.disabled() }

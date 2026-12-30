@@ -266,6 +266,7 @@ pub struct ProviderConfig {
     pub cache_write_price_micros: u64
     pub thinking: str
     pub provider_id: str = ""
+    pub pre_expanded_input: bool = false
     pub thinking_effort: str = ""
     pub sampling_params: str = ""
     pub system_prompt_override: str = ""
@@ -2011,7 +2012,118 @@ priv fn encode_provider_body(config: ProviderConfig, messages: [Message]) -> str
     encode_openai_request_for_config(config, messages)?
 }
 
+priv fn provider_hook_allow(event: str, payload: str) -> str {
+    let _ = event
+    let _ = payload
+    "{\"action\":\"allow\",\"payload\":\"\",\"message\":\"\"}"
+}
+
+priv fn provider_header_name(line: str) -> str {
+    let colon_opt: Option<u64> = try { Option.Some(line.find(":")?) } catch { std.NotFound { .. } => Option.None }
+    let .Some(colon) = colon_opt else { return "" }
+    line[0u64..colon].trim()
+}
+
+priv fn provider_headers_json(headers: [str]) -> str {
+    let out = "{"
+    let first = true
+    for line in headers {
+        let name = provider_header_name(line.clone())
+        if name.is_empty() || name.len() > 128u64 { continue }
+        let colon_opt: Option<u64> = try { Option.Some(line.find(":")?) } catch { std.NotFound { .. } => Option.None }
+        let .Some(colon) = colon_opt else { continue }
+        let rest = line[colon + 1u64..].trim()
+        if !first { out.push(",") }
+        first = false
+        out.push(std.json.encode<str>(name.clone()))
+        out.push(":")
+        if rest.is_empty() {
+            out.push("null")
+        } else {
+            out.push(std.json.encode<str>(rest))
+        }
+    }
+    out.push("}")
+    out
+}
+
+priv fn provider_apply_header_ops(mut config: ProviderConfig, ops: [str]) {
+    let next = config.extra_headers.clone()
+    for op in ops {
+        let name = provider_header_name(op.clone())
+        if name.is_empty() { continue }
+        let lower = std.text.ascii_lower_str(name)
+        let filtered = Vec.new<str>()
+        for existing in next.view_of() {
+            let existing_name = provider_header_name(existing.clone())
+            if std.text.ascii_lower_str(existing_name) != lower {
+                filtered.push(existing.clone())
+            }
+        }
+        next = filtered
+        next.push(op.clone())
+    }
+    config.extra_headers = next
+}
+
+priv fn provider_headers_payload(config: ProviderConfig, turn: u64) -> str {
+    let headers = provider_headers_json(config.extra_headers.view_of())
+    std.json.encode(harness.extension.HookProviderHeaders {
+        turn,
+        provider: config.api_name(),
+        model: config.model.clone(),
+        headers,
+    })
+}
+
+priv fn provider_apply_header_hook(mut config: ProviderConfig, turn: u64, hooks: (str, str) -> str) {
+    let payload = provider_headers_payload(config.clone(), turn)
+    let raw = hooks("before_provider_headers", payload.clone())
+    let decision = harness.extension.parse_hook_decision_with_payload("before_provider_headers", payload, raw)
+    if decision.action != "modify" { return }
+    let parsed: Option<harness.extension.HookProviderHeaders> = try {
+        .Some(std.json.decode<harness.extension.HookProviderHeaders>(decision.payload)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(modified) = parsed else { return }
+    let ops = harness.extension.hook_header_ops_from_json(modified.headers)
+    let .Some(header_ops) = ops else { return }
+    provider_apply_header_ops(mut config, header_ops.view_of())
+}
+
+priv fn provider_apply_request_hook(move body: str, turn: u64, config: ProviderConfig, hooks: (str, str) -> str) -> str fails { std.sys.IoError } {
+    if body.len() > harness.extension.MAX_HOOK_PAYLOAD_BYTES { return body }
+    let _ = turn
+    let _ = config
+    let raw = hooks("before_provider_request", body.clone())
+    let decision = harness.extension.parse_hook_decision_with_payload("before_provider_request", body.clone(), raw)
+    if decision.action != "modify" { return body }
+    if decision.payload.is_empty() || !harness.extension.hook_json_valid_value(decision.payload.clone()) {
+        fail std.sys.io(std.sys.IoKind.Invalid, "invalid before_provider_request modification")
+    }
+    if decision.payload.len() > harness.extension.MAX_HOOK_PAYLOAD_BYTES {
+        fail std.sys.io(std.sys.IoKind.Invalid, "invalid before_provider_request modification")
+    }
+    decision.payload
+}
+
 pub fn ProviderSession.start(mut config: ProviderConfig, turn: u64, messages: [Message]) -> ProviderSession needs { std.sys.Process, std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    provider_session_start(mut config, turn, messages, provider_hook_allow, false, false)?
+}
+
+pub fn ProviderSession.start_with_hooks(mut config: ProviderConfig, turn: u64, messages: [Message], hooks: (str, str) -> str) -> ProviderSession needs { std.sys.Process, std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    provider_session_start(mut config, turn, messages, hooks, true, true)?
+}
+
+pub fn ProviderSession.start_with_hooks_reuse_headers(mut config: ProviderConfig, turn: u64, messages: [Message], hooks: (str, str) -> str) -> ProviderSession needs { std.sys.Process, std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    provider_session_start(mut config, turn, messages, hooks, true, false)?
+}
+
+priv fn provider_session_start(mut config: ProviderConfig, turn: u64, messages: [Message], hooks: (str, str) -> str, use_hooks: bool, apply_headers: bool) -> ProviderSession needs { std.sys.Process, std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    if use_hooks && apply_headers {
+        provider_apply_header_hook(mut config, turn, hooks)
+    }
     for message in messages {
         if !validate_images(message.images) {
             fail std.sys.io(std.sys.IoKind.Invalid, "invalid image content block")
@@ -2070,6 +2182,12 @@ pub fn ProviderSession.start(mut config: ProviderConfig, turn: u64, messages: [M
     if config.max_request_bytes > 0u64 && body.len() > config.max_request_bytes {
         fail std.sys.io(std.sys.IoKind.Denied, "request exceeds model inputLimits.maxRequestBytes")
     }
+    if use_hooks {
+        body = provider_apply_request_hook(move body, turn, config.clone(), hooks)?
+        if config.max_request_bytes > 0u64 && body.len() > config.max_request_bytes {
+            fail std.sys.io(std.sys.IoKind.Denied, "request exceeds model inputLimits.maxRequestBytes")
+        }
+    }
     let wire_kind = config.wire_kind
     let native_request = native_prepare_request(config, body)
     if native_request is .Some(request) {
@@ -2099,7 +2217,15 @@ pub fn ProviderSession.abort(move session: ProviderSession) needs { std.sys.Proc
 }
 
 pub fn ProviderSession.close(move session: ProviderSession) -> ClosedSession needs { std.sys.Process, std.os.Libc } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
-    match move session {
+    provider_session_close(move session, provider_hook_allow, false)?
+}
+
+pub fn ProviderSession.close_with_hooks(move session: ProviderSession, hooks: (str, str) -> str) -> ClosedSession needs { std.sys.Process, std.os.Libc } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    provider_session_close(move session, hooks, true)?
+}
+
+priv fn provider_session_close(move session: ProviderSession, hooks: (str, str) -> str, use_hooks: bool) -> ClosedSession needs { std.sys.Process, std.os.Libc } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let closed = match move session {
         .Live { child, state } => {
             // Drain any trailing stdout after an early protocol stop under the
             // same per-turn cap; close() would otherwise capture it unbounded.
@@ -2250,6 +2376,12 @@ pub fn ProviderSession.close(move session: ProviderSession) -> ClosedSession nee
             closed_session(std.sys.Exit.Code { code: 0u8 }, stderr, false, if http_code > 0u64 { false } else { finished.completed }, move finished)
         }
     }
+    if use_hooks {
+        let status = http_status(closed.stderr.clone()) ?? 0u64
+        let payload = std.json.encode(harness.extension.HookProviderResponse { status, headers: "{}" })
+        let _ = hooks("after_provider_response", payload)
+    }
+    closed
 }
 
 @derive(Copy)
@@ -2465,25 +2597,84 @@ priv fn fake_next(move chunks: Vec<std.bytes.Bytes>, move index: u64, move state
     }
 }
 
-pub fn ProviderSession.next(move session: ProviderSession) -> (ProviderSession, ModelEvent) needs { std.sys.Process, std.os.Libc } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
-    match move session {
-        .Live { child, state } => live_next(move child, move state)?,
-        .Native { client, state } => native_next_timeout(move client, move state, POLL_NS)?,
-        .Fake { chunks, index, state } => fake_next(move chunks, move index, move state)?,
+priv fn provider_event_with_data(move event: ModelEvent) -> (ModelEvent, str) {
+    match move event {
+        .Pending => (.Pending, ""),
+        .Text { delta } => {
+            let data = "{\"type\":\"text\",\"delta\":${std.json.encode<str>(delta.clone())}}"
+            (.Text { delta }, data)
+        },
+        .Thinking { delta } => {
+            let data = "{\"type\":\"thinking\",\"delta\":${std.json.encode<str>(delta.clone())}}"
+            (.Thinking { delta }, data)
+        },
+        .Eof => (.Eof, "{\"type\":\"eof\"}"),
     }
 }
 
-pub fn ProviderSession.next_now(move session: ProviderSession) -> (ProviderSession, ModelEvent) needs { std.sys.Process, std.os.Libc } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
-    match move session {
-        .Live { child, state } => live_next_timeout(move child, move state, 0u64)?,
-        .Native { client, state } => native_next_timeout(move client, move state, 0u64)?,
-        .Fake { chunks, index, state } => fake_next(move chunks, move index, move state)?,
+priv fn provider_next_impl(move session: ProviderSession, hooks: (str, str) -> str, use_hooks: bool, timeout_ns: u64) -> (ProviderSession, ModelEvent) needs { std.sys.Process, std.os.Libc } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let (returned, event, provider, api, model) = match move session {
+        .Live { child, state } => {
+            let p = state.response_provider.clone()
+            let a = state.response_api.clone()
+            let m = state.response_model.clone()
+            let outcome = live_next_timeout(move child, move state, timeout_ns)?
+            (outcome.0, outcome.1, p, a, m)
+        },
+        .Native { client, state } => {
+            let p = state.response_provider.clone()
+            let a = state.response_api.clone()
+            let m = state.response_model.clone()
+            let outcome = native_next_timeout(move client, move state, timeout_ns)?
+            (outcome.0, outcome.1, p, a, m)
+        },
+        .Fake { chunks, index, state } => {
+            let p = state.response_provider.clone()
+            let a = state.response_api.clone()
+            let m = state.response_model.clone()
+            let outcome = fake_next(move chunks, move index, move state)?
+            (outcome.0, outcome.1, p, a, m)
+        },
     }
+    if !use_hooks { return (returned, event) }
+    let (next_event, data) = provider_event_with_data(move event)
+    if !data.is_empty() {
+        let payload = "{\"provider\":${std.json.encode<str>(provider)},\"api\":${std.json.encode<str>(api)},\"model\":${std.json.encode<str>(model)},\"data\":${data}}"
+        let _ = hooks("provider_stream_event", payload)
+    }
+    (returned, next_event)
+}
+
+pub fn ProviderSession.next(move session: ProviderSession) -> (ProviderSession, ModelEvent) needs { std.sys.Process, std.os.Libc } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    provider_next_impl(move session, provider_hook_allow, false, POLL_NS)?
+}
+
+pub fn ProviderSession.next_with_hooks(move session: ProviderSession, hooks: (str, str) -> str) -> (ProviderSession, ModelEvent) needs { std.sys.Process, std.os.Libc } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    provider_next_impl(move session, hooks, true, POLL_NS)?
+}
+
+pub fn ProviderSession.next_now(move session: ProviderSession) -> (ProviderSession, ModelEvent) needs { std.sys.Process, std.os.Libc } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    provider_next_impl(move session, provider_hook_allow, false, 0u64)?
 }
 
 /// Canonical nonblocking poll: returns `.Pending` immediately when no provider event is ready.
 pub fn ProviderSession.poll(move session: ProviderSession) -> (ProviderSession, ModelEvent) needs { std.sys.Process, std.os.Libc } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
-    ProviderSession.next_now(move session)?
+    provider_next_impl(move session, provider_hook_allow, false, 0u64)?
+}
+
+pub fn ProviderSession.poll_with_hooks(move session: ProviderSession, hooks: (str, str) -> str) -> (ProviderSession, ModelEvent) needs { std.sys.Process, std.os.Libc } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    provider_next_impl(move session, hooks, true, 0u64)?
+}
+
+/// Single-move dispatch used by the agent loop: selects hooked/unhooked and
+/// blocking/polling behavior in one call so ownership is consumed exactly once.
+pub fn ProviderSession.next_mode(move session: ProviderSession, hooks: (str, str) -> str, dispatch: bool, poll_mode: bool) -> (ProviderSession, ModelEvent) needs { std.sys.Process, std.os.Libc } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let wait_ns = if poll_mode { 0u64 } else { POLL_NS }
+    if dispatch {
+        provider_next_impl(move session, hooks, true, wait_ns)?
+    } else {
+        provider_next_impl(move session, provider_hook_allow, false, wait_ns)?
+    }
 }
 
 /// Run one bounded non-streaming-looking summarization completion through the
@@ -2676,14 +2867,11 @@ pub fn encode_responses_request_for_thinking_parts(model: str, max_tokens: u64, 
     encode_responses_request_parts(model, max_tokens, messages, caps, thinking, effort_override, sampling_params, true, false, "", false, "", false)?
 }
 
-priv fn is_responses_codex_provider(provider_id: str) -> bool {
-    let expected = "openai-"
-    expected.push("co")
-    expected.push("dex")
-    provider_id == expected
+priv fn is_responses_subscription_provider(provider_id: str) -> bool {
+    provider_id == "openai-subscription"
 }
 
-priv fn valid_codex_account_id(text: str) -> bool {
+priv fn valid_subscription_account_id(text: str) -> bool {
     if text.is_empty() || text.len() > 128u64 { return false }
     for scalar in text.chars() {
         let ok = (scalar >= 'a' && scalar <= 'z') || (scalar >= 'A' && scalar <= 'Z')
@@ -2693,9 +2881,9 @@ priv fn valid_codex_account_id(text: str) -> bool {
     true
 }
 
-/// Extract the ChatGPT account id claim from an OpenAI Codex OAuth access
+/// Extract the ChatGPT account id claim from an OpenAI subscription OAuth access
 /// token. Returns "" for malformed tokens or missing/invalid claims.
-pub fn openai_codex_account_id(access_token: str) -> str {
+pub fn openai_subscription_account_id(access_token: str) -> str {
     let parts = std.text.split(access_token.clone(), ".")
     if parts.len() != 3u64 { return "" }
     let decoded: Option<Vec<u8>> = try harness.crypto.base64url_decode(parts[1].clone())
@@ -2716,15 +2904,15 @@ pub fn openai_codex_account_id(access_token: str) -> str {
         std.json.Bad { .. } => Option.None,
     }
     let .Some(account_id) = account_opt else { return "" }
-    if !valid_codex_account_id(account_id.clone()) { return "" }
+    if !valid_subscription_account_id(account_id.clone()) { return "" }
     account_id
 }
 
 pub fn encode_responses_request_for_config(config: ProviderConfig, messages: [Message]) -> str fails { std.Malformed, std.json.Bad, std.sys.IoError } {
-    encode_responses_request_parts(config.model, config.max_tokens, messages, config.capabilities, config.thinking, config.thinking_effort, config.sampling_params, config.compat_supports_reasoning_effort, config.compat_supports_strict_mode, config.previous_response_id, config.deferred, config.deferred_window, is_responses_codex_provider(config.provider_id))?
+    encode_responses_request_parts(config.model, config.max_tokens, messages, config.capabilities, config.thinking, config.thinking_effort, config.sampling_params, config.compat_supports_reasoning_effort, config.compat_supports_strict_mode, config.previous_response_id, config.deferred, config.deferred_window, is_responses_subscription_provider(config.provider_id))?
 }
 
-priv fn encode_responses_request_parts(model: str, max_tokens: u64, messages: [Message], caps: harness.tools.Capabilities, thinking: str, effort_override: str, sampling_params: str, supports_reasoning_effort: bool, strict_tools: bool, previous_response_id: str, background: bool, background_window: str, codex_store: bool) -> str fails { std.Malformed, std.json.Bad, std.sys.IoError } {
+priv fn encode_responses_request_parts(model: str, max_tokens: u64, messages: [Message], caps: harness.tools.Capabilities, thinking: str, effort_override: str, sampling_params: str, supports_reasoning_effort: bool, strict_tools: bool, previous_response_id: str, background: bool, background_window: str, subscription_store: bool) -> str fails { std.Malformed, std.json.Bad, std.sys.IoError } {
     let effort = reasoning_effort(thinking, effort_override)
     let out = std.bytes.Bytes.with_capacity(wire_capacity_for(messages, 8192u64))
     out.push_str("{\"model\":")
@@ -2757,7 +2945,7 @@ priv fn encode_responses_request_parts(model: str, max_tokens: u64, messages: [M
             out.push_byte('}')
         }
     }
-    if codex_store {
+    if subscription_store {
         out.push_str(",\"store\":false,\"include\":[\"reasoning.encrypted_content\"]")
     }
     out.push_str(",\"stream\":true,\"input\":[")
@@ -3272,7 +3460,7 @@ priv fn push_curl_auth_headers(mut args: Vec<str>, config: ProviderConfig) {
         args.push("--header")
         args.push("anthropic-version: 2023-06-01")
     }
-    if is_responses_codex_provider(config.provider_id) {
+    if is_responses_subscription_provider(config.provider_id) {
         args.push("--header")
         args.push("originator: harness")
         args.push("--header")
@@ -3301,7 +3489,7 @@ priv fn provider_request_url(config: ProviderConfig) -> str fails { std.Malforme
     let endpoint = if config.wire_kind is .Anthropic {
         "messages"
     } else if config.wire_kind is .Responses {
-        if is_responses_codex_provider(config.provider_id) {
+        if is_responses_subscription_provider(config.provider_id) {
             let family = "co"
             family.push("dex")
             family.push("/responses")
@@ -3383,7 +3571,7 @@ priv fn native_build_http_request(config: ProviderConfig, url: NativeUrl, method
     out.push_str(url.target)
     out.push_str(" HTTP/1.1\r\nHost: ")
     out.push_str(url.host_header)
-    if is_responses_codex_provider(config.provider_id) {
+    if is_responses_subscription_provider(config.provider_id) {
         out.push_str("\r\nAccept: text/event-stream\r\n")
     } else {
         out.push_str("\r\nAccept: */*\r\n")
@@ -3397,7 +3585,7 @@ priv fn native_build_http_request(config: ProviderConfig, url: NativeUrl, method
     if config.kind is .Anthropic {
         out.push_str("anthropic-version: 2023-06-01\r\n")
     }
-    if is_responses_codex_provider(config.provider_id) {
+    if is_responses_subscription_provider(config.provider_id) {
         out.push_str("originator: harness\r\n")
         out.push_str("OpenAI-Beta: responses=experimental\r\n")
     }

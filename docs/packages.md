@@ -45,12 +45,15 @@ harness package config ID [KEY=VALUE ...] [--json] [--reset] [--schema]
 
 - `install` accepts a package directory containing `harness-package.json`, a
   directory or file containing a reference package manifest (`package.json`
-  with a neutral `harness` resources mapping), a path to a manifest JSON file,
-  `git+file:///ABS/REPO@REF`, `git+https://HOST/REPO[@REF]`,
-  `git+ssh://git@HOST/REPO[@REF]`, a plain `https://...git` repository URL,
-  `npm:PACKAGE[@VERSION_OR_TAG]`, or `--catalog PATH ID[@VERSION]` (add
-  `--version VERSION` to disambiguate a catalog with multiple versions of the
-  same id).
+  with a neutral `harness` resources mapping, or conventional `skills/`,
+  `prompts/`, `themes/`, and `extensions/*/manifest.json` directories), a path
+  to a manifest JSON file, `git+file:///ABS/REPO@REF`,
+  `git+https://HOST/REPO[@REF]`, `git+ssh://git@HOST/REPO[@REF]`,
+  `git:https://...`, `git:http://...`, `git:ssh://...`, `git:file://...`,
+  `git:HOST/REPO[@REF]` (shorthand for `git+https://`), a plain `https://...git`
+  repository URL, `npm:PACKAGE[@VERSION_OR_TAG]`, or `--catalog PATH
+  ID[@VERSION]` (add `--version VERSION` to disambiguate a catalog with
+  multiple versions of the same id).
 - `update ID SOURCE` replaces the installed package only after the new source
   is fully verified; identical pins are a no-op and preserve the lock inode.
 - `remove` and `uninstall` are aliases. They remove the package payload, owned
@@ -75,6 +78,9 @@ are refused; no package artifact is ever executed during install.
   "version": "1.2.0",
   "api_version": 1,
   "description": "Acme toolkit package",
+  "keywords": ["acme", "toolkit"],
+  "preview": "Acme toolkit package preview",
+  "changelog_path": "CHANGELOG.md",
   "dependencies": [
     { "id": "acme.base", "version": "1.0.0", "tree_sha256": "<64-hex>" }
   ],
@@ -144,7 +150,10 @@ are refused; no package artifact is ever executed during install.
 Field rules:
 
 - `id` and `version` use lowercase letters, digits, `.`, `_`, and `-` and
-  reject `.`/`..`.
+  reject `.`/`..`. Optional `keywords` is a bounded list (<=32 strings, <=64
+  clean bytes each), `preview` is bounded clean metadata text, and
+  `changelog_path` is a bounded relative path (<=256 bytes, not
+  `harness-package.json`) used by `harness changelog` package updates.
 - `format_version` and `api_version` are `1`.
 - `dependencies` pin an exact installed package `id`, `version`, and
   `tree_sha256`. The dependency must already be installed with those exact
@@ -174,9 +183,11 @@ Field rules:
 
 ## Reference package manifest import
 
-A package directory, git tree, or npm tarball without `harness-package.json` may
-provide a reference package manifest as `package.json` with a neutral `harness`
-resources mapping:
+A package directory, git tree, or npm tarball without `harness-package.json`
+may provide a reference package manifest as `package.json` with a neutral
+`harness` resources mapping, or conventional package directories (`skills/`,
+`prompts/`, `themes/`, and `extensions/<id>/manifest.json`). A conventional
+directory package may omit the `harness` mapping entirely.
 
 ```json
 {
@@ -191,17 +202,24 @@ resources mapping:
 ```
 
 - Paths are relative to the package root; `*`, `?`, and `**` globs are
-  supported, and `!` entries exclude matches. Traversal, absolute paths,
-  control characters, duplicate keys, and unmatched include patterns fail
-  closed.
+  supported. `!` and `-` entries exclude matches, `+` marks an include, and an
+  explicit empty array (`[]`) disables discovery for that kind. Traversal,
+  absolute paths, control characters, duplicate keys, and unmatched include
+  patterns fail closed.
 - Skill directories must contain `SKILL.md`; bundled files under the skill
-  directory become `skills/<id>/...` resources. Prompts and themes map to
-  `prompts/<id>.md` and `themes/<id>.json`.
+  directory become `skills/<id>/...` resources. Conventional standalone
+  `skills/<id>.md` files map to `skills/<id>/SKILL.md`. Prompts and themes map
+  to `prompts/<id>.md` and `themes/<id>.json`.
+- Extension entries under `extensions/<id>/manifest.json` are validated and
+  hash-pinned like package extension pins; reference `extensions` patterns
+  must target `extensions/` and fail closed if no valid extension manifest is
+  selected. Other source paths cannot be imported because that would require
+  executing or compiling code.
+- The `harness` mapping also accepts `changelogPath` (default `CHANGELOG.md`),
+  `keywords`, and `preview` metadata. `scripts`, dependency fields, and unknown
+  keys are rejected.
 - The package id is derived from the npm-style `name` (`@scope/name` becomes
   `scope.name`). The `version` uses the normal package version rules.
-- Reference `extensions` arrays are rejected because importing extension source
-  would require executing or compiling code; only skills, prompts, and themes
-  are imported. `scripts`, dependency fields, and unknown keys are rejected.
 - Import computes exact SHA-256 pins for every imported file and writes the
   canonical `harness-package.json` manifest into the immutable package store.
   Nothing in the source package is executed.
@@ -215,7 +233,10 @@ resources mapping:
   lock.
 - **Git:** local `git+file:///ABS/REPO@REF`, remote
   `git+https://HOST/REPO[@REF]`, `git+ssh://git@HOST/REPO[@REF]`, and plain
-  `https://...git` URLs (a ref defaults to `HEAD`). The manager resolves the
+  `https://...git` URLs (a ref defaults to `HEAD`). The `git:` shorthand also
+  accepts `git:https://...`, `git:http://...`, `git:ssh://...`,
+  `git:file://...`, and `git:HOST/REPO[@REF]` (normalized to `git+https://`).
+  The manager resolves the
   ref to a full 40-hex commit with a fixed `/usr/bin/git` environment, walks
   the repository tree with `ls-tree -z`, rejects symlinks, submodules, unsafe
   paths, and duplicates, and reads blobs with `cat-file blob` so working-tree
@@ -304,6 +325,26 @@ resources mapping:
   model catalog (`harness models`); workspace-scoped project package
   provider/model discovery is not yet wired into the runtime model catalog and
   remains a separate integration boundary.
+
+## Settings-declared packages, reconciliation, and changelogs
+
+- Compatible settings (`settings.json`) may declare packages in `packages` and
+  `extensions` arrays (up to 64 entries each); `package_declared_sources`
+  merges them in order and deduplicates. Entries may be package sources,
+  `catalog:id[@version]`, or `id[@version]` resolved through configured
+  catalogs.
+- `package_reconcile_declared(workspace, trust_project)` prepares each declared
+  package, installs missing packages, updates changed pins, and returns
+  `{installed, updated, warnings}`. `package_startup_warnings(workspace,
+  trust_project)` reports unreadable locks, installed package validation
+  failures, and declared packages that fail to load without mutating state.
+- `package_pending_changelogs()` returns installed packages whose version is
+  newer than `last_seen_version` with their bounded `changelog_path` content;
+  `harness changelog [--json]` includes these entries (JSON `packages` array or
+  text "Package changelog updates:" section) and marks them seen via
+  `mark_package_changelogs_seen()`. Catalog-sourced packages can update through
+  a configured catalog without repeating the source when the id resolves
+  uniquely.
 
 ## Security boundaries
 

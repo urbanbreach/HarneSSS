@@ -101,21 +101,21 @@ Additional built-in presets supply defaults for `auth oauth login PROVIDER`:
 destination), `kimi-coding` (device flow), `xai` (device flow with referrer),
 `meta` (PKCE), `github-copilot` (device flow with Enterprise domain and
 Copilot API token exchange), `google-ai-ultra` (PKCE with configured client
-credentials), and `openai-codex` (ChatGPT/Codex subscription PKCE with the
-public Codex client, `https://auth.openai.com/oauth/authorize` and
+credentials), and `openai-subscription` (ChatGPT/subscription subscription PKCE with the
+public subscription client, `https://auth.openai.com/oauth/authorize` and
 `/oauth/token`, callback `http://localhost:1455/auth/callback`, scopes
-`openid profile email offline_access`, and Codex flow query flags). The
-`openai-codex` login stores the account label from the `id_token` email when
+`openid profile email offline_access`, and subscription flow query flags). The
+`openai-subscription` login stores the account label from the `id_token` email when
 present and derives the required `chatgpt-account-id` request header from the
-access-token claims; Codex requests also send
+access-token claims; subscription requests also send
 `OpenAI-Beta: responses=experimental` and `originator: harness`. The shared
-`OPENAI_API_KEY` environment variable is not treated as a Codex subscription
-credential; authenticate with `/login openai-codex` (or `harness auth oauth
-login openai-codex`) and then select a Codex model with `/model`.
-Provider-specific environment overrides remain supported (`OPENAI_CODEX_AUTH_URL`,
-`OPENAI_CODEX_AUTHORIZE_URL`, `OPENAI_CODEX_TOKEN_URL`,
-`OPENAI_CODEX_CLIENT_ID`, `OPENAI_CODEX_REDIRECT_URI`,
-`OPENAI_CODEX_AUTHORIZE_EXTRA`); explicit CLI flags win over preset defaults,
+`OPENAI_API_KEY` environment variable is not treated as a subscription subscription
+credential; authenticate with `/login openai-subscription` (or `harness auth oauth
+login openai-subscription`) and then select a subscription model with `/model`.
+Provider-specific environment overrides remain supported (`OPENAI_SUBSCRIPTION_AUTH_URL`,
+`OPENAI_SUBSCRIPTION_AUTHORIZE_URL`, `OPENAI_SUBSCRIPTION_TOKEN_URL`,
+`OPENAI_SUBSCRIPTION_CLIENT_ID`, `OPENAI_SUBSCRIPTION_REDIRECT_URI`,
+`OPENAI_SUBSCRIPTION_AUTHORIZE_EXTRA`); explicit CLI flags win over preset defaults,
 and unknown providers still require all OAuth endpoints explicitly.
 
 Workload identity uses the same store with `auth oauth login PROVIDER --workload

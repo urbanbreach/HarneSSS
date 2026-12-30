@@ -28,8 +28,14 @@ protocol v3 while keeping the v1 hello envelope.
    harness extension hooks dispatch input '{"text":"deny"}' --json
    ```
 
-The starter implements an `echo_text` tool, an `echo` command, and an input
-hook. Add `action` and `registry` to `capabilities` when calling
-`ctx.action.*` or `ctx.registerTool/Command/Provider/McpServer/Renderer/Shortcut`.
-See `sdk/typescript/README.md` and `docs/plugin-authoring.md` for the complete
+The starter uses `defineTool` with descriptor metadata and the new
+`execute(toolCallId, params, signal, onUpdate, ctx)` signature; legacy
+`execute(args, ctx, meta)` handlers remain supported. The SDK also exposes the
+full context API (`ctx.sessionManager`, `ctx.modelRegistry`, `ctx.tools`,
+`ctx.executeTool`, `ctx.ui` dialogs/themes/custom/autocomplete, `ctx.action`
+and `ctx.exec`), provider auth/login/stream, virtual models, MCP notifications,
+tool renderers, and command argument completions. Add `action` and `registry`
+to `capabilities` when calling `ctx.action.*` or
+`ctx.registerTool/Command/Provider/McpServer/Renderer/Shortcut`. See
+`sdk/typescript/README.md` and `docs/plugin-authoring.md` for the complete
 protocol v3 context, callback, and registry API.

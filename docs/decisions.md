@@ -1989,3 +1989,88 @@ signatures and blanket needless-clone advice were intentionally not changed.
 Modern MCP remains opt-in to preserve `2025-06-18` compatibility for existing
 servers; arm64 catalog digests remain unchanged until arm64 plugin binaries are
 rebuilt.
+
+### Extension-system surface increment (Phase 1/2) — host actions, hooks, UI bridge, SDKs, Code Mode
+
+**Accepted decisions.** The extension surface is now complete across the
+existing API 1–3 contract without changing the frozen v1 contracts: manifests
+keep strict fail-closed decoding and API-gated feature checks; tool descriptors
+accept the full metadata surface (exposure, namespaces, annotations, output
+schema, execution mode, defaultActive, reachesTools, constrained sampling,
+built-in overrides) with strict registry validation; host actions retain the
+durable workspace queue and add optional `wait_ms` completion through
+`extension_action_complete`/`extension_action_wait` with explicit rejection and
+completion of unsupported operations by each surface; hook dispatch uses full
+bounded payload structs, direct-shape decisions, 2 s per-binding/10 s total
+timeouts, a 32-modification cap, and trust/user-bash short-circuits; and the UI
+bridge adds dialog `timeout_ms`/`blocked_kind`, working/editor/theme/
+autocomplete/terminal-input/custom operations while preserving host-owned
+layout and styling. Provider/MCP metadata stays sidecar-free, but
+network-permission rows and provider/MCP sidecar spawns remain approval-gated.
+
+**SDK and Code Mode decisions.** TypeScript and Python SDKs mirror the full
+context/action/UI/provider/MCP/virtual-model/tool-metadata/event contract;
+Blood SDK adds `AgentSessionRuntime`, resource-loader extension factories,
+scoped models, settings additions, typed event extensions, and hook-context
+population. Code Mode keeps its optional helper boundary and adds catalog
+metadata/alias handling, console/exit/`// @options` semantics, result
+headers/markers, 60 s pending-namespace waits, nested call IDs and usage
+aggregation, model error/alias shapes, and `codemode.mode` (`on`/`only`) plus
+`codemode.inlineBudget` settings. Package discovery adds conventional
+directories, reference filters, `git:` shorthand, metadata/changelog helpers,
+settings-declared reconciliation helpers, and startup warnings.
+
+**Verification scope.** Focused suites are listed per row in `docs/parity.json`
+and `docs/parity.md` (extension registry/host/hooks/UI/flags/events/MCP tests,
+RPC/ask/ACP integration, Code Mode integration/pending/model suites, SDK
+self-tests and integrations, and package/skills/theme suites). Independent
+verification of the completed surface identified and closed follow-up gaps:
+`context` pruning re-prepends the leading system prompt; hook host contexts
+parse `hasUI` and RPC hook contexts default to `mode: "rpc"`/`hasUI: true`;
+provider retries reuse hooked headers instead of re-firing or dropping them;
+`input` hooks run before CLI/RPC/TUI/ACP skill/template expansion with the raw
+text and surface source; inactive `codemode`/`deferred` tools remain callable
+and `codemode.inlineBudget` gates declarations; blocked `tool_call`
+`terminate` propagates to batch settlement; TUI applies discovered skill/prompt
+paths and `user_bash` interception results; abort actions complete waiting
+callers; `project_trust` startup decisions and settings package object entries
+are honored; SDK `sendUserMessage` defaults `expandPromptTemplates` to false;
+and `before_agent_start` emits structured tool snippets/guidelines. Measured
+caps, artifacts, and gate results are recorded in the re-baseline section
+below.
+
+### Extension-system measured re-baseline (Phase 2)
+
+**Decision: measured caps are re-baselined to `harness` 2,883,584 B (2.75 MiB),
+`harness-acp` 3,670,016 B (3.5 MiB), `harness-runtime` 6,815,744 B (6.5 MiB),
+and 190,000 code lines.** The extension-system increment adds the full
+host-context/action/UI/hook/SDK/Code Mode surface without deleting safety
+coverage or tests; the measured draft is 185,467 code lines across 459 files
+(production 128,744, tests 56,723; Blood 142,888, Python 40,574, Shell 1,043,
+C 962), leaving 4,533 lines of headroom. Measured static-musl full-z binaries
+are `harness` 2,762,024 B (cap 2,883,584; 121,560 headroom), `harness-runtime`
+6,485,800 B (cap 6,815,744; 329,944 headroom), and `harness-acp` 3,481,000 B
+(cap 3,670,016; 189,016 headroom); glibc-dynamic `harness-manager` is
+4,456,232 B and `harness-native` 3,397,928 B (both recorded uncapped).
+`bench/gates.sh`, CI/release `HARNESS_LOC_LIMIT`, and the benchmarking,
+conformance, installation, README, and troubleshooting docs record the same
+measured ceilings.
+
+**Artifact refresh.** Rebuilt catalog plugins are `harness-echo` 174,240 B
+`ff038595…` with manifest `7e79eb20…` and `harness-web-search` 456,944 B
+`c13ec889…` with manifest `df8e89cb…`; `catalog/SHA256SUMS` and the x86_64
+manager embedded digests match (arm64 digests remain unchanged because arm64
+binaries were not rebuilt). The deterministic release archive is 19,442,168 B
+SHA-256 `f8c7b4c2b570f967e8dd4a430a1dc55bbab9f792dfe3a1086ec242d844b3d411`;
+`release.lock` file SHA-256 is
+`b4be87f03bb3c52ce2703764a39e1612da22ff47ec6ea9deaa1788059d57f2d6`, and the
+Homebrew/AUR pins and tracked release-bundle evidence match.
+
+**Verification.** Full `bench/gates.sh` passed **87/87** records under Blood
+`0.0.28` (debug **1203/1203** with 845 executed and 358 cached, release
+**1194/1194**, lint rc 0 with **8,041** visible advisories, all extension,
+package, content, SDK, Code Mode, ACP, clean-room, startup, and benchmark
+records; search A/B used a local baseline copy). `tests/release_reproducibility.py`
+passed 303 checks, the closure audit passed 18/18 checks, and
+repository text/docs/tests contain no forbidden names (the naming audit still
+reports three historical commit-message hits).

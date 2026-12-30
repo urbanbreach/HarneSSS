@@ -306,14 +306,52 @@ a fixed scrubbed environment.
 
 Every resident call receives a bounded `ExtensionHostContext`:
 `cwd`, `workspace`, `sessionName`, `sessionFile`, `provider`, `model`,
-`thinking`, `hasUI`, `tools`, `extension`, `permission_mode`, and
-`project_trusted`. The host accepts v2/v3 callback capabilities `host`,
-`context`, `session`, `model`, and `tools` and answers read-only operations:
- `context`/`getContext`/`get_context`, `session`/`getSessionState`/`getSession`/
- `sessionState`, `model`/`getModel`, `tools`/`listTools`/`getTools`,
- `cwd`/`getCwd`, and `flag` (payload `{name}` -> `{name, value}` as described
- above). Unknown or unauthorized callback capabilities return a structured
- callback error rather than terminating the resident sidecar.
+`thinking`, `hasUI`, `tools`, `extension`, `permission_mode`,
+`project_trusted`, `mode`, `sessionDir`, `sessionId`, `isIdle`,
+`hasPendingMessages`, `contextUsageJson`, `systemPrompt`,
+`systemPromptOptionsJson`, and `scopedModelsJson`. The host accepts v2/v3
+callback capabilities `host`, `context`, `session`, `model`, `tools`, `mcp`,
+`providers`, `events`, `action`, `registry`, and `ui` and answers read-only
+operations:
+
+- `host`/`context`: `context`/`getContext`/`get_context`, `cwd`/`getCwd`,
+  `getMode`/`mode`, `isProjectTrusted`/`getProjectTrusted`, `flag` (payload
+  `{name}` -> `{name, value}` as described above), `settings.get` (redacted
+  user/project settings merged with the encoded host context; keys containing
+  `key`, `token`, `secret`, `password`, `credential`, `header`, or `auth` are
+  omitted), and synchronous `process.exec` (`{command, args?, cwd?,
+  timeout_ms?, max_buffer?}`; direct command + args with no shell, scrubbed
+  environment, cwd confined to the workspace, timeout 1–60,000 ms default
+  30,000, buffer <=1 MiB; requires declared `process` permission).
+- `session`: `getCwd`, `getSessionDir`, `getSessionFile`, `getSessionName`,
+  `getSessionId`, `getEntries`, `getTree`, `getLeafId`, `getLeafEntry`,
+  `getEntry` (`id`/`entry`), `getBranch` (`leaf?`), `getLabel` (`target?`),
+  `waitForIdle` (`timeout_ms` <=30,000), `buildContextEntries`,
+  `buildSessionProjection`, `isIdle`, `hasPendingMessages`,
+  `getContextUsage`, `getSystemPrompt`, `getSystemPromptOptions`,
+  `getHeader`/`session`/`getSession`/`getSessionState`/`state`, and
+  `getMcpServers`/`mcpServers`.
+- `model`: `model`/`getModel`, `getProvider`/`provider`,
+  `getThinkingLevel`/`getThinking`, `getScopedModels`, and `getProviderAuth`
+  (reports configured provider and methods without exposing secrets);
+  `stream`/`complete`/`generate`/`chat` return structured "model streaming is
+  not available through host callbacks" errors.
+- `tools`: `tools`/`listTools`/`getTools` (full metadata catalog),
+  `getActiveTools`, and nested `execute`/`executeTool`/`tools.execute`
+  (`{tool, arguments, parent_call_id?, timeout_ms?}`; depth <=4, no
+  `tools.execute`/recursive calls, call id `nested/1` or `<parent>/1`,
+  permission-mode gated, runs tool hooks, returns `{content, isError,
+  structuredContent?, details, usage?, nestedCalls}`).
+- `mcp`: `getMcpServers`/`servers`/`list`; `providers`: `models`/`list`/
+  `refresh` (live sidecar-free registry rebuild) and `unregister` (`{name}`).
+  Provider metadata is sidecar-free, while actual provider auth/login/stream
+  sidecar spawns and network-permission registry rows require explicit
+  approval (`--yes` or Auto permission mode; switching to Ask/ReadOnly clears
+  the provider-stream approval flag). Network-permission extension MCP rows
+  are likewise hidden/denied until approved.
+
+Unknown or unauthorized callback capabilities return a structured callback
+error rather than terminating the resident sidecar.
 
 The extension identity (`extension`) is authoritative host state pinned from
 the installed call path (`extension_host_context_with_extension`); a sidecar
@@ -322,27 +360,42 @@ daemon overrides the context with its own `state.extension` on every request.
 
 UI callbacks (`ui.select/confirm/input/editor` or structured render requests)
 are host mediated: extensions return bounded JSON dialogs/pickers/renderers and
-never receive terminal handles. RPC mode exposes `extension_ui_render`,
-`extension_ui_response`, and the reference-compatible request methods `select`,
-`confirm`, `input`, `editor`, `notify`, `setStatus`, `setWidget`, `setTitle`,
-and `set_editor_text`; TUI-only widgets/header/footer/renderers degrade outside
-interactive mode unless the client enables `set_extension_ui_interactive`.
+never receive terminal handles. Dialog payloads accept `timeout_ms`
+(1–300,000; default 300,000) and `blocked_kind` (`""`, `permission`,
+`question`, or `auth`), carried on the validated `UiDocument.blocked_kind`.
+RPC mode exposes `extension_ui_render`, `extension_ui_response`, and the
+reference-compatible request methods `select`, `confirm`, `input`, `editor`,
+`notify`, `setStatus`, `setWidget`, `setTitle`, and `set_editor_text`;
+TUI-only widgets/header/footer/renderers degrade outside interactive mode
+unless the client enables `set_extension_ui_interactive`.
 
 ### Host action queue (protocol v3)
 
 A sidecar requests a host action through a callback with capability `action`
-and a whitelisted operation. The host validates the extension is installed,
-enabled, trusted, and that its manifest declares the exact `action`
-capability; payloads must be one JSON object <=64 KiB with bounded printable
-token fields (`session`, `name`, `provider`, `model`, `thinking`, `id`, `tool`,
-`entry`, `target`, `mode`, `label`, `command`, `path`, `cwd`).
+and one of 30 whitelisted operations. The host validates the extension is
+installed, enabled, trusted, API v3+, and that its manifest declares the exact
+`action` capability; payloads must be one JSON object <=64 KiB with bounded
+printable token fields (`session`, `name`, `provider`, `model`, `thinking`,
+`id`, `tool`, `entry`, `target`, `mode`, `label`, `command`, `path`, `cwd`).
+Per-operation payloads are strictly validated (for example `session.setName`
+requires `name`, `session.setModel` accepts `provider`/`model`/`name`,
+`session.setThinking` accepts `thinking`/`level`, `session.message` validates
+content text/image blocks and delivery fields, and read-only getters take
+`{}`).
 
 `settings.get` is a special read-only action callback that immediately returns
-the encoded host context (no queue entry). Every other operation is appended to
-a durable per-workspace queue and acknowledged with
+the redacted settings/context payload (no queue entry). Every other operation
+is appended to a durable per-workspace queue and acknowledged with
 `{"status":"queued","id":N}`. The acknowledgement means the request was
-accepted for deferred host application, not that it has executed yet. Queue
-records are validated fail-closed:
+accepted for deferred host application, not that it has executed yet. If the
+payload includes `wait_ms` (0–30,000; stripped before enqueue), the callback
+instead waits for a host surface to call
+`extension_action_complete(workspace, id, ok, payload, error)` and answers
+`{"status":"ok","id":N,"result":...}`, `{"status":"error","id":N,"error":"..."}`,
+or `{"status":"timeout","id":N}`. `extension_action_wait` polls the bounded
+result file (<=64 KiB payload, <=4 KiB error, <=30 s); hosts that do not call
+`extension_action_complete` leave waiters to time out. Queue records are
+validated fail-closed:
 
 - Queue location: `$HARNESS_AGENT_DIR/extension-actions/<sha256(workspace)>.json`
   when `HARNESS_AGENT_DIR` is an absolute path, else
@@ -362,30 +415,49 @@ records are validated fail-closed:
   points and apply the supported subset. Actions are workspace-keyed and are
   only applied by a host/session for the same workspace.
 
-Whitelisted operations and reasonable payload keys:
+Whitelisted operations and payload keys:
 
 | Operation | Payload keys / behavior |
 |---|---|
 | `session.compact` | `instructions?` — compact the active session. |
 | `session.new`, `session.switch`, `session.fork` | `name`/`target`, `entry?`, `resume?`. |
 | `session.navigateTree` | Target/entry selection for the session tree. |
-| `session.rename` | `name` (or `session`) — rename the active session. |
-| `session.label` | `entry`/`id`, `label`. |
-| `session.appendEntry` | `type`, `data` — branch-scoped custom entry. |
+| `session.rename` | `name`/`session`/`target`/`newName` — rename the active session. |
+| `session.label` | `entry`/`id`/`target`, `label`. |
+| `session.appendEntry` | `type`/`kind`, `id?`/`entry?`, `data` — branch-scoped custom entry. |
 | `session.appendUsage` | Usage/cost record fields to append. |
 | `session.abort` | Abort active work. |
 | `session.reload` | Reload session/resources. |
+| `session.message` | `content` (text or text/image blocks), `customType?`, `display?`, `details?`, `deliverAs?` (`steer`/`followUp`/`nextTurn`), `triggerTurn?`, `expandPromptTemplates?`, `images?`. |
+| `session.setName` | `{name}` — set the session name. |
+| `session.setModel` | `{provider?, model|name}` — select configured model. |
+| `session.setThinking` | `{thinking|level}` — select thinking level. |
+| `session.shutdown` | `{reason?}` — shut down the session. |
+| `session.waitForIdle` | `{timeout_ms?}` <=30,000 — wait for idle. |
+| `session.getContextUsage` | `{}` — return context usage JSON. |
+| `session.getSystemPrompt` | `{}` — return the system prompt. |
+| `session.getSystemPromptOptions` | `{}` — return system prompt options JSON. |
+| `session.getMcpServers` | `{session?, extension?, approved?, refresh?}` — MCP server rows. |
+| `session.getCommands` | `{}` — prompt/skill command rows. |
+| `session.getSettings` | `{}` — redacted settings/context JSON. |
 | `model.set` | `provider?`, `model` — select configured model. |
 | `thinking.set` | `level` or `thinking` — select thinking level. |
 | `tools.setActive` | `active: [...]`, `inactive: [...]` — set extension tool activation. |
 | `tools.execute` | `tool`, `arguments` — invoke a tool through host routing. |
-| `process.exec` | `command`, `timeout_ms?` — bounded host process execution. |
+| `tools.getActive` | `{}` — active tool rows. |
+| `tools.getAll` | `{}` — all tool rows. |
+| `process.exec` | `command`, `args?`, `cwd?`, `timeout_ms?`, `max_buffer?` — bounded host process execution. |
 
  Unsupported operations, non-object payloads, or unauthorized extensions return
  a callback error and leave the queue untouched. `session.appendEntry` appends
  a branch-scoped custom entry (`type`/`kind`, `data` <=16 KiB); the TUI also
  surfaces a visible `Status` row titled with the `customType`, and other
- session surfaces record the entry through their append path.
+ session surfaces record the entry through their append path. RPC, ask, and
+ ACP drain the queue at their idle safe points and complete each drained action
+ through `rpc_action_complete`/`extension_action_complete`; unsupported
+ operations are explicitly rejected and completed with an error rather than
+ left pending. `extension_action_take_abort(workspace)` removes queued
+ `session.abort` actions under the queue lock while preserving monotonic ids.
 
 ### Registry callbacks and dynamic capabilities
 
@@ -401,7 +473,11 @@ enabled, trusted extension). Operations:
   `{"status":"unregistered",...}`. Removing a missing entry is an error.
 
  Kinds are `tool`, `command`, `shortcut`, `provider`, `mcp`, `renderer`, `flag`,
- and `pending_namespace`.
+ and `pending_namespace`. Registration and decode validate every kind strictly
+ (tool descriptors through `validate_extension_tool_descriptor_payload`,
+ strict command/shortcut/provider/MCP/renderer payloads, exact
+ `{description, type, default}` flags, and exact `{description}` pending
+ namespaces); malformed rows are rejected/ignored fail-closed.
 Names are bounded printable tokens (1-128; `.`/`..` rejected; no whitespace or
 path control). Registry state lives under the same state root as the action
 queue at `extension-registry/<sha256(workspace)>.json` with
@@ -411,10 +487,13 @@ per payload. Malformed/oversized state loads as empty and refuses mutations
 until repaired. Registry rows are consumed sidecar-free, so dynamic
 capabilities work even if the sidecar is not currently running.
 
-- **Dynamic tools:** payload accepts `{description, parameters, idempotent?,
-  annotations?: {readOnlyHint?, idempotentHint?}, defaultActive?}`. The default
-  is active; `defaultActive: false` keeps the tool out of model exposure until
-  activated. Activation overrides live in
+- **Dynamic tools:** payload accepts the same strict descriptor metadata as
+  `tools/list` (`description`, `parameters`, `idempotent`, `annotations`,
+  `namespace`, `label`, `promptSnippet`, `promptGuidelines`, `exposure`,
+  `outputSchema`, `executionMode`, `defaultActive`, `reachesTools`,
+  `constrainedSampling`). `defaultActive` defaults to true for `direct` and
+  `model-only` exposure and false otherwise; `defaultActive: false` keeps the
+  tool out of model exposure until activated. Activation overrides live in
   `extension-registry/<sha256(workspace)>.tools.json` (`{format_version,
   workspace, tools: [{extension, tool, active}]}`) and are managed by
   `harness extension tools activate|deactivate|set-active EXT TOOL ...`.
@@ -432,19 +511,21 @@ capabilities work even if the sidecar is not currently running.
   present. Requires API v3 and the `commands` capability; chord validation,
   reserved chords, and conflict reporting match manifest shortcuts. Command
   targets must be declared in the manifest or registered dynamically by the
-  same extension.
+  same extension. Shortcut payloads allow only `chord`, `command`, `action`,
+  `kind`, and `target` (strict fields; exactly one target; canonical chord,
+  reserved chord/command, and action allowlist validation).
 - **Dynamic providers:** payload is either a full provider document
   (`{providers:{id:{baseUrl, api, models}}, models?}`) or a single provider
   entry (`{baseUrl, api, models?}`) keyed by the entry name. Manifest
   `providers` capability is required. Registry entries are merged after the
   sidecar's `providers/models` document in `harness extension provider list`
   and model catalog resolution; built-in providers remain native Blood code.
-  Registry provider metadata is sidecar-free and visible without pre-approval;
-  actual sidecar spawns and `provider auth/login/stream` remain approval-gated
-  (explicit `--yes` or Auto permission mode; switching to Ask/ReadOnly clears
-  the provider-stream approval flag). Network-permission MCP registry rows,
-  unlike provider metadata, are hidden unless approved because they can spawn
-  or connect to MCP servers.
+  Registry provider metadata is sidecar-free; network-permission extension
+  provider rows are hidden/denied unless approved, and actual sidecar spawns
+  and `provider auth/login/stream` remain approval-gated (explicit `--yes` or
+  Auto permission mode; switching to Ask/ReadOnly clears the provider-stream
+  approval flag). Network-permission MCP registry rows are likewise hidden
+  unless approved because they can spawn or connect to MCP servers.
 - **Dynamic MCP servers:** payload is an MCP declaration `{name?, transport?,
   command?, args?, env?, url?, headers?, enabled?, timeout_ms?,
   protocol_version?, exposure?}`; if `name` is present it must match the entry
@@ -506,6 +587,49 @@ and `intervalMs` the tick interval in milliseconds) and advance a per-daemon
 cursor; an extension is tickable when it advertises `runtime` or `events`
 (`extension_tickable`). Older sidecars that ignore `events` remain compatible.
 
+### Extension tool metadata, exposure, and orchestration
+
+Both `tools/list` descriptors and registry `tool` definitions accept the strict
+tool descriptor surface validated by `validate_extension_tool_descriptor_payload`
+(used by registry decode/registration and tool loading): `description`,
+`parameters` (object JSON Schema), `idempotent`, `annotations`
+(`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`),
+`namespace` (string or `{name, aliases?, description?, instructions?}` with
+bounded identifiers/safe text), `label`, `promptSnippet`, `promptGuidelines`
+(<=32 lines), `exposure` (`direct`, `model-only`, `codemode`, `deferred`,
+`hidden`), `outputSchema`, `executionMode` (`parallel` or `sequential`),
+`defaultActive`, `reachesTools` (`"all"` or <=64 tool names), and
+`constrainedSampling`. Unknown/duplicate fields fail closed.
+
+Exposure controls model/call visibility: `direct` is declared to the model and
+directly callable; `model-only` is declared but not directly callable;
+`codemode` is callable from nested/Code Mode calls; `deferred` is discovered
+through `tool_search` (which searches both deferred MCP and extension tools,
+returns schemas, and exposes matched names for direct calls); `hidden` is
+omitted everywhere. `defaultActive` defaults to true for `direct`/`model-only`
+and false otherwise; persisted activation overrides are managed by `harness
+extension tools`. A tool whose name matches a built-in tool (`read_file`,
+`list_files`, `write_file`, `shell`, `search`, `find`, `json`, `pick`, `diff`,
+`web_search`, `codemode`, `tool_search`, `task`) is a built-in override: the
+first active, non-hidden override supplies the built-in name and replaces its
+schema/dispatch; later collisions fall back to `ext__<extension>__<tool>` or a
+numeric suffix. Metadata catalog output (`harness extension tools --json` and
+`harness tool list --json`) includes `name`, `description`, `parameters`,
+`idempotent`, `label`, `exposure`, `namespace`, `annotations`,
+`promptSnippet`, `promptGuidelines`, `outputSchema`, `executionMode`,
+`defaultActive`, `reachesTools`, `constrainedSampling`, `builtinOverride`/
+`builtin_override`, and `source`.
+
+Before a `tools/call`, the host invokes the API v3+ sidecar hook
+`tools`/`prepare_arguments` with `{tool, arguments}` (5-second timeout); a
+`{arguments: object}` reply replaces the call arguments, and failures fall back
+to the original arguments. Sidecars also implement `tools` operations
+`update` (partial result notification), `prepare_loadout`,
+`reaches_tools`, and `direct_call_error` through the SDKs/Session helpers.
+Tool result envelopes accept `content` (text and image blocks),
+`structuredContent`, `details`, `terminate`, `usage`, and `isError`; malformed
+or oversized results fail closed.
+
 ## Hooks: events, mutation, and deny semantics
 
 Hooks are manifest declarations (`hooks: [{event, capability?, operation?}]`)
@@ -513,13 +637,15 @@ or dynamic participation through a declared `hooks` capability when no static
 hook list is present (all canonical events are dispatched with the normalized
 hyphen operation). Up to 32 hooks per manifest/event dispatch bound; hook
 payloads default to 256 KiB, with message lifecycle events allowing 2 MiB +
-64 KiB, and each hook invocation has a bounded timeout (2 seconds default).
+64 KiB, and each hook invocation has a 2-second per-binding timeout, a
+10-second total dispatch timeout, and a 32-modification cap
+(`MAX_HOOKS_PER_EVENT`); exceeding a bound fails closed for deniable events.
 Dispatch order is deterministic by extension id then capability, modifications
 chain in order, and a deny short-circuits immediately. Transport/protocol
 errors fail closed (deny) for deniable events and fail open (allow with
-recorded error) for observational events. The maximum applied modifications per
-event is bounded by `MAX_HOOKS_PER_EVENT` (32); exceeding it fails closed for
-deniable events.
+recorded error) for observational events. `project_trust` decisions of
+`yes`/`no` short-circuit further bindings, `user_bash` interception results
+short-circuit, and `handled`/`cancel` stop the chain.
 
 **Fleet and subagent hook boundary:** `harness each`, `harness race`, and
 `task` subagent workers are driven cooperatively through `Agent.poll`, which
@@ -566,9 +692,11 @@ Deniable events (accept `deny`; malformed decisions deny):
 `after_tool_call`, `model_request`, `model_response`, `compaction`,
 `user_shell`, `user_bash`.
 
-Decision JSON is `{action: "allow"|"deny"|"modify", ...}`:
+Decision JSON is `{action: "allow"|"deny"|"modify", ...}`; `HookDecision` also
+carries optional `payload`, `message`, `result`, `handled`, `continue_run`
+(alias `continue`), `cancel`, `trusted`, `remember`, and `terminate` flags:
 
-- `allow`: no change; empty payload/message.
+- `allow`: no change; empty payload/message. Optional flags are still honored.
 - `deny`: requires a printable `message` or `reason` of 1-512 bytes; returns
   `decision: "deny"`, empty payload, and the reason as message. Deny on a
   non-deniable event is ignored as allow. A failed/malformed decision fails
@@ -577,29 +705,94 @@ Decision JSON is `{action: "allow"|"deny"|"modify", ...}`:
 - `modify`: only valid for modifiable events. Canonical form
   `{action: "modify", payload: "<full replacement payload JSON>"}` validates
   the replacement payload against the event's payload schema. Direct
-  shorthand shapes are also accepted: `arguments` object for
-  `before_tool_call`/`tool_call`; `content`/`uncertain`/`isError` for
-  `after_tool_call`/`tool_result`; `delta`/`content` for `message_update`;
-  and event-specific adapters for model select/thinking level/provider
-  headers/cache warming. Modified payloads are validated and bounded before
-  being applied.
+  shorthand shapes are accepted (including with `action: "modify"`):
+  - `input`: `{text?, images?}` (validated `HookInput`);
+  - `context`/`context_with_system`: `{messages?, system_prompt?}` (bounded
+    `HookMessage` list; `context` forbids system messages, `context_with_system`
+    requires a system first message when non-empty);
+  - `message_end`: `{message: HookMessage}` (role must match the original);
+  - `turn_end`/`agent_before_settle`: `{entries?, continue?/continue_run?}`;
+  - `after_tool_call`/`tool_result`: partial result patches `{content?,
+    uncertain?, isError?, details?, structuredContent?, usage?}` (a content
+    patch clears structuredContent unless supplied; `isError` prefixes
+    `ERROR`); `before_tool_call`/`tool_call`: `{arguments|input}` object;
+  - `session_before_switch`/`session_before_fork`/`session_before_tree`:
+    `{cancel?, skipConversationRestore?, label?}` (`cancel: true` denies;
+    canonical payload replacement may change `to`);
+  - `session_before_compact`: `{cancel?, summary?, compaction?,
+    customInstructions?, replaceInstructions?, label?}`;
+  - `project_trust`: `{trusted: "yes"|"no"|"undecided", remember?, reason?}`;
+  - `resources_discover`: `{skillPaths?, promptPaths?, themePaths?}`;
+  - `cache_warming_decision`: `{action: "warm"|"stop", warm?, warmCost?,
+    missCost?, continuationProbability?}`;
+  - `model_select`/`thinking_level_select`: `{model?, previousModel?,
+    source?, thinking_level?}` / `{level?, previousLevel?}`;
+  - `message_update`: `{delta?, content?}`;
+  - `user_bash`: `{operations?}` or `{result?: {output?, exitCode?,
+    cancelled?}}` (also `block`/`reason` denial shorthand for
+    `tool_call`/`user_shell`/`user_bash`);
+  - `before_agent_start`: `{message?: HookCustomMessage, systemPrompt?}`;
+  - `before_provider_headers`: `{headers: {name: value,...}|"Name: value"
+    lines}` (validated header names/values, <=32 headers) or a direct header
+    map; `before_provider_request`: any valid non-null JSON value (non-object
+    responses are accepted directly as the replacement request body, bounded
+    by the hook payload limit).
+  Modified payloads are validated and bounded before being applied.
 
-Common payload shapes: `HookInput {text}`; tool pre-events
-`{workspace, tool, arguments, callId, idempotencyKey}`; tool post-events
-`{workspace, tool, arguments, result: {content, uncertain, isError}, callId,
-idempotencyKey}`; model request/context `{turn, model, message_count,
-system_prompt}`; model response `{turn, content}`; compaction `{reason,
-summary}`; session switch/fork/tree `{from, to}`; message lifecycle `{turn,
-index, role, content, delta, final}`; tools `{turn, names, capabilities}`;
-switch/trust/resource/MCP/config/reload/UI prompt events have bounded structs
-defined in `extension/hooks.blood`.
+Common payload structs (`extension/hooks.blood`): `HookInput {text, source,
+streamingBehavior, images}`; `HookImage {type, data, mimeType}`;
+`HookMessage {role, content, images, id, name, arguments, thinking,
+thinkingSignature, redactedThinking}` with 1 MiB text bounds
+(`MAX_HOOK_MESSAGE_TEXT_BYTES`); tool pre-events `HookToolEvent {workspace,
+tool, toolName, arguments, input, callId, toolCallId, parentToolCallId,
+idempotencyKey}`; tool post-events `HookToolResultEvent {..., result: {content,
+uncertain, isError}, content?, details?, structuredContent?, isError?, usage?}`;
+model/context `HookModelRequest {turn, model, message_count, system_prompt,
+messages}`; `HookModelResponse {turn, content}`; `HookCompaction {reason,
+summary, customInstructions, replaceInstructions, label, compactionSummary,
+firstKeptEntryId, tokensBefore, usage}`; `HookSwitch {from, to, cancel,
+skipConversationRestore, label}`; `HookTurnResult {entries, continue}`;
+`HookBeforeAgentStart {messageType, prompt, images, message, systemPrompt,
+systemPromptOptions}`; `HookSession {session, workspace, reason,
+previousSessionFile, targetSessionFile}`; `HookSessionInfo {session, name,
+workspace}`; `HookProjectTrust {cwd, workspace, trusted, decision, reason,
+remember}`; `HookResourcesDiscover {cwd, workspace, reason, resources,
+skillPaths, promptPaths, themePaths}`; `HookMcpServers {servers}`;
+`HookUserShell {command, cwd, excludeFromContext}`; `HookProviderHeaders
+{turn, provider, model, headers}`; `HookProviderStreamEvent {turn, index, kind,
+delta, provider, api, model, data}`; `HookProviderResponse {status, headers}`;
+`HookCacheWarming {turn, warm, model, reason, action, warmCost, missCost,
+continuationProbability}`; `HookAgentSettle {status, turn, message, aborted,
+entries, continue_run}`; `HookTools {turn, names, capabilities}`;
+`HookToolExecutionUpdate {workspace, tool, toolName, callId, toolCallId,
+parentToolCallId, args, status, delta, partialResult, result, isError,
+elapsed_ms, durationMs}`; `HookModelSelect`/`HookThinkingLevelSelect`;
+`HookMessageEvent {turn, index, role, content, delta, final}`;
+`HookUiPrompt {reason, prompt, kind, title, result}`; `HookConfig {key,
+value}`; `HookReload {reason}`.
 
 The manager exposes `harness extension hooks [--rows|--json]` (declared
 bindings) and `harness extension hooks dispatch EVENT PAYLOAD [--yes] [--json]`
 for direct dispatch. Blood APIs: `run_extension_hooks(event, payload, approved)
--> HookDispatch` and `extension_hook_decision(event, payload, approved) -> str`;
-the result struct carries `decision`, `payload`, `message`, `applied`,
-`denied_by`, `error`, and `elapsed_ns`.
+-> HookDispatch` and `extension_hook_decision(event, payload, approved) -> str`.
+`HookDispatch` carries `decision`, `payload`, `message`, `applied`,
+`denied_by`, `error`, `elapsed_ns`, `result_json`, `handled`, `continue_run`,
+`cancel`, `trusted`, `remember`, `resources_json`, and `skip_restore`, with
+helpers `hook_dispatch_trusted`, `hook_dispatch_remember`,
+`hook_dispatch_resources`, `hook_dispatch_continue`, `hook_dispatch_result`,
+and `hook_dispatch_handled`.
+
+**Agent/provider wiring:** `Agent.next_with_hooks` and provider sessions
+(`ProviderSession.start_with_hooks`, `next_with_hooks`, `poll_with_hooks`,
+`close_with_hooks`) dispatch hooks across the agent loop and provider stream.
+Provider hooks apply validated `before_provider_headers` operations and
+`before_provider_request` replacements before sending, and dispatch
+`provider_stream_event` and `after_provider_response`; the agent loop
+dispatches session/input/agent/message/turn/context/model/tool/settlement/
+compaction events with payload limits and fail-closed semantics. Surfaces
+(`ask`, RPC, ACP, TUI, SDK) enrich hook payloads with host context fields and
+handle session-before, trust, resources, shell interception, and info-change
+events as described below.
 
 ## Rich host-mediated UI
 
@@ -664,6 +857,43 @@ sidecar's `ui/render` capability and prints the validated document/layout;
 notifications through the UI bridge, with pending dialogs answerable from the
 host.
 
+### UI bridge operations and host context
+
+`UiBridgeRequest` carries `id`, `method`, `timeout_ms` (default 300,000),
+optional `document`, raw `payload` JSON, initiating `extension` identity, and
+`expect_reply`; `UiBridgeReply` carries `cancelled`, `confirmed`, `value`, and
+a JSON `payload` for query/custom replies. Dialog methods validate payload
+`timeout_ms` (1–300,000) and `blocked_kind` (`""`, `permission`, `question`,
+`auth`) and return `{cancelled, value}` / `{cancelled, confirmed}` or
+`{action, cancelled}` for `custom`.
+
+Bridge operations (camelCase and snake_case aliases accepted): `select`,
+`confirm`, `input`, `editor`, `notify`, `setStatus`, `setWidget`, `setHeader`,
+`setFooter`, `setTitle`, `set_editor_text`/`setEditorText`, `pasteToEditor`,
+`getEditorText` -> `{text}`, `getToolsExpanded` -> `{expanded}`,
+`setToolsExpanded` `{expanded: bool}` -> `{ok: true}`,
+`setWorkingMessage` `{text}` / `setWorkingVisible` `{visible: bool}` /
+`setWorkingIndicator` `{frames: [str] (<=16), interval_ms? (1–60,000)}`,
+`setHiddenThinkingLabel` `{text <=256}`, `getAllThemes` -> `{themes:[{name}]}`,
+`getTheme` `{name?}` -> theme definition (`name`, `appearance`, `colors`),
+`setTheme` `{name}` -> `{success, error?}`, `getEditorComponent` ->
+`{document?}`, `setEditorComponent` `{document?: UiDocument|null}` ->
+`{ok, error?}`, `addAutocompleteProvider` `{id?}` -> `{ok: true}`,
+`onTerminalInput`/`terminal_input` -> `{ok: true}` subscription, `custom`
+(`{document, overlay?, overlay_options? <=4 KiB, timeout_ms?}`), and
+`document`/`render`.
+
+Host-to-sidecar `ui` calls use bounded payloads and timeouts:
+`autocomplete` `{lines, line, col}` -> `{prefix, items:[{value, label,
+trigger?}]}` or `null` (providers stack newest-first and fall through on
+null/error), `applyCompletion` `{lines, line, col, item, prefix}` ->
+`{lines, line, col}`, `shouldTriggerFileCompletion` `{lines, line, col}` ->
+boolean/object, and `terminal_input` `{data}` -> `{consume: bool}` (first
+consuming subscription consumes the key; 150 ms timeout). The TUI host context
+pins `mode: "tui"`, workspace/cwd, session name/file/dir/id, provider/model/
+thinking, `hasUI`, permission mode, idle/pending flags, context usage JSON,
+system prompt/options JSON, and scoped models JSON.
+
 ### Renderers, markdown transformers, entries, and components
 
 Renderer targets are `tool`, `message`, `entry`, `markdown`, and `component`.
@@ -699,6 +929,41 @@ under a `document` field as well as the older line-array fields; the host
 retitles/re-kinds the validated document to `widget`/`header`/`footer` and
 places it. The host loop bounds widget/header/footer/modal state to 8
 documents.
+
+## Surface integration (RPC, ask, ACP, TUI)
+
+- **Action drain:** RPC drains the workspace action queue at idle safe points
+  (before/after commands and after prompt/tool turns), and ask/ACP drain at
+  their safe points; each drained action is applied or explicitly rejected and
+  completed through `extension_action_complete` so `wait_ms` callers observe
+  `ok`/`error`/`timeout`. Supported operations include session
+  rename/message/entry/usage/compact/new/switch/fork/tree/label/abort/reload/
+  model/thinking/settings/commands/MCP reads, tool activation/execution/reads,
+  and bounded `process.exec`; unsupported operations are completed with an
+  explicit error.
+- **Hook context enrichment:** RPC/ask/ACP/TUI hook payloads are merged with
+  host context fields (`mode`, `hasUI`, `workspace`, `cwd`, `session`,
+  `sessionName`, `sessionFile`, `sessionDir`, `sessionId`, `provider`, `model`,
+  `thinking`, `permission_mode`, `tools`, `isIdle`, `hasPendingMessages`,
+  `contextUsageJson`, `systemPrompt`, `systemPromptOptionsJson`,
+  `scopedModelsJson`) without overwriting fields already present.
+  `session_start`/`session_end`/`session_shutdown` carry session reason and
+  previous/target session files; `session_before_compact` adds usage/label when
+  absent.
+- **Session-before outcomes:** `session_before_switch`/`fork`/`tree` denials
+  abort the transition; modifications may change `to`, set `cancel`, request
+  `skipConversationRestore` (surfaces clear restored messages/last text), and
+  apply a `label`. `model_select`/`thinking_level_select` include `previous`
+  plus `previousModel`/`previousLevel` and can modify the target model/level.
+- **User shell interception:** `user_shell` then `user_bash` receive
+  `HookUserShell {command, cwd, excludeFromContext}`; a denial blocks the
+  command, and a `user_bash` `result`/`operations` modification intercepts it
+  with supplied output/exit status or queued operations.
+- **Resources and info:** `resources_discover` modifications merge absolute
+  skill/prompt/theme paths into startup/reload resolution (bounded paths and
+  list sizes; missing paths fail closed). `session_info_changed` is emitted on
+  session rename/name changes; `project_trust` decisions return
+  `trusted`/`remember` for trust flows.
 
 ## Persistent session hosts and daemon contexts
 
@@ -802,16 +1067,24 @@ starter is `templates/ts-plugin/`, and the end-to-end CLI integration suite is
 required. Hosted CI lanes need Node.js at `/usr/bin/node` to run the TypeScript
 integration suite.
 
-The SDK also implements the extras: declarative/imperative flags
-(`registerFlag`/`getFlag`/`getAllFlags`, host callback fallback to local
-defaults), inter-extension events (`events.on`/`events.emit`, `ctx.events.emit`,
-`runtime` tick dispatch and poll cursor), typed renderers and transformers
-(`registerEntryRenderer`/`registerMessageRenderer`/`registerComponent`/
-`registerMarkdownTransformer`), host-mediated `ui.canvas`/`ui.component` and
-component documents for `setWidget`/`setHeader`/`setFooter`, and pending
-namespaces (`registerPendingNamespace`/`getPendingNamespaces`, declarative
-`pendingNamespaces`). The self-test covers these (228 checks) and the CLI
-integration suite has 37 checks.
+The SDK also implements the full protocol-v3 API: unsubscribe-returning
+`on`/`events.on` handlers, `defineTool` and complete tool metadata,
+`prepareArguments`/`prepareLoadout`/`reachesTools`/`directCallError` hooks,
+`execute(toolCallId, params, signal, onUpdate, ctx)` with best-effort
+`tools/update` and result `content`/`structuredContent`/`details`/`usage`/
+`terminate`/`isError` normalization, `ctx.action` (all 30 operations plus
+`wait_ms`/`wait`), `ctx.sessionManager`, `ctx.modelRegistry`, `ctx.tools`/
+`executeTool`, `ctx.ui` dialogs with options and `getEditorText`/
+`getToolsExpanded`/`setToolsExpanded`/working-row/theme/editor-component/
+autocomplete/terminal-input/custom helpers, provider auth/login/stream/refresh
+and virtual models, MCP register/unregister/notifications, renderer resolver
+chains, flags (`registerFlag`/`getFlag`/`getAllFlags`, declarative `flags`),
+inter-extension events (`events.on`/`events.emit`, `ctx.events.emit`, runtime
+tick dispatch and poll cursor), `ui.canvas`/`ui.component`, component documents
+for `setWidget`/`setHeader`/`setFooter`, and pending namespaces
+(`registerPendingNamespace`/`getPendingNamespaces`, declarative
+`pendingNamespaces`). The self-test and CLI integration suite cover these; see
+`sdk/typescript/README.md`.
 
 ## Python SDK
 
@@ -893,15 +1166,20 @@ integration suite is `tests/python_sdk_integration.py`. Entries need a
 `#!/usr/bin/env python3` shebang and executable mode; the sidecar environment's
 `PATH=/usr/bin:/bin` resolves Python through `/usr/bin/python3`.
 
-The Python SDK mirrors the extras: `register_flag`/`get_flag`/`get_all_flags`
-(with camelCase aliases and declarative `flags`), `events.on`/`emit` plus
-`ctx.events.emit` and runtime tick polling, `register_entry_renderer`/
-`register_message_renderer`/`register_component`/
-`register_markdown_transformer`, `ctx.ui.canvas`/`ctx.ui.component` and
+The Python SDK mirrors the full TypeScript contract with snake_case and
+camelCase aliases: `define_tool`/`defineTool`, tool metadata and
+`prepareArguments`/`prepareLoadout`/`reachesTools`/`directCallError` hooks,
+new-signature execution with `on_update`, result normalization, `ctx.action`
+with `wait_ms`, `ctx.sessionManager`, `ctx.modelRegistry`, `ctx.tools`/
+`execute_tool`, UI dialog options/themes/editor/autocomplete/terminal-input/
+custom helpers, provider auth/login/stream/refresh and virtual models, MCP
+register/unregister/notifications, renderer resolvers, flags
+(`register_flag`/`get_flag`/`get_all_flags`), `events.on`/`emit` plus
+`ctx.events.emit` and runtime tick polling, `ctx.ui.canvas`/`ctx.ui.component`,
 component documents for `set_widget`/`set_header`/`set_footer`, and
 `register_pending_namespace`/`get_pending_namespaces` (declarative
-`pendingNamespaces`). The self-test covers these (241 checks) and the CLI
-integration suite has 37 checks.
+`pendingNamespaces`). The self-test and CLI integration suite cover these; see
+`sdk/python/README.md`.
 
 ## Authoring CLI and development loop
 
@@ -950,7 +1228,8 @@ Focused tests for the extension platform:
 
 - `python3 tests/extension_v3_integration.py ./harness` — fixture manifest/
   install, v3 hello/echo, action queue and RPC drain, dynamic registry rows,
-  tool activation, commands/shortcuts, hooks, providers, MCP, rich UI.
+  tool activation, commands/shortcuts, hooks, providers, MCP, rich UI, flags,
+  events, renderers, and pending namespaces.
 - `python3 tests/typescript_sdk_integration.py ./harness` — Node SDK sidecar
   generated manifest/install, tools/commands/hooks via CLI, v3 framing.
 - `python3 tests/python_sdk_integration.py ./harness` — Python SDK sidecar
@@ -961,12 +1240,20 @@ Focused tests for the extension platform:
   `tests/extension_persistent_integration.py`, `tests/extension_host_callbacks_integration.py`,
   `tests/extension_integration.py`, `tests/extension_v2_integration.py`.
 - `blood test app/extensions_tests.blood`, `app/extension_registry_tests.blood`,
-  `app/extension_host_tests.blood`, `app/extension_ui_tests.blood`,
-  `app/extension_flags_tests.blood`, `app/extension_events_tests.blood`,
-  `app/ui/extension_extras_tests.blood`, `extension/hooks_tests.blood`,
-  `extension/protocol_tests.blood`, `sdk/ext/ext_tests.blood`.
+  `app/extension_host_tests.blood`, `app/extension_hooks_tests.blood`,
+  `app/extension_ui_tests.blood`, `app/extension_flags_tests.blood`,
+  `app/extension_events_tests.blood`, `app/extension_mcp_tests.blood`,
+  `app/ui/extension_extras_tests.blood`, `app/ui/extension_v3_tests.blood`,
+  `app/ui/tui_extension_renderer_tests.blood`,
+  `app/ui/tui_extension_network_tests.blood`, `app/rpc_tests.blood`,
+  `extension/hooks_tests.blood`, `extension/protocol_tests.blood`,
+  `extension/session_tests.blood`, `sdk/ext/ext_tests.blood`,
+  `sdk/sdk_tests.blood`.
 - `python3 tests/codemode_pending_integration.py ./harness-codemode` —
-  pending namespace catalog/prelude/routing and retryable errors.
+  pending namespace catalog/prelude/routing and retryable errors;
+  `python3 tests/codemode_models_integration.py ./harness-codemode` — model
+  helper wrappers; `blood test codemode/engine_tests.blood
+  codemode/host_support_tests.blood` — Code Mode bounds/audit helpers.
 
 Network and web-search permissions still require explicit approval before
 spawning or streaming; project-origin plugins require trust. Extension

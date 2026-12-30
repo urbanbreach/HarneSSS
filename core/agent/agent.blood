@@ -69,6 +69,8 @@ priv struct RunningTool {
     kind: harness.sandbox.Kind = .Open
     offline: bool = false
     cwd: str = ""
+    args: str = ""
+    started_ns: u64 = 0u64
 }
 
 priv struct ToolOutcome {
@@ -77,6 +79,12 @@ priv struct ToolOutcome {
     content: str
     uncertain: bool
     images: Vec<harness.provider.ImageBlock> = []
+    terminate: bool = false
+    usage_json: str = ""
+    details_json: str = ""
+    structured_json: str = ""
+    hook_blocked: bool = false
+    duration_ms: u64 = 0u64
 }
 
 pub struct Agent {
@@ -112,9 +120,16 @@ pub struct Agent {
     pub branch_files: Vec<str> = []
     pub hook_session_started: bool = false
     pub hook_session_ended: bool = false
+    pub hook_run_active: bool = false
+    pub hook_applied_headers: Vec<str> = []
     pub hook_input_index: u64 = 0u64
     pub hook_session_name: str = ""
+    pub hook_session_info_name: str = ""
     pub hook_message_started: bool = false
+    pub hook_before_agent_index: u64 = 0u64
+    pub hook_turn_open: bool = false
+    pub hook_turn_index: u64 = 0u64
+    pub hook_turn_start_message: u64 = 0u64
     pub current_thinking: str = ""
     pub allow_subagents: bool = true
     pub subagent_depth: u64 = 0u64
@@ -123,6 +138,8 @@ pub struct Agent {
     pub sandbox_cache_work_on: str = ""
     pub sandbox_cache_work_offline: str = ""
     pub sandbox_cache_strict: str = ""
+    pub tool_batch_active: bool = false
+    pub tool_batch_terminate: bool = true
 }
 
 priv fn clone_files(files: [str]) -> Vec<str> {
@@ -162,6 +179,16 @@ priv fn configured_system_prompt(config: harness.provider.ProviderConfig) -> str
     if !appended.is_empty() {
         base.push("\n\n")
         base.push(appended)
+    }
+    let guidance = harness.tools.tool_prompt_guidance(config.capabilities.clone())
+    if !guidance.is_empty() {
+        if !base.is_empty() { base.push("\n\n") }
+        base.push(guidance)
+    }
+    let codemode_section = harness.tools.codemode_prompt_section(config.capabilities.clone())
+    if !codemode_section.is_empty() {
+        if !base.is_empty() { base.push("\n\n") }
+        base.push(codemode_section)
     }
     base
 }
@@ -356,6 +383,10 @@ priv fn reject_tool_call(mut agent: Agent, id: str, name: str, content: str) {
     agent.tool_outcomes.push(ToolOutcome { id: id.clone(), name: name.clone(), content: content.clone(), uncertain: false })
 }
 
+priv fn reject_tool_call_hook(mut agent: Agent, id: str, name: str, content: str, terminate: bool) {
+    agent.tool_outcomes.push(ToolOutcome { id: id.clone(), name: name.clone(), content: content.clone(), uncertain: false, terminate, hook_blocked: true })
+}
+
 priv fn settle_tool_status(move agent: Agent) -> Agent {
     if agent.tool_queue.is_empty() {
         agent.turn += 1u64
@@ -386,6 +417,13 @@ priv fn earlier_active_before(agent: Agent, found_at: u64) -> bool {
 priv fn call_name_for(agent: Agent, call_id: str) -> str {
     for call in agent.tool_queue.view_of() {
         if call.id == call_id { return call.name.clone() }
+    }
+    ""
+}
+
+priv fn call_arguments_for(agent: Agent, call_id: str) -> str {
+    for call in agent.tool_queue.view_of() {
+        if call.id == call_id { return call.arguments.clone() }
     }
     ""
 }
@@ -532,6 +570,8 @@ pub fn Agent.follow_up(move agent: Agent, move input: str, move session: harness
     agent.overflow_retried = false
     agent.pending_done = .None
     agent.pending_event = .None
+    agent.tool_batch_active = false
+    agent.tool_batch_terminate = true
     (agent, harness.provider.ProviderSession.inactive())
 }
 
@@ -907,10 +947,11 @@ priv fn compaction_attempt(move agent: Agent, history: [harness.provider.Message
         return (agent, CompactionResult { attempted: false, changed: false })
     }
     let effective_instructions = harness.session.redact_text(instructions.clone(), secret_values.view_of())
+    let precomputed_summary = ""
     if hook_dispatches(policy) {
         let before_payload = std.json.encode(harness.extension.HookCompaction { reason: reason.clone(), summary: effective_instructions.clone() })
         let before_decision = hook_decision_call(hooks, "session_before_compact", before_payload)
-        if before_decision.action == "deny" {
+        if before_decision.action == "deny" || before_decision.cancel {
             return (agent, CompactionResult { attempted: false, changed: false })
         }
         if before_decision.action == "modify" {
@@ -919,11 +960,22 @@ priv fn compaction_attempt(move agent: Agent, history: [harness.provider.Message
                 compaction_emit_event(hooks, "session_compact_failed", reason.clone(), "invalid session_before_compact modification", policy)
                 return (agent, CompactionResult { attempted: true, changed: false })
             }
-            if modified.reason != reason || modified.summary.len() > MAX_CONTEXT_SUMMARY_BYTES {
+            if modified.reason != reason || modified.summary.len() > MAX_CONTEXT_SUMMARY_BYTES || modified.compactionSummary.len() > MAX_CONTEXT_SUMMARY_BYTES || modified.customInstructions.len() > MAX_CONTEXT_SUMMARY_BYTES {
                 compaction_emit_event(hooks, "session_compact_failed", reason.clone(), "invalid session_before_compact modification", policy)
                 return (agent, CompactionResult { attempted: true, changed: false })
             }
-            effective_instructions = modified.summary
+            if !modified.customInstructions.is_empty() {
+                if modified.replaceInstructions || effective_instructions.trim().is_empty() {
+                    effective_instructions = modified.customInstructions
+                } else {
+                    effective_instructions = "${effective_instructions}\n${modified.customInstructions}"
+                }
+            } else if !modified.summary.is_empty() {
+                effective_instructions = modified.summary
+            }
+            if !modified.compactionSummary.is_empty() {
+                precomputed_summary = modified.compactionSummary
+            }
         }
     } else if hook_checks_oversized(policy) && hook_compaction_payload_oversized(reason, instructions) {
         return (agent, CompactionResult { attempted: false, changed: false })
@@ -935,14 +987,18 @@ priv fn compaction_attempt(move agent: Agent, history: [harness.provider.Message
         harness.session.redact_text(agent.context_summary.clone(), secret_values.view_of())
     }
     let effective_instructions = harness.session.redact_text(effective_instructions.clone(), secret_values.view_of())
-    let transcript = summary_transcript(history, start, upto, prior_summary)
-    let extra = if effective_instructions.trim().is_empty() { "" } else { "\n\nAdditional instructions:\n${effective_instructions.trim()}" }
-    let prompt = "${SUMMARY_INSTRUCTIONS}${extra}\n\n${transcript}"
-    let messages = summary_request(move prompt)
-    let summary_opt = harness.provider.summarize_messages(agent.config.clone(), messages.view_of(), effective_instructions)
-    let .Some(generated_raw) = summary_opt else {
-        compaction_emit_event(hooks, "session_compact_failed", reason.clone(), "compaction summary failed", policy)
-        return (agent, CompactionResult { attempted: true, changed: false })
+    let generated_raw = precomputed_summary
+    if generated_raw.is_empty() {
+        let transcript = summary_transcript(history, start, upto, prior_summary)
+        let extra = if effective_instructions.trim().is_empty() { "" } else { "\n\nAdditional instructions:\n${effective_instructions.trim()}" }
+        let prompt = "${SUMMARY_INSTRUCTIONS}${extra}\n\n${transcript}"
+        let messages = summary_request(move prompt)
+        let summary_opt = harness.provider.summarize_messages(agent.config.clone(), messages.view_of(), effective_instructions)
+        let .Some(generated_text) = summary_opt else {
+            compaction_emit_event(hooks, "session_compact_failed", reason.clone(), "compaction summary failed", policy)
+            return (agent, CompactionResult { attempted: true, changed: false })
+        }
+        generated_raw = generated_text
     }
     let generated = harness.session.redact_text(generated_raw, secret_values.view_of())
     if generated.len() > MAX_CONTEXT_SUMMARY_BYTES {
@@ -1171,21 +1227,25 @@ priv fn poll_running_tools(move agent: Agent, hooks: (str, str) -> str, now_ms: 
         let sandbox_kind = entry.kind
         let sandbox_offline = entry.offline
         let sandbox_cwd = entry.cwd.clone()
+        let entry_args = entry.args.clone()
+        let entry_started = entry.started_ns
         match move entry.session {
             .Shell { session } => {
                 let (returned, poll) = session.poll()
                 match move poll {
                     .Pending => {
                         if hook_dispatches(policy) {
-                            let update = std.json.encode(harness.extension.HookToolExecutionUpdate { workspace: workspace.clone(), tool: name.clone(), callId: id.clone(), status: "running", delta: "", elapsed_ms: 0u64 })
+                            let elapsed_ms = if entry_started > 0u64 { (std.perf.now_ns() - entry_started) / 1_000_000u64 } else { 0u64 }
+                            let update = harness.extension.encode_hook_tool_update_event(workspace.clone(), name.clone(), id.clone(), "", "running", "", elapsed_ms, entry_args.clone(), "", "", false, elapsed_ms)
                             hook_observation(hooks, "tool_execution_update", update)
                         }
-                        kept.push(RunningTool { id, name, session: .Shell { session: returned }, kind: sandbox_kind, offline: sandbox_offline, cwd: sandbox_cwd })
+                        kept.push(RunningTool { id, name, session: .Shell { session: returned }, kind: sandbox_kind, offline: sandbox_offline, cwd: sandbox_cwd, args: entry_args.clone(), started_ns: entry_started })
                     },
                     .Complete { content, uncertain } => {
                         returned.abort()
                         let noted = append_sandbox_note(sandbox_kind, sandbox_offline, content, sandbox_cwd)
-                        agent.tool_outcomes.push(ToolOutcome { id, name, content: noted, uncertain })
+                        let duration_ms = if entry_started > 0u64 { (std.perf.now_ns() - entry_started) / 1_000_000u64 } else { 0u64 }
+                        agent.tool_outcomes.push(ToolOutcome { id, name, content: noted, uncertain, duration_ms })
                     },
                 }
             },
@@ -1194,14 +1254,16 @@ priv fn poll_running_tools(move agent: Agent, hooks: (str, str) -> str, now_ms: 
                 match move poll {
                     .Pending => {
                         if hook_dispatches(policy) {
-                            let update = std.json.encode(harness.extension.HookToolExecutionUpdate { workspace: workspace.clone(), tool: name.clone(), callId: id.clone(), status: "running", delta: "", elapsed_ms: 0u64 })
+                            let elapsed_ms = if entry_started > 0u64 { (std.perf.now_ns() - entry_started) / 1_000_000u64 } else { 0u64 }
+                            let update = harness.extension.encode_hook_tool_update_event(workspace.clone(), name.clone(), id.clone(), "", "running", "", elapsed_ms, entry_args.clone(), "", "", false, elapsed_ms)
                             hook_observation(hooks, "tool_execution_update", update)
                         }
-                        kept.push(RunningTool { id, name, session: .Capability { session: returned } })
+                        kept.push(RunningTool { id, name, session: .Capability { session: returned }, args: entry_args.clone(), started_ns: entry_started })
                     },
-                    .Complete { content, uncertain } => {
+                    .Complete { content, uncertain, terminate, usage_json, details_json, structured_json } => {
                         returned.abort()
-                        agent.tool_outcomes.push(ToolOutcome { id, name, content, uncertain })
+                        let duration_ms = if entry_started > 0u64 { (std.perf.now_ns() - entry_started) / 1_000_000u64 } else { 0u64 }
+                        agent.tool_outcomes.push(ToolOutcome { id, name, content, uncertain, terminate, usage_json, details_json, structured_json, duration_ms })
                     },
                 }
             },
@@ -1209,17 +1271,19 @@ priv fn poll_running_tools(move agent: Agent, hooks: (str, str) -> str, now_ms: 
                 let completion = harness.subagent.Pool.poll(mut pool, now_ms)
                 match move completion {
                     .Some(done) => {
-                        let harness.tools.Completion { content, uncertain, .. } = move done
+                        let harness.tools.Completion { content, uncertain, terminate, usage_json, details_json, structured_json, .. } = move done
                         harness.subagent.Pool.cancel(mut pool)
                         harness.subagent.Pool.close(move pool)
-                        agent.tool_outcomes.push(ToolOutcome { id, name, content, uncertain })
+                        let duration_ms = if entry_started > 0u64 { (std.perf.now_ns() - entry_started) / 1_000_000u64 } else { 0u64 }
+                        agent.tool_outcomes.push(ToolOutcome { id, name, content, uncertain, terminate, usage_json, details_json, structured_json, duration_ms })
                     },
                     .None => {
                         if hook_dispatches(policy) {
-                            let update = std.json.encode(harness.extension.HookToolExecutionUpdate { workspace: workspace.clone(), tool: name.clone(), callId: id.clone(), status: "running", delta: "", elapsed_ms: 0u64 })
+                            let elapsed_ms = if entry_started > 0u64 { (std.perf.now_ns() - entry_started) / 1_000_000u64 } else { 0u64 }
+                            let update = harness.extension.encode_hook_tool_update_event(workspace.clone(), name.clone(), id.clone(), "", "running", "", elapsed_ms, entry_args.clone(), "", "", false, elapsed_ms)
                             hook_observation(hooks, "tool_execution_update", update)
                         }
-                        kept.push(RunningTool { id, name, session: .Subagent { pool: pool } })
+                        kept.push(RunningTool { id, name, session: .Subagent { pool: pool }, args: entry_args.clone(), started_ns: entry_started })
                     },
                 }
             },
@@ -1272,6 +1336,463 @@ priv fn hook_decision_call(hooks: (str, str) -> str, event: str, payload: str) -
     let raw = hooks(event, payload)
     if raw == HOOK_ALLOW_RAW { return harness.extension.allow_decision() }
     harness.extension.parse_hook_decision_with_payload(event, original, raw)
+}
+
+priv fn hook_role_name(role: harness.provider.MessageRole) -> str {
+    match role {
+        .System => "system",
+        .User => "user",
+        .Assistant => "assistant",
+        .AssistantTool => "assistant_tool",
+        .ToolResult => "tool_result",
+    }
+}
+
+priv fn hook_role_from_name(name: str) -> Option<harness.provider.MessageRole> {
+    if name == "system" || name == "System" { return .Some(.System) }
+    if name == "user" || name == "User" { return .Some(.User) }
+    if name == "assistant" || name == "Assistant" { return .Some(.Assistant) }
+    if name == "assistant_tool" || name == "assistantTool" || name == "AssistantTool" { return .Some(.AssistantTool) }
+    if name == "tool_result" || name == "toolResult" || name == "tool" || name == "ToolResult" { return .Some(.ToolResult) }
+    .None
+}
+
+priv fn hook_provider_image(image: harness.provider.ImageBlock) -> harness.extension.HookImage {
+    harness.extension.HookImage { kind: image.kind.clone(), data: image.data.clone(), mime_type: image.mime_type.clone() }
+}
+
+priv fn hook_image_provider(image: harness.extension.HookImage) -> Option<harness.provider.ImageBlock> {
+    let block = harness.provider.ImageBlock { kind: image.kind.clone(), data: image.data.clone(), mime_type: image.mime_type.clone() }
+    if !harness.provider.ImageBlock.valid(block.clone()) { return .None }
+    .Some(block)
+}
+
+priv fn hook_provider_message(message: harness.provider.Message) -> harness.extension.HookMessage {
+    let images = Vec.new<harness.extension.HookImage>()
+    for image in message.images.view_of() {
+        images.push(hook_provider_image(image.clone()))
+    }
+    harness.extension.HookMessage {
+        role: hook_role_name(message.role),
+        content: message.content.clone(),
+        images,
+        id: message.id.clone(),
+        name: message.name.clone(),
+        arguments: message.arguments.clone(),
+        thinking: message.thinking.clone(),
+        thinking_signature: message.thinking_signature.clone(),
+        redacted_thinking: message.redacted_thinking.clone(),
+    }
+}
+
+priv fn hook_message_provider(message: harness.extension.HookMessage) -> Option<harness.provider.Message> {
+    let .Some(role) = hook_role_from_name(message.role.clone()) else { return .None }
+    let images = Vec.new<harness.provider.ImageBlock>()
+    for image in message.images.view_of() {
+        let .Some(block) = hook_image_provider(image.clone()) else { return .None }
+        images.push(block)
+    }
+    let out = harness.provider.Message.new_with_images(role, message.content.clone(), images)
+    out.id = message.id.clone()
+    out.name = message.name.clone()
+    out.arguments = message.arguments.clone()
+    out.thinking = message.thinking.clone()
+    out.thinking_signature = message.thinking_signature.clone()
+    out.redacted_thinking = message.redacted_thinking.clone()
+    .Some(out)
+}
+
+priv fn hook_messages_json(messages: [harness.provider.Message], limit: u64) -> str {
+    let out = Vec.new<harness.extension.HookMessage>()
+    let used = 2u64
+    for message in messages {
+        let hook_message = hook_provider_message(message.clone())
+        let encoded_len = std.json.encode<harness.extension.HookMessage>(hook_message.clone()).len() + 1u64
+        if out.len() > 0u64 && used + encoded_len > limit { break }
+        out.push(hook_message)
+        used += encoded_len
+    }
+    std.json.encode(out)
+}
+
+priv fn hook_json_str(root: std.json.Value, key: str) -> str {
+    let .Some(value) = root.get_view(key) else { return "" }
+    if value.is_str() { value.as_str() ?? "" } else { "" }
+}
+
+priv fn hook_json_bool(root: std.json.Value, key: str) -> bool {
+    let .Some(value) = root.get_view(key) else { return false }
+    if value.is_bool() { value.as_bool() ?? false } else { false }
+}
+
+priv fn hook_apply_context_decision(event: str, decision: harness.extension.HookDecision, messages: Vec<harness.provider.Message>) -> (Vec<harness.provider.Message>, str) {
+    if decision.action == "deny" { return (messages.clone(), "extension hook denied: ${decision.message}") }
+    if decision.action != "modify" { return (messages.clone(), "") }
+    let parsed: Option<harness.extension.HookModelRequest> = decode_hook<harness.extension.HookModelRequest>(decision.payload.clone())
+    let .Some(request) = parsed else { return (messages.clone(), "extension hook returned an invalid ${event} modification") }
+    if request.messages.len() == 0u64 { return (messages.clone(), "") }
+    let out = Vec.new<harness.provider.Message>()
+    for message in request.messages.view_of() {
+        let converted = hook_message_provider(message.clone())
+        let .Some(value) = converted else { return (messages.clone(), "extension hook returned an invalid ${event} modification") }
+        out.push(value)
+    }
+    if event == "context_with_system" && (out.len() == 0u64 || !(out[0u64].role is .System)) {
+        return (messages.clone(), "extension hook returned an invalid ${event} modification")
+    }
+    if event == "context" {
+        for message in out.view_of() {
+            if message.role is .System { return (messages.clone(), "extension hook returned an invalid ${event} modification") }
+        }
+    }
+    (out, "")
+}
+
+priv fn hook_apply_message_end_decision(event: str, decision: harness.extension.HookDecision, original: harness.provider.Message) -> (harness.provider.Message, str) {
+    if decision.action == "deny" { return (original.clone(), "extension hook denied: ${decision.message}") }
+    if decision.action != "modify" { return (original.clone(), "") }
+    let parsed: Option<harness.extension.HookMessage> = decode_hook<harness.extension.HookMessage>(decision.payload.clone())
+    if parsed is .Some(replacement) {
+        let .Some(role) = hook_role_from_name(replacement.role.clone()) else { return (original.clone(), "extension hook returned an invalid ${event} modification") }
+        if role != original.role { return (original.clone(), "extension hook returned an invalid ${event} modification") }
+        let converted = hook_message_provider(replacement)
+        let .Some(message) = converted else { return (original.clone(), "extension hook returned an invalid ${event} modification") }
+        return (message, "")
+    }
+    let event_parsed: Option<harness.extension.HookMessageEvent> = decode_hook<harness.extension.HookMessageEvent>(decision.payload.clone())
+    if event_parsed is .Some(value) {
+        if value.role != hook_role_name(original.role) { return (original.clone(), "extension hook returned an invalid ${event} modification") }
+        let updated = original.clone()
+        updated.content = value.content
+        return (updated, "")
+    }
+    (original.clone(), "extension hook returned an invalid ${event} modification")
+}
+
+priv struct ToolResultHookOutcome {
+    content: str
+    uncertain: bool
+    details_json: str
+    structured_json: str
+    usage_json: str
+    error: str
+}
+
+priv fn hook_apply_tool_result(event_label: str, decision: harness.extension.HookDecision, tool: str, content: str, uncertain: bool, details_json: str, structured_json: str, usage_json: str, allow_uncertain: bool) -> ToolResultHookOutcome {
+    if decision.action == "deny" {
+        return ToolResultHookOutcome { content: "ERROR extension hook denied: ${decision.message}", uncertain, details_json: details_json.clone(), structured_json: structured_json.clone(), usage_json: usage_json.clone(), error: "" }
+    }
+    if decision.action != "modify" {
+        return ToolResultHookOutcome { content: content.clone(), uncertain, details_json: details_json.clone(), structured_json: structured_json.clone(), usage_json: usage_json.clone(), error: "" }
+    }
+    let invalid = "ERROR extension hook denied: invalid ${event_label} modification"
+    let parsed = decode_hook<harness.extension.HookToolResultEvent>(decision.payload)
+    let .Some(modified) = parsed else { return ToolResultHookOutcome { content: invalid, uncertain, details_json: details_json.clone(), structured_json: structured_json.clone(), usage_json: usage_json.clone(), error: "" } }
+    let tool_name = if !modified.tool.is_empty() { modified.tool.clone() } else { modified.toolName.clone() }
+    if tool_name != tool { return ToolResultHookOutcome { content: invalid, uncertain, details_json: details_json.clone(), structured_json: structured_json.clone(), usage_json: usage_json.clone(), error: "" } }
+    let next_uncertain = if allow_uncertain { modified.result.uncertain } else { uncertain }
+    let next_content = modified.result.content
+    let next_details = if modified.details is .Some(value) {
+        if value.kind() is .Null { "" } else { value.encode() }
+    } else { details_json.clone() }
+    let next_structured = if modified.structuredContent is .Some(value) {
+        if value.kind() is .Null { "" } else { value.encode() }
+    } else { structured_json.clone() }
+    let next_usage = if modified.usage is .Some(value) {
+        if value.kind() is .Null { "" } else { value.encode() }
+    } else { usage_json.clone() }
+    if modified.result.isError && !next_content.starts_with("ERROR") {
+        let adjusted = if next_content.is_empty() { "ERROR hooked tool failure" } else { "ERROR ${next_content}" }
+        return ToolResultHookOutcome { content: adjusted, uncertain: next_uncertain, details_json: next_details, structured_json: next_structured, usage_json: next_usage, error: "" }
+    }
+    ToolResultHookOutcome { content: next_content, uncertain: next_uncertain, details_json: next_details, structured_json: next_structured, usage_json: next_usage, error: "" }
+}
+
+priv fn hook_apply_entries(move agent: Agent, entries: [std.json.Value]) -> Agent {
+    if entries.len() > harness.extension.MAX_HOOK_ENTRIES { return agent }
+    for entry in entries {
+        let kind = hook_json_str(entry.clone(), "type")
+        if kind.is_empty() { kind = hook_json_str(entry.clone(), "kind") }
+        if kind == "custom_message" {
+            let content = hook_json_str(entry.clone(), "content")
+            if !content.is_empty() && content.len() <= harness.extension.MAX_MESSAGE_BYTES {
+                agent.messages.push(harness.provider.Message.new(.User, content))
+            }
+        } else if kind == "context_edit" {
+            if entry.get_view("messages") is .Some(value) {
+                if value.is_array() && value.len() <= harness.extension.MAX_HOOK_MESSAGES {
+                    let decoded: Option<Vec<harness.extension.HookMessage>> = try { .Some(std.json.decode<Vec<harness.extension.HookMessage>>(value.encode())?) } catch { std.json.Bad { .. } => .None }
+                    if decoded is .Some(messages) {
+                        let converted = Vec.new<harness.provider.Message>()
+                        let valid = true
+                        for message in messages.view_of() {
+                            let item = hook_message_provider(message.clone())
+                            if item is .Some(value) { converted.push(value) } else { valid = false; break }
+                        }
+                        if valid { agent.messages = converted }
+                    }
+                }
+            } else if entry.get_view("content") is .Some(value) {
+                if value.is_str() {
+                    let content = value.as_str() ?? ""
+                    if !content.is_empty() && content.len() <= harness.extension.MAX_MESSAGE_BYTES {
+                        agent.messages.push(harness.provider.Message.new(.User, content))
+                    }
+                }
+            }
+        } else if kind == "compaction" {
+            let summary = hook_json_str(entry, "summary")
+            if !summary.is_empty() && summary.len() <= MAX_CONTEXT_SUMMARY_BYTES {
+                agent.context_summary = summary
+            }
+        }
+    }
+    agent
+}
+
+priv fn hook_string_list_json(list: [str]) -> str {
+    let out = "["
+    for index in 0..list.len() {
+        if index > 0u64 { out.push(",") }
+        out.push(std.json.encode<str>(list[index].clone()))
+    }
+    out.push("]")
+    out
+}
+
+priv fn hook_json_guideline_lines(root: std.json.Value, key: str, prefix: bool) -> Vec<str> {
+    let out = Vec.new<str>()
+    let .Some(value) = root.get_view(key) else { return out }
+    if value.is_str() {
+        let text = value.as_str() ?? ""
+        if !text.is_empty() && text.len() <= 4096u64 { out.push(text) }
+        return out
+    }
+    if value.is_array() {
+        let count = value.len()
+        let index = 0u64
+        while index < count && out.len() < 32u64 {
+            let .Some(item) = value.at_view(index) else { break }
+            index += 1u64
+            if !item.is_str() { continue }
+            let text = item.as_str() ?? ""
+            if text.is_empty() || text.len() > 4096u64 { continue }
+            if prefix {
+                out.push("- ${text}")
+            } else {
+                out.push(text)
+            }
+        }
+        return out
+    }
+    if value.is_object() {
+        let encoded = std.json.encode<std.json.Value>(value)
+        let parsed: Option<Vec<str>> = try {
+            let bytes = std.bytes.of_str(encoded)
+            let cursor = std.json.Cursor.new(bytes)
+            let lines = Vec.new<str>()
+            loop {
+                let next = cursor.next_field()?
+                let .Some(field) = next else { break }
+                if lines.len() >= 32u64 { break }
+                let name = std.json.key_str(field.key_raw)?
+                let kind = field.value.kind()?
+                if kind is .Str {
+                    let text = field.value.as_str() ?? ""
+                    if !text.is_empty() && text.len() <= 4096u64 { lines.push("- ${name}: ${text}") }
+                } else if kind is .Array {
+                    let items = field.value
+                    loop {
+                        let next_item = items.next_elem()?
+                        let .Some(item) = next_item else { break }
+                        if lines.len() >= 32u64 { break }
+                        if item.kind()? != .Str { continue }
+                        let text = item.as_str() ?? ""
+                        if !text.is_empty() && text.len() <= 4096u64 { lines.push("- ${name}: ${text}") }
+                    }
+                }
+            }
+            .Some(lines)
+        } catch {
+            _ => .None,
+        }
+        if parsed is .Some(lines) {
+            for line in lines.view_of() { out.push(line.clone()) }
+        }
+    }
+    out
+}
+
+priv fn hook_json_str_list(root: std.json.Value, key: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let .Some(value) = root.get_view(key) else { return out }
+    if !value.is_array() || value.len() > harness.extension.MAX_HOOK_LIST_ITEMS { return out }
+    for index in 0..value.len() {
+        let .Some(item) = value.at_view(index) else { continue }
+        if !item.is_str() { continue }
+        let text = item.as_str() ?? ""
+        if text.is_empty() || text.len() > harness.extension.MAX_HOOK_NAME_BYTES { continue }
+        if !out.contains(text.clone()) { out.push(text) }
+    }
+    out
+}
+
+priv fn hook_current_system_prompt(agent: Agent) -> str {
+    if agent.messages.len() > 0u64 && agent.messages[0u64].role is .System {
+        return agent.messages[0u64].content.clone()
+    }
+    configured_system_prompt(agent.config)
+}
+
+priv fn hook_tool_snippets_json(caps: harness.tools.Capabilities) -> str {
+    let out = "{"
+    let first = true
+    for tool in caps.extension_tools.view_of() {
+        if !tool.active || tool.exposure == "hidden" || tool.exposure == "model-only" { continue }
+        let snippet = if !tool.prompt_snippet.is_empty() { tool.prompt_snippet.clone() } else { tool.description.clone() }
+        if snippet.is_empty() { continue }
+        let bounded = if snippet.len() > 256u64 { snippet[0..256u64].clone() } else { snippet.clone() }
+        if !first { out.push(",") }
+        first = false
+        out.push(std.json.encode<str>(tool.exposed_name.clone()))
+        out.push(":")
+        out.push(std.json.encode<str>(bounded))
+    }
+    out.push("}")
+    out
+}
+
+priv fn hook_tool_guidelines_json(caps: harness.tools.Capabilities) -> str {
+    let out = "{"
+    let first = true
+    for tool in caps.extension_tools.view_of() {
+        if !tool.active || tool.exposure == "hidden" || tool.exposure == "model-only" { continue }
+        if tool.prompt_guidelines.is_empty() { continue }
+        if !first { out.push(",") }
+        first = false
+        out.push(std.json.encode<str>(tool.exposed_name.clone()))
+        out.push(":")
+        out.push(hook_string_list_json(tool.prompt_guidelines.view_of()))
+    }
+    out.push("}")
+    out
+}
+
+priv fn hook_before_agent_start_payload(agent: Agent, message: harness.provider.Message) -> str {
+    let system_prompt = hook_current_system_prompt(agent)
+    let images = Vec.new<harness.extension.HookImage>()
+    for image in message.images.view_of() {
+        images.push(hook_provider_image(image.clone()))
+    }
+    let selected = hook_string_list_json(agent.config.capabilities.tools_include.view_of())
+    let hidden = hook_string_list_json(agent.config.capabilities.tools_exclude.view_of())
+    let snippets = hook_tool_snippets_json(agent.config.capabilities.clone())
+    let guidelines = hook_tool_guidelines_json(agent.config.capabilities.clone())
+    let options_json = "{\"customPrompt\":${std.json.encode<str>(agent.config.system_prompt_override.clone())},\"forceSystemPrompt\":\"\",\"selectedTools\":${selected},\"hiddenTools\":${hidden},\"toolSnippets\":${snippets},\"toolGuidelines\":${guidelines},\"promptGuidelines\":[],\"sections\":[],\"appendSystemPrompt\":${std.json.encode<str>(agent.config.append_system_prompt.clone())},\"cwd\":${std.json.encode<str>(agent.workspace.clone())},\"contextFiles\":[],\"skills\":[]}"
+    let options_opt: Option<std.json.Value> = try { .Some(std.json.Value.parse(options_json)?) } catch { std.json.Bad { .. } => .None }
+    std.json.encode(harness.extension.HookBeforeAgentStart {
+        messageType: "user",
+        prompt: message.content.clone(),
+        images,
+        message: .None,
+        systemPrompt: system_prompt,
+        systemPromptOptions: options_opt,
+    })
+}
+
+priv fn hook_apply_before_agent_start(move agent: Agent, decision: harness.extension.HookDecision, mut injected: Vec<harness.provider.Message>) -> Agent {
+    if decision.action == "deny" { return agent }
+    if decision.action != "modify" { return agent }
+    let parsed = decode_hook<harness.extension.HookBeforeAgentStart>(decision.payload)
+    let .Some(modified) = parsed else { return agent }
+    if !modified.systemPrompt.is_empty() && modified.systemPrompt.len() <= 1024u64 * 1024u64 {
+        if agent.messages.len() > 0u64 && agent.messages[0u64].role is .System {
+            agent.messages[0u64].content = modified.systemPrompt.clone()
+        } else if agent.messages.is_empty() {
+            agent.messages.push(harness.provider.Message.new(.System, modified.systemPrompt.clone()))
+        }
+        agent.config.system_prompt_override = modified.systemPrompt.clone()
+    }
+    if modified.systemPromptOptions is .Some(options) {
+        let selected = hook_json_str_list(options.clone(), "selectedTools")
+        if !selected.is_empty() {
+            let include = Vec.new<str>()
+            for name in selected.view_of() {
+                if harness.tools.tool_filter_entry_valid(name.clone()) { include.push(name.clone()) }
+            }
+            if !include.is_empty() { agent.config.capabilities.tools_include = include }
+        }
+        let hidden = hook_json_str_list(options.clone(), "hiddenTools")
+        if !hidden.is_empty() {
+            for name in hidden.view_of() {
+                if harness.tools.tool_filter_entry_valid(name.clone()) && !agent.config.capabilities.tools_exclude.contains(name.clone()) {
+                    if agent.config.capabilities.tools_exclude.len() < 64u64 { agent.config.capabilities.tools_exclude.push(name.clone()) }
+                }
+            }
+        }
+        let append = ""
+        let tool_guidelines = hook_json_guideline_lines(options.clone(), "toolGuidelines", false)
+        let prompt_guidelines = hook_json_guideline_lines(options.clone(), "promptGuidelines", true)
+        let append_system = hook_json_str(options.clone(), "appendSystemPrompt")
+        for text in tool_guidelines.view_of() {
+            if text.is_empty() { continue }
+            if append.len() + text.len() > 65_536u64 { break }
+            if !append.is_empty() { append.push("\n\n") }
+            append.push(text.clone())
+        }
+        for text in prompt_guidelines.view_of() {
+            if text.is_empty() { continue }
+            if append.len() + text.len() > 65_536u64 { break }
+            if !append.is_empty() { append.push("\n\n") }
+            append.push(text.clone())
+        }
+        if !append_system.is_empty() {
+            if append.len() + append_system.len() <= 65_536u64 {
+                if !append.is_empty() { append.push("\n\n") }
+                append.push(append_system)
+            }
+        }
+        if !append.is_empty() && agent.messages.len() > 0u64 && agent.messages[0u64].role is .System {
+            agent.messages[0u64].content.push("\n\n")
+            agent.messages[0u64].content.push(append)
+        }
+    }
+    if modified.message is .Some(message) {
+        let content = message.content
+        if !content.is_empty() && content.len() <= harness.extension.MAX_MESSAGE_BYTES {
+            injected.push(harness.provider.Message.new(.User, content))
+        }
+    }
+    agent
+}
+
+priv fn hook_apply_turn_end_decision(move agent: Agent, decision: harness.extension.HookDecision) -> (Agent, bool, str) {
+    if decision.action == "deny" { return (agent, false, "extension hook denied: ${decision.message}") }
+    if decision.action != "modify" { return (agent, false, "") }
+    let parsed = decode_hook<harness.extension.HookTurnResult>(decision.payload)
+    let .Some(result) = parsed else { return (agent, false, "extension hook returned an invalid turn_end modification") }
+    agent = hook_apply_entries(move agent, result.entries.view_of())
+    (agent, result.continue_run || decision.continue_run, "")
+}
+
+priv fn hook_turn_end_payload(agent: Agent, move outcome: str, move message_json: str, move continue_flag: bool) -> str {
+    let tool_results = Vec.new<str>()
+    let start = if agent.hook_turn_start_message <= agent.messages.len() { agent.hook_turn_start_message } else { 0u64 }
+    for index in start..agent.messages.len() {
+        if agent.messages[index].role is .ToolResult {
+            if tool_results.len() < 64u64 {
+                tool_results.push(std.json.encode<harness.extension.HookMessage>(hook_provider_message(agent.messages[index].clone())))
+            }
+        }
+    }
+    let results = "["
+    for index in 0..tool_results.len() {
+        if index > 0u64 { results.push(",") }
+        results.push(tool_results[index].clone())
+    }
+    results.push("]")
+    let context = hook_messages_json(agent.messages.view_of(), 131_072u64)
+    "{\"turnIndex\":${std.text.show(agent.hook_turn_index)},\"turn\":${std.text.show(agent.provider_turn)},\"message\":${message_json},\"toolResults\":${results},\"entries\":[],\"outcome\":${std.json.encode<str>(outcome)},\"continue\":${if continue_flag { "true" } else { "false" }},\"context\":${context}}"
 }
 
 priv fn hook_session_payload_oversized(session: str, workspace: str) -> bool {
@@ -1374,34 +1895,57 @@ priv fn decode_hook<T: std.Json>(text: str) -> Option<T> {
 /// `before_provider_request`, or `model_request`) and apply a valid
 /// HookModelRequest modification to the outgoing/durable system prompt. Returns
 /// the effective prompt and an error string when the decision is rejected.
-priv fn model_prompt_hook(hooks: (str, str) -> str, event: str, mut messages: Vec<harness.provider.Message>, mut agent: Agent, move system_prompt: str) -> (str, str) {
+priv fn model_prompt_hook(hooks: (str, str) -> str, event: str, mut messages: Vec<harness.provider.Message>, mut agent: Agent, move system_prompt: str) -> (Vec<harness.provider.Message>, str, str) {
+    let context_messages = Vec.new<harness.provider.Message>()
+    for message in messages.view_of() {
+        if event == "context" && message.role is .System { continue }
+        context_messages.push(message.clone())
+    }
+    let hook_messages = Vec.new<harness.extension.HookMessage>()
+    for message in context_messages.view_of() {
+        hook_messages.push(hook_provider_message(message.clone()))
+    }
     let payload = std.json.encode(harness.extension.HookModelRequest {
         turn: agent.provider_turn,
         model: harness.provider.ProviderConfig.model(agent.config),
-        message_count: messages.len(),
+        message_count: context_messages.len(),
         system_prompt: system_prompt.clone(),
+        messages: hook_messages,
     })
     let decision = hook_decision_call(hooks, event, payload)
     if decision.action == "deny" {
-        return ("", "extension hook denied: ${decision.message}".clone())
+        return (messages.clone(), "", "extension hook denied: ${decision.message}".clone())
     }
     if decision.action == "modify" {
-        let parsed = decode_hook<harness.extension.HookModelRequest>(decision.payload)
+        let parsed = decode_hook<harness.extension.HookModelRequest>(decision.payload.clone())
         let .Some(modified) = parsed else {
-            return ("", "extension hook returned an invalid ${event} modification")
+            return (messages.clone(), "", "extension hook returned an invalid ${event} modification")
         }
         if modified.turn != agent.provider_turn || modified.system_prompt.len() > 1024u64 * 1024u64 {
-            return ("", "extension hook returned an invalid ${event} modification")
+            return (messages.clone(), "", "extension hook returned an invalid ${event} modification")
         }
         let next_prompt = modified.system_prompt.clone()
         if messages.len() > 0u64 && messages[0].role is .System {
             messages[0].content = modified.system_prompt.clone()
         } else if agent.messages.len() > 0u64 && agent.messages[0].role is .System && harness.provider.ProviderConfig.kind(agent.config) is .Fake {
-            agent.messages[0].content = modified.system_prompt
+            agent.messages[0].content = modified.system_prompt.clone()
         }
-        return (next_prompt, "")
+        if event == "context" || event == "context_with_system" {
+            let (next_messages, error) = hook_apply_context_decision(event, decision, messages.clone())
+            if !error.is_empty() { return (messages.clone(), "", error) }
+            if event == "context" && messages.len() > 0u64 && messages[0u64].role is .System {
+                let restored = Vec.new<harness.provider.Message>()
+                restored.push(messages[0u64].clone())
+                for message in next_messages.view_of() {
+                    if !(message.role is .System) { restored.push(message.clone()) }
+                }
+                return (restored, next_prompt, "")
+            }
+            return (next_messages, next_prompt, "")
+        }
+        return (messages.clone(), next_prompt, "")
     }
-    (system_prompt, "")
+    (messages.clone(), system_prompt, "")
 }
 
 priv fn model_response_hook(hooks: (str, str) -> str, turn: u64, move content: str, policy: HookPolicy) -> (str, str) {
@@ -1446,9 +1990,10 @@ priv fn compaction_hook(hooks: (str, str) -> str, reason: str, move summary: str
         let .Some(modified) = parsed else {
             return ("", "extension hook returned an invalid compaction modification")
         }
-        if modified.reason != reason || modified.summary.len() > MAX_CONTEXT_SUMMARY_BYTES {
+        if modified.reason != reason || modified.summary.len() > MAX_CONTEXT_SUMMARY_BYTES || modified.compactionSummary.len() > MAX_CONTEXT_SUMMARY_BYTES {
             return ("", "extension hook returned an invalid compaction modification")
         }
+        if !modified.compactionSummary.is_empty() { return (modified.compactionSummary, "") }
         return (modified.summary, "")
     }
     (summary, "")
@@ -1511,26 +2056,6 @@ priv fn enabled_capability_labels(caps: harness.tools.Capabilities) -> Vec<str> 
     out
 }
 
-priv fn apply_tool_result_hook(event_label: str, decision: harness.extension.HookDecision, tool: str, content: str, uncertain: bool, allow_uncertain: bool) -> (str, bool) {
-    if decision.action == "deny" {
-        return ("ERROR extension hook denied: ${decision.message}".clone(), uncertain)
-    }
-    if decision.action != "modify" {
-        return (content.clone(), uncertain)
-    }
-    let invalid = "ERROR extension hook denied: invalid ${event_label} modification"
-    let parsed = decode_hook<harness.extension.HookToolResultEvent>(decision.payload)
-    let .Some(modified) = parsed else { return (invalid, uncertain) }
-    if modified.tool != tool { return (invalid, uncertain) }
-    let next_uncertain = if allow_uncertain { modified.result.uncertain } else { uncertain }
-    let next_content = modified.result.content
-    if modified.result.isError && !next_content.starts_with("ERROR") {
-        let adjusted = if next_content.is_empty() { "ERROR hooked tool failure" } else { "ERROR ${next_content}" }
-        return (adjusted, next_uncertain)
-    }
-    (next_content, next_uncertain)
-}
-
 priv fn emit_ready_tool(move agent: Agent, hooks: (str, str) -> str, policy: HookPolicy) -> (Agent, Option<AgentEvent>) {
     if agent.tool_queue.is_empty() { return (agent, .None) }
     let front_id = agent.tool_queue[0u64].id.clone()
@@ -1549,56 +2074,113 @@ priv fn emit_ready_tool(move agent: Agent, hooks: (str, str) -> str, policy: Hoo
     }
     let .Some(call) = popped else { return (agent, .None) }
     let call_arguments = call.arguments.clone()
-    let ToolOutcome { id, name, content, uncertain, images } = move outcome
+    let ToolOutcome { id, name, content, uncertain, images, terminate, usage_json, details_json, structured_json, hook_blocked, duration_ms, .. } = move outcome
     let uncertain = uncertain
+    let details_json = details_json
+    let structured_json = structured_json
+    let hook_blocked = hook_blocked
+    let duration_ms = duration_ms
+    if !terminate { agent.tool_batch_terminate = false }
+    if !usage_json.is_empty() {
+        let decoded: Option<harness.provider.Usage> = try {
+            .Some(std.json.decode<harness.provider.Usage>(usage_json.clone())?)
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        if decoded is .Some(extra) {
+            agent.usage.input += extra.input
+            agent.usage.output += extra.output
+            agent.usage.cache_read += extra.cache_read
+            agent.usage.cache_write += extra.cache_write
+            agent.usage.reasoning += extra.reasoning
+        }
+    }
     if hook_dispatches(policy) {
-        let payload = harness.extension.encode_hook_tool_result_event(agent.workspace.clone(), name.clone(), call_arguments.clone(), content.clone(), uncertain, id.clone()) ?? "{}"
-        hook_observation(hooks, "tool_execution_end", payload.clone())
-        let after_decision = hook_decision_call(hooks, "after_tool_call", payload)
-        let (after_content, after_uncertain) = apply_tool_result_hook("after_tool_call", after_decision, name, content, uncertain, true)
-        content = after_content
-        uncertain = after_uncertain
-        let result_payload = harness.extension.encode_hook_tool_result_event(agent.workspace.clone(), name.clone(), call_arguments.clone(), content.clone(), uncertain, id.clone()) ?? "{}"
-        let result_decision = hook_decision_call(hooks, "tool_result", result_payload)
-        let (result_content, result_uncertain) = apply_tool_result_hook("tool_result", result_decision, name, content, uncertain, false)
-        content = result_content
-        uncertain = result_uncertain
+        let payload = harness.extension.encode_hook_tool_result_event_full(agent.workspace.clone(), name.clone(), call_arguments.clone(), content.clone(), uncertain, id.clone(), "", details_json.clone(), structured_json.clone(), usage_json.clone(), "") ?? "{}"
+        let args_field = if harness.extension.hook_json_valid_value(call_arguments.clone()) { call_arguments.clone() } else { "{}" }
+        let end_payload = if payload.ends_with("}") {
+            "${payload[0u64..payload.len() - 1u64]},\"args\":${args_field},\"durationMs\":${std.text.show(duration_ms)}}"
+        } else { payload.clone() }
+        hook_observation(hooks, "tool_execution_end", end_payload)
+        let after_decision = hook_decision_call(hooks, "after_tool_call", payload.clone())
+        let after = hook_apply_tool_result("after_tool_call", after_decision, name.clone(), content.clone(), uncertain, details_json.clone(), structured_json.clone(), usage_json.clone(), true)
+        content = after.content
+        uncertain = after.uncertain
+        details_json = after.details_json
+        structured_json = after.structured_json
+        usage_json = after.usage_json
+        if !hook_blocked {
+            let result_payload = harness.extension.encode_hook_tool_result_event_full(agent.workspace.clone(), name.clone(), call_arguments.clone(), content.clone(), uncertain, id.clone(), "", details_json.clone(), structured_json.clone(), usage_json.clone(), "") ?? "{}"
+            let result_decision = hook_decision_call(hooks, "tool_result", result_payload)
+            let result = hook_apply_tool_result("tool_result", result_decision, name.clone(), content.clone(), uncertain, details_json.clone(), structured_json.clone(), usage_json.clone(), false)
+            content = result.content
+            uncertain = result.uncertain
+            details_json = result.details_json
+            structured_json = result.structured_json
+            usage_json = result.usage_json
+        }
     } else if hook_checks_oversized(policy) && hook_tool_result_payload_oversized(agent.workspace, name, call_arguments, content, uncertain, id) {
         content = "ERROR extension hook denied: invalid extension hook timeout or payload"
     }
     let event_name = name.clone()
     let event_content = content.clone()
+    let result_id = id.clone()
+    let result_images = images.clone()
     agent = finish_operation(move agent, call, uncertain)
-    let result = harness.provider.Message.new(.ToolResult, move content)
-    result.id = id
-    result.images = images
+    let result = harness.provider.Message.new(.ToolResult, content)
+    result.id = result_id.clone()
+    result.images = result_images.clone()
+    if hook_dispatches(policy) {
+        let start_payload = std.json.encode(harness.extension.HookMessageEvent { turn: agent.provider_turn, index: agent.messages.len(), role: "tool_result", content: event_content.clone(), delta: "", final: false })
+        hook_observation(hooks, "message_start", start_payload)
+        let message_json = std.json.encode<harness.extension.HookMessage>(hook_provider_message(result.clone()))
+        let end_payload = "{\"turn\":${std.text.show(agent.provider_turn)},\"index\":${std.text.show(agent.messages.len())},\"role\":\"tool_result\",\"content\":${std.json.encode<str>(event_content.clone())},\"delta\":\"\",\"final\":true,\"message\":${message_json}}"
+        let end_decision = hook_decision_call(hooks, "message_end", end_payload)
+        let (replaced, message_error) = hook_apply_message_end_decision("message_end", end_decision, result.clone())
+        if !message_error.is_empty() {
+            result = harness.provider.Message.new(.ToolResult, "ERROR ${message_error}")
+            result.id = result_id
+            result.images = result_images
+        } else {
+            result = replaced
+        }
+    }
     agent.messages.push(result)
     agent = settle_tool_status(move agent)
     (agent, .Some(.ToolResult { name: event_name, content: event_content, arguments: call_arguments }))
 }
 
-priv fn start_tool_action(move agent: Agent, move call_id: str, move call_name: str, move action: harness.tools.Action, approved: bool, place: harness.sandbox.Place, level: harness.sandbox.Level) -> Agent needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.os.Libc } {
+priv fn start_tool_action(move agent: Agent, move call_id: str, move call_name: str, move action: harness.tools.Action, approved: bool, place: harness.sandbox.Place, level: harness.sandbox.Level, args: str) -> Agent needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.os.Libc } {
     let sandbox_kind = place.kind
     let sandbox_offline = level is .Offline
     let sandbox_cwd = match action.kind {
         .Shell { cwd, .. } => cwd.resolved.clone(),
         _ => "",
     }
+    let is_tool_search = action.kind is .ToolSearch
     let fence_hex = if !(level is .Off) && !(place.kind is .Open) { Agent.sandbox_fence(mut agent, place.kind) } else { "" }
     let started = harness.tools.start_action_with_fence(agent.workspace, move action, approved, agent.config.capabilities.clone(), agent.config.capability_spawn.clone(), place, fence_hex)
     match move started {
         .Complete { completion } => {
+            if is_tool_search {
+                let exposed = agent.config.capabilities.deferred_exposed.clone()
+                let names = harness.tools.deferred_tool_names(completion.content.clone())
+                for name in names.view_of() {
+                    if !exposed.contains(name.clone()) { exposed.push(name.clone()) }
+                }
+                agent.config.capabilities.deferred_exposed = exposed
+            }
             let content = append_sandbox_note(sandbox_kind, sandbox_offline, completion.content, sandbox_cwd)
-            agent.tool_outcomes.push(ToolOutcome { id: call_id, name: call_name, content, uncertain: completion.uncertain, images: completion.images })
+            agent.tool_outcomes.push(ToolOutcome { id: call_id, name: call_name, content, uncertain: completion.uncertain, images: completion.images, terminate: completion.terminate, usage_json: completion.usage_json, details_json: completion.details_json, structured_json: completion.structured_json })
             agent
         },
         .Running { shell } => {
-            agent.tool_running.push(RunningTool { id: call_id, name: call_name, session: .Shell { session: shell }, kind: sandbox_kind, offline: sandbox_offline, cwd: sandbox_cwd })
+            agent.tool_running.push(RunningTool { id: call_id, name: call_name, session: .Shell { session: shell }, kind: sandbox_kind, offline: sandbox_offline, cwd: sandbox_cwd, args: args.clone(), started_ns: std.perf.now_ns() })
             agent.status = .Running
             agent
         },
         .RunningCapability { session } => {
-            agent.tool_running.push(RunningTool { id: call_id, name: call_name, session: .Capability { session } })
+            agent.tool_running.push(RunningTool { id: call_id, name: call_name, session: .Capability { session }, args: args.clone(), started_ns: std.perf.now_ns() })
             agent.status = .Running
             agent
         },
@@ -1615,13 +2197,26 @@ priv fn dispatch_tools(move agent: Agent, hooks: (str, str) -> str, policy: Hook
         }
         let index = 0u64
         let next_at = std.u64.MAX
+        let pending_before = false
+        let sequential_block = false
         while index < agent.tool_queue.len() {
             let id = agent.tool_queue[index].id.clone()
-            if !call_has_running(agent, id) && !call_has_outcome(agent, id) && !tool_state_matches(agent, id) {
-                next_at = index
-                break
+            let scan_name = agent.tool_queue[index].name.clone()
+            if call_has_outcome(agent, id) {
+                index += 1u64
+                continue
             }
-            index += 1u64
+            let sequential = harness.tools.extension_tool_is_sequential(agent.config.capabilities.clone(), scan_name)
+            if sequential_block { return (agent, .None) }
+            if call_has_running(agent, id) || tool_state_matches(agent, id) {
+                if sequential { sequential_block = true }
+                pending_before = true
+                index += 1u64
+                continue
+            }
+            if sequential && pending_before { return (agent, .None) }
+            next_at = index
+            break
         }
         if next_at == std.u64.MAX { return (agent, .None) }
         let call_id = agent.tool_queue[next_at].id.clone()
@@ -1629,52 +2224,28 @@ priv fn dispatch_tools(move agent: Agent, hooks: (str, str) -> str, policy: Hook
         let call_arguments = agent.tool_queue[next_at].arguments.clone()
         let effective_arguments = call_arguments
         if hook_dispatches(policy) {
-            let before_payload = harness.extension.encode_hook_tool_event(agent.workspace.clone(), call_name.clone(), effective_arguments.clone(), call_id.clone()) ?? "{}"
+            let before_payload = harness.extension.encode_hook_tool_event_full(agent.workspace.clone(), call_name.clone(), effective_arguments.clone(), call_id.clone(), "") ?? "{}"
             hook_observation(hooks, "tool_execution_start", before_payload.clone())
             let before_decision = hook_decision_call(hooks, "before_tool_call", before_payload.clone())
             if before_decision.action == "deny" {
-                reject_tool_call(mut agent, call_id, call_name, "ERROR extension hook denied: ${before_decision.message}".clone())
+                reject_tool_call_hook(mut agent, call_id, call_name, "ERROR extension hook denied: ${before_decision.message}".clone(), before_decision.terminate)
                 continue
             }
             if before_decision.action == "modify" {
                 let parsed_call = decode_hook<harness.extension.HookToolEvent>(before_decision.payload)
                 let .Some(modified) = parsed_call else {
-                    reject_tool_call(mut agent, call_id, call_name, "ERROR extension hook denied: invalid before_tool_call modification")
+                    reject_tool_call_hook(mut agent, call_id, call_name, "ERROR extension hook denied: invalid before_tool_call modification", false)
                     continue
                 }
-                if modified.tool != call_name || modified.callId != call_id || !modified.arguments.is_object() {
-                    reject_tool_call(mut agent, call_id, call_name, "ERROR extension hook denied: invalid before_tool_call modification")
-                    continue
-                }
-                let encoded_arguments = std.json.encode<std.json.Value>(modified.arguments)
-                if encoded_arguments.len() > harness.extension.MAX_MESSAGE_BYTES {
-                    reject_tool_call(mut agent, call_id, call_name, "ERROR extension hook denied: invalid before_tool_call modification")
-                    continue
-                }
-                effective_arguments = encoded_arguments
-                if agent.tool_queue[next_at].arguments != effective_arguments {
-                    agent.tool_queue[next_at].arguments = effective_arguments.clone()
-                }
-            }
-            let tool_call_payload = harness.extension.encode_hook_tool_event(agent.workspace.clone(), call_name.clone(), effective_arguments.clone(), call_id.clone()) ?? "{}"
-            let tool_call_decision = hook_decision_call(hooks, "tool_call", tool_call_payload)
-            if tool_call_decision.action == "deny" {
-                reject_tool_call(mut agent, call_id, call_name, "ERROR extension hook denied: ${tool_call_decision.message}".clone())
-                continue
-            }
-            if tool_call_decision.action == "modify" {
-                let parsed_call = decode_hook<harness.extension.HookToolEvent>(tool_call_decision.payload)
-                let .Some(modified) = parsed_call else {
-                    reject_tool_call(mut agent, call_id, call_name, "ERROR extension hook denied: invalid tool_call modification")
-                    continue
-                }
-                if modified.tool != call_name || modified.callId != call_id || !modified.arguments.is_object() {
-                    reject_tool_call(mut agent, call_id, call_name, "ERROR extension hook denied: invalid tool_call modification")
+                let modified_name = if !modified.tool.is_empty() { modified.tool.clone() } else { modified.toolName.clone() }
+                let modified_call = if !modified.callId.is_empty() { modified.callId.clone() } else { modified.toolCallId.clone() }
+                if modified_name != call_name || modified_call != call_id || !modified.arguments.is_object() {
+                    reject_tool_call_hook(mut agent, call_id, call_name, "ERROR extension hook denied: invalid before_tool_call modification", false)
                     continue
                 }
                 let encoded_arguments = std.json.encode<std.json.Value>(modified.arguments)
                 if encoded_arguments.len() > harness.extension.MAX_MESSAGE_BYTES {
-                    reject_tool_call(mut agent, call_id, call_name, "ERROR extension hook denied: invalid tool_call modification")
+                    reject_tool_call_hook(mut agent, call_id, call_name, "ERROR extension hook denied: invalid before_tool_call modification", false)
                     continue
                 }
                 effective_arguments = encoded_arguments
@@ -1686,7 +2257,7 @@ priv fn dispatch_tools(move agent: Agent, hooks: (str, str) -> str, policy: Hook
             reject_tool_call(mut agent, call_id, call_name, "ERROR extension hook denied: invalid extension hook timeout or payload")
             continue
         }
-        if call_name == "task" {
+        if call_name == "task" && !harness.tools.builtin_tool_overridden(agent.config.capabilities.clone(), "task") {
             if !harness.tools.tool_allowed(agent.config.capabilities.clone(), "task") {
                 reject_tool_call(mut agent, call_id, call_name, "ERROR invalid or disabled tool call")
                 continue
@@ -1704,16 +2275,56 @@ priv fn dispatch_tools(move agent: Agent, hooks: (str, str) -> str, policy: Hook
                 .Ok(pool) => {
                     let detail = "run parallel subagents"
                     agent.pending.push(harness.session.Operation { id: call_id.clone(), kind: call_name.clone(), detail, committed: false })
-                    agent.tool_running.push(RunningTool { id: call_id, name: call_name, session: .Subagent { pool: pool } })
+                    agent.tool_running.push(RunningTool { id: call_id, name: call_name, session: .Subagent { pool: pool }, args: effective_arguments.clone(), started_ns: std.perf.now_ns() })
                     agent.status = .Running
                     continue
                 },
             }
         }
-        let parsed: Option<harness.tools.Action> = try harness.tools.parse_action_for_with_options(agent.workspace, call_name.clone(), effective_arguments, agent.config.capabilities.clone(), call_id.clone(), false)
+        let parse_caps = agent.config.capabilities.clone()
+        parse_caps.direct_model_call = true
+        let parsed: Option<harness.tools.Action> = try harness.tools.parse_action_for_with_options(agent.workspace, call_name.clone(), effective_arguments.clone(), parse_caps, call_id.clone(), false)
         let .Some(action) = parsed else {
             reject_tool_call(mut agent, call_id, call_name, "ERROR invalid or disabled tool call")
             continue
+        }
+        if hook_dispatches(policy) {
+            let tool_call_payload = harness.extension.encode_hook_tool_event_full(agent.workspace.clone(), call_name.clone(), effective_arguments.clone(), call_id.clone(), "") ?? "{}"
+            let tool_call_decision = hook_decision_call(hooks, "tool_call", tool_call_payload)
+            if tool_call_decision.action == "deny" {
+                reject_tool_call_hook(mut agent, call_id, call_name, "ERROR extension hook denied: ${tool_call_decision.message}".clone(), tool_call_decision.terminate)
+                continue
+            }
+            if tool_call_decision.action == "modify" {
+                let parsed_call = decode_hook<harness.extension.HookToolEvent>(tool_call_decision.payload)
+                let .Some(modified) = parsed_call else {
+                    reject_tool_call_hook(mut agent, call_id, call_name, "ERROR extension hook denied: invalid tool_call modification", false)
+                    continue
+                }
+                let modified_name = if !modified.tool.is_empty() { modified.tool.clone() } else { modified.toolName.clone() }
+                let modified_call = if !modified.callId.is_empty() { modified.callId.clone() } else { modified.toolCallId.clone() }
+                if modified_name != call_name || modified_call != call_id || !modified.arguments.is_object() {
+                    reject_tool_call_hook(mut agent, call_id, call_name, "ERROR extension hook denied: invalid tool_call modification", false)
+                    continue
+                }
+                let encoded_arguments = std.json.encode<std.json.Value>(modified.arguments)
+                if encoded_arguments.len() > harness.extension.MAX_MESSAGE_BYTES {
+                    reject_tool_call_hook(mut agent, call_id, call_name, "ERROR extension hook denied: invalid tool_call modification", false)
+                    continue
+                }
+                effective_arguments = encoded_arguments
+                if agent.tool_queue[next_at].arguments != effective_arguments {
+                    agent.tool_queue[next_at].arguments = effective_arguments.clone()
+                }
+                let reparse_caps = agent.config.capabilities.clone()
+                reparse_caps.direct_model_call = true
+                let reparsed: Option<harness.tools.Action> = try harness.tools.parse_action_for_with_options(agent.workspace, call_name.clone(), effective_arguments.clone(), reparse_caps, call_id.clone(), false)
+                let .Some(new_action) = reparsed else {
+                    reject_tool_call_hook(mut agent, call_id, call_name, "ERROR extension hook denied: invalid tool_call modification", false)
+                    continue
+                }
+                action = new_action
+            }
         }
         let exact = action.exact.clone()
         let level = agent.config.sandbox
@@ -1729,7 +2340,7 @@ priv fn dispatch_tools(move agent: Agent, hooks: (str, str) -> str, policy: Hook
             agent.status = .Running
             return (agent, .Some(.Permission { id: call_id, action: exact }))
         }
-        agent = start_tool_action(move agent, call_id, call_name, move action, true, place, level)
+        agent = start_tool_action(move agent, call_id, call_name, move action, true, place, level, effective_arguments)
     }
 }
 
@@ -1780,14 +2391,11 @@ priv fn agent_next_impl(move agent: Agent, move session: harness.provider.Provid
     if !agent.hook_session_started {
         agent.hook_session_started = true
         if hook_dispatches(policy) {
-            let payload = std.json.encode(harness.extension.HookSession { session: agent.hook_session_name.clone(), workspace: agent.workspace.clone() })
-            let decision = hook_decision_call(hooks, "session_start", payload)
+            let start_session = std.json.encode(harness.extension.HookSession { session: agent.hook_session_name.clone(), workspace: agent.workspace.clone(), reason: "startup" })
+            let decision = hook_decision_call(hooks, "session_start", start_session.clone())
             if decision.action == "deny" {
                 return abort_fail_agent(move agent, move session, move "extension hook denied: ${decision.message}".clone())
             }
-            let start_payload = std.json.encode(harness.extension.HookSession { session: agent.hook_session_name.clone(), workspace: agent.workspace.clone() })
-            hook_observation(hooks, "before_agent_start", start_payload.clone())
-            hook_observation(hooks, "agent_start", start_payload)
         } else if hook_checks_oversized(policy) {
             if hook_session_payload_oversized(agent.hook_session_name, agent.workspace) {
                 return abort_fail_agent(move agent, move session, move "extension hook denied: invalid extension hook timeout or payload")
@@ -1797,26 +2405,79 @@ priv fn agent_next_impl(move agent: Agent, move session: harness.provider.Provid
             }
         }
     }
+    if hook_dispatches(policy) && !agent.hook_run_active {
+        let start_run = std.json.encode(harness.extension.HookSession { session: agent.hook_session_name.clone(), workspace: agent.workspace.clone(), reason: "startup" })
+        hook_observation(hooks, "agent_start", start_run)
+        agent.hook_run_active = true
+    }
+    if hook_dispatches(policy) && agent.hook_session_name != agent.hook_session_info_name {
+        let info_payload = std.json.encode(harness.extension.HookSessionInfo { session: agent.hook_session_name.clone(), name: agent.hook_session_name.clone(), workspace: agent.workspace.clone() })
+        hook_observation(hooks, "session_info_changed", info_payload)
+        agent.hook_session_info_name = agent.hook_session_name.clone()
+    }
+    let injected = Vec.new<harness.provider.Message>()
+    let prechecked_input = agent.config.pre_expanded_input
     if hook_dispatches(policy) {
         let input_cursor = agent.hook_input_index
         while input_cursor < agent.messages.len() {
             if agent.messages[input_cursor].role is .User {
-                let payload = std.json.encode(harness.extension.HookInput { text: agent.messages[input_cursor].content.clone() })
-                let decision = hook_decision_call(hooks, "input", payload)
-                if decision.action == "deny" {
-                    return abort_fail_agent(move agent, move session, move "extension hook denied: ${decision.message}".clone())
-                }
-                if decision.action == "modify" {
-                    let parsed = decode_hook<harness.extension.HookInput>(decision.payload)
-                    if parsed is .Some(modified) {
-                        if modified.text.len() > harness.extension.MAX_MESSAGE_BYTES {
-                            return abort_fail_agent(move agent, move session, move "extension input hook modification is oversized")
-                        }
-                        agent.messages[input_cursor].content = modified.text
-                    } else {
-                        return abort_fail_agent(move agent, move session, move "extension hook returned an invalid input modification")
+                let original_content = agent.messages[input_cursor].content.clone()
+                let start_payload = std.json.encode(harness.extension.HookMessageEvent { turn: agent.provider_turn, index: input_cursor, role: "user", content: original_content.clone(), delta: "", final: false })
+                hook_observation(hooks, "message_start", start_payload)
+                if !prechecked_input {
+                    let input_images = Vec.new<harness.extension.HookImage>()
+                    for image in agent.messages[input_cursor].images.view_of() {
+                        input_images.push(hook_provider_image(image.clone()))
                     }
+                    let payload = std.json.encode(harness.extension.HookInput { text: original_content.clone(), source: "interactive", streamingBehavior: "", images: input_images })
+                    let decision = hook_decision_call(hooks, "input", payload)
+                    if decision.action == "deny" {
+                        return abort_fail_agent(move agent, move session, move "extension hook denied: ${decision.message}".clone())
+                    }
+                    if decision.handled {
+                        agent.hook_input_index = input_cursor + 1u64
+                        agent.status = .Done
+                        return (agent, session, .Done { text: "" })
+                    }
+                    if decision.action == "modify" {
+                        let parsed = decode_hook<harness.extension.HookInput>(decision.payload)
+                        if parsed is .Some(modified) {
+                            if modified.text.len() > harness.extension.MAX_MESSAGE_BYTES {
+                                return abort_fail_agent(move agent, move session, move "extension input hook modification is oversized")
+                            }
+                            agent.messages[input_cursor].content = modified.text
+                            if modified.images.len() > 0u64 {
+                                let converted = Vec.new<harness.provider.ImageBlock>()
+                                for image in modified.images.view_of() {
+                                    let block = hook_image_provider(image.clone())
+                                    let .Some(value) = block else {
+                                        return abort_fail_agent(move agent, move session, move "extension hook returned an invalid input modification")
+                                    }
+                                    converted.push(value)
+                                }
+                                agent.messages[input_cursor].images = converted
+                            }
+                        } else {
+                            return abort_fail_agent(move agent, move session, move "extension hook returned an invalid input modification")
+                        }
+                    }
+                    prechecked_input = false
+                    agent.config.pre_expanded_input = false
                 }
+                if input_cursor >= agent.hook_before_agent_index {
+                    let start_payload = hook_before_agent_start_payload(agent, agent.messages[input_cursor].clone())
+                    let start_decision = hook_decision_call(hooks, "before_agent_start", start_payload)
+                    agent = hook_apply_before_agent_start(move agent, start_decision, mut injected)
+                    agent.hook_before_agent_index = input_cursor + 1u64
+                }
+                let message_json = std.json.encode<harness.extension.HookMessage>(hook_provider_message(agent.messages[input_cursor].clone()))
+                let end_payload = "{\"turn\":${std.text.show(agent.provider_turn)},\"index\":${std.text.show(input_cursor)},\"role\":\"user\",\"content\":${std.json.encode<str>(agent.messages[input_cursor].content.clone())},\"delta\":\"\",\"final\":true,\"message\":${message_json}}"
+                let end_decision = hook_decision_call(hooks, "message_end", end_payload)
+                let (replaced, message_error) = hook_apply_message_end_decision("message_end", end_decision, agent.messages[input_cursor].clone())
+                if !message_error.is_empty() {
+                    return abort_fail_agent(move agent, move session, move message_error)
+                }
+                agent.messages[input_cursor] = replaced
             }
             input_cursor += 1u64
         }
@@ -1832,7 +2493,11 @@ priv fn agent_next_impl(move agent: Agent, move session: harness.provider.Provid
             return abort_fail_agent(move agent, move session, move HOOK_EXTENSION_STATE_CHANGED_ERROR)
         }
     }
+    for message in injected.view_of() {
+        agent.messages.push(message.clone())
+    }
     agent.hook_input_index = agent.messages.len()
+    agent.config.pre_expanded_input = false
     let outcome: (Agent, harness.provider.ProviderSession, AgentEvent) = try {
         loop {
             if agent.pending_done is .Some(value) {
@@ -1896,7 +2561,8 @@ priv fn agent_next_impl(move agent: Agent, move session: harness.provider.Provid
                     let call_name = call_name_for(agent, permission_id)
                     let level = agent.config.sandbox
                     let place = harness.sandbox.place(agent.config.permission_mode, level, action, agent.workspace)
-                    agent = start_tool_action(move agent, move permission_id, move call_name, move action, true, place, level)
+                    let permission_args = call_arguments_for(agent, permission_id)
+                    agent = start_tool_action(move agent, move permission_id, move call_name, move action, true, place, level, permission_args)
                 },
                 .Rejected { action } => {
                     let _ = action
@@ -1925,6 +2591,31 @@ priv fn agent_next_impl(move agent: Agent, move session: harness.provider.Provid
                 if hook_extension_state_changed(hooks, policy) {
                     break abort_fail_agent(move agent, move session, move HOOK_EXTENSION_STATE_CHANGED_ERROR)
                 }
+                if agent.hook_turn_open && hook_dispatches(policy) {
+                    let message_json = "null"
+                    let turn_start_index = if agent.hook_turn_start_message <= agent.messages.len() { agent.hook_turn_start_message } else { 0u64 }
+                    for index in turn_start_index..agent.messages.len() {
+                        if agent.messages[index].role is .Assistant || agent.messages[index].role is .AssistantTool {
+                            message_json = std.json.encode<harness.extension.HookMessage>(hook_provider_message(agent.messages[index].clone()))
+                        }
+                    }
+                    let turn_payload = hook_turn_end_payload(agent, "tool_calls", message_json, false)
+                    let turn_decision = hook_decision_call(hooks, "turn_end", turn_payload)
+                    let (next_agent, turn_continue, turn_error) = hook_apply_turn_end_decision(move agent, turn_decision)
+                    agent = next_agent
+                    if !turn_error.is_empty() { break abort_fail_agent(move agent, move session, move turn_error) }
+                    let _ = turn_continue
+                    agent.hook_turn_open = false
+                }
+                if agent.tool_batch_active && agent.tool_batch_terminate {
+                    session.abort()
+                    agent.tool_batch_active = false
+                    agent.tool_batch_terminate = true
+                    agent.status = .Done
+                    break (agent, harness.provider.ProviderSession.inactive(), .Done { text: "" })
+                }
+                agent.tool_batch_active = false
+                agent.tool_batch_terminate = true
                 session.abort()
                 agent = maybe_compact_for_provider_with_hooks(move agent, hooks, policy)
                 if agent.pending_event is .Some(event) {
@@ -1993,40 +2684,28 @@ priv fn agent_next_impl(move agent: Agent, move session: harness.provider.Provid
                             break fail_agent(move agent, move "extension hook returned an invalid cache_warming_decision modification")
                         }
                     }
-                    let turn_payload = std.json.encode(harness.extension.HookModelRequest {
-                        turn: agent.provider_turn,
-                        model: harness.provider.ProviderConfig.model(agent.config),
-                        message_count: messages.len(),
-                        system_prompt: system_prompt.clone(),
-                    })
+                    agent.hook_turn_index += 1u64
+                    agent.hook_turn_start_message = agent.messages.len()
+                    agent.hook_turn_open = true
+                    let turn_payload = "{\"turnIndex\":${std.text.show(agent.hook_turn_index)},\"timestamp\":${std.text.show(now_ms)},\"turn\":${std.text.show(agent.provider_turn)},\"model\":${std.json.encode<str>(harness.provider.ProviderConfig.model(agent.config))},\"message_count\":${std.text.show(messages.len())},\"system_prompt\":${std.json.encode<str>(system_prompt.clone())}}"
                     hook_observation(hooks, "turn_start", turn_payload)
-                    let prompt_events = ["context", "context_with_system", "before_provider_request", "model_request"]
+                    let prompt_events = Vec.new<str>()
+                    prompt_events.push("context")
+                    prompt_events.push("context_with_system")
+                    if harness.provider.ProviderConfig.kind(agent.config) is .Fake {
+                        prompt_events.push("before_provider_request")
+                    }
+                    prompt_events.push("model_request")
                     let prompt_error = ""
                     for index in 0..prompt_events.len() {
                         if !prompt_error.is_empty() { break }
-                        let (next_prompt, hook_error) = model_prompt_hook(hooks, prompt_events[index], mut messages, mut agent, system_prompt)
+                        let (next_messages, next_prompt, hook_error) = model_prompt_hook(hooks, prompt_events[index], mut messages, mut agent, system_prompt)
+                        messages = next_messages
                         system_prompt = next_prompt
                         prompt_error = hook_error
                     }
                     if !prompt_error.is_empty() {
                         break fail_agent(move agent, move prompt_error)
-                    }
-                    let headers_payload = std.json.encode(harness.extension.HookProviderHeaders { turn: agent.provider_turn, provider: harness.provider.ProviderConfig.api_name(agent.config), model: harness.provider.ProviderConfig.model(agent.config), headers: "{}" })
-                    let headers_decision = hook_decision_call(hooks, "before_provider_headers", headers_payload)
-                    if headers_decision.action == "modify" {
-                        let parsed_headers = decode_hook<harness.extension.HookProviderHeaders>(headers_decision.payload)
-                        if parsed_headers is .Some(modified) {
-                            if modified.turn != agent.provider_turn {
-                                break fail_agent(move agent, move "extension hook returned an invalid before_provider_headers modification")
-                            }
-                            let decoded_headers = harness.extension.hook_headers_from_json(modified.headers)
-                            let .Some(extra_headers) = decoded_headers else {
-                                break fail_agent(move agent, move "extension hook returned an invalid before_provider_headers modification")
-                            }
-                            agent.config.extra_headers = extra_headers
-                        } else {
-                            break fail_agent(move agent, move "extension hook returned an invalid before_provider_headers modification")
-                        }
                     }
                 } else if hook_checks_oversized(policy) {
                     if hook_model_request_payload_oversized(agent.provider_turn, harness.provider.ProviderConfig.model(agent.config), messages.len(), system_prompt) {
@@ -2037,32 +2716,49 @@ priv fn agent_next_impl(move agent: Agent, move session: harness.provider.Provid
                     }
                 }
                 let fake_replay = (harness.provider.ProviderConfig.kind(agent.config) is .Fake) && agent.config.fake_retry_failures == 0u64 && agent.config.fake_http_failures == 0u64
+                let retry_headers = agent.retry_attempts > 0u64
+                let applied_headers = saved_headers.clone()
                 let started = if fake_replay {
                     let replay_config = agent.config.clone()
-                    harness.provider.ProviderSession.start(mut replay_config, agent.provider_turn, messages.view_of())?
+                    if retry_headers { replay_config.extra_headers = agent.hook_applied_headers.clone() }
+                    if hook_dispatches(policy) {
+                        if retry_headers {
+                            let session = harness.provider.ProviderSession.start_with_hooks_reuse_headers(mut replay_config, agent.provider_turn, messages.view_of(), hooks)?
+                            session
+                        } else {
+                            let session = harness.provider.ProviderSession.start_with_hooks(mut replay_config, agent.provider_turn, messages.view_of(), hooks)?
+                            applied_headers = replay_config.extra_headers.clone()
+                            session
+                        }
+                    } else {
+                        harness.provider.ProviderSession.start(mut replay_config, agent.provider_turn, messages.view_of())?
+                    }
+                } else if hook_dispatches(policy) {
+                    if retry_headers {
+                        agent.config.extra_headers = agent.hook_applied_headers.clone()
+                        harness.provider.ProviderSession.start_with_hooks_reuse_headers(mut agent.config, agent.provider_turn, messages.view_of(), hooks)?
+                    } else {
+                        let session = harness.provider.ProviderSession.start_with_hooks(mut agent.config, agent.provider_turn, messages.view_of(), hooks)?
+                        applied_headers = agent.config.extra_headers.clone()
+                        session
+                    }
                 } else {
                     harness.provider.ProviderSession.start(mut agent.config, agent.provider_turn, messages.view_of())?
                 }
                 agent.config.prompt_cache_short = saved_cache_short
                 agent.config.prompt_cache_long = saved_cache_long
                 agent.config.extra_headers = saved_headers
+                if hook_dispatches(policy) && !retry_headers { agent.hook_applied_headers = applied_headers }
                 agent.provider_turn += 1u64
                 agent.active = true
                 agent.status = .Running
                 break (agent, started, .Pending)
             }
 
-            let (returned, event) = if poll_mode {
-                session.poll()?
-            } else {
-                session.next()?
-            }
+            let (returned, event) = harness.provider.ProviderSession.next_mode(move session, hooks, hook_dispatches(policy), poll_mode)?
             match move event {
                 .Pending => break (agent, returned, .Pending),
                 .Thinking { delta } => {
-                    if hook_dispatches(policy) {
-                        hook_observation(hooks, "provider_stream_event", std.json.encode(harness.extension.HookProviderStreamEvent { turn: agent.provider_turn, index: agent.messages.len(), kind: "thinking", delta: delta.clone() }))
-                    }
                     let (started_agent, start_error) = message_start_hook(move agent, hooks, policy)
                     agent = started_agent
                     if !start_error.is_empty() {
@@ -2079,9 +2775,6 @@ priv fn agent_next_impl(move agent: Agent, move session: harness.provider.Provid
                     break (agent, returned, .Thinking { delta: effective_delta })
                 }
                 .Text { delta } => {
-                    if hook_dispatches(policy) {
-                        hook_observation(hooks, "provider_stream_event", std.json.encode(harness.extension.HookProviderStreamEvent { turn: agent.provider_turn, index: agent.messages.len(), kind: "text", delta: delta.clone() }))
-                    }
                     let (started_agent, start_error) = message_start_hook(move agent, hooks, policy)
                     agent = started_agent
                     if !start_error.is_empty() {
@@ -2098,10 +2791,7 @@ priv fn agent_next_impl(move agent: Agent, move session: harness.provider.Provid
                     break (agent, returned, .Text { delta: effective_delta })
                 }
                 .Eof => {
-                    if hook_dispatches(policy) {
-                        hook_observation(hooks, "provider_stream_event", std.json.encode(harness.extension.HookProviderStreamEvent { turn: agent.provider_turn, index: agent.messages.len(), kind: "eof", delta: "" }))
-                    }
-                    let closed = returned.close()?
+                    let closed = if hook_dispatches(policy) { returned.close_with_hooks(hooks)? } else { returned.close()? }
                     agent.active = false
                     agent.hook_message_started = false
                     let harness.provider.ClosedSession { status, stderr, timed_out, tools, completed, reason, usage, thinking, thinking_signature, redacted_thinking } = closed
@@ -2204,14 +2894,10 @@ priv fn agent_next_impl(move agent: Agent, move session: harness.provider.Provid
                         let (hook_content, hook_error) = model_response_hook(hooks, agent.provider_turn, current, policy)
                         if !hook_error.is_empty() { break fail_agent(move agent, move hook_error) }
                         let current = hook_content
-                        if hook_dispatches(policy) {
-                            let message_end_payload = std.json.encode(harness.extension.HookMessageEvent { turn: agent.provider_turn, index: agent.messages.len(), role: "assistant", content: current.clone(), delta: "", final: true })
-                            hook_observation(hooks, "after_provider_response", std.json.encode(harness.extension.HookModelResponse { turn: agent.provider_turn, content: current.clone() }))
-                            hook_observation(hooks, "message_end", message_end_payload)
-                            hook_observation(hooks, "turn_end", std.json.encode(harness.extension.HookModelResponse { turn: agent.provider_turn, content: current.clone() }))
-                        }
+                        let hook_failure = ""
                         let first = true
                         for call in tools.view_of() {
+                            if !hook_failure.is_empty() { break }
                             let content = if first { current.clone() } else { "" }
                             let message = harness.provider.Message.new(.AssistantTool, move content)
                             if first {
@@ -2222,10 +2908,24 @@ priv fn agent_next_impl(move agent: Agent, move session: harness.provider.Provid
                             message.id = call.id.clone()
                             message.name = call.name.clone()
                             message.arguments = call.arguments.clone()
+                            if hook_dispatches(policy) {
+                                let message_json = std.json.encode<harness.extension.HookMessage>(hook_provider_message(message.clone()))
+                                let end_payload = "{\"turn\":${std.text.show(agent.provider_turn)},\"index\":${std.text.show(agent.messages.len())},\"role\":\"assistant_tool\",\"content\":${std.json.encode<str>(message.content.clone())},\"delta\":\"\",\"final\":true,\"message\":${message_json}}"
+                                let end_decision = hook_decision_call(hooks, "message_end", end_payload)
+                                let (replaced, message_error) = hook_apply_message_end_decision("message_end", end_decision, message.clone())
+                                if !message_error.is_empty() {
+                                    hook_failure = message_error
+                                    break
+                                }
+                                message = replaced
+                            }
                             agent.messages.push(message)
                             first = false
                             agent.tool_queue.push(harness.provider.ToolCall { id: call.id.clone(), name: call.name.clone(), arguments: call.arguments.clone() })
                         }
+                        if !hook_failure.is_empty() { break fail_agent(move agent, move hook_failure) }
+                        agent.tool_batch_active = true
+                        agent.tool_batch_terminate = true
                         agent.active = false
                         agent.status = .Ready
                         if usage_reported(usage) {
@@ -2247,18 +2947,35 @@ priv fn agent_next_impl(move agent: Agent, move session: harness.provider.Provid
                     let (hook_text, hook_error) = model_response_hook(hooks, agent.provider_turn, text, policy)
                     if !hook_error.is_empty() { break fail_agent(move agent, move hook_error) }
                     let text = hook_text
-                    if hook_dispatches(policy) {
-                        let message_end_payload = std.json.encode(harness.extension.HookMessageEvent { turn: agent.provider_turn, index: agent.messages.len(), role: "assistant", content: text.clone(), delta: "", final: true })
-                        hook_observation(hooks, "after_provider_response", std.json.encode(harness.extension.HookModelResponse { turn: agent.provider_turn, content: text.clone() }))
-                        hook_observation(hooks, "message_end", message_end_payload)
-                        hook_observation(hooks, "turn_end", std.json.encode(harness.extension.HookModelResponse { turn: agent.provider_turn, content: text.clone() }))
-                    }
                     let event_text = text.clone()
                     let assistant = harness.provider.Message.new(.Assistant, move text)
                     assistant.thinking = thinking
                     assistant.thinking_signature = thinking_signature
                     assistant.redacted_thinking = redacted_thinking
+                    let continue_turn = false
+                    if hook_dispatches(policy) {
+                        let message_json = std.json.encode<harness.extension.HookMessage>(hook_provider_message(assistant.clone()))
+                        let end_payload = "{\"turn\":${std.text.show(agent.provider_turn)},\"index\":${std.text.show(agent.messages.len())},\"role\":\"assistant\",\"content\":${std.json.encode<str>(assistant.content.clone())},\"delta\":\"\",\"final\":true,\"message\":${message_json}}"
+                        let end_decision = hook_decision_call(hooks, "message_end", end_payload)
+                        let (replaced, message_error) = hook_apply_message_end_decision("message_end", end_decision, assistant.clone())
+                        if !message_error.is_empty() { break fail_agent(move agent, move message_error) }
+                        assistant = replaced
+                        event_text = assistant.content.clone()
+                        let final_json = std.json.encode<harness.extension.HookMessage>(hook_provider_message(assistant.clone()))
+                        let turn_payload = hook_turn_end_payload(agent, "completed", final_json, false)
+                        let turn_decision = hook_decision_call(hooks, "turn_end", turn_payload)
+                        let (next_agent, turn_continue, turn_error) = hook_apply_turn_end_decision(move agent, turn_decision)
+                        agent = next_agent
+                        if !turn_error.is_empty() { break fail_agent(move agent, move turn_error) }
+                        continue_turn = turn_continue
+                        agent.hook_turn_open = false
+                    }
                     agent.messages.push(assistant)
+                    if continue_turn {
+                        agent.status = .Ready
+                        agent.active = false
+                        break (agent, harness.provider.ProviderSession.inactive(), .Pending)
+                    }
                     agent.status = .Done
                     if usage_reported(usage) {
                         agent.pending_done = .Some(event_text)
@@ -2284,12 +3001,28 @@ priv fn agent_next_impl(move agent: Agent, move session: harness.provider.Provid
         final_agent.hook_session_ended = true
         if hook_dispatches(policy) {
             let settle_status = if final_agent.status is .Done { "done" } else if final_agent.status is .Failed { "failed" } else { "cancelled" }
-            hook_observation(hooks, "agent_before_settle", std.json.encode(harness.extension.HookAgentSettle { status: settle_status, turn: final_agent.provider_turn, message: "" }))
-            let payload = std.json.encode(harness.extension.HookSwitch { from: final_agent.hook_session_name.clone(), to: "end" })
-            let decision = hook_decision_call(hooks, "session_end", payload.clone())
-            hook_observation(hooks, "agent_end", payload.clone())
-            hook_observation(hooks, "agent_settled", payload.clone())
-            hook_observation(hooks, "session_shutdown", payload)
+            let aborted = final_agent.status is .Cancelled
+            let before_payload = std.json.encode(harness.extension.HookAgentSettle { status: settle_status.clone(), turn: final_agent.provider_turn, message: "", aborted })
+            let before_decision = hook_decision_call(hooks, "agent_before_settle", before_payload)
+            let (settled_agent, settle_continue, settle_error) = hook_apply_turn_end_decision(move final_agent, before_decision)
+            final_agent = settled_agent
+            if !settle_error.is_empty() {
+                final_agent.status = .Failed
+                return (final_agent, final_session, .Error { message: settle_error })
+            }
+            if settle_continue {
+                final_agent.status = .Ready
+                final_agent.hook_session_ended = false
+                final_agent.hook_run_active = false
+                return (final_agent, final_session, .Pending)
+            }
+            final_agent.hook_run_active = false
+            let end_payload = std.json.encode(harness.extension.HookSession { session: final_agent.hook_session_name.clone(), workspace: final_agent.workspace.clone(), reason: "quit" })
+            let decision = hook_decision_call(hooks, "session_end", end_payload.clone())
+            let messages_json = hook_messages_json(final_agent.messages.view_of(), 131_072u64)
+            let end_event_payload = "{\"messages\":${messages_json},\"status\":${std.json.encode<str>(settle_status)},\"turn\":${std.text.show(final_agent.provider_turn)}}"
+            hook_observation(hooks, "agent_end", end_event_payload)
+            hook_observation(hooks, "agent_settled", std.json.encode(harness.extension.HookAgentSettle { status: settle_status, turn: final_agent.provider_turn, message: "", aborted }))
             if decision.action == "deny" {
                 final_agent.status = .Failed
                 return (final_agent, final_session, .Error { message: "extension hook denied session end: ${decision.message}".clone() })

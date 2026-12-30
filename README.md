@@ -4,6 +4,18 @@ HarneSSS is a small native coding-agent harness written in [Blood](https://githu
 
 This tree contains the HarneSSS **0.1.0** release baseline (Phase 7) plus parity work through Phases 8–17 and the final extras increment: multi-tool/retry/usage/compaction/session/headless updates, provider catalog and auth CLI, Blood tool schemas, extension API v3 with host actions, dynamic registry (including flags, pending Code Mode namespaces, and entry/markdown/component renderers), inter-extension events, host-mediated canvas/component/overlay UI, authoring CLI, TypeScript/Node and Python SDKs, RPC mode, the Psychoscript Code Mode helper, the MCP client foundation, the Linux kernel command sandbox (Landlock+seccomp), cooperative `harness each`/`harness race` fleets, and `task` subagents. It is **not** a cloud platform or a general VM/container boundary: its command sandbox fences model shell commands on Linux x86-64 and fails closed, while extensions remain trusted user executables rather than OS-sandboxed. See [PLAN.md](PLAN.md) for scope, [docs/decisions.md](docs/decisions.md) for measured decisions and accepted limitations, and [evidence/phase7/release-acceptance/README.md](evidence/phase7/release-acceptance/README.md) for the 0.1.0 release gate. Feature status is tracked in [docs/parity.md](docs/parity.md) and [docs/parity.json](docs/parity.json), with phase evidence under [evidence/](evidence/) and additive contract changes in [docs/contracts-v2.md](docs/contracts-v2.md).
 
+Recent extension-system work extends this surface with API v1–3 manifest
+discovery/trust/reload and conventional package directories, full tool
+metadata/exposure/orchestration (namespaces, annotations, output schemas,
+deferred search, built-in overrides, `prepare_arguments`, structured results),
+bounded host context callbacks and a 30-operation action queue with `wait_ms`
+completion, expanded hook payloads/direct decisions with 2 s/10 s dispatch
+bounds, UI bridge operations (themes, editor component, autocomplete, terminal
+input, custom overlays, dialog `timeout_ms`/`blocked_kind`), full TypeScript and
+Python SDK coverage, Blood `AgentSessionRuntime`/resource-loader extensions, and
+richer Code Mode catalogs, console/output markers, nested call IDs, usage
+aggregation, model helpers, and `codemode.mode`/`inlineBudget` settings.
+
 ## Supported matrix
 
 | Platform | Architecture | Status |
@@ -33,7 +45,7 @@ blood build --lto full --opt z harness.native.main -o harness-native
 blood build --lto full --opt z harness.manager.main -o harness-manager
 ```
 
-The release gate enforces size ceilings for `harness` (≤ 2,228,224 bytes), `harness-acp` (≤ 2,883,584 bytes), and `harness-runtime` (≤ 5,767,168 bytes); `harness-manager` and `harness-native` (both glibc dynamic) are recorded but uncapped (see `docs/decisions.md` for the measured re-baseline). Final measured sizes are `harness` 2,135,816 B (sha256 `7b64053f…`), `harness-runtime` 5,491,688 B (`314d9992…`), `harness-acp` 2,754,664 B (`13f70904…`), `harness-manager` 3,867,048 B (`16ede5e9…`, glibc dynamic), and `harness-native` 2,763,352 B (`fe6aba69…`, glibc dynamic, uncapped). All entries except `harness-manager` and `harness-native` are static musl full-z builds; `harness-manager` is intentionally glibc dynamic so `tests/extension_integration.py`'s `LD_PRELOAD` swap interposer can verify snapshot installation, and `harness-native` stays glibc dynamic because the static-musl build regressed search throughput beyond the A/B gate budget. Optional helpers are built separately (static musl by the gate):
+The release gate enforces size ceilings for `harness` (≤ 2,883,584 bytes), `harness-acp` (≤ 3,670,016 bytes), and `harness-runtime` (≤ 6,815,744 bytes); `harness-manager` and `harness-native` (both glibc dynamic) are recorded but uncapped (see `docs/decisions.md` for the measured re-baseline). Final measured sizes are `harness` 2,762,024 B (sha256 `1368acdd…`), `harness-runtime` 6,485,800 B (`935e1a25…`), `harness-acp` 3,481,000 B (`ca4dc815…`), `harness-manager` 4,456,232 B (`052e601b…`, glibc dynamic), and `harness-native` 3,397,928 B (`87334a62…`, glibc dynamic, uncapped). All entries except `harness-manager` and `harness-native` are static musl full-z builds; `harness-manager` is intentionally glibc dynamic so `tests/extension_integration.py`'s `LD_PRELOAD` swap interposer can verify snapshot installation, and `harness-native` stays glibc dynamic because the static-musl build regressed search throughput beyond the A/B gate budget. Optional helpers are built separately (static musl by the gate):
 
 ```sh
 blood build --target x86_64-unknown-linux-musl --lto full --opt z harness.rpcbox.main -o harness-rpc
@@ -90,10 +102,10 @@ Profiles, backend choices, provider configuration, permissions, sessions, plugin
 | CLI commands, ask/resume sandbox flags, `each`/`race` fleets, `task` subagents, JSONL modes, RPC, export | [docs/cli.md](docs/cli.md) |
 | TUI commands, themes, keybindings, and current parity gaps | [docs/tui.md](docs/tui.md) |
 | Blood tools (`bread`..`bweb`) and optional classic adapters | [docs/blood-tools.md](docs/blood-tools.md) |
-| Extension protocol v1/v2/v3 (actions, registry, flags, events, renderers/canvas, rich UI), CLI, trust, hook boundaries, and fleet/subagent hook-skip notes | [docs/extensions.md](docs/extensions.md) |
-| Packages and component management | [docs/packages.md](docs/packages.md) |
-| Skills, prompts, context records, and themes | [docs/content.md](docs/content.md) |
-| Psychoscript Code Mode helper, host functions, pending namespaces, limits | [docs/codemode.md](docs/codemode.md) |
+| Extension protocol v1/v2/v3 (host context/actions, registry, flags, events, tool metadata, hooks, renderers/canvas, UI bridge, rich UI), CLI, trust, and surface integration | [docs/extensions.md](docs/extensions.md) |
+| Packages, conventional/reference discovery, filters, metadata/changelogs, reconciliation helpers | [docs/packages.md](docs/packages.md) |
+| Skills (ancestor/standalone/lenient frontmatter), prompts, context records, themes (light/dark pairs/system palette) | [docs/content.md](docs/content.md) |
+| Psychoscript Code Mode helper, catalogs/namespaces, console/output contract, pending namespaces, model helpers, limits | [docs/codemode.md](docs/codemode.md) |
 | MCP configuration, transports, CLI, and boundaries | [docs/mcp.md](docs/mcp.md) |
 | Installer flags, transactions, doctor/status, bootstrap | [docs/installer.md](docs/installer.md) |
 | Supported platform and fixed host tool boundary | [docs/platform.md](docs/platform.md) |

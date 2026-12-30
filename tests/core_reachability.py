@@ -10,13 +10,14 @@ import hashlib
 import json
 from pathlib import Path
 
-# Launcher keeps the 2.125 MiB ceiling; the heavy image codec is isolated in the
-# uncapped harness-bimg helper so core startup RSS and size stay bounded.
-CORE_LIMIT = 2_228_224
-# Ceilings re-baselined for the Blood 0.0.28 toolchain increment
+# Launcher ceiling re-baselined for the extension-system increment; the heavy
+# image codec is isolated in the uncapped harness-bimg helper so core startup
+# RSS and size stay bounded.
+CORE_LIMIT = 2_883_584
+# Ceilings re-baselined for the extension-system increment
 # (bench/gates.sh and docs/decisions.md).
-ACP_LIMIT = 2_883_584
-RUNTIME_LIMIT = 5_767_168
+ACP_LIMIT = 3_670_016
+RUNTIME_LIMIT = 6_815_744
 REQUIRED = (
     b"installer/config.json",
     b"--harness-internal-manager-delegate",

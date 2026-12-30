@@ -54,17 +54,23 @@ pub struct UiNode {
 @derive(std.Json, Eq)
 @std.Json(deny_unknown_fields)
 pub struct UiDocument {
-    pub version: u64
+    pub version: u64 = 1u64
     pub kind: str
     pub id: str
     pub title: str = ""
     pub text: str = ""
+    /// Legacy SDK component descriptor text alias (`body`); normalized into
+    /// `text` by `parse_ui_document` when `text` is empty.
+    pub body: str = ""
     pub focus: str = ""
     pub theme: Vec<str> = []
     pub children: Vec<UiNode> = []
     pub renderer: Option<UiRenderer> = .None
     pub bounds: Option<UiBounds> = .None
     pub action: str = ""
+    /// Optional blocked-input classification for dialogs:
+    /// "" | "permission" | "question" | "auth".
+    pub blocked_kind: str = ""
 }
 
 @derive(Eq)
@@ -132,7 +138,7 @@ pub fn ui_safe_text(text: str, maximum: u64) -> bool {
 }
 
 pub fn ui_kind_allowed(kind: str) -> bool {
-    str_list_contains(["dialog", "picker", "notification", "widget", "component", "overlay", "header", "footer", "editor", "renderer"], kind)
+    str_list_contains(["dialog", "picker", "notification", "widget", "component", "overlay", "header", "footer", "editor", "renderer", "custom"], kind)
 }
 
 priv fn ui_renderer_target_allowed(target: str) -> bool {
@@ -150,6 +156,10 @@ priv fn ui_style_allowed(style: str) -> bool {
 
 priv fn ui_align_allowed(align: str) -> bool {
     align.is_empty() || align == "left" || align == "right" || align == "center"
+}
+
+priv fn ui_blocked_kind_allowed(kind: str) -> bool {
+    kind.is_empty() || kind == "permission" || kind == "question" || kind == "auth"
 }
 
 priv fn validate_ui_theme(tokens: [str]) -> bool {
@@ -189,6 +199,8 @@ priv fn validate_ui_values(document: UiDocument) -> bool {
     if !ui_token_valid(document.id.clone(), 64u64) { return false }
     if document.children.len() > MAX_UI_CHILDREN { return false }
     if !ui_safe_text(document.title.clone(), 256u64) || !ui_safe_text(document.text.clone(), MAX_UI_TEXT_BYTES) { return false }
+    if !ui_safe_text(document.body.clone(), MAX_UI_TEXT_BYTES) { return false }
+    if !ui_blocked_kind_allowed(document.blocked_kind.clone()) { return false }
     if !ui_safe_text(document.action.clone(), 64u64) { return false }
     if !validate_ui_theme(document.theme.view_of()) { return false }
     if document.bounds is .Some(bounds) {
@@ -249,6 +261,7 @@ pub fn parse_ui_document(text: str) -> Option<UiDocument> {
     if text.len() > MAX_UI_TOTAL_BYTES || text.trim().is_empty() { return .None }
     let parsed_opt: Option<UiDocument> = decode_json_trimmed<UiDocument>(text.clone())
     let .Some(parsed) = parsed_opt else { return .None }
+    if parsed.text.is_empty() && !parsed.body.is_empty() { parsed.text = parsed.body.clone() }
     if validate_ui_values(parsed.clone()) { .Some(parsed) } else { .None }
 }
 
@@ -1003,7 +1016,17 @@ pub struct UiBridgeRequest {
     pub id: str
     pub method: str
     pub timeout_ms: u64 = 300_000u64
+    /// Document-bearing operations (dialogs, widgets, headers, custom...).
     pub document: UiDocument
+    /// Raw JSON payload for non-document operations (queries, setters,
+    /// autocomplete/terminal registrations, custom options...).
+    pub payload: str = ""
+    /// Extension identity that initiated this request (used by autocomplete
+    /// provider and terminal-input registrations).
+    pub extension: str = ""
+    /// True when the caller waits for a response file; fire-and-forget
+    /// notifications leave this false and never leave stray responses.
+    pub expect_reply: bool = false
 }
 
 @derive(std.Json)
@@ -1011,6 +1034,9 @@ pub struct UiBridgeReply {
     pub cancelled: bool = false
     pub confirmed: bool = false
     pub value: str = ""
+    /// JSON-encoded result payload for query/custom operations. Dialog
+    /// operations keep their existing `cancelled`/`value`/`confirmed` shape.
+    pub payload: str = ""
 }
 
 pub fn is_ui_callback_capability(capability: str) -> bool {
@@ -1040,9 +1066,9 @@ pub fn extension_ui_callback_with_context(context_json: str, bridge_root: str, r
         return ui_bridge_cb_error(request.version, request.id, message)
     }
     if bridge_root.is_empty() {
-        return extension_ui_bridge_callback(request)
+        return extension_ui_bridge_callback_at_extension("", ctx.extension.clone(), request)
     }
-    extension_ui_bridge_callback_at(bridge_root, request)
+    extension_ui_bridge_callback_at_extension(bridge_root, ctx.extension.clone(), request)
 }
 
 priv fn ui_bridge_state_dir() -> Option<str> needs { std.sys.Env } {
@@ -1131,14 +1157,38 @@ pub fn ui_bridge_request_path(root: str, id: str) -> str {
     std.path.join(root, "req-${id}.json")
 }
 
-priv fn ui_bridge_enqueue_at(root: str, document: UiDocument, method: str, timeout_ms: u64) -> Option<str> needs { std.sys.Fs, std.os.Libc } {
+priv fn ui_bridge_enqueue_payload_at(root: str, method: str, timeout_ms: u64, document: Option<UiDocument>, payload: str, extension: str, expect_reply: bool) -> Option<str> needs { std.sys.Fs, std.os.Libc } {
     if root.is_empty() { return .None }
+    if payload.len() > 65_536u64 { return .None }
     let id = "u${std.perf.now_ns()}"
-    let req = UiBridgeRequest { id: id.clone(), method: method.clone(), timeout_ms, document: document.clone() }
-    let payload = std.json.encode<UiBridgeRequest>(req)
+    let document = match document {
+        .Some(value) => value.clone(),
+        .None => UiDocument { version: UI_PROTOCOL_VERSION, kind: "notification", id: "bridge" },
+    }
+    let req = UiBridgeRequest {
+        id: id.clone(),
+        method: method.clone(),
+        timeout_ms,
+        document,
+        payload: payload.clone(),
+        extension: extension.clone(),
+        expect_reply,
+    }
+    let encoded = std.json.encode<UiBridgeRequest>(req)
     let path = ui_bridge_request_path(root, id.clone())
-    if !harness.tools.atomic_private_write_quiet(path, payload, 384u32, false, false) { return .None }
+    if !harness.tools.atomic_private_write_quiet(path, encoded, 384u32, false, false) { return .None }
     .Some(id)
+}
+
+/// Whether a bridge method waits for a host response file. Dialog operations
+/// and query/setter operations marked `expect_reply` receive a reply; the
+/// fire-and-forget notification surface never blocks or writes a reply.
+pub fn ui_bridge_method_reply_expected(method: str) -> bool {
+    method == "select" || method == "confirm" || method == "input" || method == "editor"
+        || method == "editor_prompt" || method == "document" || method == "render" || method == "custom"
+        || method == "get_editor_text" || method == "get_tools_expanded" || method == "get_all_themes"
+        || method == "get_theme" || method == "set_theme" || method == "get_editor_component"
+        || method == "set_editor_component"
 }
 
 priv fn ui_bridge_wait_at(root: str, id: str, timeout_ms: u64) -> Option<UiBridgeReply> needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
@@ -1162,7 +1212,7 @@ priv fn ui_bridge_wait_at(root: str, id: str, timeout_ms: u64) -> Option<UiBridg
         let exists: bool = try { std.sys.Fs.exists(path.clone())? } catch { std.sys.IoError { .. } => false }
         if exists {
             let bytes_opt: Option<std.bytes.Bytes> = try {
-                .Some(std.sys.Fs.read_regular_bounded_nofollow(path.clone(), 8192u64)?)
+                .Some(std.sys.Fs.read_regular_bounded_nofollow(path.clone(), 65_536u64)?)
             } catch {
                 std.sys.IoError { .. } => .None,
             }
@@ -1448,6 +1498,114 @@ priv fn ui_make_lines_document(kind: str, payload: str, default_title: str) -> O
     if validate_ui_values(doc.clone()) { .Some(doc) } else { .None }
 }
 
+priv fn ui_payload_value(payload: str) -> Option<std.json.Value> {
+    if payload.len() > 65_536u64 { return .None }
+    let trimmed = payload.trim().clone()
+    if trimmed.is_empty() { return json_value_parse("{}") }
+    let parsed = std.json.Value.parse(trimmed) ?? return .None
+    if !parsed.is_object() { return .None }
+    .Some(parsed)
+}
+
+priv fn ui_payload_has_field(payload: str, key: str) -> bool {
+    let .Some(root) = ui_payload_value(payload) else { return false }
+    root.get_view(key) is .Some(_)
+}
+
+priv fn ui_payload_timeout_ms(payload: str) -> Option<u64> {
+    let .Some(root) = ui_payload_value(payload) else { return .None }
+    match root.get_view("timeout_ms") {
+        .Some(value) => {
+            let .Some(timeout) = value.as_u64() else { return .None }
+            if timeout < 1u64 || timeout > 300_000u64 { return .None }
+            return .Some(timeout)
+        },
+        .None => (),
+    }
+    match root.get_view("timeout") {
+        .Some(value) => {
+            let .Some(timeout) = value.as_u64() else { return .None }
+            if timeout == 0u64 { return .Some(300_000u64) }
+            if timeout > 600_000u64 { return .Some(600_000u64) }
+            return .Some(timeout)
+        },
+        .None => (),
+    }
+    .Some(300_000u64)
+}
+
+priv fn ui_payload_blocked_kind(payload: str) -> Option<str> {
+    let .Some(root) = ui_payload_value(payload) else { return .None }
+    let value = match root.get_view("blocked_kind") {
+        .None => return .Some(""),
+        .Some(field) => field,
+    }
+    let .Some(text) = value.as_str() else { return .None }
+    if !ui_blocked_kind_allowed(text.clone()) { return .None }
+    .Some(text.clone())
+}
+
+priv fn ui_payload_theme_name_valid(name: str) -> bool {
+    if name.is_empty() || name.len() > 64u64 || name.contains("..") { return false }
+    if name.contains("/") || name.contains("\\") || name.contains("\0") { return false }
+    ui_safe_text(name, 64u64)
+}
+
+/// Extract an optional `document` field from a payload: absent or JSON null
+/// clears, a valid UiDocument object/JSON string sets it.
+priv fn ui_payload_optional_document(payload: str) -> Option<Option<UiDocument>> {
+    let .Some(root) = ui_payload_value(payload.clone()) else { return .None }
+    let field = match root.get_view("document") {
+        .None => return .Some(.None),
+        .Some(value) => value,
+    }
+    if field.encode() == "null" { return .Some(.None) }
+    match ui_json_document_field(payload, "document") {
+        .Some(doc) => .Some(.Some(doc)),
+        .None => .None,
+    }
+}
+
+/// Host-to-sidecar UI protocol request routed through the persistent extension
+/// host daemon (falling back to a request-scoped resident). Shapes:
+/// - `autocomplete` {lines:[str], line:u64, col:u64}
+///     -> {prefix:str, items:[{value,label,trigger?}]} | null
+/// - `applyCompletion` {lines, line, col, item, prefix}
+///     -> {lines:[str], line:u64, col:u64}
+/// - `shouldTriggerFileCompletion` {lines, line, col} -> {bool}
+/// - `terminal_input` {data:str} -> {consume:bool}
+pub fn extension_ui_sidecar_call(workspace: str, extension: str, capability: str, operation: str, payload: str, timeout_ns: u64, approved: bool, context_json: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    if extension.is_empty() || extension.len() > 128u64 || payload.len() > 65_536u64 { return .None }
+    if !ui_token_valid(capability.clone(), 64u64) || !ui_token_valid(operation.clone(), 64u64) { return .None }
+    if extension_host_call(extension.clone(), capability.clone(), operation.clone(), payload.clone(), timeout_ns, approved, context_json.clone()) is .Some(result) {
+        let (normalized, _failure) = extension_reply_result(result.response, result.error, "extension UI host call failed")
+        let .Some(reply) = normalized else { return .None }
+        if !reply.ok || reply.payload.len() > 65_536u64 { return .None }
+        return .Some(reply.payload.clone())
+    }
+    let (resident_opt, _open_error) = open_extension_resident_error(extension, capability, approved, "extension UI resident failed to open")
+    let .Some(resident) = resident_opt else { return .None }
+    let (normalized, _failure) = extension_resident_call(move resident, capability.clone(), operation.clone(), payload.clone(), timeout_ns, "extension UI host call failed")
+    let .Some(reply) = normalized else { return .None }
+    if !reply.ok || reply.payload.len() > 65_536u64 { return .None }
+    .Some(reply.payload.clone())
+}
+
+pub fn extension_ui_autocomplete_call(workspace: str, extension: str, payload: str, approved: bool, context_json: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    extension_ui_sidecar_call(workspace, extension, "ui", "autocomplete", payload, 2_000_000_000u64, approved, context_json)
+}
+
+pub fn extension_ui_apply_completion_call(workspace: str, extension: str, payload: str, approved: bool, context_json: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    extension_ui_sidecar_call(workspace, extension, "ui", "applyCompletion", payload, 2_000_000_000u64, approved, context_json)
+}
+
+pub fn extension_ui_should_trigger_file_completion_call(workspace: str, extension: str, payload: str, approved: bool, context_json: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    extension_ui_sidecar_call(workspace, extension, "ui", "shouldTriggerFileCompletion", payload, 2_000_000_000u64, approved, context_json)
+}
+
+pub fn extension_ui_terminal_input_call(workspace: str, extension: str, payload: str, approved: bool, context_json: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    extension_ui_sidecar_call(workspace, extension, "ui", "terminal_input", payload, 150_000_000u64, approved, context_json)
+}
 /// Perform one sidecar-initiated host callback for `ui` operations. Dialog
 /// methods enqueue a validated document for the TUI host loop and wait for the
 /// response file; fire-and-forget methods enqueue and return immediately.
@@ -1460,6 +1618,14 @@ pub fn extension_ui_bridge_callback(request: harness.extension.CallbackRequest) 
 /// extension daemons run outside the TUI process ancestry and receive the
 /// prepared bridge root from their session launcher.
 pub fn extension_ui_bridge_callback_at(root: str, request: harness.extension.CallbackRequest) -> harness.extension.CallbackResponse needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    extension_ui_bridge_callback_at_extension(root, "", request)
+}
+
+/// Host bridge callback with an explicit initiating extension identity. The
+/// identity is carried in the bridge request so the TUI can route autocomplete
+/// providers and terminal-input subscriptions back through the extension host
+/// daemon.
+pub fn extension_ui_bridge_callback_at_extension(root: str, extension: str, request: harness.extension.CallbackRequest) -> harness.extension.CallbackResponse needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
     let id = request.id
     let version = request.version
     if version != harness.extension.PROTOCOL_V2 && version != harness.extension.PROTOCOL_V3 {
@@ -1482,6 +1648,21 @@ pub fn extension_ui_bridge_callback_at(root: str, request: harness.extension.Cal
         else if operation == "setTitle" { "set_title" }
         else if operation == "set_editor_text" || operation == "setEditorText" { "set_editor_text" }
         else if operation == "pasteToEditor" { "paste_to_editor" }
+        else if operation == "getEditorText" || operation == "get_editor_text" { "get_editor_text" }
+        else if operation == "getToolsExpanded" || operation == "get_tools_expanded" { "get_tools_expanded" }
+        else if operation == "setToolsExpanded" || operation == "set_tools_expanded" { "set_tools_expanded" }
+        else if operation == "setWorkingMessage" || operation == "set_working_message" { "set_working_message" }
+        else if operation == "setWorkingVisible" || operation == "set_working_visible" { "set_working_visible" }
+        else if operation == "setWorkingIndicator" || operation == "set_working_indicator" { "set_working_indicator" }
+        else if operation == "setHiddenThinkingLabel" || operation == "set_hidden_thinking_label" { "set_hidden_thinking_label" }
+        else if operation == "getAllThemes" || operation == "get_all_themes" { "get_all_themes" }
+        else if operation == "getTheme" || operation == "get_theme" { "get_theme" }
+        else if operation == "setTheme" || operation == "set_theme" { "set_theme" }
+        else if operation == "getEditorComponent" || operation == "get_editor_component" { "get_editor_component" }
+        else if operation == "setEditorComponent" || operation == "set_editor_component" { "set_editor_component" }
+        else if operation == "addAutocompleteProvider" || operation == "add_autocomplete_provider" { "add_autocomplete_provider" }
+        else if operation == "onTerminalInput" || operation == "on_terminal_input" { "on_terminal_input" }
+        else if operation == "custom" { "custom" }
         else if operation == "document" || operation == "render" { "document" }
         else { "" }
     if method.is_empty() {
@@ -1608,44 +1789,181 @@ pub fn extension_ui_bridge_callback_at(root: str, request: harness.extension.Cal
             action: "paste",
         }
         if validate_ui_values(doc.clone()) { .Some(doc) } else { .None }
-    } else {
+    } else if method == "custom" {
+        ui_json_document_field(payload.clone(), "document")
+    } else if method == "document" || method == "render" {
         parse_ui_document(payload.clone())
+    } else {
+        .None
     }
-    let .Some(document) = doc_opt else {
+    let .Some(payload_root) = ui_payload_value(payload.clone()) else {
         return ui_bridge_cb_error(version, id, "extension UI request payload is invalid")
     }
-    let timeout_ms = ui_json_u64_field(payload, "timeout", 300_000u64)
-    let fire_and_forget = method == "notify" || method == "set_status" || method == "set_widget"
+    let timeout_ms = match ui_payload_timeout_ms(payload.clone()) {
+        .Some(value) => value,
+        .None => return ui_bridge_cb_error(version, id, "extension UI timeout_ms must be 1..300000"),
+    }
+    let blocked_kind = match ui_payload_blocked_kind(payload.clone()) {
+        .Some(value) => value,
+        .None => return ui_bridge_cb_error(version, id, "extension UI blocked_kind is invalid"),
+    }
+    if blocked_kind.is_empty() {
+        if method == "confirm" {
+            blocked_kind = "permission"
+        } else if method == "select" || method == "input" {
+            blocked_kind = "question"
+        }
+    }
+    let doc_method = method == "select" || method == "confirm" || method == "input" || method == "editor"
+        || method == "notify" || method == "set_status" || method == "set_widget"
         || method == "set_header" || method == "set_footer" || method == "set_title"
         || method == "set_editor_text" || method == "paste_to_editor"
-        || ((method == "document" || method == "render") && document.kind != "dialog" && document.kind != "picker")
+        || method == "document" || method == "render" || method == "custom"
+    let final_doc_opt: Option<UiDocument> = if doc_method {
+        let .Some(document) = doc_opt.clone() else {
+            return ui_bridge_cb_error(version, id, "extension UI request payload is invalid")
+        }
+        if method == "select" || method == "confirm" || method == "input" || method == "editor" {
+            let updated = document.clone()
+            updated.blocked_kind = blocked_kind.clone()
+            if !validate_ui_values(updated.clone()) {
+                return ui_bridge_cb_error(version, id, "extension UI request payload is invalid")
+            }
+            .Some(updated)
+        } else {
+            .Some(document)
+        }
+    } else {
+        .None
+    }
+    // Validate new operation payloads before enqueueing.
+    if method == "set_tools_expanded" {
+        let .Some(value) = payload_root.get_view("expanded") else { return ui_bridge_cb_error(version, id, "extension UI setToolsExpanded requires expanded") }
+        if value.as_bool() is .None { return ui_bridge_cb_error(version, id, "extension UI setToolsExpanded expanded must be boolean") }
+    } else if method == "set_working_visible" {
+        let .Some(value) = payload_root.get_view("visible") else { return ui_bridge_cb_error(version, id, "extension UI setWorkingVisible requires visible") }
+        if value.as_bool() is .None { return ui_bridge_cb_error(version, id, "extension UI setWorkingVisible visible must be boolean") }
+    } else if method == "set_working_message" || method == "set_hidden_thinking_label" {
+        let .Some(value) = payload_root.get_view("text") else { return ui_bridge_cb_error(version, id, "extension UI ${method} requires text") }
+        let .Some(text) = value.as_str() else { return ui_bridge_cb_error(version, id, "extension UI ${method} text must be a string") }
+        let limit = if method == "set_working_message" { MAX_UI_TEXT_BYTES } else { 256u64 }
+        if !ui_safe_text(text.clone(), limit) { return ui_bridge_cb_error(version, id, "extension UI ${method} text is invalid") }
+    } else if method == "set_working_indicator" {
+        let .Some(_) = ui_json_strings_field(payload.clone(), "frames", 16u64) else {
+            return ui_bridge_cb_error(version, id, "extension UI setWorkingIndicator frames are invalid")
+        }
+        if payload_root.get_view("interval_ms") is .Some(value) {
+            let .Some(interval) = value.as_u64() else { return ui_bridge_cb_error(version, id, "extension UI setWorkingIndicator interval_ms is invalid") }
+            if interval < 1u64 || interval > 60_000u64 {
+                return ui_bridge_cb_error(version, id, "extension UI setWorkingIndicator interval_ms is invalid")
+            }
+        }
+    } else if method == "get_theme" || method == "set_theme" {
+        let .Some(value) = payload_root.get_view("name") else { return ui_bridge_cb_error(version, id, "extension UI ${method} requires name") }
+        let .Some(name) = value.as_str() else { return ui_bridge_cb_error(version, id, "extension UI ${method} name must be a string") }
+        if !ui_payload_theme_name_valid(name.clone()) { return ui_bridge_cb_error(version, id, "extension UI ${method} name is invalid") }
+    } else if method == "add_autocomplete_provider" {
+        if payload_root.get_view("id") is .Some(value) {
+            let .Some(provider_id) = value.as_str() else { return ui_bridge_cb_error(version, id, "extension UI autocomplete provider id is invalid") }
+            if !ui_token_valid(provider_id.clone(), 64u64) { return ui_bridge_cb_error(version, id, "extension UI autocomplete provider id is invalid") }
+        }
+    } else if method == "set_editor_component" {
+        if ui_payload_optional_document(payload.clone()) is .None {
+            return ui_bridge_cb_error(version, id, "extension UI editor component document is invalid")
+        }
+    } else if method == "custom" {
+        if payload_root.get_view("overlay") is .Some(value) {
+            if value.as_bool() is .None { return ui_bridge_cb_error(version, id, "extension UI custom overlay must be boolean") }
+        }
+        if payload_root.get_view("overlay_options") is .Some(value) {
+            if value.encode().len() > 4096u64 { return ui_bridge_cb_error(version, id, "extension UI custom overlay_options exceeds its bound") }
+        }
+    }
+    let enqueue_payload = payload.clone()
+    if method == "custom" {
+        let overlay = match payload_root.get_view("overlay") {
+            .Some(value) => value.as_bool() ?? false,
+            .None => false,
+        }
+        let extra = "{\"overlay\":${if overlay { "true" } else { "false" }}"
+        if payload_root.get_view("overlay_options") is .Some(value) {
+            extra.push(",\"overlay_options\":${value.encode()}")
+        }
+        extra.push(",\"timeout_ms\":${std.text.show(timeout_ms)}")
+        extra.push("}")
+        enqueue_payload = extra
+    }
+    let reply_expected = if method == "document" || method == "render" {
+        match final_doc_opt.clone() {
+            .Some(doc) => doc.kind == "dialog" || doc.kind == "picker" || doc.kind == "custom",
+            .None => false,
+        }
+    } else {
+        ui_bridge_method_reply_expected(method.clone())
+    }
     let enqueue_method = if method == "document" || method == "render" {
-        if document.kind == "dialog" || document.kind == "picker" { "document" } else { document.kind.clone() }
-    } else if method == "editor" && !fire_and_forget {
+        match final_doc_opt.clone() {
+            .Some(doc) => if doc.kind == "dialog" || doc.kind == "picker" { "document" } else { doc.kind.clone() },
+            .None => "component",
+        }
+    } else if method == "editor" {
         "editor_prompt"
     } else {
         method.clone()
     }
-    let queued = ui_bridge_enqueue_at(root.clone(), document, enqueue_method, timeout_ms)
+    let queued = ui_bridge_enqueue_payload_at(root.clone(), enqueue_method, timeout_ms, final_doc_opt.clone(), enqueue_payload, extension.clone(), reply_expected)
     let .Some(request_id) = queued else {
         return ui_bridge_cb_error(version, id, "extension UI is unavailable")
     }
-    if fire_and_forget {
-        let payload = "{\"requestId\":${std.json.encode<str>(request_id)}}"
-        return ui_bridge_cb_ok(version, id, move payload)
+    if !reply_expected {
+        let legacy_ff = method == "notify" || method == "set_status" || method == "set_widget"
+            || method == "set_header" || method == "set_footer" || method == "set_title"
+            || method == "set_editor_text" || method == "paste_to_editor"
+        if legacy_ff {
+            let payload = "{\"requestId\":${std.json.encode<str>(request_id)}}"
+            return ui_bridge_cb_ok(version, id, move payload)
+        }
+        return ui_bridge_cb_ok(version, id, "{\"ok\":true}")
     }
     let reply_opt = ui_bridge_wait_at(root.clone(), request_id.clone(), timeout_ms)
     let .Some(reply) = reply_opt else {
+        if method == "confirm" { return ui_bridge_cb_ok(version, id, "{\"cancelled\":false,\"confirmed\":false}") }
+        if method == "select" || method == "input" || method == "editor" || method == "editor_prompt" {
+            return ui_bridge_cb_ok(version, id, "{\"cancelled\":true,\"value\":null}")
+        }
+        if method == "custom" { return ui_bridge_cb_ok(version, id, "{\"action\":\"cancel\",\"cancelled\":true}") }
+        if method == "set_theme" { return ui_bridge_cb_ok(version, id, "{\"success\":false,\"error\":\"extension UI request timed out\"}") }
+        if method == "set_editor_component" { return ui_bridge_cb_ok(version, id, "{\"ok\":false,\"error\":\"extension UI request timed out\"}") }
         return ui_bridge_cb_error(version, id, "extension UI request timed out or was cancelled")
+    }
+    if method == "custom" {
+        if !reply.payload.is_empty() && json_value_parse(reply.payload.clone()) is .Some(_) {
+            return ui_bridge_cb_ok(version, id, reply.payload.clone())
+        }
+        return ui_bridge_cb_ok(version, id, "{\"action\":\"cancel\",\"cancelled\":true}")
     }
     let cancelled = if reply.cancelled { "true" } else { "false" }
     let payload_json = if method == "confirm" {
         let confirmed = if reply.confirmed { "true" } else { "false" }
         "{\"cancelled\":${cancelled},\"confirmed\":${confirmed}}"
-    } else if method == "select" || method == "input" || method == "editor" || method == "document" || method == "render" {
+    } else if method == "select" || method == "input" || method == "editor" || method == "editor_prompt" || method == "document" || method == "render" {
         "{\"cancelled\":${cancelled},\"value\":${std.json.encode<str>(reply.value)}}"
+    } else if !reply.payload.is_empty() {
+        reply.payload.clone()
+    } else if method == "get_editor_text" {
+        "{\"text\":\"\"}"
+    } else if method == "get_tools_expanded" {
+        "{\"expanded\":false}"
+    } else if method == "get_all_themes" {
+        "{\"themes\":[]}"
+    } else if method == "get_theme" {
+        "{\"name\":\"\",\"appearance\":\"dark\",\"colors\":{}}"
+    } else if method == "set_theme" {
+        "{\"success\":false,\"error\":\"theme unavailable\"}"
+    } else if method == "set_editor_component" {
+        "{\"ok\":true}"
     } else {
-        "{\"cancelled\":${cancelled}}"
+        "{}"
     }
     ui_bridge_cb_ok(version, id, move payload_json)
 }

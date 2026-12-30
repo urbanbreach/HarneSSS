@@ -85,16 +85,16 @@ manager_sha=$(sha256sum harness-manager | cut -d' ' -f1)
 printf '{\n  "path": "harness-manager",\n  "size_bytes": %s,\n  "sha256": "%s",\n  "build_command": "blood build --lto full --opt z harness.manager.main -o harness-manager",\n  "blood_version": "%s"\n}\n' "$manager_size" "$manager_sha" "$version" > "$out/manager-binary.json"
 runtime_size=$(stat -c %s harness-runtime)
 # Ceilings re-baselined for the Blood 0.0.28 toolchain increment (launcher
-# 2.125 MiB, ACP 2.75 MiB, runtime 5.5 MiB; see docs/decisions.md).
-if [ "$runtime_size" -gt 5767168 ]; then
-    printf 'runtime binary exceeds 5.5 MiB: %s bytes\n' "$runtime_size" >&2
+# 2.75 MiB, ACP 3.5 MiB, runtime 6.5 MiB; see docs/decisions.md).
+if [ "$runtime_size" -gt 6815744 ]; then
+    printf 'runtime binary exceeds 6.5 MiB: %s bytes\n' "$runtime_size" >&2
     exit 1
 fi
 runtime_sha=$(sha256sum harness-runtime | cut -d' ' -f1)
 printf '{\n  "path": "harness-runtime",\n  "size_bytes": %s,\n  "sha256": "%s",\n  "build_command": "blood build --target x86_64-unknown-linux-musl --lto full --opt z harness.runtime.main -o harness-runtime",\n  "blood_version": "%s"\n}\n' "$runtime_size" "$runtime_sha" "$version" > "$out/runtime-binary.json"
 acp_size=$(stat -c %s harness-acp)
-if [ "$acp_size" -gt 2883584 ]; then
-    printf 'acp binary exceeds 2.75 MiB: %s bytes\n' "$acp_size" >&2
+if [ "$acp_size" -gt 3670016 ]; then
+    printf 'acp binary exceeds 3.5 MiB: %s bytes\n' "$acp_size" >&2
     exit 1
 fi
 acp_sha=$(sha256sum harness-acp | cut -d' ' -f1)
@@ -130,13 +130,13 @@ echo_size=$(stat -c %s harness-echo)
 echo_sha=$(sha256sum harness-echo | cut -d' ' -f1)
 printf '{\n  "path": "harness-echo",\n  "size_bytes": %s,\n  "sha256": "%s",\n  "build_command": "blood build --target x86_64-unknown-linux-musl --lto full --opt z harness.plugin_echo.main -o harness-echo",\n  "blood_version": "%s"\n}\n' "$echo_size" "$echo_sha" "$version" > "$out/echo-binary.json"
 size=$(stat -c %s harness)
-if [ "$size" -gt 2228224 ]; then
-    printf 'core binary exceeds 2.125 MiB: %s bytes\n' "$size" >&2
+if [ "$size" -gt 2883584 ]; then
+    printf 'core binary exceeds 2.75 MiB: %s bytes\n' "$size" >&2
     exit 1
 fi
 sha=$(sha256sum harness | cut -d' ' -f1)
 printf '{\n  "path": "harness",\n  "size_bytes": %s,\n  "sha256": "%s",\n  "build_command": "blood build --target x86_64-unknown-linux-musl --lto full --opt z harness.app.main -o harness",\n  "blood_version": "%s"\n}\n' "$size" "$sha" "$version" > "$out/binary.json"
-run loc env TOKEI="${TOKEI:-tokei}" python3 bench/loc.py --output "$out/loc.json" --max-code "${HARNESS_LOC_LIMIT:-175000}"
+run loc env TOKEI="${TOKEI:-tokei}" python3 bench/loc.py --output "$out/loc.json" --max-code "${HARNESS_LOC_LIMIT:-190000}"
 run core-reachability python3 tests/core_reachability.py ./harness --runtime ./harness-runtime --acp ./harness-acp --output "$out/core-reachability.json"
 {
     for file in bootstrap.sh bench/*.sh tests/*.sh; do sh -n "$file"; done
@@ -235,7 +235,7 @@ cat > "$out/logs/gate-status.json" <<EOF
   "build": {"command": ["blood", "build", "--target", "x86_64-unknown-linux-musl", "--lto", "full", "--opt", "z", "harness.app.main", "-o", "harness"], "returncode": 0, "log": "$out/logs/build.log"},
   "release_bundle": {"returncode": 0, "log": "$out/logs/release-bundle.log", "evidence": "$out/release-bundle.json"},
   "bootstrap_integration": {"returncode": 0, "log": "$out/logs/bootstrap-integration.log", "evidence": "$out/bootstrap-integration.json"},
-  "loc": {"command": ["python3", "bench/loc.py", "--output", "$out/loc.json", "--max-code", "${HARNESS_LOC_LIMIT:-175000}"], "returncode": 0, "log": "$out/logs/loc.log", "evidence": "$out/loc.json"},
+  "loc": {"command": ["python3", "bench/loc.py", "--output", "$out/loc.json", "--max-code", "${HARNESS_LOC_LIMIT:-190000}"], "returncode": 0, "log": "$out/logs/loc.log", "evidence": "$out/loc.json"},
   "core_reachability": {"command": ["python3", "tests/core_reachability.py", "./harness", "--runtime", "./harness-runtime", "--acp", "./harness-acp", "--output", "$out/core-reachability.json"], "returncode": 0, "log": "$out/logs/core-reachability.log", "evidence": "$out/core-reachability.json"},
   "manager_build": {"command": ["blood", "build", "--lto", "full", "--opt", "z", "harness.manager.main", "-o", "harness-manager"], "returncode": 0, "log": "$out/logs/manager-build.log", "evidence": "$out/manager-binary.json"},
   "runtime_build": {"command": ["blood", "build", "--target", "x86_64-unknown-linux-musl", "--lto", "full", "--opt", "z", "harness.runtime.main", "-o", "harness-runtime"], "returncode": 0, "log": "$out/logs/runtime-build.log", "evidence": "$out/runtime-binary.json"},

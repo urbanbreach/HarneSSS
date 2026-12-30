@@ -18,6 +18,7 @@ import {
   MAX_FRAME_PAYLOAD,
   MAX_MESSAGE_BYTES,
   defineExtension,
+  defineTool,
   normalizeEventName,
 } from "./index.js";
 
@@ -788,7 +789,9 @@ function createInProcessHost() {
     registryRequests: [],
     unregisterRequests: [],
     pollRequests: [],
+    requests: [],
     notifications: [],
+    callbackResponses: new Map(),
     flagValues: new Map(),
     emitFail: false,
     pollEvents: [],
@@ -802,6 +805,7 @@ function createInProcessHost() {
         const payload = decoder.next();
         if (payload === null) break;
         const message = JSON.parse(payload.toString("utf8"));
+        state.requests.push(message);
         if (message.kind === "callback") {
           state.callbacks.push(message);
           let ok = true;
@@ -813,7 +817,20 @@ function createInProcessHost() {
           } catch {
             cbPayload = {};
           }
-          if (message.capability === "context" && message.operation === "flag") {
+          const responseKey = `${message.capability}/${message.operation}`;
+          if (state.callbackResponses.has(responseKey)) {
+            const configured = state.callbackResponses.get(responseKey);
+            const value = typeof configured === "function" ? configured(cbPayload, message) : configured;
+            if (value && typeof value === "object" && typeof value.__error === "string") {
+              ok = false;
+              payloadText = "";
+              error = value.__error;
+            } else {
+              payloadText = JSON.stringify(value === undefined ? {} : value);
+            }
+          } else if (message.capability === "action") {
+            payloadText = JSON.stringify({ status: "queued", id: 1 });
+          } else if (message.capability === "context" && message.operation === "flag") {
             if (state.flagValues.has(cbPayload.name)) {
               payloadText = JSON.stringify({ name: cbPayload.name, value: state.flagValues.get(cbPayload.name) });
             } else {
@@ -1494,9 +1511,1020 @@ async function extrasTests() {
   }
 }
 
+async function apiCoverageTests() {
+  const host = createInProcessHost();
+  const seen = [];
+  const extension = defineExtension((api) => {
+    api.on("input", () => ({ action: "allow", tag: "first" }));
+    api.on("input", () => ({ action: "allow", tag: "second" }));
+    api.registerCommand({ name: "dup", description: "first", handler: () => "one" });
+    api.registerCommand({ name: "dup", description: "second", handler: () => "two" });
+    api.registerCommand({
+      name: "comp",
+      description: "completions",
+      async getArgumentCompletions(prefix) {
+        return ["hello", "help"].filter((item) => item.startsWith(prefix));
+      },
+    });
+  });
+  const firstHandler = extension.hooks.get("input")[0];
+  const secondHandler = extension.hooks.get("input")[1];
+  const off = extension.on("input", (data) => seen.push(data));
+  check(
+    "on returns callable unsubscribe with extension chaining",
+    typeof off === "function" && typeof off.registerTool === "function" && off.__harnessExtension === true,
+  );
+  off();
+  check(
+    "unsubscribe removes only its own registration",
+    extension.hooks.get("input").length === 2
+      && extension.hooks.get("input")[0] === firstHandler
+      && extension.hooks.get("input")[1] === secondHandler,
+  );
+  const defined = defineTool({
+    name: "dt",
+    inputSchema: { type: "object", properties: {} },
+    label: "DT",
+    idempotent: true,
+  });
+  check(
+    "defineTool normalizes schema aliases and metadata",
+    defined.name === "dt" && defined.parameters.type === "object" && defined.label === "DT" && defined.idempotent === true,
+  );
+  check(
+    "duplicate commands preserved in commandList and map latest",
+    extension.commandList.length === 3
+      && extension.commands.get("dup").description === "second"
+      && extension.getCommands().filter((item) => item.name === "dup").length === 2,
+  );
+
+  host.state.callbackResponses.set("session/getSessionName", { sessionName: "demo" });
+  host.state.callbackResponses.set("tools/getActiveTools", [{ name: "active_one" }]);
+  host.state.callbackResponses.set("tools/listTools", [{ name: "active_one" }, { name: "other_one" }]);
+  host.state.callbackResponses.set("model/getThinkingLevel", { thinking: "high", level: "high" });
+  host.state.callbackResponses.set("context/process.exec", (payload) => ({
+    stdout: `out:${payload.args.join(",")}`,
+    stderr: "",
+    code: 0,
+    killed: false,
+    truncated: false,
+  }));
+  host.state.callbackResponses.set("action/settings.get", { theme: "dark", max: 4 });
+  host.state.callbackResponses.set("action/model.set", (payload) => (payload.wait_ms
+    ? { status: "ok", id: 2, result: true }
+    : { status: "queued", id: 2 }));
+  host.state.callbackResponses.set("action/thinking.set", (payload) => (payload.wait_ms
+    ? { status: "ok", id: 3, result: true }
+    : { status: "queued", id: 3 }));
+  host.state.callbackResponses.set("mcp/getMcpServers", [{ name: "host_srv" }]);
+  host.state.callbackResponses.set("providers/unregister", (payload) => ({
+    status: "unregistered",
+    kind: "provider",
+    name: payload.name,
+  }));
+
+  const session = new ExtensionSession(extension, {
+    input: host.input,
+    output: host.output,
+    callbackTimeoutMs: 2000,
+  }).start();
+  try {
+    const sent = await extension.sendMessage("hello", {
+      deliverAs: "steer",
+      triggerTurn: true,
+      display: false,
+      customType: "note",
+      details: { a: 1 },
+    });
+    check("sendMessage queues session.message", sent.status === "queued" && sent.id === 1);
+    const messageRequest = host.state.requests.find(
+      (item) => item.kind === "callback" && item.capability === "action" && item.operation === "session.message",
+    );
+    const messagePayload = messageRequest ? JSON.parse(messageRequest.payload) : {};
+    check(
+      "sendMessage payload shape",
+      messagePayload.content === "hello"
+        && messagePayload.deliverAs === "steer"
+        && messagePayload.triggerTurn === true
+        && messagePayload.display === false
+        && messagePayload.customType === "note"
+        && messagePayload.details.a === 1,
+    );
+    await extension.sendUserMessage("prompt", { deliverAs: "followUp" });
+    const userMessageRequest = host.state.requests.filter(
+      (item) => item.kind === "callback" && item.capability === "action" && item.operation === "session.message",
+    ).pop();
+    const userMessagePayload = JSON.parse(userMessageRequest.payload);
+    check(
+      "sendUserMessage expands prompt templates by default",
+      userMessagePayload.content === "prompt"
+        && userMessagePayload.deliverAs === "followUp"
+        && userMessagePayload.expandPromptTemplates === false,
+    );
+    await extension.appendEntry("custom_type", { a: 1 });
+    const appendEntryRequest = host.state.requests.find(
+      (item) => item.kind === "callback" && item.capability === "action" && item.operation === "session.appendEntry",
+    );
+    check(
+      "appendEntry payload uses type/data",
+      appendEntryRequest
+        && JSON.parse(appendEntryRequest.payload).type === "custom_type"
+        && JSON.parse(appendEntryRequest.payload).data.a === 1,
+    );
+    await extension.appendUsage({ input: 3, output: 5 });
+    check(
+      "appendUsage queues usage record",
+      host.state.requests.some((item) => item.kind === "callback" && item.capability === "action"
+        && item.operation === "session.appendUsage" && JSON.parse(item.payload).input === 3),
+    );
+    await extension.setSessionName("renamed");
+    check(
+      "setSessionName queues session.setName",
+      host.state.requests.some((item) => item.kind === "callback" && item.capability === "action"
+        && item.operation === "session.setName" && JSON.parse(item.payload).name === "renamed"),
+    );
+    check("getSessionName reads host callback", (await extension.getSessionName()) === "demo");
+    await extension.setLabel("e1", "label1");
+    check(
+      "setLabel queues session.label",
+      host.state.requests.some((item) => item.kind === "callback" && item.capability === "action"
+        && item.operation === "session.label" && JSON.parse(item.payload).entry === "e1"
+        && JSON.parse(item.payload).label === "label1"),
+    );
+    check("setModel waits and returns bool", (await extension.setModel({ provider: "p", model: "m" }, { waitMs: 100 })) === true);
+    const modelRequest = host.state.requests.find(
+      (item) => item.kind === "callback" && item.capability === "action" && item.operation === "model.set",
+    );
+    check(
+      "setModel payload includes provider/model/wait_ms",
+      modelRequest
+        && JSON.parse(modelRequest.payload).provider === "p"
+        && JSON.parse(modelRequest.payload).model === "m"
+        && JSON.parse(modelRequest.payload).wait_ms === 100,
+    );
+    check("setThinkingLevel returns bool", (await extension.setThinkingLevel("high", { wait_ms: 50 })) === true);
+    check("getThinkingLevel reads host callback", (await extension.getThinkingLevel()) === "high");
+    const activeTools = await extension.getActiveTools();
+    const allTools = await extension.getAllTools();
+    check(
+      "getActiveTools/getAllTools read host callbacks",
+      activeTools[0].name === "active_one" && allTools.length === 2,
+    );
+    await extension.setActiveTools(["active_one"], ["other_one"]);
+    const activeRequest = host.state.requests.find(
+      (item) => item.kind === "callback" && item.capability === "action" && item.operation === "tools.setActive",
+    );
+    check(
+      "setActiveTools payload includes active/inactive",
+      activeRequest
+        && JSON.parse(activeRequest.payload).active[0] === "active_one"
+        && JSON.parse(activeRequest.payload).inactive[0] === "other_one",
+    );
+    const execResult = await extension.exec("echo", ["a", "b"], {
+      timeout: 100,
+      cwd: "/tmp/ws",
+      maxBuffer: 2048,
+    });
+    check(
+      "exec returns host process result",
+      execResult.stdout === "out:a,b"
+        && execResult.stderr === ""
+        && execResult.code === 0
+        && execResult.killed === false
+        && execResult.truncated === false,
+    );
+    const execRequest = host.state.requests.find(
+      (item) => item.kind === "callback" && item.capability === "context" && item.operation === "process.exec",
+    );
+    const execPayload = JSON.parse(execRequest.payload);
+    check(
+      "exec payload includes timeout/cwd/max_buffer",
+      execPayload.timeout_ms === 100 && execPayload.max_buffer === 2048 && execPayload.cwd === "/tmp/ws",
+    );
+    const settings = await extension.getSettings();
+    check("getSettings reads host action", settings.theme === "dark" && settings.max === 4);
+    await extension.reload();
+    check(
+      "reload queues session.reload",
+      host.state.requests.some((item) => item.kind === "callback" && item.capability === "action"
+        && item.operation === "session.reload"),
+    );
+
+    extension.registerProvider("p1", {
+      baseUrl: "http://127.0.0.1:1/v1",
+      api: "openai-completions",
+      models: [{ id: "m1", name: "M1" }],
+    });
+    extension.registerVirtualModel({ id: "vm1", name: "VM1", provider: "p1" });
+    check(
+      "registerVirtualModel merges into provider models",
+      extension.providers.get("p1").models.some((item) => item.id === "vm1" && item.type === "virtual"),
+    );
+    check(
+      "unregisterVirtualModel removes virtual model",
+      extension.unregisterVirtualModel("vm1") === true
+        && !extension.providers.get("p1").models.some((item) => item.id === "vm1"),
+    );
+    check(
+      "unregisterProvider calls host providers unregister",
+      (await extension.unregisterProvider("p1")) === true && !extension.providers.has("p1"),
+    );
+
+    extension.registerMcpServer({
+      name: "dyn_srv",
+      transport: "http",
+      url: "http://127.0.0.1:9/mcp",
+      timeoutMs: 500,
+    });
+    check(
+      "registerMcpServer emits mcp.register notification",
+      host.state.notifications.some((item) => item.topic === "mcp.register"
+        && JSON.parse(item.payload).name === "dyn_srv"
+        && JSON.parse(item.payload).timeout_ms === 500),
+    );
+    const mcpServers = await extension.getMcpServers();
+    check("getMcpServers reads host callback", Array.isArray(mcpServers) && mcpServers[0].name === "host_srv");
+    check(
+      "unregisterMcpServer removes local server and emits notification",
+      extension.unregisterMcpServer("dyn_srv") === true
+        && host.state.notifications.some((item) => item.topic === "mcp.unregister"
+          && JSON.parse(item.payload).name === "dyn_srv")
+        && !extension.mcpServers.some((item) => item.name === "dyn_srv"),
+    );
+
+    host.input.write(encodeFrame({
+      version: PROTOCOL_V3,
+      id: 1,
+      capability: "commands",
+      operation: "list",
+      payload: "{}",
+    }));
+    const listResponse = await host.waitForResponse(1);
+    const listedCommands = JSON.parse(listResponse.payload);
+    check(
+      "commands/list preserves duplicate command names",
+      listedCommands.filter((item) => item.name === "dup").length === 2,
+    );
+    host.input.write(encodeFrame({
+      version: PROTOCOL_V3,
+      id: 2,
+      capability: "commands",
+      operation: "argument_completions",
+      payload: JSON.stringify({ name: "comp", arguments: "he" }),
+    }));
+    const completionResponse = await host.waitForResponse(2);
+    checkEqual("commands argument completions", JSON.parse(completionResponse.payload).items, ["hello", "help"]);
+    host.input.write(encodeFrame({
+      version: PROTOCOL_V3,
+      id: 3,
+      capability: "commands",
+      operation: "call",
+      payload: JSON.stringify({ name: "dup", arguments: "" }),
+    }));
+    const duplicateResponse = await host.waitForResponse(3);
+    check("duplicate command call routes latest", JSON.parse(duplicateResponse.payload).text === "two");
+    host.input.write(encodeFrame({
+      version: PROTOCOL_V3,
+      id: 4,
+      capability: "hooks",
+      operation: "input",
+      payload: JSON.stringify({ text: "x" }),
+    }));
+    const hookResponse = await host.waitForResponse(4);
+    check(
+      "unsubscribed handler does not run",
+      JSON.parse(hookResponse.payload).tag === "second" && seen.length === 0,
+    );
+  } finally {
+    session.stop();
+  }
+  check("context signal aborts when session stops", session.context.signal.aborted === true);
+}
+
+async function dispatchCoverageTests() {
+  const previousKey = process.env.EXT_SDK_KEY;
+  const previousHeader = process.env.EXT_SDK_HEADER;
+  process.env.EXT_SDK_KEY = "env-key";
+  process.env.EXT_SDK_HEADER = "header-env";
+  const host = createInProcessHost();
+  const extension = defineExtension((api) => {
+    api.registerTool({
+      name: "new_sig",
+      description: "New signature tool",
+      parameters: { type: "object", properties: { x: { type: "number" } }, additionalProperties: false },
+      idempotent: true,
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+      namespace: { name: "demo", aliases: ["d"], description: "Demo", instructions: "Use demo" },
+      label: "New Sig",
+      promptSnippet: "New signature tool",
+      promptGuidelines: ["guideline one"],
+      exposure: "direct",
+      outputSchema: { type: "object", properties: { ok: { type: "boolean" } } },
+      executionMode: "parallel",
+      defaultActive: true,
+      reachesTools: "all",
+      constrainedSampling: { strict: true },
+      async execute(toolCallId, params, signal, onUpdate, ctx) {
+        await onUpdate({ text: "progress" });
+        return {
+          content: [{ type: "text", text: `new:${params.x}` }],
+          structuredContent: {
+            toolCallId,
+            signalAborted: signal.aborted,
+            hasContext: Boolean(ctx && ctx.ui),
+          },
+          details: { detail: "yes" },
+          usage: { input: 1, output: 2 },
+          terminate: true,
+          isError: false,
+        };
+      },
+    });
+    api.registerTool({
+      name: "legacy_sig",
+      description: "Legacy signature tool",
+      parameters: { type: "object", properties: {}, additionalProperties: false },
+      execute(args, ctx, meta) {
+        return {
+          content: [{
+            type: "text",
+            text: JSON.stringify({
+              args,
+              metaName: meta.name,
+              hasSignal: Boolean(meta.signal),
+              hasOnUpdate: typeof meta.onUpdate === "function",
+              hasCtx: Boolean(ctx && ctx.ui),
+            }),
+          }],
+          isError: false,
+        };
+      },
+    });
+    api.registerTool({
+      name: "prepare_tool",
+      description: "Prepare hooks tool",
+      parameters: { type: "object", properties: {}, additionalProperties: false },
+      prepareArguments(args) {
+        return { ...args, value: Number(args.value ?? 0) + 1, prepared: true };
+      },
+      prepareLoadout(loadout) {
+        return { descriptions: { [loadout.tool ?? "prepare_tool"]: "desc" }, hiddenDeclarations: ["hidden"] };
+      },
+      reachesTools(input) {
+        return input === "all" ? "all" : ["a", "b"];
+      },
+      directCallError(name) {
+        return name === "blocked" ? "direct call blocked" : "";
+      },
+      execute: () => "ok",
+    });
+    api.registerProvider("p1", {
+      baseUrl: "http://127.0.0.1:2/v1",
+      api: "openai-completions",
+      models: [{ id: "m1", name: "M1" }],
+      apiKey: "${EXT_SDK_KEY}",
+      headers: { "X-Test": "${EXT_SDK_HEADER}" },
+      authHeader: true,
+      async refreshModels() {
+        return [{ id: "refreshed", name: "Refreshed" }];
+      },
+      oauth: {
+        async login() {
+          return { authUrl: "http://127.0.0.1/auth" };
+        },
+      },
+      async streamSimple(model, context) {
+        return `streamed:${model.id}:${context.messages[0]?.content ?? ""}`;
+      },
+    });
+    api.registerProvider("p2", {
+      baseUrl: "http://127.0.0.1:3/v1",
+      api: "openai-completions",
+      models: [{ id: "m2", name: "M2" }],
+      apiKey: "!printf cmd-key",
+    });
+    api.registerVirtualModel({ id: "vm2", name: "VM2", provider: "p1" });
+    api.registerMarkdownTransformer((text) => text.toUpperCase(), {
+      name: "md2",
+      messageTypes: ["assistant"],
+    });
+    api.registerToolRenderer((toolName, next) => {
+      if (toolName !== "new_sig") return next();
+      return {
+        document: {
+          version: 1,
+          kind: "component",
+          id: "tool-card",
+          title: "",
+          text: `rendered:${toolName}`,
+          children: [],
+        },
+      };
+    });
+  });
+
+  const entry = { id: "e1", parentId: "", role: "user", content: "hi", labels: ["L"] };
+  host.state.callbackResponses.set("context/getContext", {
+    cwd: "/tmp/ws",
+    workspace: "/tmp/ws",
+    extension: "ext-dispatch",
+    permission_mode: "auto",
+    project_trusted: true,
+    mode: "auto",
+    hasUI: true,
+    provider: "prov",
+    model: "m1",
+    thinking: "high",
+    scopedModelsJson: JSON.stringify([{ id: "m1" }]),
+    isIdle: true,
+    hasPendingMessages: false,
+  });
+  host.state.callbackResponses.set("context/isProjectTrusted", { projectTrusted: true });
+  host.state.callbackResponses.set("context/process.exec", (payload) => ({
+    stdout: `ctx-out:${payload.args.join(",")}`,
+    stderr: "",
+    code: 0,
+    killed: false,
+    truncated: false,
+  }));
+  host.state.callbackResponses.set("session/getCwd", { cwd: "/tmp/ws" });
+  host.state.callbackResponses.set("session/getSessionDir", { sessionDir: "/tmp/ws/sessions" });
+  host.state.callbackResponses.set("session/getSessionId", { sessionId: "sid-1" });
+  host.state.callbackResponses.set("session/getSessionFile", { sessionFile: "/tmp/ws/session.jsonl" });
+  host.state.callbackResponses.set("session/getSessionName", { sessionName: "demo" });
+  host.state.callbackResponses.set("session/getHeader", { sessionName: "demo", sessionFile: "/tmp/ws/session.jsonl" });
+  host.state.callbackResponses.set("session/getEntries", [entry]);
+  host.state.callbackResponses.set("session/getEntry", (payload) => (payload.id === "e1" ? entry : null));
+  host.state.callbackResponses.set("session/getBranch", [entry]);
+  host.state.callbackResponses.set("session/getTree", { entries: [entry], leaf: "e1", labels: [], sessionName: "demo" });
+  host.state.callbackResponses.set("session/getLeafId", { leafId: "e1", leaf: "e1" });
+  host.state.callbackResponses.set("session/getLeafEntry", entry);
+  host.state.callbackResponses.set("session/getLabel", { labels: [{ target: "e1", label: "L" }] });
+  host.state.callbackResponses.set("session/buildContextEntries", { leaf: "e1", entries: [entry] });
+  host.state.callbackResponses.set("session/buildSessionProjection", {
+    sessionName: "demo",
+    leaf: "e1",
+    entries: [entry],
+  });
+  host.state.callbackResponses.set("session/isIdle", { isIdle: true });
+  host.state.callbackResponses.set("session/hasPendingMessages", { hasPendingMessages: false });
+  host.state.callbackResponses.set("session/getContextUsage", { tokens: 10 });
+  host.state.callbackResponses.set("session/getSystemPrompt", { systemPrompt: "sys" });
+  host.state.callbackResponses.set("session/getSystemPromptOptions", { options: true });
+  host.state.callbackResponses.set("session/waitForIdle", { isIdle: true, waitedMs: 5 });
+  host.state.callbackResponses.set("model/getModel", {
+    provider: "prov",
+    model: "m1",
+    thinking: "high",
+    mode: "auto",
+  });
+  host.state.callbackResponses.set("model/getProvider", { provider: "prov", model: "m1", configured: true });
+  host.state.callbackResponses.set("model/getProviderAuth", { provider: "prov", methods: [], configured: true });
+  host.state.callbackResponses.set("model/getThinkingLevel", { thinking: "high", level: "high" });
+  host.state.callbackResponses.set("model/getScopedModels", [{ id: "m1" }]);
+  host.state.callbackResponses.set("model/stream", { __error: "model streaming is not available through host callbacks" });
+  host.state.callbackResponses.set("model/complete", { __error: "model streaming is not available through host callbacks" });
+  host.state.callbackResponses.set("tools/listTools", [{ name: "host_tool" }, { name: "boom" }]);
+  host.state.callbackResponses.set("tools/getActiveTools", [{ name: "host_tool" }]);
+  host.state.callbackResponses.set("tools/execute", (payload) => {
+    if (payload.tool === "boom") {
+      return { content: "failed", isError: true, details: {}, nestedCalls: 0 };
+    }
+    return {
+      content: `host:${JSON.stringify(payload.arguments)}`,
+      isError: false,
+      structuredContent: { ok: true },
+      details: { d: 1 },
+      usage: { tokens: 1 },
+      nestedCalls: 0,
+    };
+  });
+  host.state.callbackResponses.set("ui/select", { cancelled: false, value: "chosen" });
+  host.state.callbackResponses.set("ui/confirm", { cancelled: false, confirmed: true });
+  host.state.callbackResponses.set("ui/input", { cancelled: false, value: "in" });
+  host.state.callbackResponses.set("ui/editor", { cancelled: false, value: "ed" });
+  host.state.callbackResponses.set("ui/getEditorText", { text: "editor text" });
+  host.state.callbackResponses.set("ui/getToolsExpanded", { expanded: true });
+  host.state.callbackResponses.set("ui/setToolsExpanded", (payload) => ({ expanded: payload.expanded }));
+  host.state.callbackResponses.set("ui/setWorkingMessage", {});
+  host.state.callbackResponses.set("ui/setWorkingVisible", {});
+  host.state.callbackResponses.set("ui/setWorkingIndicator", {});
+  host.state.callbackResponses.set("ui/setHiddenThinkingLabel", {});
+  host.state.callbackResponses.set("ui/getAllThemes", {
+    themes: [{ name: "dark", appearance: "dark", colors: { accent: "#ff0000" } }],
+  });
+  host.state.callbackResponses.set("ui/getTheme", {
+    name: "dark",
+    appearance: "dark",
+    colors: { accent: "#ff0000" },
+  });
+  host.state.callbackResponses.set("ui/setTheme", { success: true });
+  host.state.callbackResponses.set("ui/getEditorComponent", {
+    document: { version: 1, kind: "component", id: "ed", title: "", text: "ed", children: [] },
+  });
+  host.state.callbackResponses.set("ui/setEditorComponent", (payload) => ({ document: payload.document ?? null }));
+  host.state.callbackResponses.set("ui/addAutocompleteProvider", (payload) => ({ id: payload.id }));
+  host.state.callbackResponses.set("ui/custom", (payload) => ({
+    action: "submit",
+    value: payload.document?.text ?? "",
+    cancelled: false,
+  }));
+
+  const session = new ExtensionSession(extension, {
+    input: host.input,
+    output: host.output,
+    callbackTimeoutMs: 2000,
+  }).start();
+  try {
+    host.input.write(encodeFrame({ version: PROTOCOL_V3, id: 1, capability: "tools", operation: "list", payload: "{}" }));
+    const toolsResponse = await host.waitForResponse(1);
+    const descriptors = JSON.parse(toolsResponse.payload);
+    const newDescriptor = descriptors.find((item) => item.name === "new_sig");
+    check(
+      "tools/list emits full metadata descriptor",
+      newDescriptor
+        && newDescriptor.label === "New Sig"
+        && newDescriptor.exposure === "direct"
+        && newDescriptor.executionMode === "parallel"
+        && newDescriptor.defaultActive === true
+        && newDescriptor.reachesTools === "all"
+        && newDescriptor.annotations.readOnlyHint === true
+        && newDescriptor.annotations.destructiveHint === false
+        && newDescriptor.namespace.name === "demo"
+        && newDescriptor.promptGuidelines[0] === "guideline one"
+        && newDescriptor.outputSchema.type === "object"
+        && newDescriptor.constrainedSampling.strict === true,
+    );
+
+    host.input.write(encodeFrame({
+      version: PROTOCOL_V3,
+      id: 2,
+      capability: "tools",
+      operation: "call",
+      payload: JSON.stringify({ name: "new_sig", arguments: { x: 4 }, toolCallId: "call-1" }),
+    }));
+    const newToolResponse = await host.waitForResponse(2);
+    const newToolResult = JSON.parse(newToolResponse.payload);
+    check(
+      "tools/call new execute signature receives toolCallId/signal/onUpdate/ctx",
+      newToolResponse.ok
+        && newToolResult.content[0].text === "new:4"
+        && newToolResult.structuredContent.toolCallId === "call-1"
+        && newToolResult.structuredContent.signalAborted === false
+        && newToolResult.structuredContent.hasContext === true
+        && newToolResult.details.detail === "yes"
+        && newToolResult.usage.output === 2
+        && newToolResult.terminate === true,
+    );
+    check(
+      "tools/call onUpdate sends tools/update callback",
+      host.state.callbacks.some((item) => item.capability === "tools" && item.operation === "update"
+        && JSON.parse(item.payload).tool === "new_sig"
+        && JSON.parse(item.payload).result.content[0].text === "progress"),
+    );
+
+    host.input.write(encodeFrame({
+      version: PROTOCOL_V3,
+      id: 3,
+      capability: "tools",
+      operation: "call",
+      payload: JSON.stringify({ name: "legacy_sig", arguments: { a: 1 } }),
+    }));
+    const legacyResponse = await host.waitForResponse(3);
+    const legacyResult = JSON.parse(JSON.parse(legacyResponse.payload).content[0].text);
+    check(
+      "tools/call legacy execute signature receives meta helpers",
+      legacyResult.args.a === 1
+        && legacyResult.metaName === "legacy_sig"
+        && legacyResult.hasSignal === true
+        && legacyResult.hasOnUpdate === true
+        && legacyResult.hasCtx === true,
+    );
+
+    host.input.write(encodeFrame({
+      version: PROTOCOL_V3,
+      id: 4,
+      capability: "tools",
+      operation: "prepare_arguments",
+      payload: JSON.stringify({ tool: "prepare_tool", arguments: { value: 1 } }),
+    }));
+    const preparedResponse = await host.waitForResponse(4);
+    checkEqual("tools/prepare_arguments", JSON.parse(preparedResponse.payload).arguments, { value: 2, prepared: true });
+
+    host.input.write(encodeFrame({
+      version: PROTOCOL_V3,
+      id: 5,
+      capability: "tools",
+      operation: "prepare_loadout",
+      payload: JSON.stringify({ tool: "prepare_tool", loadout: { tool: "prepare_tool" } }),
+    }));
+    const loadoutResponse = await host.waitForResponse(5);
+    checkEqual("tools/prepare_loadout", JSON.parse(loadoutResponse.payload), {
+      descriptions: { prepare_tool: "desc" },
+      hiddenDeclarations: ["hidden"],
+    });
+
+    host.input.write(encodeFrame({
+      version: PROTOCOL_V3,
+      id: 6,
+      capability: "tools",
+      operation: "reaches_tools",
+      payload: JSON.stringify({ tool: "prepare_tool", input: "x" }),
+    }));
+    const reachesResponse = await host.waitForResponse(6);
+    checkEqual("tools/reaches_tools", JSON.parse(reachesResponse.payload), { reaches: ["a", "b"] });
+
+    host.input.write(encodeFrame({
+      version: PROTOCOL_V3,
+      id: 7,
+      capability: "tools",
+      operation: "direct_call_error",
+      payload: JSON.stringify({ tool: "prepare_tool", name: "blocked", loadout: {} }),
+    }));
+    const directErrorResponse = await host.waitForResponse(7);
+    checkEqual("tools/direct_call_error", JSON.parse(directErrorResponse.payload), { error: "direct call blocked" });
+
+    host.input.write(encodeFrame({
+      version: PROTOCOL_V3,
+      id: 8,
+      capability: "tools",
+      operation: "update",
+      payload: JSON.stringify({ tool: "x", result: { text: "up" } }),
+    }));
+    const updateResponse = await host.waitForResponse(8);
+    check("tools/update accepted", updateResponse.ok && JSON.parse(updateResponse.payload).ok === true);
+
+    host.input.write(encodeFrame({
+      version: PROTOCOL_V3,
+      id: 9,
+      capability: "providers",
+      operation: "models",
+      payload: "{}",
+    }));
+    const providersResponse = await host.waitForResponse(9);
+    const providerDoc = JSON.parse(providersResponse.payload);
+    check(
+      "providers/models merges refreshModels and virtual models",
+      providerDoc.providers.p1.models.some((item) => item.id === "refreshed")
+        && providerDoc.providers.p1.models.some((item) => item.id === "vm2" && item.type === "virtual")
+        && providerDoc.providers.p2.models[0].id === "m2",
+    );
+
+    host.input.write(encodeFrame({
+      version: PROTOCOL_V3,
+      id: 10,
+      capability: "providers",
+      operation: "auth",
+      payload: JSON.stringify({ provider: "p1" }),
+    }));
+    const authResponse = await host.waitForResponse(10);
+    const auth = JSON.parse(authResponse.payload);
+    check(
+      "providers/auth resolves interpolated apiKey and authHeader",
+      auth.apiKey === "env-key"
+        && auth.headers["X-Test"] === "header-env"
+        && auth.headers.Authorization === "Bearer env-key"
+        && auth.configured === true,
+    );
+
+    host.input.write(encodeFrame({
+      version: PROTOCOL_V3,
+      id: 11,
+      capability: "providers",
+      operation: "auth",
+      payload: JSON.stringify({ provider: "p2" }),
+    }));
+    const commandAuthResponse = await host.waitForResponse(11);
+    check("providers/auth runs !command apiKey", JSON.parse(commandAuthResponse.payload).apiKey === "cmd-key");
+
+    host.input.write(encodeFrame({
+      version: PROTOCOL_V3,
+      id: 12,
+      capability: "providers",
+      operation: "login",
+      payload: JSON.stringify({ provider: "p1" }),
+    }));
+    const loginResponse = await host.waitForResponse(12);
+    check("providers/login calls oauth login", JSON.parse(loginResponse.payload).authUrl === "http://127.0.0.1/auth");
+
+    host.input.write(encodeFrame({
+      version: PROTOCOL_V3,
+      id: 13,
+      capability: "providers",
+      operation: "stream",
+      payload: JSON.stringify({ provider: "p1", model: "m1", messages: [{ content: "hi" }] }),
+    }));
+    const streamResponse = await host.waitForResponse(13);
+    check("providers/stream calls streamSimple", streamResponse.payload === "streamed:m1:hi");
+
+    host.input.write(encodeFrame({
+      version: PROTOCOL_V3,
+      id: 14,
+      capability: "ui",
+      operation: "render",
+      payload: JSON.stringify({ target: "tool", name: "new_sig" }),
+    }));
+    const toolRenderResponse = await host.waitForResponse(14);
+    const toolRenderDoc = JSON.parse(toolRenderResponse.payload);
+    check(
+      "ui/render tool renderer resolver",
+      toolRenderResponse.ok && toolRenderDoc.kind === "component"
+        && toolRenderDoc.id === "tool-card" && toolRenderDoc.text === "rendered:new_sig",
+    );
+
+    host.input.write(encodeFrame({
+      version: PROTOCOL_V3,
+      id: 15,
+      capability: "ui",
+      operation: "transform",
+      payload: JSON.stringify({ target: "markdown", name: "md2", text: "hello", messageType: "user" }),
+    }));
+    const userTransform = await host.waitForResponse(15);
+    checkEqual("markdown messageTypes filter leaves other types", JSON.parse(userTransform.payload), { text: "hello" });
+    host.input.write(encodeFrame({
+      version: PROTOCOL_V3,
+      id: 16,
+      capability: "ui",
+      operation: "transform",
+      payload: JSON.stringify({ target: "markdown", name: "md2", text: "hello", messageType: "assistant" }),
+    }));
+    const assistantTransform = await host.waitForResponse(16);
+    checkEqual("markdown messageTypes filter transforms matching types", JSON.parse(assistantTransform.payload), { text: "HELLO" });
+
+    const ctx = session.context;
+    await ctx.ui.addAutocompleteProvider({
+      id: "base",
+      getSuggestions: () => ({ prefix: "ba", items: ["base-item"] }),
+      applyCompletion: (lines, line, _col, item) => ({ lines: [`applied:${item}`], line, col: 0 }),
+      shouldTriggerFileCompletion: () => false,
+    });
+    await ctx.ui.addAutocompleteProvider({
+      id: "top",
+      getSuggestions: () => null,
+    });
+    host.input.write(encodeFrame({
+      version: PROTOCOL_V3,
+      id: 17,
+      capability: "ui",
+      operation: "autocomplete",
+      payload: JSON.stringify({ lines: ["ba"], line: 0, col: 2 }),
+    }));
+    const autocompleteResponse = await host.waitForResponse(17);
+    checkEqual("ui/autocomplete delegates to stacked provider", JSON.parse(autocompleteResponse.payload), {
+      prefix: "ba",
+      items: ["base-item"],
+    });
+    host.input.write(encodeFrame({
+      version: PROTOCOL_V3,
+      id: 18,
+      capability: "ui",
+      operation: "applyCompletion",
+      payload: JSON.stringify({ lines: ["ba"], line: 0, col: 2, item: "base-item", prefix: "ba" }),
+    }));
+    const applyResponse = await host.waitForResponse(18);
+    checkEqual("ui/applyCompletion delegates to provider", JSON.parse(applyResponse.payload), {
+      lines: ["applied:base-item"],
+      line: 0,
+      col: 0,
+    });
+    host.input.write(encodeFrame({
+      version: PROTOCOL_V3,
+      id: 19,
+      capability: "ui",
+      operation: "shouldTriggerFileCompletion",
+      payload: JSON.stringify({ lines: ["ba"], line: 0, col: 2 }),
+    }));
+    const triggerResponse = await host.waitForResponse(19);
+    checkEqual("ui/shouldTriggerFileCompletion delegates to provider", JSON.parse(triggerResponse.payload), { bool: false });
+
+    const offInput = ctx.ui.onTerminalInput((data) => (data === "x" ? { consume: true } : undefined));
+    host.input.write(encodeFrame({
+      version: PROTOCOL_V3,
+      id: 20,
+      capability: "ui",
+      operation: "terminal_input",
+      payload: JSON.stringify({ data: "x" }),
+    }));
+    const terminalConsume = await host.waitForResponse(20);
+    checkEqual("ui/terminal_input consumes matching input", JSON.parse(terminalConsume.payload), { consume: true });
+    host.input.write(encodeFrame({
+      version: PROTOCOL_V3,
+      id: 21,
+      capability: "ui",
+      operation: "terminal_input",
+      payload: JSON.stringify({ data: "y" }),
+    }));
+    const terminalPass = await host.waitForResponse(21);
+    checkEqual("ui/terminal_input passes unmatched input", JSON.parse(terminalPass.payload), { consume: false });
+    offInput();
+    host.input.write(encodeFrame({
+      version: PROTOCOL_V3,
+      id: 22,
+      capability: "ui",
+      operation: "custom",
+      payload: JSON.stringify({ document: { kind: "component", id: "c-doc", text: "hi", children: [] } }),
+    }));
+    const customDispatch = await host.waitForResponse(22);
+    const customDoc = JSON.parse(customDispatch.payload);
+    check("ui/custom dispatch normalizes document", customDoc.kind === "component" && customDoc.id === "c-doc" && customDoc.text === "hi");
+
+    await ctx.getContext();
+    check(
+      "context getContext refreshes properties",
+      ctx.mode === "auto"
+        && ctx.hasUI === true
+        && ctx.provider === "prov"
+        && ctx.model === "m1"
+        && ctx.thinkingLevel === "high"
+        && ctx.scopedModels[0].id === "m1"
+        && ctx.signal.aborted === false,
+    );
+    check("context isProjectTrusted", (await ctx.isProjectTrusted()) === true);
+    check(
+      "sessionManager read-only methods",
+      (await ctx.sessionManager.getCwd()) === "/tmp/ws"
+        && (await ctx.sessionManager.getSessionDir()) === "/tmp/ws/sessions"
+        && (await ctx.sessionManager.getSessionId()) === "sid-1"
+        && (await ctx.sessionManager.getSessionFile()) === "/tmp/ws/session.jsonl"
+        && (await ctx.sessionManager.getSessionName()) === "demo"
+        && (await ctx.sessionManager.getHeader()).sessionName === "demo"
+        && (await ctx.sessionManager.getEntries()).length === 1
+        && (await ctx.sessionManager.getEntry("e1")).id === "e1"
+        && (await ctx.sessionManager.getEntry("missing")) === null
+        && (await ctx.sessionManager.getBranch()).length === 1
+        && (await ctx.sessionManager.getTree()).leaf === "e1"
+        && (await ctx.sessionManager.getLeafId()) === "e1"
+        && (await ctx.sessionManager.getLeafEntry()).id === "e1"
+        && (await ctx.sessionManager.getLabel("e1"))[0].label === "L"
+        && (await ctx.sessionManager.buildContextEntries()).length === 1
+        && (await ctx.sessionManager.buildSessionProjection()).sessionName === "demo",
+    );
+    const providerInfo = await ctx.modelRegistry.getProvider();
+    const providerAuth = await ctx.modelRegistry.getProviderAuth("prov");
+    const streamFallback = await ctx.modelRegistry.streamSimple("m1", [{ role: "user", content: "hi" }]);
+    const completeFallback = await ctx.modelRegistry.complete("m1", [{ role: "user", content: "hi" }]);
+    check(
+      "modelRegistry methods and structured stream fallback",
+      providerInfo.provider === "prov"
+        && providerAuth.provider === "prov"
+        && (await ctx.modelRegistry.getThinkingLevel()) === "high"
+        && (await ctx.modelRegistry.getScopedModels())[0].id === "m1"
+        && (await ctx.modelRegistry.getModel()).model === "m1"
+        && streamFallback.ok === false && streamFallback.error.includes("model streaming")
+        && completeFallback.ok === false && completeFallback.error.includes("model streaming"),
+    );
+    check(
+      "context idle/prompt/usage methods",
+      (await ctx.isIdle()) === true
+        && (await ctx.hasPendingMessages()) === false
+        && (await ctx.getContextUsage()).tokens === 10
+        && (await ctx.getSystemPrompt()) === "sys"
+        && (await ctx.getSystemPromptOptions()).options === true
+        && (await ctx.waitForIdle(100)).waitedMs === 5,
+    );
+    const listed = await ctx.tools();
+    const activeListed = await ctx.tools.getActive();
+    const executed = await ctx.executeTool("host_tool", { x: 1 });
+    const failedExecuted = await ctx.executeTool("boom", {});
+    const abortedController = new AbortController();
+    abortedController.abort();
+    const abortedExecuted = await ctx.executeTool("host_tool", {}, { signal: abortedController.signal });
+    check(
+      "context tools callable and executeTool normalizes results/errors",
+      Array.isArray(listed) && listed.length === 2
+        && Array.isArray(activeListed) && activeListed.length === 1
+        && executed.content[0].text === "host:{\"x\":1}"
+        && executed.structuredContent.ok === true
+        && executed.details.d === 1
+        && executed.usage.tokens === 1
+        && executed.nestedCalls === 0
+        && failedExecuted.isError === true
+        && failedExecuted.content[0].text === "failed"
+        && abortedExecuted.isError === true
+        && abortedExecuted.content[0].text === "aborted",
+    );
+    await ctx.compact("tight");
+    await ctx.newSession({ name: "fresh" });
+    await ctx.fork("e1", { resume: true });
+    await ctx.navigateTree("e2", { mode: "branch" });
+    await ctx.switchSession("/tmp/ws/session.jsonl");
+    await ctx.reload();
+    await ctx.abort();
+    await ctx.shutdown("bye");
+    const actionOps = host.state.requests
+      .filter((item) => item.kind === "callback" && item.capability === "action")
+      .map((item) => ({ op: item.operation, payload: JSON.parse(item.payload) }));
+    check(
+      "context action helpers queue expected operations",
+      actionOps.some((item) => item.op === "session.compact" && item.payload.instructions === "tight")
+        && actionOps.some((item) => item.op === "session.new" && item.payload.name === "fresh")
+        && actionOps.some((item) => item.op === "session.fork" && item.payload.entry === "e1" && item.payload.resume === true)
+        && actionOps.some((item) => item.op === "session.navigateTree" && item.payload.target === "e2")
+        && actionOps.some((item) => item.op === "session.switch" && item.payload.path === "/tmp/ws/session.jsonl")
+        && actionOps.some((item) => item.op === "session.reload")
+        && actionOps.some((item) => item.op === "session.abort")
+        && actionOps.some((item) => item.op === "session.shutdown" && item.payload.reason === "bye"),
+    );
+
+    const chosen = await ctx.ui.select("Pick", ["a", "b"], { timeout: 25, blockedKind: "busy" });
+    const selectCallback = host.state.callbacks
+      .filter((item) => item.capability === "ui" && item.operation === "select")
+      .pop();
+    const selectPayload = JSON.parse(selectCallback.payload);
+    check(
+      "ui dialogs pass timeout_ms/blocked_kind and return host result",
+      chosen.value === "chosen" && selectPayload.timeout_ms === 25 && selectPayload.blocked_kind === "busy",
+    );
+    const abortDialogController = new AbortController();
+    abortDialogController.abort();
+    const callbacksBefore = host.state.callbacks.length;
+    const abortedDialog = await ctx.ui.select("Pick", ["a"], { signal: abortDialogController.signal });
+    check(
+      "ui dialog aborted signal returns default without host callback",
+      abortedDialog.cancelled === true && abortedDialog.value === ""
+        && host.state.callbacks.length === callbacksBefore,
+    );
+    check(
+      "ui callback helpers return host values",
+      (await ctx.ui.getEditorText()) === "editor text"
+        && (await ctx.ui.getToolsExpanded()) === true
+        && (await ctx.ui.setToolsExpanded(false)).expanded === false
+        && (await ctx.ui.setWorkingMessage("working")).constructor === Object
+        && (await ctx.ui.setWorkingVisible(true)).constructor === Object
+        && (await ctx.ui.setWorkingIndicator(["a", "b"], 100)).constructor === Object
+        && (await ctx.ui.setHiddenThinkingLabel("thinking")).constructor === Object
+        && (await ctx.ui.setTheme("dark")).success === true,
+    );
+    const themes = await ctx.ui.getAllThemes();
+    const theme = await ctx.ui.getTheme("dark");
+    check(
+      "theme object exposes helpers and colors",
+      themes.length === 1
+        && themes[0].name === "dark"
+        && theme.name === "dark"
+        && theme.appearance === "dark"
+        && theme.colors.accent === "#ff0000"
+        && theme.fg("#ff0000", "x").includes("\x1b[38;2;255;0;0m")
+        && theme.bold("b").includes("\x1b[1m")
+        && theme.italic("i").includes("\x1b[3m")
+        && theme.underline("u").includes("\x1b[4m")
+        && theme.strikethrough("s").includes("\x1b[9m")
+        && theme.style(["bold", "underline"], "st").includes("\x1b[1m")
+        && theme.style(["bold", "underline"], "st").includes("\x1b[4m"),
+    );
+    const editorComponent = await ctx.ui.getEditorComponent();
+    const setEditorResult = await ctx.ui.setEditorComponent({
+      version: 1,
+      kind: "component",
+      id: "new-ed",
+      title: "",
+      text: "",
+      children: [],
+    });
+    check(
+      "editor component get/set",
+      editorComponent.id === "ed"
+        && setEditorResult.document.id === "new-ed",
+    );
+    const customResult = await ctx.ui.custom(async () => ({
+      document: { version: 1, kind: "component", id: "cust", title: "", text: "custom", children: [] },
+      overlay: true,
+      overlay_options: { width: 40 },
+    }), { timeout_ms: 100 });
+    check(
+      "ui.custom supports factory wrapper and returns result",
+      customResult.action === "submit" && customResult.value === "custom" && customResult.cancelled === false,
+    );
+    const customCallback = host.state.callbacks
+      .filter((item) => item.capability === "ui" && item.operation === "custom")
+      .pop();
+    const customPayload = JSON.parse(customCallback.payload);
+    check(
+      "ui.custom payload includes document/overlay/timeout",
+      customPayload.document.id === "cust"
+        && customPayload.overlay === true
+        && customPayload.overlay_options.width === 40
+        && customPayload.timeout_ms === 100,
+    );
+  } finally {
+    session.stop();
+    if (previousKey === undefined) delete process.env.EXT_SDK_KEY;
+    else process.env.EXT_SDK_KEY = previousKey;
+    if (previousHeader === undefined) delete process.env.EXT_SDK_HEADER;
+    else process.env.EXT_SDK_HEADER = previousHeader;
+  }
+}
+
 framingTests();
 hookAliasTests();
 await protocolLimitTests();
 await extrasTests();
+await apiCoverageTests();
+await dispatchCoverageTests();
 await childProcessTests();
 console.log(`ok: ${checks.length} TypeScript SDK self-test checks`);

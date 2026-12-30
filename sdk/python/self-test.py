@@ -2009,6 +2009,286 @@ def child_process_tests() -> None:
         shutil.rmtree(directory, ignore_errors=True)
 
 
+def extras_coverage_tests() -> None:
+    # on() returns an unsubscribe handle while keeping chaining compatibility.
+    chain = define_extension({"extensionId": "unsub-py"})
+    seen: list[str] = []
+    unsubscribe = chain.on("input", lambda payload, ctx, meta=None: seen.append("a"))
+    chain.on("input", lambda payload, ctx, meta=None: seen.append("b"))
+    unsubscribe()
+    check("on returns unsubscribe and keeps proxy compatibility", hasattr(unsubscribe, "register_tool"))
+    check_equal("unsubscribe removes only its handler", len(chain.hooks.get("input", [])), 1)
+
+    def advanced_execute(tool_call_id, params, signal, on_update, ctx):
+        on_update({"content": [{"type": "text", "text": "working"}], "details": {"step": 1}})
+        return {
+            "content": [{"type": "text", "text": "done:" + params["x"]}],
+            "structuredContent": {"ok": True},
+            "details": {"d": 1},
+            "usage": {"input": 1},
+            "terminate": True,
+        }
+
+    async def dynamic_completions(prefix, ctx, meta=None):
+        return [{"value": prefix + "a", "label": "A"}]
+
+    advanced = define_extension({
+        "extensionId": "ext-py",
+        "capabilities": ["tools", "commands"],
+        "tools": [{
+            "name": "advanced",
+            "description": "Advanced tool",
+            "label": "Adv",
+            "promptSnippet": "snip",
+            "promptGuidelines": ["Use advanced when testing."],
+            "exposure": "direct",
+            "namespace": {"name": "ns", "aliases": ["n"], "description": "NS"},
+            "annotations": {"readOnlyHint": True, "destructiveHint": False},
+            "outputSchema": {"type": "object"},
+            "executionMode": "sequential",
+            "defaultActive": True,
+            "reachesTools": ["read_file"],
+            "prepareArguments": lambda args, ctx, meta=None: {"x": str(args.get("x", "")) + "!"},
+            "prepareLoadout": lambda loadout, ctx, meta=None: {
+                "descriptions": {"advanced": "desc"}, "hiddenDeclarations": ["h"],
+            },
+            "directCallError": lambda name, loadout, ctx, meta=None: "no direct call",
+            "execute": advanced_execute,
+        }],
+        "commands": [
+            {"name": "dup", "description": "First", "handler": lambda args, ctx, meta=None: {"action": "prompt", "text": "1:" + args}},
+            {
+                "name": "dup",
+                "description": "Second",
+                "completions": ["alpha", "beta"],
+                "getArgumentCompletions": dynamic_completions,
+                "handler": lambda args, ctx, meta=None: {"action": "prompt", "text": "2:" + args},
+            },
+        ],
+    })
+    check_equal("getCommands keeps duplicate names", [item["name"] for item in advanced.get_commands()], ["dup", "dup"])
+    messages = [
+        {"version": PROTOCOL_V3, "id": 1, "capability": "tools", "operation": "list", "payload": "{}"},
+        {
+            "version": PROTOCOL_V3, "id": 2, "capability": "tools", "operation": "call",
+            "payload": json.dumps({"name": "advanced", "arguments": {"x": "a"}, "toolCallId": "call-9"}),
+        },
+        _callback_response(1, {"ok": True}),
+        {
+            "version": PROTOCOL_V3, "id": 3, "capability": "tools", "operation": "prepare_arguments",
+            "payload": json.dumps({"tool": "advanced", "arguments": {"x": "a"}}),
+        },
+        {
+            "version": PROTOCOL_V3, "id": 4, "capability": "tools", "operation": "prepare_loadout",
+            "payload": json.dumps({"tool": "advanced", "loadout": {"declared": []}}),
+        },
+        {
+            "version": PROTOCOL_V3, "id": 5, "capability": "tools", "operation": "reaches_tools",
+            "payload": json.dumps({"tool": "advanced", "input": "read"}),
+        },
+        {
+            "version": PROTOCOL_V3, "id": 6, "capability": "tools", "operation": "direct_call_error",
+            "payload": json.dumps({"tool": "advanced", "name": "other", "loadout": {}}),
+        },
+        {"version": PROTOCOL_V3, "id": 7, "capability": "commands", "operation": "list", "payload": "{}"},
+        {
+            "version": PROTOCOL_V3, "id": 8, "capability": "commands", "operation": "argument_completions",
+            "payload": json.dumps({"name": "dup:2", "prefix": "b"}),
+        },
+    ]
+    _session, output = _run_scripted_session(advanced, messages)
+    descriptor = json.loads(_response_for(output, 1)["payload"])[0]
+    check(
+        "tools/list emits full metadata",
+        descriptor["label"] == "Adv" and descriptor["promptSnippet"] == "snip"
+        and descriptor["promptGuidelines"] == ["Use advanced when testing."]
+        and descriptor["exposure"] == "direct" and descriptor["namespace"]["name"] == "ns"
+        and descriptor["annotations"]["readOnlyHint"] is True
+        and descriptor["outputSchema"] == {"type": "object"}
+        and descriptor["executionMode"] == "sequential" and descriptor["defaultActive"] is True
+        and descriptor["reachesTools"] == ["read_file"],
+    )
+    updates = _callbacks_with(output, "tools", "update")
+    check(
+        "new execute signature receives call id, signal, onUpdate and ctx",
+        len(updates) == 1
+        and json.loads(updates[0]["payload"])["result"]["content"][0]["text"] == "working"
+        and json.loads(updates[0]["payload"])["tool"] == "advanced",
+    )
+    result = json.loads(_response_for(output, 2)["payload"])
+    check(
+        "tool result metadata fields survive normalization",
+        result["content"][0]["text"] == "done:a" and result["structuredContent"] == {"ok": True}
+        and result["details"] == {"d": 1} and result["usage"] == {"input": 1}
+        and result["terminate"] is True and result["isError"] is False,
+    )
+    check_equal("prepare_arguments dispatches", json.loads(_response_for(output, 3)["payload"]), {"arguments": {"x": "a!"}})
+    check_equal(
+        "prepare_loadout dispatches",
+        json.loads(_response_for(output, 4)["payload"]),
+        {"descriptions": {"advanced": "desc"}, "hiddenDeclarations": ["h"]},
+    )
+    check_equal("reaches_tools dispatches", json.loads(_response_for(output, 5)["payload"]), {"reaches": ["read_file"]})
+    check_equal("direct_call_error dispatches", json.loads(_response_for(output, 6)["payload"]), {"error": "no direct call"})
+    listed_commands = json.loads(_response_for(output, 7)["payload"])
+    check(
+        "commands/list preserves duplicate registration order",
+        [item["name"] for item in listed_commands] == ["dup", "dup"]
+        and [item["description"] for item in listed_commands] == ["First", "Second"],
+    )
+    check_equal(
+        "async argument completions dispatch",
+        json.loads(_response_for(output, 8)["payload"]),
+        {"items": [{"value": "ba", "label": "A"}], "completions": [{"value": "ba", "label": "A"}]},
+    )
+
+    provider_extension = define_extension({
+        "extensionId": "prov-py",
+        "capabilities": ["providers", "mcp", "ui"],
+        "providers": [{
+            "id": "pv",
+            "baseUrl": "http://127.0.0.1:9/v1",
+            "api": "openai-completions",
+            "apiKey": "literal",
+            "models": [{"id": "m1", "name": "M1"}],
+            "oauth": {"login": lambda ctx: {"status": "ok", "headers": "Authorization: Bearer tok\n"}},
+            "streamSimple": lambda model, context, options: ["data: one\n\n", "data: [DONE]\n\n"],
+        }],
+        "mcpServers": [{"name": "srv", "transport": "http", "url": "http://127.0.0.1:2/mcp", "exposure": "direct"}],
+    })
+    provider_extension.register_virtual_model({"id": "vm", "provider": "pv", "name": "VM"})
+    provider_extension.autocomplete_providers.append({"id": "a1", "provider": {
+        "getSuggestions": lambda lines, line, col, ctx: {"prefix": "#", "items": [{"value": "#1", "label": "#1"}]},
+        "applyCompletion": lambda lines, line, col, item, prefix, ctx: {"lines": ["#1"], "line": 0, "col": 2},
+        "shouldTriggerFileCompletion": lambda lines, line, col, ctx: False,
+    }})
+    provider_extension.terminal_input_handlers.append(lambda data, ctx, meta=None: {"consume": data == "x"})
+    provider_extension.register_tool_renderer(lambda tool_name, next_fn: (
+        {"document": {"version": 1, "kind": "component", "id": "tr1", "title": "T", "text": tool_name, "children": []}}
+        if tool_name == "my_tool" else next_fn()
+    ))
+    provider_messages = [
+        {"version": PROTOCOL_V3, "id": 1, "capability": "providers", "operation": "models", "payload": "{}"},
+        {"version": PROTOCOL_V3, "id": 2, "capability": "providers", "operation": "auth", "payload": json.dumps({"provider": "pv"})},
+        {"version": PROTOCOL_V3, "id": 3, "capability": "providers", "operation": "login", "payload": json.dumps({"provider": "pv"})},
+        {"version": PROTOCOL_V3, "id": 4, "capability": "providers", "operation": "stream", "payload": json.dumps({"provider": "pv", "model": "m1", "request": {"messages": []}})},
+        {"version": PROTOCOL_V3, "id": 5, "capability": "mcp", "operation": "servers", "payload": "{}"},
+        {"version": PROTOCOL_V3, "id": 6, "capability": "ui", "operation": "autocomplete", "payload": json.dumps({"lines": ["#"], "line": 0, "col": 1})},
+        {"version": PROTOCOL_V3, "id": 7, "capability": "ui", "operation": "applyCompletion", "payload": json.dumps({"lines": ["#"], "line": 0, "col": 1, "item": {"value": "#1"}, "prefix": "#"})},
+        {"version": PROTOCOL_V3, "id": 8, "capability": "ui", "operation": "shouldTriggerFileCompletion", "payload": json.dumps({"lines": ["#"], "line": 0, "col": 1})},
+        {"version": PROTOCOL_V3, "id": 9, "capability": "ui", "operation": "terminal_input", "payload": json.dumps({"data": "x"})},
+        {"version": PROTOCOL_V3, "id": 10, "capability": "ui", "operation": "terminal_input", "payload": json.dumps({"data": "y"})},
+        {"version": PROTOCOL_V3, "id": 11, "capability": "ui", "operation": "custom", "payload": json.dumps({"document": {"kind": "component", "id": "c1", "title": "C", "children": []}})},
+        {"version": PROTOCOL_V3, "id": 12, "capability": "ui", "operation": "render", "payload": json.dumps({"target": "tool", "name": "my_tool", "kind": "component"})},
+    ]
+    _provider_session, provider_output = _run_scripted_session(provider_extension, provider_messages)
+    provider_doc = json.loads(_response_for(provider_output, 1)["payload"])
+    check(
+        "providers/models merges virtual models",
+        [item["id"] for item in provider_doc["providers"]["pv"]["models"]] == ["m1", "vm"]
+        and provider_doc["providers"]["pv"]["models"][1]["type"] == "virtual",
+    )
+    auth_doc = json.loads(_response_for(provider_output, 2)["payload"])
+    check("providers/auth resolves apiKey", auth_doc["apiKey"] == "literal" and auth_doc["configured"] is True)
+    login_doc = json.loads(_response_for(provider_output, 3)["payload"])
+    check("providers/login dispatches oauth login", login_doc["status"] == "ok" and "Bearer tok" in login_doc["headers"])
+    raw_frames = [
+        frame for frame in provider_output
+        if isinstance(frame, dict) and frame.get("kind") == "stream"
+    ]
+    check(
+        "providers/stream emits ordered final stream frames",
+        len(raw_frames) == 2 and raw_frames[0]["seq"] == 0 and raw_frames[0]["final"] is False
+        and raw_frames[1]["seq"] == 1 and raw_frames[1]["final"] is True
+        and "data: one" in raw_frames[0]["payload"],
+    )
+    mcp_doc = json.loads(_response_for(provider_output, 5)["payload"])
+    check("mcp/servers emits declarations", mcp_doc[0]["name"] == "srv" and mcp_doc[0]["transport"] == "http")
+    check_equal("ui/autocomplete dispatch", json.loads(_response_for(provider_output, 6)["payload"]), {"prefix": "#", "items": [{"value": "#1", "label": "#1"}]})
+    check_equal("ui/applyCompletion dispatch", json.loads(_response_for(provider_output, 7)["payload"]), {"lines": ["#1"], "line": 0, "col": 2})
+    check_equal("ui/shouldTriggerFileCompletion dispatch", json.loads(_response_for(provider_output, 8)["payload"]), {"bool": False})
+    check_equal("ui/terminal_input consumes", json.loads(_response_for(provider_output, 9)["payload"]), {"consume": True})
+    check_equal("ui/terminal_input passes through", json.loads(_response_for(provider_output, 10)["payload"]), {"consume": False})
+    custom_doc = json.loads(_response_for(provider_output, 11)["payload"])
+    check("ui/custom normalizes document", custom_doc["kind"] == "component" and custom_doc["id"] == "c1")
+    tool_doc = json.loads(_response_for(provider_output, 12)["payload"])
+    check("ui/render consults tool renderers", tool_doc["kind"] == "component" and tool_doc["id"] == "tr1")
+
+    probe_extension = define_extension({"extensionId": "ctx-py", "capabilities": ["tools", "action", "ui"]})
+
+    def ctx_probe(args, ctx, meta=None):
+        api = probe_extension
+        info = ctx.get_context()
+        picked = ctx.ui.select("Pick", ["a"], {"timeout_ms": 500, "blocked_kind": "permission"})
+        editor_text = ctx.ui.get_editor_text()
+        expanded = ctx.ui.get_tools_expanded()
+        ctx.ui.set_working_message("working")
+        entries = ctx.session_manager.get_entries()
+        auth = ctx.model_registry.get_provider_auth("pv")
+        idle = ctx.is_idle()
+        nested = ctx.execute_tool("nested_tool", {"a": 1}, {"on_update": lambda update, root=None: None})
+        sent = api.send_message("hello")
+        model_ok = api.set_model({"provider": "pv", "id": "m1"})
+        waited = ctx.action("session.compact", {"session": "demo"}, 5000)
+        theme = ctx.ui.get_theme("light")
+        return {
+            "content": [{"type": "text", "text": json.dumps({
+                "mode": ctx.mode, "hasUI": ctx.has_ui, "trusted": bool(ctx.is_project_trusted),
+                "thinking": ctx.thinking_level, "scoped": ctx.scoped_models,
+                "picked": picked["value"], "editor": editor_text, "expanded": expanded,
+                "entries": entries, "auth": auth, "idle": idle,
+                "nested": nested["content"][0]["text"], "nestedCalls": nested.get("nestedCalls"),
+                "sent": sent["status"], "modelOk": model_ok, "waited": waited["status"],
+                "themeFg": theme.fg("accent", "x"),
+            })}],
+            "isError": False,
+        }
+
+    probe_extension.register_tool({"name": "ctx_probe", "description": "Probe", "execute": ctx_probe})
+    probe_messages = [
+        {"version": PROTOCOL_V3, "id": 1, "capability": "tools", "operation": "call", "payload": json.dumps({"name": "ctx_probe", "arguments": {}})},
+        _callback_response(1, {
+            "cwd": "/tmp/ws", "workspace": "/tmp/ws", "extension": "ctx-py", "mode": "tui",
+            "hasUI": True, "project_trusted": True, "provider": "pv", "model": "m1",
+            "thinking": "high", "scopedModelsJson": json.dumps([{"model": "m1"}]),
+            "isIdle": False, "hasPendingMessages": True,
+        }),
+        _callback_response(2, {"cancelled": False, "value": "a"}),
+        _callback_response(3, {"text": "hello"}),
+        _callback_response(4, {"expanded": True}),
+        _callback_response(5, {"ok": True}),
+        _callback_response(6, [{"id": "e1"}]),
+        _callback_response(7, {"provider": "pv", "methods": ["api_key"], "configured": True}),
+        _callback_response(8, {"isIdle": True}),
+        _callback_response(9, {"content": "nested", "isError": False, "details": {}, "nestedCalls": 1}),
+        _callback_response(10, {"status": "queued", "id": 11}),
+        _callback_response(11, {"status": "ok", "result": True}),
+        _callback_response(12, {"status": "ok", "id": 12, "result": {"compacted": True}}),
+        _callback_response(13, {"theme": {"name": "light", "colors": {"accent": "#ff0000"}}}),
+    ]
+    _probe_session, probe_output = _run_scripted_session(probe_extension, probe_messages)
+    probe_result = json.loads(json.loads(_response_for(probe_output, 1)["payload"])["content"][0]["text"])
+    check(
+        "context fields and helpers mirror host callbacks",
+        probe_result["mode"] == "tui" and probe_result["hasUI"] is True and probe_result["trusted"] is True
+        and probe_result["thinking"] == "high" and probe_result["scoped"] == [{"model": "m1"}]
+        and probe_result["picked"] == "a" and probe_result["editor"] == "hello"
+        and probe_result["expanded"] is True and probe_result["entries"] == [{"id": "e1"}]
+        and probe_result["auth"]["configured"] is True and probe_result["idle"] is True
+        and probe_result["nested"] == "nested" and probe_result["nestedCalls"] == 1
+        and probe_result["sent"] == "queued" and probe_result["modelOk"] is True
+        and probe_result["waited"] == "ok" and probe_result["themeFg"].startswith("\x1b["),
+    )
+    select_callback = _callbacks_with(probe_output, "ui", "select")[0]
+    check(
+        "dialog options map timeout_ms and blocked_kind",
+        json.loads(select_callback["payload"])["timeout_ms"] == 500
+        and json.loads(select_callback["payload"])["blocked_kind"] == "permission",
+    )
+    compact_callback = _callbacks_with(probe_output, "action", "session.compact")[0]
+    check("action wait_ms is forwarded", json.loads(compact_callback["payload"])["wait_ms"] == 5000)
+
+
 def main() -> int:
     framing_tests()
     hook_alias_tests()
@@ -2018,6 +2298,7 @@ def main() -> int:
     extras_ui_tests()
     extras_renderer_prefetch_tests()
     extras_pending_namespace_tests()
+    extras_coverage_tests()
     in_process_callback_tests()
     async_handler_tests()
     child_process_tests()

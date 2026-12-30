@@ -111,11 +111,11 @@ class OAuthHandler(BaseHTTPRequestHandler):
                     expires_in=0 if "expired" in code or "revoked" in code else 3600,
                     scope=form.get("scope", ["granted-scope"])[0] if form.get("scope") else "granted-scope",
                 )
-                if code == "codex-code":
+                if code == "subscription-code":
                     payload["access_token"] = jwt_with_claims(
-                        {"https://api.openai.com/auth": {"chatgpt_account_id": "acct-codex-1"}})
-                    payload["id_token"] = jwt_with_claims({"email": "codex.user@example.com"})
-                    payload["refresh_token"] = "refresh-codex"
+                        {"https://api.openai.com/auth": {"chatgpt_account_id": "acct-subscription-1"}})
+                    payload["id_token"] = jwt_with_claims({"email": "subscription.user@example.com"})
+                    payload["refresh_token"] = "refresh-subscription"
                     payload["scope"] = "openid profile email offline_access"
                 self.reply(200, payload)
                 return
@@ -127,11 +127,11 @@ class OAuthHandler(BaseHTTPRequestHandler):
                 if refresh == "refresh-revoked":
                     self.reply(400, {"error": "invalid_grant"})
                     return
-                if refresh == "refresh-codex":
+                if refresh == "refresh-subscription":
                     self.reply(200, token_payload(
-                        jwt_with_claims({"https://api.openai.com/auth": {"chatgpt_account_id": "acct-codex-1"},
+                        jwt_with_claims({"https://api.openai.com/auth": {"chatgpt_account_id": "acct-subscription-1"},
                                          "nonce": OAuthHandler.refresh_calls}),
-                        refresh="refresh-codex-2"))
+                        refresh="refresh-subscription-2"))
                     return
                 self.reply(200, token_payload(f"access-refreshed-{OAuthHandler.refresh_calls}", refresh=refresh))
                 return
@@ -478,73 +478,73 @@ def main() -> int:
             assert handler.revocations[-1]["token"] == ["refresh-code-stencil-explicit"]
             assert handler.revocations[-1]["client_id"] == ["omp"]
 
-            # OpenAI Codex subscription login uses the preset client, stores
+            # OpenAI subscription subscription login uses the preset client, stores
             # the account label from id_token, and derives the request account
             # header from the access-token claims (including after refresh).
-            codex_env = env.copy()
-            codex_env["OPENAI_CODEX_AUTH_URL"] = base
-            codex_proc = subprocess.Popen(
-                [str(BIN), "auth", "oauth", "login", "openai-codex", "--json"],
-                cwd=ws, env=codex_env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            subscription_env = env.copy()
+            subscription_env["OPENAI_SUBSCRIPTION_AUTH_URL"] = base
+            subscription_proc = subprocess.Popen(
+                [str(BIN), "auth", "oauth", "login", "openai-subscription", "--json"],
+                cwd=ws, env=subscription_env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE, text=True,
             )
-            assert codex_proc.stderr is not None and codex_proc.stdin is not None and codex_proc.stdout is not None
-            codex_open = codex_proc.stderr.readline()
-            codex_prompt = codex_proc.stderr.readline()
-            assert codex_open.startswith("Open "), (codex_open, codex_prompt)
-            assert "Paste the redirect URL" in codex_prompt, (codex_open, codex_prompt)
-            codex_auth_url = codex_open[len("Open "):].strip()
-            codex_query = urllib.parse.parse_qs(urllib.parse.urlsplit(codex_auth_url).query)
-            assert urllib.parse.urlsplit(codex_auth_url).path == "/oauth/authorize", codex_auth_url
-            assert codex_query["client_id"] == ["app_EMoamEEZ73f0CkXaXp7hrann"]
-            assert codex_query["redirect_uri"] == ["http://localhost:1455/auth/callback"]
-            assert codex_query["scope"] == ["openid profile email offline_access"]
-            assert codex_query["id_token_add_organizations"] == ["true"]
-            assert codex_query["codex_cli_simplified_flow"] == ["true"]
-            assert codex_query["originator"] == ["harness"]
-            assert codex_query["code_challenge_method"] == ["S256"]
-            codex_state = codex_query["state"][0]
-            codex_proc.stdin.write(
-                f"http://localhost:1455/auth/callback?code=codex-code&state={codex_state}\n")
-            codex_proc.stdin.close()
-            codex_stdout, codex_stderr = codex_proc.communicate(timeout=45)
-            assert codex_proc.returncode == 0, (codex_stdout, codex_stderr)
-            codex_result = json.loads(codex_stdout)
-            assert codex_result["provider"] == "openai-codex"
-            assert codex_result["account"] == "codex.user@example.com"
-            codex_exchange = [f for f in OAuthHandler.token_calls if f.get("code") == ["codex-code"]][-1]
-            assert codex_exchange["client_id"] == ["app_EMoamEEZ73f0CkXaXp7hrann"]
-            assert codex_exchange["redirect_uri"] == ["http://localhost:1455/auth/callback"]
-            assert "scope" not in codex_exchange and "state" not in codex_exchange
-            assert len(codex_exchange["code_verifier"][0]) == 43
-            accounts = run_auth(["accounts", "--json"], ws, codex_env)
-            codex_rows = [p for p in json.loads(accounts.stdout)["providers"]
-                          if p["provider"] == "openai-codex"]
-            assert len(codex_rows) == 1 and codex_rows[0]["active"] == "codex.user@example.com"
-            assert "access_token" not in accounts.stdout and "refresh-codex" not in accounts.stdout
-            config_path.write_text(json.dumps({"provider": "openai-codex", "model": "gpt-6.3-astra"}))
+            assert subscription_proc.stderr is not None and subscription_proc.stdin is not None and subscription_proc.stdout is not None
+            subscription_open = subscription_proc.stderr.readline()
+            subscription_prompt = subscription_proc.stderr.readline()
+            assert subscription_open.startswith("Open "), (subscription_open, subscription_prompt)
+            assert "Paste the redirect URL" in subscription_prompt, (subscription_open, subscription_prompt)
+            subscription_auth_url = subscription_open[len("Open "):].strip()
+            subscription_query = urllib.parse.parse_qs(urllib.parse.urlsplit(subscription_auth_url).query)
+            assert urllib.parse.urlsplit(subscription_auth_url).path == "/oauth/authorize", subscription_auth_url
+            assert subscription_query["client_id"] == ["app_EMoamEEZ73f0CkXaXp7hrann"]
+            assert subscription_query["redirect_uri"] == ["http://localhost:1455/auth/callback"]
+            assert subscription_query["scope"] == ["openid profile email offline_access"]
+            assert subscription_query["id_token_add_organizations"] == ["true"]
+            assert subscription_query["codex_cli_simplified_flow"] == ["true"]
+            assert subscription_query["originator"] == ["harness"]
+            assert subscription_query["code_challenge_method"] == ["S256"]
+            subscription_state = subscription_query["state"][0]
+            subscription_proc.stdin.write(
+                f"http://localhost:1455/auth/callback?code=subscription-code&state={subscription_state}\n")
+            subscription_proc.stdin.close()
+            subscription_stdout, subscription_stderr = subscription_proc.communicate(timeout=45)
+            assert subscription_proc.returncode == 0, (subscription_stdout, subscription_stderr)
+            subscription_result = json.loads(subscription_stdout)
+            assert subscription_result["provider"] == "openai-subscription"
+            assert subscription_result["account"] == "subscription.user@example.com"
+            subscription_exchange = [f for f in OAuthHandler.token_calls if f.get("code") == ["subscription-code"]][-1]
+            assert subscription_exchange["client_id"] == ["app_EMoamEEZ73f0CkXaXp7hrann"]
+            assert subscription_exchange["redirect_uri"] == ["http://localhost:1455/auth/callback"]
+            assert "scope" not in subscription_exchange and "state" not in subscription_exchange
+            assert len(subscription_exchange["code_verifier"][0]) == 43
+            accounts = run_auth(["accounts", "--json"], ws, subscription_env)
+            subscription_rows = [p for p in json.loads(accounts.stdout)["providers"]
+                          if p["provider"] == "openai-subscription"]
+            assert len(subscription_rows) == 1 and subscription_rows[0]["active"] == "subscription.user@example.com"
+            assert "access_token" not in accounts.stdout and "refresh-subscription" not in accounts.stdout
+            config_path.write_text(json.dumps({"provider": "openai-subscription", "model": "gpt-6.3-astra"}))
             config_path.chmod(0o600)
-            codex_header_path = config_home / "providers" / "openai-codex.header"
-            checked = run_auth(["check"], ws, codex_env)
+            subscription_header_path = config_home / "providers" / "openai-subscription.header"
+            checked = run_auth(["check"], ws, subscription_env)
             assert checked.returncode == 0, checked.stderr
             assert checked.stdout.strip() == "ok provider=openai model=gpt-6.3-astra"
-            first_codex_token = jwt_with_claims(
-                {"https://api.openai.com/auth": {"chatgpt_account_id": "acct-codex-1"}})
-            first_codex_header = codex_header_path.read_text()
-            assert first_codex_header == (
-                f"Authorization: Bearer {first_codex_token}\nchatgpt-account-id: acct-codex-1\n")
-            refreshed_codex = run_auth(["oauth", "refresh", "openai-codex", "--json"], ws, codex_env)
-            assert refreshed_codex.returncode == 0, refreshed_codex.stderr
-            codex_refresh = [f for f in OAuthHandler.token_calls
+            first_subscription_token = jwt_with_claims(
+                {"https://api.openai.com/auth": {"chatgpt_account_id": "acct-subscription-1"}})
+            first_subscription_header = subscription_header_path.read_text()
+            assert first_subscription_header == (
+                f"Authorization: Bearer {first_subscription_token}\nchatgpt-account-id: acct-subscription-1\n")
+            refreshed_subscription = run_auth(["oauth", "refresh", "openai-subscription", "--json"], ws, subscription_env)
+            assert refreshed_subscription.returncode == 0, refreshed_subscription.stderr
+            subscription_refresh = [f for f in OAuthHandler.token_calls
                              if f.get("grant_type") == ["refresh_token"]][-1]
-            assert codex_refresh["client_id"] == ["app_EMoamEEZ73f0CkXaXp7hrann"]
-            assert codex_refresh["refresh_token"] == ["refresh-codex"]
-            assert "scope" not in codex_refresh
-            checked = run_auth(["check"], ws, codex_env)
+            assert subscription_refresh["client_id"] == ["app_EMoamEEZ73f0CkXaXp7hrann"]
+            assert subscription_refresh["refresh_token"] == ["refresh-subscription"]
+            assert "scope" not in subscription_refresh
+            checked = run_auth(["check"], ws, subscription_env)
             assert checked.returncode == 0, checked.stderr
-            refreshed_codex_header = codex_header_path.read_text()
-            assert refreshed_codex_header != first_codex_header
-            assert refreshed_codex_header.endswith("chatgpt-account-id: acct-codex-1\n")
+            refreshed_subscription_header = subscription_header_path.read_text()
+            assert refreshed_subscription_header != first_subscription_header
+            assert refreshed_subscription_header.endswith("chatgpt-account-id: acct-subscription-1\n")
 
             # API-key login clears OAuth store; logout also clears it locally.
             key_login = run_auth(["login", "deepseek", "deepseek-chat"], ws, env, stdin="sk-api-key\n")

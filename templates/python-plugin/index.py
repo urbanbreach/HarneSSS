@@ -16,6 +16,19 @@ for candidate in (
 
 from harness_ext import define_extension, serve
 
+
+def echo_text(tool_call_id, params, signal, on_update, ctx):
+    info = ctx.get_context()
+    return {
+        "content": [{
+            "type": "text",
+            "text": "template:" + params["text"] + "@" + (info.get("extension") or "py-plugin-template"),
+        }],
+        "details": {"mode": ctx.mode, "hasUI": ctx.has_ui},
+        "isError": False,
+    }
+
+
 extension = define_extension({
     "extensionId": "py-plugin-template",
     "capabilities": ["tools", "commands", "hooks"],
@@ -29,22 +42,18 @@ extension = define_extension({
     "tools": [
         {
             "name": "echo_text",
+            "label": "Echo Text",
             "description": "Echo text from the Python template plugin",
+            "promptSnippet": "Echo text through the template plugin",
+            "annotations": {"readOnlyHint": True},
+            "exposure": "direct",
             "parameters": {
                 "type": "object",
                 "properties": {"text": {"type": "string", "minLength": 1}},
                 "required": ["text"],
                 "additionalProperties": False,
             },
-            "execute": lambda args, ctx, meta=None: {
-                "content": [{
-                    "type": "text",
-                    "text": "template:" + args["text"] + "@" + (
-                        ctx.get_context().get("extension") or "py-plugin-template"
-                    ),
-                }],
-                "isError": False,
-            },
+            "execute": echo_text,
         },
     ],
     "commands": [
@@ -52,6 +61,7 @@ extension = define_extension({
             "name": "echo",
             "description": "Echo arguments as a prompt",
             "argument_hint": "[text]",
+            "completions": ["hello", "world"],
             "handler": lambda args, ctx, meta=None: {
                 "action": "prompt",
                 "text": "template prompt: " + args,

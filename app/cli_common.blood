@@ -937,6 +937,7 @@ pub struct CliStartupSession {
     pub store: SessionStore
     pub resume_state: Option<harness.session.AgentState>
     pub prompt: str
+    pub input_handled: bool = false
 }
 
 pub const CLI_RESOURCES_DISCOVER_LIMIT: u64 = harness.extension.MAX_HOOK_LIST_ITEMS
@@ -954,9 +955,9 @@ priv fn cli_resource_kind_label(kind: harness.provider.InstructionKind) -> str {
     }
 }
 
-/// Bounded, redacted discovery payload: only workspace and the sorted order of
-/// enabled resource classes, never instruction bodies, paths, or secrets.
-pub fn cli_resources_discover_payload(workspace: str, instructions: [harness.provider.InstructionBlock]) -> str {
+/// Bounded, redacted discovery payload: workspace, reason, and enabled resource
+/// classes, never instruction bodies or secrets.
+pub fn cli_resources_discover_payload_for(workspace: str, instructions: [harness.provider.InstructionBlock], reason: str) -> str {
     let resources = Vec.new<str>()
     for block in instructions {
         if resources.len() >= CLI_RESOURCES_DISCOVER_LIMIT { break }
@@ -969,7 +970,20 @@ pub fn cli_resources_discover_payload(workspace: str, instructions: [harness.pro
     } else {
         workspace.clone()
     }
-    std.json.encode(harness.extension.HookResourcesDiscover { workspace: workspace_text, resources })
+    let bounded_reason = if reason == "reload" { "reload" } else { "startup" }
+    std.json.encode(harness.extension.HookResourcesDiscover { cwd: workspace_text.clone(), workspace: workspace_text, reason: bounded_reason, resources })
+}
+
+pub fn cli_resources_discover_payload(workspace: str, instructions: [harness.provider.InstructionBlock]) -> str {
+    cli_resources_discover_payload_for(workspace, instructions, "startup")
+}
+
+pub fn cli_resources_discover_dispatch(workspace: str, instructions: [harness.provider.InstructionBlock], approved: bool, reason: str) -> HookDispatch needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let payload = cli_resources_discover_payload_for(workspace.clone(), instructions, reason)
+    if !extensions_lock_present() {
+        return HookDispatch { decision: "allow", payload, message: "", applied: 0u64, denied_by: "", error: "", elapsed_ns: 0u64 }
+    }
+    harness.app.run_extension_hooks_in(workspace, "resources_discover", payload, approved)
 }
 
 /// Emit an observational `resources_discover` event after resource resolution.
@@ -977,8 +991,50 @@ pub fn cli_resources_discover_payload(workspace: str, instructions: [harness.pro
 /// startup never blocks on observation.
 pub fn cli_emit_resources_discover(workspace: str, instructions: [harness.provider.InstructionBlock], approved: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
     if !extensions_lock_present() { return }
-    let payload = cli_resources_discover_payload(workspace.clone(), instructions)
-    let _ = harness.app.run_extension_hooks_in(workspace, "resources_discover", payload, approved)
+    let _ = cli_resources_discover_dispatch(workspace, instructions, approved, "startup")
+}
+
+priv fn cli_merge_resource_paths(target: Vec<str>, additions: [str]) -> (Vec<str>, bool) {
+    let out = Vec.new<str>()
+    for path in target.view_of() {
+        if !out.contains(path.clone()) { out.push(path.clone()) }
+    }
+    let changed = false
+    for path in additions {
+        if out.len() >= harness.app.MAX_EXPLICIT_RESOURCES { break }
+        if !harness.app.explicit_resource_path_valid(path.clone()) || !path.starts_with("/") { continue }
+        if !out.contains(path.clone()) {
+            out.push(path.clone())
+            changed = true
+        }
+    }
+    (out, changed)
+}
+
+priv fn cli_apply_resources_discover(mut config: harness.provider.ProviderConfig, workspace: str, resources: CliResourceOptions, approved: bool) -> (Vec<str>, Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let base_skills = resources.explicit_skills.clone()
+    let base_prompts = resources.explicit_prompt_templates.clone()
+    if !extensions_lock_present() { return (base_skills, base_prompts) }
+    let dispatch = cli_resources_discover_dispatch(workspace.clone(), config.instructions.view_of(), approved, "startup")
+    if dispatch.decision != "modify" && dispatch.resources_json.is_empty() { return (base_skills, base_prompts) }
+    let source = if !dispatch.resources_json.is_empty() { dispatch.resources_json } else { dispatch.payload }
+    let decoded: Option<harness.extension.HookResourcesDiscover> = try { .Some(std.json.decode<harness.extension.HookResourcesDiscover>(source)?) } catch { std.json.Bad { .. } => .None }
+    let .Some(discovered) = decoded else { return (base_skills, base_prompts) }
+    if !harness.extension.hook_resource_paths_valid(discovered.skillPaths.view_of()) || !harness.extension.hook_resource_paths_valid(discovered.promptPaths.view_of()) || !harness.extension.hook_resource_paths_valid(discovered.themePaths.view_of()) {
+        return (base_skills, base_prompts)
+    }
+    let (merged_skills, skills_changed) = cli_merge_resource_paths(base_skills.clone(), discovered.skillPaths.view_of())
+    if skills_changed {
+        let resolved = resolve_blocks_timeout_with_options(workspace.clone(), MANAGER_TIMEOUT_NS, !resources.no_context_files, resources.no_skills, merged_skills.view_of())
+        if resolved is .Some(blocks) {
+            config.instructions = blocks
+            harness.app.filter_instruction_resources_with_explicit(mut config, resources.no_skills, resources.no_prompt_templates, resources.no_extensions, resources.no_themes, merged_skills.len() > 0u64)
+        }
+    }
+    let (merged_prompts, prompts_changed) = cli_merge_resource_paths(base_prompts.clone(), discovered.promptPaths.view_of())
+    let final_prompts = if prompts_changed { merged_prompts } else { base_prompts }
+    let final_skills = if skills_changed { merged_skills } else { base_skills }
+    (final_skills, final_prompts)
 }
 
 pub fn cli_complete_startup_session(mut config: harness.provider.ProviderConfig, workspace: str, session_name: Option<str>, resume: bool, session_dir: Option<str>, display_name: Option<str>, no_session: bool, virtual_mode: bool, routed_state: str, resources: CliResourceOptions, move prompt: str) -> Option<CliStartupSession> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
@@ -1010,8 +1066,18 @@ pub fn cli_complete_startup_session(mut config: harness.provider.ProviderConfig,
         return .None
     }
     harness.app.filter_instruction_resources_with_explicit(mut config, resources.no_skills, resources.no_prompt_templates, resources.no_extensions, resources.no_themes, resources.explicit_skills.len() > 0u64)
-    harness.app.cli_emit_resources_discover(workspace, config.instructions.view_of(), config.permission_mode is .Auto)
-    let prompt = match expand_new_input_with_options(prompt, workspace, secrets.view_of(), MANAGER_TIMEOUT_NS, !resources.no_prompt_templates, !resources.no_skills, resources.explicit_skills.view_of(), resources.explicit_prompt_templates.view_of()) {
+    let resources_approved = config.permission_mode is .Auto
+    let (effective_skills, effective_prompts) = harness.app.cli_apply_resources_discover(mut config, workspace.clone(), resources, resources_approved)
+    let input_hook = harness.app.dispatch_input_hook(workspace.clone(), prompt.clone(), "interactive", "", [], resources_approved)
+    if input_hook.deny {
+        std.sys.Stdio.eprintln("harness: extension hook denied: ${input_hook.message}")
+        return .None
+    }
+    if input_hook.handled {
+        return .Some(CliStartupSession { secrets, store, resume_state, prompt: "", input_handled: true })
+    }
+    config.pre_expanded_input = true
+    let prompt = match expand_new_input_with_options(input_hook.text, workspace, secrets.view_of(), MANAGER_TIMEOUT_NS, !resources.no_prompt_templates, !resources.no_skills, effective_skills.view_of(), effective_prompts.view_of()) {
         .Literal => prompt,
         .Expanded { text } => text,
         .Message { text } => text,
@@ -1030,5 +1096,5 @@ pub fn cli_complete_startup_session(mut config: harness.provider.ProviderConfig,
             return .None
         }
     }
-    .Some(CliStartupSession { secrets, store, resume_state, prompt })
+    .Some(CliStartupSession { secrets, store, resume_state, prompt, input_handled: false })
 }

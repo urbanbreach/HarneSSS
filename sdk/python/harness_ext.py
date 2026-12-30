@@ -12,7 +12,9 @@ import inspect
 import json
 import math
 import os
+import re
 import select
+import subprocess
 import sys
 import time
 from typing import Any, Iterable, Mapping, Optional
@@ -43,6 +45,8 @@ __all__ = [
     "encodeFrame",
     "decodeFrame",
     "define_extension",
+    "define_tool",
+    "defineTool",
     "create_extension_state",
     "create_context",
     "create_extension_server",
@@ -70,6 +74,7 @@ MAX_CONTROL_BYTES = 65536
 MAX_MESSAGE_ERROR_BYTES = 4096
 MAX_MESSAGE_FRAME_BYTES = MAX_MESSAGE_BYTES + 4096
 MAX_STREAM_CHUNKS = 4096
+MAX_ACTION_WAIT_MS = 30000
 
 ACTION_OPERATIONS = (
     "session.compact",
@@ -83,10 +88,24 @@ ACTION_OPERATIONS = (
     "session.appendUsage",
     "session.abort",
     "session.reload",
+    "session.message",
+    "session.setName",
+    "session.setModel",
+    "session.setThinking",
+    "session.shutdown",
+    "session.waitForIdle",
+    "session.getContextUsage",
+    "session.getSystemPrompt",
+    "session.getSystemPromptOptions",
+    "session.getMcpServers",
+    "session.getCommands",
+    "session.getSettings",
     "model.set",
     "thinking.set",
     "tools.setActive",
     "tools.execute",
+    "tools.getActive",
+    "tools.getAll",
     "process.exec",
 )
 
@@ -107,10 +126,12 @@ MAX_MARKDOWN_OUTPUT_BYTES = MAX_CONTROL_BYTES
 MAX_EVENT_BATCH = 64
 MAX_PENDING_NAMESPACE_TOOLS = 64
 RENDERER_TARGETS = ("tool", "message", "entry", "markdown", "component")
+TOOL_ANNOTATION_KEYS = ("readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint")
 UI_DOCUMENT_KINDS = (
     "dialog", "picker", "notification", "widget", "component", "overlay",
     "header", "footer", "editor", "renderer",
 )
+_RESPONSE_HANDLED = object()
 
 
 # ---------------------------------------------------------------------------
@@ -520,26 +541,129 @@ def _registry_identity(kind: str, definition: Any) -> Optional[str]:
     return pick("name", "id")
 
 
+def _clone_json_safe(value: Any) -> Any:
+    try:
+        return _clone_json(value)
+    except Exception:
+        return None
+
+
+def _normalize_tool_annotations(source: Any) -> Optional[dict]:
+    if not isinstance(source, Mapping):
+        return None
+    normalized: dict[str, bool] = {}
+    for key in TOOL_ANNOTATION_KEYS:
+        if isinstance(source.get(key), bool):
+            normalized[key] = source[key]
+    return normalized if normalized else None
+
+
+def _normalize_tool_namespace(source: Any) -> Any:
+    if isinstance(source, str) and len(source) > 0:
+        return source
+    if not isinstance(source, Mapping):
+        return None
+    normalized: dict[str, Any] = {}
+    if isinstance(source.get("name"), str) and len(source["name"]) > 0:
+        normalized["name"] = source["name"]
+    if isinstance(source.get("aliases"), (list, tuple)):
+        normalized["aliases"] = [item for item in source["aliases"] if isinstance(item, str)]
+    if isinstance(source.get("description"), str):
+        normalized["description"] = source["description"]
+    if isinstance(source.get("instructions"), str):
+        normalized["instructions"] = source["instructions"]
+    return normalized if normalized else None
+
+
+def _tool_metadata_payload(source: Mapping[str, Any]) -> dict:
+    payload: dict[str, Any] = {}
+    if isinstance(source.get("idempotent"), bool):
+        payload["idempotent"] = source["idempotent"]
+    annotations = _normalize_tool_annotations(source.get("annotations"))
+    if annotations is not None:
+        payload["annotations"] = annotations
+    namespace = _normalize_tool_namespace(source.get("namespace"))
+    if namespace is not None:
+        payload["namespace"] = namespace
+    if isinstance(source.get("label"), str):
+        payload["label"] = source["label"]
+    prompt_snippet = _first_not_none(source, "promptSnippet", "prompt_snippet")
+    if isinstance(prompt_snippet, str):
+        payload["promptSnippet"] = prompt_snippet
+    prompt_guidelines = _first_not_none(source, "promptGuidelines", "prompt_guidelines")
+    if isinstance(prompt_guidelines, (list, tuple)):
+        payload["promptGuidelines"] = [item for item in prompt_guidelines if isinstance(item, str)]
+    if isinstance(source.get("exposure"), str) and len(source["exposure"]) > 0:
+        payload["exposure"] = source["exposure"]
+    output_schema = _first_not_none(source, "outputSchema", "output_schema")
+    if isinstance(output_schema, Mapping):
+        cloned = _clone_json_safe(output_schema)
+        payload["outputSchema"] = cloned if isinstance(cloned, dict) else dict(output_schema)
+    execution_mode = _first_not_none(source, "executionMode", "execution_mode")
+    if isinstance(execution_mode, str) and len(execution_mode) > 0:
+        payload["executionMode"] = execution_mode
+    default_active = _first_not_none(source, "defaultActive", "default_active")
+    if isinstance(default_active, bool):
+        payload["defaultActive"] = default_active
+    reaches = _first_not_none(source, "reachesTools", "reaches_tools")
+    if reaches == "all":
+        payload["reachesTools"] = "all"
+    elif isinstance(reaches, (list, tuple)):
+        payload["reachesTools"] = [item for item in reaches if isinstance(item, str)]
+    constrained = _first_not_none(source, "constrainedSampling", "constrained_sampling")
+    if isinstance(constrained, Mapping):
+        cloned = _clone_json_safe(constrained)
+        payload["constrainedSampling"] = cloned if isinstance(cloned, dict) else dict(constrained)
+    return payload
+
+
 def _registry_tool_payload(source: Mapping[str, Any]) -> dict:
     parameters = _first_not_none(source, "parameters", "inputSchema", "schema")
     payload: dict[str, Any] = {
         "description": source["description"] if isinstance(source.get("description"), str) else "",
         "parameters": dict(parameters) if isinstance(parameters, Mapping) else _default_tool_parameters(),
     }
-    if isinstance(source.get("idempotent"), bool):
-        payload["idempotent"] = source["idempotent"]
-    annotations = source.get("annotations")
-    if isinstance(annotations, Mapping):
-        normalized = {}
-        if isinstance(annotations.get("readOnlyHint"), bool):
-            normalized["readOnlyHint"] = annotations["readOnlyHint"]
-        if isinstance(annotations.get("idempotentHint"), bool):
-            normalized["idempotentHint"] = annotations["idempotentHint"]
-        if normalized:
-            payload["annotations"] = normalized
-    if isinstance(source.get("defaultActive"), bool):
-        payload["defaultActive"] = source["defaultActive"]
+    payload.update(_tool_metadata_payload(source))
     return payload
+
+
+def _tool_descriptor_payload(tool: Mapping[str, Any]) -> dict:
+    parameters = tool.get("parameters")
+    payload: dict[str, Any] = {
+        "name": tool["name"],
+        "description": tool["description"] if isinstance(tool.get("description"), str) else "",
+        "parameters": parameters if parameters is not None else _default_tool_parameters(),
+    }
+    payload.update(_tool_metadata_payload(tool))
+    return payload
+
+
+def _normalize_tool_definition(name_or_definition: Any, maybe_execute: Any = None) -> dict:
+    if isinstance(name_or_definition, str):
+        if callable(maybe_execute):
+            definition = {"name": name_or_definition, "execute": maybe_execute}
+        elif isinstance(maybe_execute, Mapping):
+            definition = {"name": name_or_definition, **maybe_execute}
+        else:
+            definition = {"name": name_or_definition}
+    elif isinstance(name_or_definition, Mapping):
+        definition = dict(name_or_definition)
+    else:
+        raise TypeError("invalid tool definition")
+    if not _is_token(definition.get("name")):
+        raise ValueError("invalid extension tool name")
+    if not isinstance(definition.get("description"), str):
+        definition["description"] = ""
+    parameters = _first_not_none(definition, "parameters", "inputSchema", "schema")
+    definition["parameters"] = dict(parameters) if isinstance(parameters, Mapping) else _default_tool_parameters()
+    return definition
+
+
+def define_tool(name_or_definition: Any, maybe_execute: Any = None) -> dict:
+    return _normalize_tool_definition(name_or_definition, maybe_execute)
+
+
+defineTool = define_tool
 
 
 def _command_text_valid(value: Any, max_length: int) -> bool:
@@ -726,29 +850,103 @@ def normalize_event_name(event: Any) -> str:
 # Result and UI document normalisation
 
 
-def _normalize_tool_result(result: Any) -> dict:
+def _normalize_tool_content_blocks(content: Any) -> Optional[list]:
+    if isinstance(content, str):
+        return [{"type": "text", "text": content}] if len(content) > 0 else []
+    if not isinstance(content, (list, tuple)):
+        return None
+    blocks = []
+    for item in content:
+        if isinstance(item, str):
+            blocks.append({"type": "text", "text": item})
+        elif isinstance(item, Mapping):
+            blocks.append(dict(item))
+    return blocks
+
+
+def _normalize_tool_result(result: Any, allow_host_meta: bool = False) -> dict:
     if result is None:
         return {"content": [], "isError": False}
     if isinstance(result, str):
-        return {"content": [{"type": "text", "text": result}], "isError": False}
-    if isinstance(result, (dict, list)):
-        if isinstance(result, dict):
-            if isinstance(result.get("content"), list):
-                envelope = dict(result)
-                if not isinstance(envelope.get("isError"), bool):
-                    envelope["isError"] = False
-                return envelope
-            if isinstance(result.get("text"), str):
-                return {
-                    "content": [{"type": "text", "text": result["text"]}],
-                    "isError": bool(result.get("isError")),
-                }
         return {
-            "content": [{"type": "text", "text": _json_compact(result)}],
-            "structuredContent": result,
+            "content": [{"type": "text", "text": result}] if len(result) > 0 else [],
             "isError": False,
         }
-    return {"content": [{"type": "text", "text": _js_str(result)}], "isError": False}
+    if not isinstance(result, Mapping):
+        return {"content": [{"type": "text", "text": _js_str(result)}], "isError": False}
+    source = result
+    blocks = None
+    if "content" in source:
+        blocks = _normalize_tool_content_blocks(source.get("content"))
+    if blocks is None and isinstance(source.get("text"), str):
+        blocks = _normalize_tool_content_blocks(source["text"])
+    structured_fallback = None
+    if blocks is None:
+        structured_fallback = dict(source)
+        try:
+            text = _json_compact(source)
+        except Exception:
+            text = _js_str(source)
+        blocks = [{"type": "text", "text": text}]
+    envelope: dict[str, Any] = {"content": blocks, "isError": bool(source.get("isError"))}
+    if "structuredContent" in source:
+        envelope["structuredContent"] = source["structuredContent"]
+    elif structured_fallback is not None:
+        envelope["structuredContent"] = structured_fallback
+    if "details" in source:
+        envelope["details"] = source["details"]
+    if "usage" in source:
+        envelope["usage"] = source["usage"]
+    if isinstance(source.get("terminate"), bool):
+        envelope["terminate"] = source["terminate"]
+    if allow_host_meta and "nestedCalls" in source:
+        envelope["nestedCalls"] = source["nestedCalls"]
+    return envelope
+
+
+def _find_extension_tool(extension: "ExtensionState", name: Any) -> Optional[dict]:
+    if not isinstance(name, str) or len(name) == 0:
+        return None
+    exact = extension.tools.get(name)
+    if exact is not None:
+        return exact
+    for tool in extension.tools.values():
+        if tool.get("name") == name:
+            return tool
+    for tool in extension.tools.values():
+        tool_name = tool.get("name")
+        if isinstance(tool_name, str) and (name.endswith(f"__{tool_name}") or name.endswith(f".{tool_name}")):
+            return tool
+    return None
+
+
+def _find_extension_command(extension: "ExtensionState", name: Any) -> Optional[dict]:
+    if not isinstance(name, str) or len(name) == 0:
+        return None
+    direct = extension.commands.get(name)
+    if direct is not None:
+        return direct
+    for command in extension.command_list:
+        if command.get("name") == name:
+            return command
+    match = re.match(r"^(.*?)(?:[:#~](\d+))$", name)
+    if match:
+        base = match.group(1)
+        index = int(match.group(2))
+        matches = [command for command in extension.command_list if command.get("name") == base]
+        if matches:
+            return matches[max(0, min(index - 1, len(matches) - 1))]
+    return None
+
+
+def _command_descriptor_payload(command: Mapping[str, Any]) -> dict:
+    completions = command.get("completions")
+    return {
+        "name": command.get("name"),
+        "description": command["description"] if isinstance(command.get("description"), str) else "",
+        "argument_hint": command["argument_hint"] if isinstance(command.get("argument_hint"), str) else "",
+        "completions": [str(item) for item in completions] if isinstance(completions, list) else [],
+    }
 
 
 def _normalize_command_result(result: Any) -> dict:
@@ -1488,7 +1686,928 @@ def _select_prefetch_renderer(extension: "ExtensionState", payload: Mapping[str,
 
 
 # ---------------------------------------------------------------------------
+# Shared helpers for the extension surface
+
+
+def _required_positional_count(handler: Any) -> int:
+    try:
+        signature = inspect.signature(handler)
+    except (TypeError, ValueError):
+        return 0
+    count = 0
+    for parameter in signature.parameters.values():
+        if parameter.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD):
+            if parameter.default is inspect.Parameter.empty:
+                count += 1
+    return count
+
+
+class _AbortSignal:
+    def __init__(self) -> None:
+        self.aborted = False
+        self.reason: Any = None
+        self.onabort: Any = None
+        self._listeners: list = []
+
+    def add_listener(self, listener: Any) -> None:
+        if callable(listener) and listener not in self._listeners:
+            self._listeners.append(listener)
+
+    addListener = add_listener
+
+    def add_event_listener(self, event_type: str, listener: Any) -> None:
+        if event_type == "abort":
+            self.add_listener(listener)
+
+    addEventListener = add_event_listener
+
+    def remove_listener(self, listener: Any) -> None:
+        if listener in self._listeners:
+            self._listeners.remove(listener)
+
+    removeListener = remove_listener
+
+    def remove_event_listener(self, event_type: str, listener: Any) -> None:
+        if event_type == "abort":
+            self.remove_listener(listener)
+
+    removeEventListener = remove_event_listener
+
+    def throw_if_aborted(self) -> None:
+        if self.aborted:
+            error = RuntimeError("The operation was aborted")
+            error.name = "AbortError"
+            raise error
+
+    throwIfAborted = throw_if_aborted
+
+    def dispatch_event(self, event: Any) -> bool:
+        if not isinstance(event, Mapping) or event.get("type") != "abort":
+            return True
+        for listener in list(self._listeners):
+            try:
+                if callable(listener):
+                    listener(event)
+                elif callable(getattr(listener, "handleEvent", None)):
+                    listener.handleEvent(event)
+            except Exception:
+                pass
+        return True
+
+    dispatchEvent = dispatch_event
+
+    def abort(self, reason: Any = None) -> None:
+        if self.aborted:
+            return
+        self.aborted = True
+        self.reason = reason
+        event = {"type": "abort", "target": self, "currentTarget": self}
+        if callable(self.onabort):
+            try:
+                self.onabort(event)
+            except Exception:
+                pass
+        self.dispatch_event(event)
+
+
+def _create_abort_signal() -> _AbortSignal:
+    return _AbortSignal()
+
+
+def _abort_context_signal(context: Any, reason: Any) -> None:
+    signal = getattr(context, "_abort_signal", None)
+    if signal is not None and callable(getattr(signal, "abort", None)):
+        try:
+            signal.abort(reason)
+        except Exception:
+            pass
+
+
+_ANSI_RESET = "\x1b[0m"
+_ANSI_FG_NAMES = {
+    "black": 30, "red": 31, "green": 32, "yellow": 33, "blue": 34, "magenta": 35,
+    "cyan": 36, "white": 37, "gray": 90, "grey": 90, "brightblack": 90,
+    "brightred": 91, "brightgreen": 92, "brightyellow": 93, "brightblue": 94,
+    "brightmagenta": 95, "brightcyan": 96, "brightwhite": 97,
+}
+_ANSI_BG_NAMES = {
+    "black": 40, "red": 41, "green": 42, "yellow": 43, "blue": 44, "magenta": 45,
+    "cyan": 46, "white": 47, "gray": 100, "grey": 100, "brightblack": 100,
+    "brightred": 101, "brightgreen": 102, "brightyellow": 103, "brightblue": 104,
+    "brightmagenta": 105, "brightcyan": 106, "brightwhite": 107,
+}
+
+
+def _ansi_color_code(color: Any, colors: Mapping[str, Any], background: bool) -> str:
+    value = colors.get(color, color) if isinstance(colors, Mapping) else color
+    if callable(value):
+        try:
+            value = value()
+        except Exception:
+            value = None
+    prefix = "48" if background else "38"
+    fallback = "\x1b[49m" if background else "\x1b[39m"
+    if isinstance(value, str):
+        trimmed = value.strip()
+        if trimmed.startswith("\x1b["):
+            return trimmed
+        match = re.match(r"^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$", trimmed)
+        if match:
+            raw = match.group(1)
+            if len(raw) == 3:
+                raw = "".join(ch + ch for ch in raw)
+            r = int(raw[0:2], 16)
+            g = int(raw[2:4], 16)
+            b = int(raw[4:6], 16)
+            return f"\x1b[{prefix};2;{r};{g};{b}m"
+        match = re.match(r"^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)", trimmed, re.I)
+        if match:
+            r = max(0, min(255, int(match.group(1))))
+            g = max(0, min(255, int(match.group(2))))
+            b = max(0, min(255, int(match.group(3))))
+            return f"\x1b[{prefix};2;{r};{g};{b}m"
+        lower = trimmed.lower()
+        names = _ANSI_BG_NAMES if background else _ANSI_FG_NAMES
+        if lower in names:
+            return f"\x1b[{names[lower]}m"
+        if trimmed.isdigit():
+            return f"\x1b[{prefix};5;{int(trimmed)}m"
+        return fallback
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+        number = int(value)
+        if number > 255:
+            r = (number >> 16) & 255
+            g = (number >> 8) & 255
+            b = number & 255
+            return f"\x1b[{prefix};2;{r};{g};{b}m"
+        return f"\x1b[{prefix};5;{number}m"
+    return fallback
+
+
+class _ThemeObject:
+    def __init__(self, raw: Any = None) -> None:
+        source = raw if isinstance(raw, Mapping) else {}
+        colors = source.get("colors")
+        self.colors = dict(colors) if isinstance(colors, Mapping) else {}
+        self.name = source["name"] if isinstance(source.get("name"), str) else ""
+        self.appearance = "light" if source.get("appearance") == "light" else "dark"
+        self.reset = _ANSI_RESET
+
+    def _wrap(self, open_code: str, close_code: str, text: Any = None) -> str:
+        if text is None:
+            return open_code
+        return f"{open_code}{_js_str(text)}{close_code}"
+
+    def fg(self, color: Any, text: Any = None) -> str:
+        return self._wrap(_ansi_color_code(color, self.colors, False), _ANSI_RESET, text)
+
+    def bg(self, color: Any, text: Any = None) -> str:
+        return self._wrap(_ansi_color_code(color, self.colors, True), _ANSI_RESET, text)
+
+    def bold(self, text: Any = None) -> str:
+        return self._wrap("\x1b[1m", "\x1b[22m", text)
+
+    def dim(self, text: Any = None) -> str:
+        return self._wrap("\x1b[2m", "\x1b[22m", text)
+
+    def italic(self, text: Any = None) -> str:
+        return self._wrap("\x1b[3m", "\x1b[23m", text)
+
+    def underline(self, text: Any = None) -> str:
+        return self._wrap("\x1b[4m", "\x1b[24m", text)
+
+    def strikethrough(self, text: Any = None) -> str:
+        return self._wrap("\x1b[9m", "\x1b[29m", text)
+
+    def reverse(self, text: Any = None) -> str:
+        return self._wrap("\x1b[7m", "\x1b[27m", text)
+
+    def style(self, styles: Any, text: Any = None) -> str:
+        style_codes = {
+            "bold": ("1", "22"), "dim": ("2", "22"), "italic": ("3", "23"),
+            "underline": ("4", "24"), "blink": ("5", "25"), "reverse": ("7", "27"),
+            "inverse": ("7", "27"), "hidden": ("8", "28"), "strikethrough": ("9", "29"),
+        }
+        if isinstance(styles, (list, tuple)):
+            tokens = list(styles)
+        elif isinstance(styles, str):
+            tokens = [token for token in re.split(r"[\s,]+", styles) if token]
+        elif isinstance(styles, Mapping):
+            tokens = [key for key, enabled in styles.items() if enabled]
+        else:
+            tokens = []
+        opens: list[str] = []
+        closes: list[str] = []
+        for token in tokens:
+            if not isinstance(token, str) or len(token) == 0:
+                continue
+            lower = token.lower()
+            if lower.startswith("fg:"):
+                opens.append(_ansi_color_code(token[3:], self.colors, False))
+                closes.append("\x1b[39m")
+            elif lower.startswith("bg:"):
+                opens.append(_ansi_color_code(token[3:], self.colors, True))
+                closes.append("\x1b[49m")
+            elif lower in style_codes:
+                opens.append(f"\x1b[{style_codes[lower][0]}m")
+                closes.append(f"\x1b[{style_codes[lower][1]}m")
+        close_text = "".join(reversed(closes)) or _ANSI_RESET
+        return self._wrap("".join(opens), close_text, text)
+
+    def __getitem__(self, key: str) -> Any:
+        return getattr(self, key)
+
+    def get(self, key: str, default: Any = None) -> Any:
+        return getattr(self, key, default)
+
+    def __await__(self):
+        async def ready():
+            return self
+
+        return ready().__await__()
+
+
+def _create_theme_object(raw: Any) -> _ThemeObject:
+    return _ThemeObject(raw)
+
+
+def _interpolate_secret_env(text: str) -> str:
+    def replace_braced(match: re.Match) -> str:
+        return os.environ.get(match.group(1), "")
+
+    def replace_plain(match: re.Match) -> str:
+        return os.environ.get(match.group(1), "")
+
+    value = re.sub(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}", replace_braced, text)
+    return re.sub(r"\$([A-Za-z_][A-Za-z0-9_]*)", replace_plain, value)
+
+
+def _run_secret_command(command: str, timeout_ms: int = 10000) -> str:
+    completed = subprocess.run(
+        ["/bin/sh", "-c", command],
+        capture_output=True,
+        text=True,
+        timeout=max(1, timeout_ms) / 1000.0,
+        check=False,
+    )
+    if completed.returncode != 0:
+        raise RuntimeError("secret command failed")
+    lines = [line.strip() for line in (completed.stdout or "").splitlines() if line.strip()]
+    if len(lines) != 1 or len(lines[0]) == 0 or len(lines[0]) > 4096:
+        raise RuntimeError("secret command must print one non-empty line")
+    return lines[0]
+
+
+def _resolve_secret_value(value: Any, context: Any, provider: Any) -> str:
+    resolved = value
+    if callable(resolved):
+        resolved = _resolve_result(_invoke_handler(resolved, context, provider))
+    if resolved is None:
+        return ""
+    if not isinstance(resolved, str):
+        return _js_str(resolved)
+    if resolved.startswith("!"):
+        return _run_secret_command(resolved[1:])
+    if "${" in resolved or re.search(r"\$[A-Za-z_]", resolved):
+        return _interpolate_secret_env(resolved)
+    if re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", resolved) and resolved in os.environ:
+        return os.environ[resolved]
+    return resolved
+
+
+def _provider_id_from_payload(root: Any) -> str:
+    if not isinstance(root, Mapping):
+        return ""
+    for key in ("provider", "id", "name"):
+        value = root.get(key)
+        if isinstance(value, str) and len(value) > 0:
+            return value
+    provider = root.get("provider")
+    if isinstance(provider, Mapping) and isinstance(provider.get("id"), str):
+        return provider["id"]
+    return ""
+
+
+def _resolve_provider_auth(extension: "ExtensionState", provider_id: str, context: Any) -> Optional[dict]:
+    definition = extension.providers.get(provider_id)
+    if definition is None:
+        return None
+    source = definition if isinstance(definition, Mapping) else {}
+    api_key_raw = _first_not_none(source, "apiKey", "api_key")
+    api_key = _resolve_secret_value(api_key_raw, context, definition) if api_key_raw is not None else ""
+    raw_headers = source.get("headers")
+    headers: dict[str, str] = {}
+    resolved_headers = raw_headers
+    if callable(raw_headers):
+        resolved_headers = _resolve_result(_invoke_handler(raw_headers, context, definition))
+    if isinstance(resolved_headers, Mapping):
+        for key, value in resolved_headers.items():
+            headers[str(key)] = _resolve_secret_value(value, context, definition)
+    auth_header_raw = _first_not_none(source, "authHeader", "auth_header")
+    auth_header_enabled = auth_header_raw is True or (
+        isinstance(auth_header_raw, str) and len(auth_header_raw) > 0 and auth_header_raw != "false"
+    )
+    if auth_header_enabled and len(api_key) > 0:
+        lower_keys = [key.lower() for key in headers]
+        if "authorization" not in lower_keys:
+            lower = auth_header_raw.lower() if isinstance(auth_header_raw, str) else ""
+            if lower and lower not in ("true", "bearer", "authorization"):
+                headers[auth_header_raw] = api_key
+            else:
+                headers["Authorization"] = f"Bearer {api_key}"
+    return {
+        "provider": provider_id,
+        "baseUrl": source["baseUrl"] if isinstance(source.get("baseUrl"), str) else "",
+        "api": source["api"] if isinstance(source.get("api"), str) else "",
+        "apiKey": api_key,
+        "headers": headers,
+        "authHeader": auth_header_enabled,
+        "configured": len(api_key) > 0 or len(headers) > 0,
+    }
+
+
+def _build_providers_document(extension: "ExtensionState", context: Any) -> dict:
+    providers: dict[str, dict] = {}
+    top_models: list[dict] = []
+    virtual_by_provider: dict[str, list] = {}
+    for model in extension.virtual_models.values():
+        provider = model.get("provider") if isinstance(model, Mapping) else None
+        if not isinstance(provider, str):
+            continue
+        virtual_by_provider.setdefault(provider, []).append(model)
+    for provider_id, definition in extension.providers.items():
+        source = definition if isinstance(definition, Mapping) else {}
+        raw_models = source.get("models")
+        models = list(raw_models) if isinstance(raw_models, (list, tuple)) else []
+        refresh = _first_not_none(source, "refreshModels", "refresh_models")
+        if callable(refresh):
+            try:
+                refreshed = _resolve_result(_invoke_handler(
+                    refresh,
+                    {
+                        "provider": provider_id,
+                        "baseUrl": source.get("baseUrl"),
+                        "api": source.get("api"),
+                        "models": strip_functions(models),
+                    },
+                    context,
+                ))
+                if isinstance(refreshed, (list, tuple)):
+                    models = list(refreshed)
+                elif isinstance(refreshed, Mapping) and isinstance(refreshed.get("models"), (list, tuple)):
+                    models = list(refreshed["models"])
+            except Exception:
+                pass
+        merged: list[dict] = []
+        seen: set[str] = set()
+        for model in [*models, *virtual_by_provider.get(provider_id, [])]:
+            if not isinstance(model, Mapping):
+                continue
+            model_id = model.get("id")
+            key = model_id if isinstance(model_id, str) else _json_compact(strip_functions(dict(model)))
+            if key in seen:
+                continue
+            seen.add(key)
+            merged.append(strip_functions(dict(model)))
+        entry: dict[str, Any] = {}
+        if "baseUrl" in source:
+            entry["baseUrl"] = source["baseUrl"]
+        if "api" in source:
+            entry["api"] = source["api"]
+        entry["models"] = merged
+        providers[provider_id] = entry
+    for provider_id, models in virtual_by_provider.items():
+        if provider_id in extension.providers:
+            continue
+        for model in models:
+            top_models.append(strip_functions(dict(model)))
+    document: dict[str, Any] = {"providers": providers}
+    if top_models:
+        document["models"] = top_models
+    return document
+
+
+def _run_provider_login(extension: "ExtensionState", context: Any, payload: Any) -> dict:
+    root = payload if isinstance(payload, Mapping) else {}
+    provider_id = _provider_id_from_payload(root)
+    definition = extension.providers.get(provider_id)
+    if definition is None:
+        raise RuntimeError(f"unknown provider: {provider_id}")
+    source = definition if isinstance(definition, Mapping) else {}
+    oauth = source.get("oauth")
+    handler = None
+    if isinstance(oauth, Mapping) and callable(oauth.get("login")):
+        handler = oauth["login"]
+    elif callable(oauth):
+        handler = oauth
+    elif callable(source.get("login")):
+        handler = source["login"]
+    if not callable(handler):
+        raise RuntimeError(f"provider {provider_id} does not support login")
+    receiver = oauth if isinstance(oauth, Mapping) and oauth.get("login") is handler else definition
+    required = _required_positional_count(handler)
+    if required == 0:
+        result = _resolve_result(handler())
+    elif required == 1:
+        result = _resolve_result(_invoke_handler(handler, context))
+    else:
+        result = _resolve_result(_invoke_handler(handler, root, context, {"provider": provider_id}))
+    if result is None:
+        return {"status": "ok", "provider": provider_id}
+    if isinstance(result, str):
+        return {"status": "ok", "provider": provider_id, "value": result}
+    if isinstance(result, Mapping):
+        output = {"provider": provider_id, **dict(result)}
+        output.pop("ok", None)
+        return output
+    return {"status": "ok", "provider": provider_id, "value": result}
+
+
+def _collect_stream_items(result: Any) -> list:
+    if hasattr(result, "__aiter__"):
+        async def collect() -> list:
+            items = []
+            async for item in result:
+                items.append(item)
+            return items
+        return _resolve_result(collect())
+    if hasattr(result, "__iter__"):
+        return list(result)
+    return [result]
+
+
+def _stream_provider_response(session: "ExtensionSession", message: Mapping[str, Any], extension: "ExtensionState", payload: Any, context: Any) -> Any:
+    root = payload if isinstance(payload, Mapping) else {}
+    provider_id = _provider_id_from_payload(root)
+    definition = extension.providers.get(provider_id)
+    if definition is None:
+        raise RuntimeError(f"unknown provider: {provider_id}")
+    source = definition if isinstance(definition, Mapping) else {}
+    handler = _first_not_none(source, "streamSimple", "stream_simple", "stream", "complete")
+    if not callable(handler):
+        raise RuntimeError(f"provider {provider_id} does not implement streamSimple")
+    model_value = root.get("model") if root.get("model") is not None else root.get("modelId", "")
+    if isinstance(model_value, Mapping):
+        model = strip_functions(dict(model_value))
+    else:
+        model = {"id": _js_str(model_value), "name": _js_str(model_value), "provider": provider_id}
+    request_context = root.get("context")
+    if request_context is None:
+        request_context = root.get("request")
+    if request_context is None:
+        request_context = {
+            "messages": root.get("messages") if isinstance(root.get("messages"), (list, tuple)) else [],
+            "system": root.get("system"),
+            "tools": root.get("tools"),
+        }
+    options = root.get("options") if root.get("options") is not None else root
+    result = _resolve_result(_invoke_handler(handler, model, request_context, options, context))
+    if result is None:
+        return ""
+    if isinstance(result, (str, bytes, Mapping)):
+        return result.decode("utf-8", "replace") if isinstance(result, bytes) else result
+    is_iterable = hasattr(result, "__iter__") or hasattr(result, "__aiter__")
+    if not is_iterable:
+        return result
+    items = _collect_stream_items(result)
+    message_id = message.get("id")
+    if not _is_int(message_id) or message_id <= 0:
+        return ""
+    seq = 0
+    pending: Optional[str] = None
+    for item in items:
+        text = item if isinstance(item, str) else f"{_json_compact(item)}\n"
+        if pending is not None:
+            if not session.stream(message_id, seq, pending, False):
+                return _RESPONSE_HANDLED
+            seq += 1
+            if seq >= MAX_STREAM_CHUNKS - 1:
+                break
+        pending = text
+    session.stream(message_id, seq, "" if pending is None else pending, True)
+    return _RESPONSE_HANDLED
+
+
+def _dialog_options_payload(options: Any) -> dict:
+    opts = options if isinstance(options, Mapping) else {}
+    payload: dict[str, Any] = {}
+    timeout = _first_not_none(opts, "timeout_ms", "timeout")
+    if isinstance(timeout, (int, float)) and not isinstance(timeout, bool) and math.isfinite(timeout) and timeout >= 0:
+        payload["timeout_ms"] = int(math.floor(timeout))
+    blocked = _first_not_none(opts, "blocked_kind", "blockedKind")
+    if isinstance(blocked, str) and len(blocked) > 0:
+        payload["blocked_kind"] = blocked
+    return payload
+
+
+def _callback_timeout_option(options: Any) -> Optional[dict]:
+    opts = options if isinstance(options, Mapping) else {}
+    timeout = _first_not_none(opts, "timeout_ms", "timeout")
+    if not isinstance(timeout, (int, float)) or isinstance(timeout, bool) or not math.isfinite(timeout) or timeout <= 0:
+        return None
+    return {"timeout_ms": max(30000, int(math.floor(timeout)) + 5000)}
+
+
+def _abortable_ui_callback(session: "ExtensionSession", operation: str, payload: Any, options: Any, fallback: Any) -> Any:
+    opts = options if isinstance(options, Mapping) else {}
+    fallback_value = fallback() if callable(fallback) else fallback
+    signal = opts.get("signal")
+    if signal is not None and getattr(signal, "aborted", False):
+        return _awaitable_value(fallback_value)
+    response = session.callback("ui", operation, payload, _callback_timeout_option(opts))
+    if signal is not None and getattr(signal, "aborted", False):
+        return _awaitable_value(fallback_value)
+    if not response.ok:
+        raise RuntimeError(response.error or "extension UI callback failed")
+    parsed = _parse_json_or(response.payload, None)
+    return _awaitable_value(response.payload if parsed is None else parsed)
+
+
+def _normalize_custom_ui_document(source: Any, extension: "ExtensionState", context: Any) -> Any:
+    if callable(source):
+        resolved = _resolve_result(_invoke_handler(source, context))
+        return _normalize_custom_ui_document(resolved, extension, context)
+    if isinstance(source, str):
+        return _ensure_ui_document(source, "component", {}, extension)
+    if isinstance(source, Mapping):
+        try:
+            doc = _clone_json(dict(source))
+        except Exception:
+            doc = strip_functions(dict(source))
+        if not isinstance(doc, dict):
+            doc = {}
+        return _ensure_ui_document(doc, "component", {}, extension)
+    return {"version": 1, "kind": "component", "id": "comp1", "title": "", "text": "", "children": []}
+
+
+def _wait_payload_from(options: Any) -> dict:
+    opts = options if isinstance(options, Mapping) else {}
+    wait = _first_not_none(opts, "wait_ms", "waitMs")
+    if not isinstance(wait, (int, float)) or isinstance(wait, bool) or not math.isfinite(wait) or wait < 0:
+        return {}
+    return {"wait_ms": min(int(math.floor(wait)), MAX_ACTION_WAIT_MS)}
+
+
+def _build_message_payload(message: Any, options: Any = None) -> dict:
+    opts = options if isinstance(options, Mapping) else {}
+    body: dict[str, Any] = {}
+    if isinstance(message, str):
+        body["content"] = message
+    elif isinstance(message, (list, tuple)):
+        body["content"] = list(message)
+    elif isinstance(message, Mapping):
+        body = dict(message)
+        if "content" not in body and isinstance(body.get("text"), str):
+            body["content"] = body["text"]
+            body.pop("text", None)
+    else:
+        body["content"] = _string_or_empty(message)
+    for key in ("deliverAs", "triggerTurn", "display", "details", "customType", "expandPromptTemplates", "images"):
+        if key in opts and opts[key] is not None:
+            body[key] = opts[key]
+    wait = _wait_payload_from(opts)
+    if "wait_ms" in wait:
+        body["wait_ms"] = wait["wait_ms"]
+    return body
+
+
+def _require_extension_session(extension: "ExtensionState") -> "ExtensionSession":
+    session = extension._session
+    if session is None or getattr(session, "closed", False):
+        raise RuntimeError("extension session is not active")
+    return session
+
+
+def _extension_action_invoke(extension: "ExtensionState", operation: str, payload: Any = None) -> Any:
+    session = _require_extension_session(extension)
+    return session.context.action.invoke(operation, payload if payload is not None else {})
+
+
+def _action_succeeded(response: Any) -> bool:
+    if not isinstance(response, Mapping):
+        return False
+    if response.get("status") == "ok":
+        if response.get("result") is False:
+            return False
+        result = response.get("result")
+        if isinstance(result, Mapping) and result.get("success") is False:
+            return False
+        return True
+    if response.get("status") == "queued":
+        return True
+    return False
+
+
+def _extension_exec(extension: "ExtensionState", command: Any, args: Any = None, options: Any = None) -> dict:
+    session = _require_extension_session(extension)
+    command_text = command
+    arg_list = [] if args is None else args
+    opts = {} if options is None else options
+    if isinstance(command, (list, tuple)):
+        command_text = command[0] if len(command) > 0 else ""
+        arg_list = list(command[1:])
+        if isinstance(args, Mapping):
+            opts = args
+    elif isinstance(args, Mapping):
+        opts = args
+        arg_list = []
+    if isinstance(arg_list, str):
+        arg_list = [arg_list]
+    if not isinstance(arg_list, (list, tuple)):
+        arg_list = []
+    source = opts if isinstance(opts, Mapping) else {}
+    payload: dict[str, Any] = {
+        "command": _string_or_empty(command_text),
+        "args": [str(item) for item in arg_list],
+    }
+    if isinstance(source.get("cwd"), str) and len(source["cwd"]) > 0:
+        payload["cwd"] = source["cwd"]
+    timeout = _first_not_none(source, "timeout_ms", "timeout")
+    if isinstance(timeout, (int, float)) and not isinstance(timeout, bool) and math.isfinite(timeout) and timeout > 0:
+        payload["timeout_ms"] = max(1, min(60000, int(math.floor(timeout))))
+    max_buffer = _first_not_none(source, "max_buffer", "maxBuffer")
+    if isinstance(max_buffer, (int, float)) and not isinstance(max_buffer, bool) and math.isfinite(max_buffer) and max_buffer > 0:
+        payload["max_buffer"] = max(1, min(1048576, int(math.floor(max_buffer))))
+    aborted_result = {"stdout": "", "stderr": "aborted", "code": 130, "killed": True, "truncated": False}
+    signal = source.get("signal")
+    if signal is not None and getattr(signal, "aborted", False):
+        return _awaitable_value(aborted_result)
+    call_options = _callback_timeout_option({"timeout_ms": payload["timeout_ms"]}) if "timeout_ms" in payload else None
+    response = session.callback("context", "process.exec", payload, call_options)
+    if signal is not None and getattr(signal, "aborted", False):
+        return _awaitable_value(aborted_result)
+    if not response.ok:
+        raise RuntimeError(response.error or "process.exec failed")
+    parsed = _parse_json_or(response.payload, {})
+    result = parsed if isinstance(parsed, Mapping) else {}
+    return _awaitable_value({
+        "stdout": result["stdout"] if isinstance(result.get("stdout"), str) else "",
+        "stderr": result["stderr"] if isinstance(result.get("stderr"), str) else "",
+        "code": result["code"] if _is_int(result.get("code")) else 0,
+        "killed": bool(result.get("killed")),
+        "truncated": bool(result.get("truncated")),
+    })
+
+
+_MISSING = object()
+
+
+def _callback_json(session: "ExtensionSession", capability: str, operation: str, payload: Any = None, options: Any = None) -> Any:
+    response = session.callback(capability, operation, payload if payload is not None else {}, options)
+    if not response.ok:
+        raise RuntimeError(response.error or f"{capability}/{operation} failed")
+    parsed = _parse_json_or(response.payload, _MISSING)
+    return _awaitable_value(response.payload if parsed is _MISSING else parsed)
+
+
+class _CallableBool:
+    def __init__(self, value: bool, query: Any = None) -> None:
+        self._value = bool(value)
+        self._query = query
+
+    def __bool__(self) -> bool:
+        return self._value
+
+    def __eq__(self, other: Any) -> bool:
+        return self._value == other
+
+    def __ne__(self, other: Any) -> bool:
+        return self._value != other
+
+    def __call__(self) -> bool:
+        if callable(self._query):
+            return bool(self._query())
+        return self._value
+
+    def __repr__(self) -> str:
+        return repr(self._value)
+
+
+def _model_request_payload(args: tuple) -> dict:
+    if len(args) == 1 and isinstance(args[0], Mapping):
+        return strip_functions(dict(args[0]))
+    if len(args) == 0:
+        return {}
+    first = args[0]
+    if isinstance(first, (str, int, float)) and not isinstance(first, bool):
+        payload: dict[str, Any] = {"model": _js_str(first)}
+        if len(args) > 1 and args[1] is not None:
+            payload["messages"] = strip_functions(args[1])
+        if len(args) > 2 and args[2] is not None:
+            payload["options"] = strip_functions(args[2])
+        return payload
+    if isinstance(first, Mapping):
+        payload = {"model": strip_functions(dict(first))}
+        if len(args) > 1 and args[1] is not None:
+            payload["messages"] = strip_functions(args[1])
+        if len(args) > 2 and args[2] is not None:
+            payload["options"] = strip_functions(args[2])
+        return payload
+    return {}
+
+
+def _tool_renderer_result_to_document(result: Any, payload: Any, context: Any, meta: Any) -> Any:
+    result = _resolve_result(result)
+    if result is None:
+        return None
+    if callable(result):
+        return _tool_renderer_result_to_document(_resolve_result(_invoke_handler(result, payload, context, meta)), payload, context, meta)
+    if isinstance(result, str):
+        return result
+    if not isinstance(result, Mapping):
+        return None
+    handler = _first_not_none(result, "render", "handler", "execute")
+    if callable(handler):
+        return _resolve_result(_invoke_handler(handler, payload, context, meta))
+    if "document" in result:
+        cloned = _clone_json_safe(result["document"])
+        return cloned if cloned is not None else result["document"]
+    if "doc" in result:
+        cloned = _clone_json_safe(result["doc"])
+        return cloned if cloned is not None else result["doc"]
+    if _is_ui_document_object(result):
+        return result
+    return None
+
+
+def _resolve_tool_renderer(extension: "ExtensionState", tool_name: Any, payload: Any, context: Any, meta: Any) -> Any:
+    if not extension.tool_renderers:
+        return None
+    def invoke(index: int, name: Any) -> Any:
+        if index < 0:
+            return None
+        resolver = extension.tool_renderers[index]
+        def next_resolver(next_name: Any = None) -> Any:
+            chosen = next_name if isinstance(next_name, str) and len(next_name) > 0 else name
+            return invoke(index - 1, chosen)
+        try:
+            return _resolve_result(_invoke_handler(resolver, name if isinstance(name, str) else tool_name, next_resolver))
+        except Exception:
+            return None
+    result = invoke(len(extension.tool_renderers) - 1, tool_name)
+    return _tool_renderer_result_to_document(result, payload, context, meta)
+
+
+def _autocomplete_lines(payload: Mapping[str, Any]) -> list[str]:
+    lines = payload.get("lines")
+    if isinstance(lines, (list, tuple)):
+        return [str(item) for item in lines]
+    if isinstance(lines, str):
+        return lines.split("\n")
+    return []
+
+
+def _autocomplete_cursor(payload: Mapping[str, Any]) -> tuple[list[str], int, int]:
+    lines = _autocomplete_lines(payload)
+    line = payload.get("line")
+    if not _is_int(line):
+        line = payload.get("cursorLine")
+    if not _is_int(line):
+        line = 0
+    col = payload.get("col")
+    if not _is_int(col):
+        col = payload.get("cursorCol")
+    if not _is_int(col):
+        col = 0
+    return lines, line, col
+
+
+def _autocomplete_prefix(lines: list[str], line: int, col: int) -> str:
+    text = lines[line] if 0 <= line < len(lines) and isinstance(lines[line], str) else ""
+    return text[: max(0, min(col, len(text)))]
+
+
+def _dispatch_autocomplete(extension: "ExtensionState", payload: Mapping[str, Any], context: Any) -> Any:
+    lines, line, col = _autocomplete_cursor(payload)
+    for entry in reversed(extension.autocomplete_providers):
+        provider = entry.get("provider") if isinstance(entry, Mapping) else None
+        if provider is None:
+            continue
+        if callable(provider) and not isinstance(provider, Mapping):
+            handler = provider
+            receiver = None
+        elif isinstance(provider, Mapping):
+            handler = _first_not_none(provider, "getSuggestions", "autocomplete", "getCompletions", "complete")
+            receiver = provider
+        else:
+            handler = _first_not_none(provider, "getSuggestions", "autocomplete", "getCompletions", "complete")
+            receiver = provider
+        if not callable(handler):
+            continue
+        try:
+            result = _resolve_result(_invoke_handler(handler, lines, line, col, context))
+        except Exception:
+            continue
+        if result is None:
+            continue
+        items = None
+        prefix = None
+        if isinstance(result, (list, tuple)):
+            items = list(result)
+        elif isinstance(result, Mapping):
+            if isinstance(result.get("items"), (list, tuple)):
+                items = list(result["items"])
+            elif isinstance(result.get("completions"), (list, tuple)):
+                items = list(result["completions"])
+            if isinstance(result.get("prefix"), str):
+                prefix = result["prefix"]
+        if not isinstance(items, list):
+            continue
+        return {"prefix": prefix if prefix is not None else _autocomplete_prefix(lines, line, col), "items": items}
+    return None
+
+
+def _dispatch_apply_completion(extension: "ExtensionState", payload: Mapping[str, Any], context: Any) -> dict:
+    lines, line, col = _autocomplete_cursor(payload)
+    item = payload.get("item")
+    prefix = payload["prefix"] if isinstance(payload.get("prefix"), str) else ""
+    for entry in reversed(extension.autocomplete_providers):
+        provider = entry.get("provider") if isinstance(entry, Mapping) else None
+        if provider is None:
+            continue
+        handler = _first_not_none(provider, "applyCompletion", "apply", "applyCompletionItem")
+        if not callable(handler):
+            continue
+        try:
+            result = _resolve_result(_invoke_handler(handler, lines, line, col, item, prefix, context))
+        except Exception:
+            continue
+        if result is None:
+            continue
+        if isinstance(result, (list, tuple)) and len(result) >= 3:
+            return {"lines": result[0], "line": result[1], "col": result[2]}
+        if isinstance(result, Mapping) and isinstance(result.get("lines"), (list, tuple)):
+            return {
+                "lines": list(result["lines"]),
+                "line": result["line"] if _is_int(result.get("line")) else line,
+                "col": result["col"] if _is_int(result.get("col")) else col,
+            }
+        if isinstance(result, Mapping) and isinstance(result.get("text"), str):
+            next_lines = list(lines)
+            if 0 <= line < len(next_lines):
+                next_lines[line] = result["text"]
+            return {
+                "lines": next_lines,
+                "line": line,
+                "col": result["col"] if _is_int(result.get("col")) else col,
+            }
+    return {"lines": lines, "line": line, "col": col}
+
+
+def _dispatch_should_trigger_file_completion(extension: "ExtensionState", payload: Mapping[str, Any], context: Any) -> dict:
+    lines, line, col = _autocomplete_cursor(payload)
+    for entry in reversed(extension.autocomplete_providers):
+        provider = entry.get("provider") if isinstance(entry, Mapping) else None
+        if provider is None:
+            continue
+        handler = _first_not_none(provider, "shouldTriggerFileCompletion", "shouldTrigger")
+        if not callable(handler):
+            continue
+        try:
+            result = _resolve_result(_invoke_handler(handler, lines, line, col, context))
+        except Exception:
+            continue
+        if isinstance(result, bool):
+            return {"bool": result}
+        if isinstance(result, Mapping):
+            if isinstance(result.get("bool"), bool):
+                return {"bool": result["bool"]}
+            if isinstance(result.get("trigger"), bool):
+                return {"bool": result["trigger"]}
+    return {"bool": True}
+
+
+def _mcp_declaration_payload(entry: Mapping[str, Any]) -> dict:
+    payload = _registry_mcp_payload(entry)
+    if isinstance(entry.get("name"), str):
+        payload["name"] = entry["name"]
+    return payload
+
+
+# ---------------------------------------------------------------------------
 # Extension definition state
+
+
+class _Unsubscribe:
+    def __init__(self, target: Any, remove: Any) -> None:
+        self._target = target
+        self._remove = remove
+        self._active = True
+
+    def __call__(self) -> bool:
+        if self._active:
+            self._active = False
+            try:
+                self._remove()
+            except Exception:
+                pass
+        return True
+
+    def unsubscribe(self) -> bool:
+        return self()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._target, name)
 
 
 class _ExtensionEvents:
@@ -1518,10 +2637,15 @@ class ExtensionState:
         self.explicit_capabilities = False
         self.tools: dict[str, dict] = {}
         self.commands: dict[str, dict] = {}
+        self.command_list: list[dict] = []
         self.providers: dict[str, dict] = {}
         self.mcp_servers: list[dict] = []
         self.renderers: list[dict] = []
+        self.tool_renderers: list = []
         self.shortcuts: list[dict] = []
+        self.virtual_models: dict[str, dict] = {}
+        self.autocomplete_providers: list[dict] = []
+        self.terminal_input_handlers: list = []
         self.hooks: dict[str, list] = {}
         self.tick_handlers: list = []
         self.custom_handlers: dict[str, Any] = {}
@@ -1579,20 +2703,55 @@ class ExtensionState:
         self.explicit_capabilities = value
 
     @property
+    def commandList(self) -> list:
+        return self.command_list
+
+    @property
+    def toolRenderers(self) -> list:
+        return self.tool_renderers
+
+    @property
+    def virtualModels(self) -> dict:
+        return self.virtual_models
+
+    @property
+    def autocompleteProviders(self) -> list:
+        return self.autocomplete_providers
+
+    @property
+    def terminalInputHandlers(self) -> list:
+        return self.terminal_input_handlers
+
+    @property
     def __harnessExtension(self) -> bool:
         return True
 
-    def on(self, event: Any, handler: Any) -> "ExtensionState":
-        if isinstance(event, (list, tuple)):
-            for item in event:
-                self.on(item, handler)
-            return self
+    def on(self, event: Any, handler: Any) -> "_Unsubscribe":
+        events = list(event) if isinstance(event, (list, tuple)) else [event]
         handlers = list(handler) if isinstance(handler, (list, tuple)) else [handler]
         if len(handlers) == 0 or any(not callable(item) for item in handlers):
             raise TypeError("extension event handler must be a function")
-        key = normalize_event_name(event)
-        self.hooks.setdefault(key, []).extend(handlers)
-        return self
+        registrations: list[tuple[str, Any]] = []
+        for item in events:
+            key = normalize_event_name(item)
+            target = self.hooks.setdefault(key, [])
+            for fn in handlers:
+                target.append(fn)
+                registrations.append((key, fn))
+
+        def remove() -> None:
+            for key, fn in registrations:
+                target = self.hooks.get(key)
+                if target is None:
+                    continue
+                for index, existing in enumerate(target):
+                    if existing is fn:
+                        del target[index]
+                        break
+                if not target:
+                    self.hooks.pop(key, None)
+
+        return _Unsubscribe(self, remove)
 
     def on_tick(self, handler: Any) -> "ExtensionState":
         if not callable(handler):
@@ -1610,23 +2769,7 @@ class ExtensionState:
         return self
 
     def register_tool(self, name_or_definition: Any, maybe_execute: Any = None) -> "ExtensionState":
-        if isinstance(name_or_definition, str):
-            if callable(maybe_execute):
-                definition = {"name": name_or_definition, "execute": maybe_execute}
-            elif isinstance(maybe_execute, Mapping):
-                definition = {"name": name_or_definition, **maybe_execute}
-            else:
-                definition = {"name": name_or_definition}
-        elif isinstance(name_or_definition, Mapping):
-            definition = dict(name_or_definition)
-        else:
-            raise TypeError("invalid tool definition")
-        if not _is_token(definition.get("name")):
-            raise ValueError("invalid extension tool name")
-        if not isinstance(definition.get("description"), str):
-            definition["description"] = ""
-        parameters = _first_not_none(definition, "parameters", "inputSchema", "schema")
-        definition["parameters"] = dict(parameters) if isinstance(parameters, Mapping) else _default_tool_parameters()
+        definition = _normalize_tool_definition(name_or_definition, maybe_execute)
         self.tools[definition["name"]] = definition
         return self
 
@@ -1655,7 +2798,13 @@ class ExtensionState:
         if not isinstance(definition.get("argument_hint"), str):
             definition["argument_hint"] = ""
         if not isinstance(definition.get("completions"), list):
-            definition["completions"] = []
+            argument_completions = definition.get("argumentCompletions")
+            definition["completions"] = list(argument_completions) if isinstance(argument_completions, (list, tuple)) else []
+        if not callable(definition.get("getArgumentCompletions")):
+            alias = _first_not_none(definition, "get_argument_completions", "argumentCompletions")
+            if callable(alias):
+                definition["getArgumentCompletions"] = alias
+        self.command_list.append(definition)
         self.commands[name] = definition
         return self
 
@@ -1677,16 +2826,139 @@ class ExtensionState:
 
     registerProvider = register_provider
 
-    def register_mcp_server(self, definition: Any) -> "ExtensionState":
-        if not isinstance(definition, Mapping):
+    def unregister_provider(self, name: Any) -> bool:
+        if not _is_token(name, 128):
+            raise ValueError("invalid extension provider id")
+        self.providers.pop(name, None)
+        session = self._session
+        if session is None or getattr(session, "closed", False):
+            return False
+        try:
+            response = session.callback("providers", "unregister", {"name": name})
+            return bool(response.ok)
+        except Exception:
+            return False
+
+    unregisterProvider = unregister_provider
+
+    def register_virtual_model(self, definition_or_id: Any, maybe_definition: Any = None) -> "ExtensionState":
+        if isinstance(definition_or_id, str):
+            definition = {"id": definition_or_id, **(dict(maybe_definition) if isinstance(maybe_definition, Mapping) else {})}
+        elif isinstance(definition_or_id, Mapping):
+            definition = dict(definition_or_id)
+        else:
+            raise TypeError("invalid virtual model definition")
+        model_id = _first_not_none(definition, "id", "model", "name")
+        if not _is_token(model_id, 128):
+            raise ValueError("invalid virtual model id")
+        provider = _first_not_none(definition, "provider", "providerId", "provider_id") or self.extension_id or "virtual"
+        if not _is_token(provider, 128):
+            raise ValueError("invalid virtual model provider")
+        model = {**strip_functions(definition), "id": model_id, "provider": provider, "type": "virtual"}
+        if not isinstance(model.get("name"), str) or len(model["name"]) == 0:
+            model["name"] = model_id
+        self.virtual_models[f"{provider}:{model_id}"] = model
+        provider_definition = self.providers.get(provider)
+        if provider_definition is not None:
+            models = provider_definition.get("models")
+            if not isinstance(models, list):
+                models = []
+                provider_definition["models"] = models
+            replaced = False
+            for index, item in enumerate(models):
+                if isinstance(item, Mapping) and (item.get("id") == model_id or item.get("model") == model_id):
+                    models[index] = model
+                    replaced = True
+                    break
+            if not replaced:
+                models.append(model)
+        return self
+
+    registerVirtualModel = register_virtual_model
+
+    def unregister_virtual_model(self, definition_or_id: Any, maybe_id: Any = None) -> bool:
+        provider = None
+        model_id = None
+        if isinstance(definition_or_id, str):
+            if isinstance(maybe_id, str):
+                provider = definition_or_id
+                model_id = maybe_id
+            else:
+                model_id = definition_or_id
+        elif isinstance(definition_or_id, Mapping):
+            provider = _first_not_none(definition_or_id, "provider", "providerId")
+            model_id = _first_not_none(definition_or_id, "id", "model")
+        if not isinstance(model_id, str) or len(model_id) == 0:
+            return False
+        removed = False
+        for key, model in list(self.virtual_models.items()):
+            if model.get("id") != model_id:
+                continue
+            if provider and model.get("provider") != provider:
+                continue
+            self.virtual_models.pop(key, None)
+            removed = True
+            provider_definition = self.providers.get(model.get("provider"))
+            if provider_definition is not None and isinstance(provider_definition.get("models"), list):
+                provider_definition["models"] = [
+                    item for item in provider_definition["models"]
+                    if not (isinstance(item, Mapping) and (item.get("id") == model_id or item.get("model") == model_id))
+                ]
+        return removed
+
+    unregisterVirtualModel = unregister_virtual_model
+
+    def register_mcp_server(self, definition: Any, maybe_definition: Any = None) -> "ExtensionState":
+        if isinstance(definition, str):
+            entry = {"name": definition, **(dict(maybe_definition) if isinstance(maybe_definition, Mapping) else {})}
+        elif isinstance(definition, Mapping):
+            entry = dict(definition)
+        else:
             raise TypeError("invalid MCP server definition")
-        entry = dict(definition)
         if not _is_token(entry.get("name"), 128):
             raise ValueError("invalid MCP server name")
-        self.mcp_servers.append(entry)
+        replaced = False
+        for index, server in enumerate(self.mcp_servers):
+            if server.get("name") == entry.get("name"):
+                self.mcp_servers[index] = entry
+                replaced = True
+                break
+        if not replaced:
+            self.mcp_servers.append(entry)
+        session = self._session
+        if session is not None and not getattr(session, "closed", False):
+            session.notify("mcp.register", _mcp_declaration_payload(entry))
         return self
 
     registerMcpServer = register_mcp_server
+
+    def unregister_mcp_server(self, name: Any) -> bool:
+        if not _is_token(name, 128):
+            raise ValueError("invalid MCP server name")
+        before = len(self.mcp_servers)
+        self.mcp_servers = [server for server in self.mcp_servers if server.get("name") != name]
+        removed = len(self.mcp_servers) != before
+        session = self._session
+        if session is not None and not getattr(session, "closed", False):
+            session.notify("mcp.unregister", {"name": name})
+        return removed
+
+    unregisterMcpServer = unregister_mcp_server
+
+    def get_mcp_servers(self) -> Any:
+        session = self._session
+        if session is not None and not getattr(session, "closed", False):
+            try:
+                parsed = _callback_json(session, "mcp", "getMcpServers", {})
+                if isinstance(parsed, (list, tuple)):
+                    return _awaitable_value(list(parsed))
+                if isinstance(parsed, Mapping) and isinstance(parsed.get("servers"), (list, tuple)):
+                    return _awaitable_value(list(parsed["servers"]))
+            except Exception:
+                pass
+        return _awaitable_value([strip_functions(dict(server)) for server in self.mcp_servers])
+
+    getMcpServers = get_mcp_servers
 
     def register_renderer(self, definition: Any) -> "ExtensionState":
         if not isinstance(definition, Mapping):
@@ -1699,10 +2971,25 @@ class ExtensionState:
 
     registerRenderer = register_renderer
 
-    def register_shortcut(self, definition: Any) -> "ExtensionState":
-        if not isinstance(definition, Mapping):
+    def register_tool_renderer(self, resolver: Any) -> "ExtensionState":
+        if not callable(resolver):
+            raise TypeError("tool renderer resolver must be a function")
+        self.tool_renderers.append(resolver)
+        return self
+
+    registerToolRenderer = register_tool_renderer
+
+    def register_shortcut(self, definition: Any, maybe_options: Any = None) -> "ExtensionState":
+        if isinstance(definition, str):
+            entry = {"chord": definition, **(dict(maybe_options) if isinstance(maybe_options, Mapping) else {})}
+        elif isinstance(definition, Mapping):
+            entry = dict(definition)
+        else:
             raise TypeError("invalid shortcut definition")
-        self.shortcuts.append(dict(definition))
+        self.shortcuts.append(entry)
+        name = _first_not_none(entry, "name", "id", "chord")
+        if _is_token(name, 128):
+            _queue_host_registration(self, "shortcut", name, _registry_shortcut_payload(entry))
         return self
 
     registerShortcut = register_shortcut
@@ -1764,6 +3051,177 @@ class ExtensionState:
 
     getPendingNamespaces = get_pending_namespaces
 
+    def get_commands(self) -> list[dict]:
+        return [_command_descriptor_payload(command) for command in self.command_list]
+
+    getCommands = get_commands
+
+    def send_message(self, message: Any, options: Any = None) -> Any:
+        return _extension_action_invoke(self, "session.message", _build_message_payload(message, options or {}))
+
+    sendMessage = send_message
+
+    def send_user_message(self, content: Any, options: Any = None) -> Any:
+        opts = dict(options) if isinstance(options, Mapping) else {}
+        if "expandPromptTemplates" not in opts:
+            opts["expandPromptTemplates"] = False
+        return _extension_action_invoke(self, "session.message", _build_message_payload(content, opts))
+
+    sendUserMessage = send_user_message
+
+    def append_entry(self, custom_type: Any, data: Any = None) -> Any:
+        if isinstance(custom_type, Mapping) and data is None:
+            payload = {
+                "type": _first_not_none(custom_type, "type", "customType"),
+                "data": custom_type.get("data"),
+            }
+        else:
+            payload = {"type": _string_or_empty(custom_type), "data": data}
+        return _extension_action_invoke(self, "session.appendEntry", payload)
+
+    appendEntry = append_entry
+
+    def append_usage(self, record: Any = None) -> Any:
+        payload = dict(record) if isinstance(record, Mapping) else {}
+        return _extension_action_invoke(self, "session.appendUsage", payload)
+
+    appendUsage = append_usage
+
+    def set_session_name(self, name: Any, options: Any = None) -> Any:
+        payload = {"name": _string_or_empty(name), **_wait_payload_from(options or {})}
+        return _extension_action_invoke(self, "session.setName", payload)
+
+    setSessionName = set_session_name
+
+    def get_session_name(self) -> Any:
+        session = _require_extension_session(self)
+        parsed = _callback_json(session, "session", "getSessionName", {})
+        if isinstance(parsed, str):
+            return parsed
+        if isinstance(parsed, Mapping):
+            return _awaitable_value(parsed.get("sessionName") or parsed.get("name") or "")
+        return _awaitable_value("")
+
+    getSessionName = get_session_name
+
+    def set_label(self, entry_id: Any, label: Any = None, options: Any = None) -> Any:
+        if isinstance(entry_id, Mapping) and label is None:
+            payload = dict(entry_id)
+        else:
+            payload = {"entry": _string_or_empty(entry_id)}
+            if label is not None:
+                payload["label"] = _string_or_empty(label)
+            payload.update(_wait_payload_from(options or {}))
+        return _extension_action_invoke(self, "session.label", payload)
+
+    setLabel = set_label
+
+    def exec(self, command: Any, args: Any = None, options: Any = None) -> Any:
+        return _extension_exec(self, command, [] if args is None else args, {} if options is None else options)
+
+    def get_active_tools(self) -> Any:
+        session = _require_extension_session(self)
+        parsed = _callback_json(session, "tools", "getActiveTools", {})
+        if isinstance(parsed, (list, tuple)):
+            return _awaitable_value(list(parsed))
+        if isinstance(parsed, Mapping) and isinstance(parsed.get("tools"), (list, tuple)):
+            return _awaitable_value(list(parsed["tools"]))
+        return _awaitable_value([])
+
+    getActiveTools = get_active_tools
+
+    def get_all_tools(self) -> Any:
+        session = _require_extension_session(self)
+        parsed = _callback_json(session, "tools", "listTools", {})
+        if isinstance(parsed, (list, tuple)):
+            return _awaitable_value(list(parsed))
+        if isinstance(parsed, Mapping) and isinstance(parsed.get("tools"), (list, tuple)):
+            return _awaitable_value(list(parsed["tools"]))
+        return _awaitable_value([])
+
+    get_all_tools_alias = get_all_tools
+    getTools = get_all_tools
+    getAllTools = get_all_tools
+
+    def set_active_tools(self, active_or_options: Any, inactive: Any = None, options: Any = None) -> Any:
+        payload: dict[str, Any] = {}
+        if isinstance(active_or_options, (list, tuple)):
+            payload["active"] = [str(item) for item in active_or_options]
+        elif isinstance(active_or_options, str):
+            payload["active"] = [active_or_options]
+        elif isinstance(active_or_options, Mapping):
+            payload = dict(active_or_options)
+            if isinstance(payload.get("active"), (list, tuple)):
+                payload["active"] = [str(item) for item in payload["active"]]
+            if isinstance(payload.get("inactive"), (list, tuple)):
+                payload["inactive"] = [str(item) for item in payload["inactive"]]
+        if isinstance(inactive, (list, tuple)):
+            payload["inactive"] = [str(item) for item in inactive]
+        elif isinstance(inactive, Mapping):
+            payload.update(_wait_payload_from(inactive))
+        payload.update(_wait_payload_from(options or {}))
+        return _extension_action_invoke(self, "tools.setActive", payload)
+
+    setActiveTools = set_active_tools
+
+    def set_model(self, model: Any, options: Any = None) -> Any:
+        payload: dict[str, Any] = {}
+        if isinstance(model, str):
+            payload["model"] = model
+        elif isinstance(model, Mapping):
+            provider = _first_not_none(model, "provider", "providerId", "provider_id")
+            if isinstance(provider, str) and len(provider) > 0:
+                payload["provider"] = provider
+            model_id = _first_not_none(model, "model", "id", "name")
+            if isinstance(model_id, str) and len(model_id) > 0:
+                payload["model"] = model_id
+        elif model is not None:
+            payload["model"] = _js_str(model)
+        payload.update(_wait_payload_from(options or {}))
+        response = _extension_action_invoke(self, "model.set", payload)
+        return _action_succeeded(response)
+
+    setModel = set_model
+
+    def get_thinking_level(self) -> Any:
+        session = _require_extension_session(self)
+        try:
+            parsed = _callback_json(session, "model", "getThinkingLevel", {})
+            if isinstance(parsed, str):
+                level = parsed
+            elif isinstance(parsed, Mapping):
+                level = parsed.get("thinking") or parsed.get("level") or ""
+            else:
+                level = ""
+            if isinstance(level, str) and len(level) > 0:
+                session.context.thinking_level = level
+            return _awaitable_value(level if isinstance(level, str) else "")
+        except Exception:
+            return _awaitable_value(getattr(session.context, "thinking_level", "") or "")
+
+    getThinkingLevel = get_thinking_level
+
+    def set_thinking_level(self, level: Any, options: Any = None) -> Any:
+        payload = {"level": _string_or_empty(level), **_wait_payload_from(options or {})}
+        response = _extension_action_invoke(self, "thinking.set", payload)
+        return _action_succeeded(response)
+
+    setThinkingLevel = set_thinking_level
+
+    def get_settings(self) -> Any:
+        session = _require_extension_session(self)
+        response = session.callback("action", "settings.get", {})
+        if not response.ok:
+            raise RuntimeError(response.error or "settings.get failed")
+        parsed = _parse_json_or(response.payload, {})
+        return _awaitable_value(parsed if isinstance(parsed, dict) else {})
+
+    getSettings = get_settings
+
+    def reload(self, options: Any = None) -> Any:
+        payload = dict(options) if isinstance(options, Mapping) else {}
+        return _extension_action_invoke(self, "session.reload", payload)
+
     def resolve_capabilities(self) -> list[str]:
         caps = _normalize_capabilities(self.capabilities)
 
@@ -1776,7 +3234,7 @@ class ExtensionState:
             add("runtime")
         if self.flags or self.pending_namespaces:
             add("registry")
-        if self.markdown_transformers:
+        if self.markdown_transformers or self.tool_renderers:
             add("ui")
         if self.explicit_capabilities:
             self.capabilities = caps
@@ -1787,7 +3245,7 @@ class ExtensionState:
             add("commands")
         if self.hooks:
             add("hooks")
-        if self.providers:
+        if self.providers or self.virtual_models:
             add("providers")
         if self.mcp_servers:
             add("mcp")
@@ -2013,31 +3471,230 @@ class _UiNamespace:
         parsed = _parse_json_or(response.payload, None)
         return _awaitable_value(response.payload if parsed is None else parsed)
 
-    def select(self, title: Any, options: Any = None) -> Any:
-        if isinstance(options, (list, tuple)):
-            values = [_js_str(value) for value in options]
+    def _abortable(self, operation: str, payload: dict, options: Any, fallback: Any) -> Any:
+        return _abortable_ui_callback(self._session, operation, payload, options, fallback)
+
+    def select(self, title: Any, options: Any = None, dialog_options: Any = None) -> Any:
+        opts = dict(dialog_options) if isinstance(dialog_options, Mapping) else {}
+        if isinstance(options, Mapping) and not isinstance(options, (list, tuple)):
+            opts = {**options, **opts}
+            raw = _first_not_none(options, "options", "choices") or []
+            values = [str(value) for value in raw] if isinstance(raw, (list, tuple)) else []
         else:
-            values = []
-        response = self._session.callback("ui", "select", {"title": _string_or_empty(title), "options": values})
-        return self._ui_result(response)
+            values = [_js_str(value) for value in options] if isinstance(options, (list, tuple)) else []
+        payload = {"title": _string_or_empty(title), "options": values, **_dialog_options_payload(opts)}
+        return self._abortable("select", payload, opts, lambda: {"cancelled": True, "value": ""})
 
-    def confirm(self, title: Any, message: Any = "") -> Any:
-        response = self._session.callback(
-            "ui", "confirm", {"title": _string_or_empty(title), "message": _string_or_empty(message)}
-        )
-        return self._ui_result(response)
+    def confirm(self, title: Any, message: Any = "", dialog_options: Any = None) -> Any:
+        opts = dict(dialog_options) if isinstance(dialog_options, Mapping) else {}
+        text = message
+        if isinstance(message, Mapping):
+            opts = {**message, **opts}
+            text = ""
+        payload = {"title": _string_or_empty(title), "message": _string_or_empty(text), **_dialog_options_payload(opts)}
+        return self._abortable("confirm", payload, opts, lambda: {"cancelled": True, "confirmed": False})
 
-    def input(self, title: Any, placeholder: Any = "") -> Any:
-        response = self._session.callback(
-            "ui", "input", {"title": _string_or_empty(title), "placeholder": _string_or_empty(placeholder)}
-        )
-        return self._ui_result(response)
+    def input(self, title: Any, placeholder: Any = "", dialog_options: Any = None) -> Any:
+        opts = dict(dialog_options) if isinstance(dialog_options, Mapping) else {}
+        text = placeholder
+        if isinstance(placeholder, Mapping):
+            opts = {**placeholder, **opts}
+            text = ""
+        payload = {"title": _string_or_empty(title), "placeholder": _string_or_empty(text), **_dialog_options_payload(opts)}
+        return self._abortable("input", payload, opts, lambda: {"cancelled": True, "value": ""})
 
-    def editor(self, title: Any, prefill: Any = "") -> Any:
-        response = self._session.callback(
-            "ui", "editor", {"title": _string_or_empty(title), "prefill": _string_or_empty(prefill)}
-        )
-        return self._ui_result(response)
+    def editor(self, title: Any, prefill: Any = "", dialog_options: Any = None) -> Any:
+        opts = dict(dialog_options) if isinstance(dialog_options, Mapping) else {}
+        text = prefill
+        if isinstance(prefill, Mapping):
+            opts = {**prefill, **opts}
+            text = ""
+        payload = {"title": _string_or_empty(title), "prefill": _string_or_empty(text), **_dialog_options_payload(opts)}
+        return self._abortable("editor", payload, opts, lambda: {"cancelled": True, "value": ""})
+
+    def get_editor_text(self) -> Any:
+        parsed = self._ui_result(self._session.callback("ui", "getEditorText", {}))
+        if isinstance(parsed, str):
+            return parsed
+        if isinstance(parsed, Mapping) and isinstance(parsed.get("text"), str):
+            return parsed["text"]
+        return ""
+
+    getEditorText = get_editor_text
+
+    def get_tools_expanded(self) -> bool:
+        parsed = self._ui_result(self._session.callback("ui", "getToolsExpanded", {}))
+        if isinstance(parsed, bool):
+            return parsed
+        if isinstance(parsed, Mapping):
+            return bool(parsed.get("expanded"))
+        return bool(parsed)
+
+    getToolsExpanded = get_tools_expanded
+
+    def set_tools_expanded(self, expanded: Any) -> Any:
+        return self._ui_result(self._session.callback("ui", "setToolsExpanded", {"expanded": bool(expanded)}))
+
+    setToolsExpanded = set_tools_expanded
+
+    def set_working_message(self, text: Any = None) -> Any:
+        return self._ui_result(self._session.callback("ui", "setWorkingMessage", {"text": _string_or_empty(text)}))
+
+    setWorkingMessage = set_working_message
+
+    def set_working_visible(self, visible: Any) -> Any:
+        return self._ui_result(self._session.callback("ui", "setWorkingVisible", {"visible": bool(visible)}))
+
+    setWorkingVisible = set_working_visible
+
+    def set_working_indicator(self, frames: Any = None, interval_ms: Any = None) -> Any:
+        values = frames
+        interval = interval_ms
+        if isinstance(frames, Mapping):
+            values = frames.get("frames")
+            interval = _first_not_none(frames, "interval_ms", "intervalMs")
+            if interval is None:
+                interval = interval_ms
+        payload: dict[str, Any] = {"frames": [str(value) for value in values] if isinstance(values, (list, tuple)) else []}
+        if isinstance(interval, (int, float)) and not isinstance(interval, bool) and math.isfinite(interval) and interval >= 0:
+            payload["interval_ms"] = int(math.floor(interval))
+        return self._ui_result(self._session.callback("ui", "setWorkingIndicator", payload))
+
+    setWorkingIndicator = set_working_indicator
+
+    def set_hidden_thinking_label(self, text: Any = None) -> Any:
+        return self._ui_result(self._session.callback("ui", "setHiddenThinkingLabel", {"text": _string_or_empty(text)}))
+
+    setHiddenThinkingLabel = set_hidden_thinking_label
+
+    def get_all_themes(self) -> Any:
+        parsed = self._ui_result(self._session.callback("ui", "getAllThemes", {}))
+        if isinstance(parsed, (list, tuple)):
+            items = list(parsed)
+        elif isinstance(parsed, Mapping) and isinstance(parsed.get("themes"), (list, tuple)):
+            items = list(parsed["themes"])
+        else:
+            items = []
+        return _awaitable_value([_create_theme_object(item) for item in items])
+
+    getAllThemes = get_all_themes
+
+    def get_theme(self, name: Any = None) -> Any:
+        payload = {"name": name if isinstance(name, str) else ""}
+        parsed = self._ui_result(self._session.callback("ui", "getTheme", payload))
+        source = parsed.get("theme") if isinstance(parsed, Mapping) and "theme" in parsed else parsed
+        return _awaitable_value(_create_theme_object(source))
+
+    getTheme = get_theme
+
+    def set_theme(self, name: Any) -> Any:
+        return self._ui_result(self._session.callback("ui", "setTheme", {"name": _string_or_empty(name)}))
+
+    setTheme = set_theme
+
+    def get_editor_component(self) -> Any:
+        parsed = self._ui_result(self._session.callback("ui", "getEditorComponent", {}))
+        if parsed is None or parsed == "" or parsed == "null":
+            return None
+        if isinstance(parsed, str):
+            return parsed
+        if isinstance(parsed, Mapping) and "document" in parsed:
+            return _awaitable_value(parsed.get("document"))
+        if _is_ui_document_object(parsed):
+            return _awaitable_value(parsed)
+        return None
+
+    getEditorComponent = get_editor_component
+
+    def set_editor_component(self, component: Any = None) -> Any:
+        payload: dict[str, Any] = {}
+        if component is not None:
+            doc = component
+            if callable(doc):
+                doc = _resolve_result(_invoke_handler(doc, self._ctx))
+            payload["document"] = _normalize_component_document(doc, self._ctx)
+        return self._ui_result(self._session.callback("ui", "setEditorComponent", payload))
+
+    setEditorComponent = set_editor_component
+
+    def add_autocomplete_provider(self, provider: Any, options: Any = None) -> Any:
+        if not provider or (not isinstance(provider, Mapping) and not callable(provider)):
+            raise TypeError("invalid autocomplete provider")
+        opts = options if isinstance(options, Mapping) else {}
+        provider_id = provider.get("id") if isinstance(provider, Mapping) else None
+        if not isinstance(provider_id, str) or len(provider_id) == 0:
+            provider_id = opts.get("id") if isinstance(opts.get("id"), str) and len(opts["id"]) > 0 else None
+        if not isinstance(provider_id, str) or len(provider_id) == 0:
+            provider_id = f"autocomplete-{len(self._ctx._extension.autocomplete_providers) + 1}"
+        self._ctx._extension.autocomplete_providers.append({"id": provider_id, "provider": provider})
+        return self._ui_result(self._session.callback("ui", "addAutocompleteProvider", {"id": provider_id}))
+
+    addAutocompleteProvider = add_autocomplete_provider
+
+    def custom(self, factory_or_options: Any, options: Any = None) -> Any:
+        opts = dict(options) if isinstance(options, Mapping) else {}
+        source = factory_or_options
+        wrapper: dict[str, Any] = {}
+        if isinstance(factory_or_options, Mapping):
+            obj = factory_or_options
+            looks_like_options = not _is_ui_document_object(obj) and (
+                "document" in obj or callable(obj.get("factory")) or "overlay" in obj
+                or "overlay_options" in obj or "overlayOptions" in obj
+                or "timeout_ms" in obj or "timeout_ms" in obj or "timeout" in obj
+            )
+            if looks_like_options:
+                wrapper = dict(obj)
+                source = obj.get("document") if "document" in obj else obj.get("factory")
+        merged = {**opts, **wrapper}
+        if callable(source):
+            source = _resolve_result(_invoke_handler(source, self._ctx, merged))
+        if isinstance(source, Mapping) and not _is_ui_document_object(source) and (
+            "document" in source or "overlay" in source or "overlay_options" in source or "overlayOptions" in source
+        ):
+            wrapper = {**wrapper, **dict(source)}
+            source = source.get("document")
+        if source is None:
+            document = {"version": 1, "kind": "component", "id": "comp1", "title": "", "text": "", "children": []}
+        else:
+            document = _normalize_custom_ui_document(source, self._ctx._extension, self._ctx)
+        payload: dict[str, Any] = {"document": document}
+        overlay = merged.get("overlay", wrapper.get("overlay"))
+        if overlay is not None:
+            payload["overlay"] = overlay
+        overlay_options = _first_not_none(merged, "overlay_options", "overlayOptions")
+        if overlay_options is None:
+            overlay_options = _first_not_none(wrapper, "overlay_options", "overlayOptions")
+        if overlay_options is not None:
+            payload["overlay_options"] = overlay_options
+        timeout = _first_not_none(merged, "timeout_ms", "timeout")
+        if timeout is None:
+            timeout = _first_not_none(wrapper, "timeout_ms", "timeout")
+        if isinstance(timeout, (int, float)) and not isinstance(timeout, bool) and math.isfinite(timeout) and timeout >= 0:
+            payload["timeout_ms"] = int(math.floor(timeout))
+        blocked = _first_not_none(merged, "blocked_kind", "blockedKind")
+        if blocked is None:
+            blocked = _first_not_none(wrapper, "blocked_kind", "blockedKind")
+        if isinstance(blocked, str) and len(blocked) > 0:
+            payload["blocked_kind"] = blocked
+        return self._abortable("custom", payload, merged, lambda: {"action": "cancel", "cancelled": True})
+
+    def on_terminal_input(self, handler: Any) -> Any:
+        if not callable(handler):
+            raise TypeError("terminal input handler must be a function")
+        handlers = self._ctx._extension.terminal_input_handlers
+        handlers.append(handler)
+
+        def remove() -> None:
+            for index, existing in enumerate(handlers):
+                if existing is handler:
+                    del handlers[index]
+                    break
+
+        return _Unsubscribe(self, remove)
+
+    onTerminalInput = on_terminal_input
+    terminal_input = on_terminal_input
+    terminalInput = on_terminal_input
 
     def notify(self, message: Any, notify_type: Any = "info") -> bool:
         kind = notify_type if isinstance(notify_type, str) and len(notify_type) > 0 else "info"
@@ -2172,6 +3829,65 @@ class _ActionSession:
     def reload(self, payload: Any = None) -> Any:
         return self._invoke("session.reload", payload if payload is not None else {})
 
+    def message(self, payload: Any = None) -> Any:
+        return self._invoke("session.message", payload if payload is not None else {})
+
+    send_message = message
+    sendMessage = message
+
+    def set_name(self, payload: Any = None) -> Any:
+        return self._invoke("session.setName", payload if payload is not None else {})
+
+    setName = set_name
+
+    def set_model(self, payload: Any = None) -> Any:
+        return self._invoke("session.setModel", payload if payload is not None else {})
+
+    setModel = set_model
+
+    def set_thinking(self, payload: Any = None) -> Any:
+        return self._invoke("session.setThinking", payload if payload is not None else {})
+
+    setThinking = set_thinking
+
+    def shutdown(self, payload: Any = None) -> Any:
+        return self._invoke("session.shutdown", payload if payload is not None else {})
+
+    def wait_for_idle(self, payload: Any = None) -> Any:
+        return self._invoke("session.waitForIdle", payload if payload is not None else {})
+
+    waitForIdle = wait_for_idle
+
+    def get_context_usage(self, payload: Any = None) -> Any:
+        return self._invoke("session.getContextUsage", payload if payload is not None else {})
+
+    getContextUsage = get_context_usage
+
+    def get_system_prompt(self, payload: Any = None) -> Any:
+        return self._invoke("session.getSystemPrompt", payload if payload is not None else {})
+
+    getSystemPrompt = get_system_prompt
+
+    def get_system_prompt_options(self, payload: Any = None) -> Any:
+        return self._invoke("session.getSystemPromptOptions", payload if payload is not None else {})
+
+    getSystemPromptOptions = get_system_prompt_options
+
+    def get_mcp_servers(self, payload: Any = None) -> Any:
+        return self._invoke("session.getMcpServers", payload if payload is not None else {})
+
+    getMcpServers = get_mcp_servers
+
+    def get_commands(self, payload: Any = None) -> Any:
+        return self._invoke("session.getCommands", payload if payload is not None else {})
+
+    getCommands = get_commands
+
+    def get_settings(self, payload: Any = None) -> Any:
+        return self._invoke("session.getSettings", payload if payload is not None else {})
+
+    getSettings = get_settings
+
 
 class _ActionModel:
     def __init__(self, invoke) -> None:
@@ -2200,6 +3916,16 @@ class _ActionTools:
 
     def execute(self, payload: Any = None) -> Any:
         return self._invoke("tools.execute", payload if payload is not None else {})
+
+    def get_active(self, payload: Any = None) -> Any:
+        return self._invoke("tools.getActive", payload if payload is not None else {})
+
+    getActive = get_active
+
+    def get_all(self, payload: Any = None) -> Any:
+        return self._invoke("tools.getAll", payload if payload is not None else {})
+
+    getAll = get_all
 
 
 class _ActionProcess:
@@ -2230,20 +3956,30 @@ class ActionContext:
         self.process = _ActionProcess(self.invoke)
         self.settings = _ActionSettings(self.invoke)
 
-    def __call__(self, operation: str, payload: Any = None) -> Any:
-        return self.invoke(operation, payload)
+    def __call__(self, operation: str, payload: Any = None, wait_ms: Any = None) -> Any:
+        return self.invoke(operation, payload, wait_ms)
 
-    def invoke(self, operation: str, payload: Any = None) -> Any:
+    def invoke(self, operation: str, payload: Any = None, wait_ms: Any = None) -> Any:
         if operation != "settings.get" and operation not in ACTION_OPERATIONS:
             raise ValueError(f"unsupported action operation: {operation}")
         if not _printable_string(operation, 128):
             raise ValueError("invalid action operation")
         body = dict(payload) if isinstance(payload, Mapping) else {}
-        response = self._session.callback("action", operation, body)
+        if isinstance(wait_ms, (int, float)) and not isinstance(wait_ms, bool) and math.isfinite(wait_ms) and wait_ms >= 0:
+            body["wait_ms"] = min(int(math.floor(wait_ms)), MAX_ACTION_WAIT_MS)
+        wait = body.get("wait_ms")
+        if not isinstance(wait, (int, float)) or isinstance(wait, bool) or not math.isfinite(wait):
+            wait = 0
+        wait = max(0, min(int(math.floor(wait)), MAX_ACTION_WAIT_MS))
+        options = {"timeout_ms": max(30000, wait + 5000)} if wait > 0 else None
+        response = self._session.callback("action", operation, body, options)
         if not response.ok:
             raise RuntimeError(response.error or f"action {operation} failed")
         parsed = _parse_json_or(response.payload, {"status": "ok"})
         return _awaitable_value({"status": "ok"} if parsed is None else parsed)
+
+    def wait(self, operation: str, payload: Any = None, wait_ms: Any = MAX_ACTION_WAIT_MS) -> Any:
+        return self.invoke(operation, payload, wait_ms)
 
     def get_settings(self) -> Any:
         return self.settings.get()
@@ -2274,6 +4010,393 @@ class _ContextEvents:
         return _emit_extension_event(self._extension, topic, data, self._session)
 
 
+class _SessionManager:
+    def __init__(self, context: "ExtensionContext") -> None:
+        self._ctx = context
+        self._session = context._session
+
+    def _call(self, operation: str, payload: Any = None, options: Any = None) -> Any:
+        return _callback_json(self._session, "session", operation, payload if payload is not None else {}, options)
+
+    def get_cwd(self) -> Any:
+        parsed = self._call("getCwd", {})
+        if isinstance(parsed, str):
+            return parsed
+        return _awaitable_value(parsed.get("cwd", "") if isinstance(parsed, Mapping) else "")
+
+    getCwd = get_cwd
+
+    def get_session_dir(self) -> Any:
+        parsed = self._call("getSessionDir", {})
+        if isinstance(parsed, str):
+            return parsed
+        if isinstance(parsed, Mapping):
+            return _awaitable_value(_first_not_none(parsed, "sessionDir", "session_dir", "dir") or "")
+        return _awaitable_value("")
+
+    getSessionDir = get_session_dir
+
+    def get_session_id(self) -> Any:
+        parsed = self._call("getSessionId", {})
+        if isinstance(parsed, str):
+            return parsed
+        if isinstance(parsed, Mapping):
+            return _awaitable_value(_first_not_none(parsed, "sessionId", "session_id", "id") or "")
+        return _awaitable_value("")
+
+    getSessionId = get_session_id
+
+    def get_session_file(self) -> Any:
+        parsed = self._call("getSessionFile", {})
+        if isinstance(parsed, str):
+            return parsed
+        if isinstance(parsed, Mapping):
+            return _awaitable_value(_first_not_none(parsed, "sessionFile", "session_file") or "")
+        return _awaitable_value("")
+
+    getSessionFile = get_session_file
+
+    def get_session_name(self) -> Any:
+        parsed = self._call("getSessionName", {})
+        if isinstance(parsed, str):
+            return parsed
+        if isinstance(parsed, Mapping):
+            return _awaitable_value(_first_not_none(parsed, "sessionName", "session_name", "name") or "")
+        return _awaitable_value("")
+
+    getSessionName = get_session_name
+
+    def get_header(self) -> Any:
+        return self._call("getHeader", {})
+
+    getHeader = get_header
+
+    def get_entries(self) -> Any:
+        parsed = self._call("getEntries", {})
+        if isinstance(parsed, (list, tuple)):
+            return _awaitable_value(list(parsed))
+        if isinstance(parsed, Mapping) and isinstance(parsed.get("entries"), (list, tuple)):
+            return _awaitable_value(list(parsed["entries"]))
+        return _awaitable_value([])
+
+    getEntries = get_entries
+
+    def get_entry(self, entry_id: Any) -> Any:
+        parsed = self._call("getEntry", {"id": _string_or_empty(entry_id)})
+        if parsed is None:
+            return None
+        return parsed
+
+    getEntry = get_entry
+
+    def get_branch(self, leaf: Any = None) -> Any:
+        payload = {} if leaf is None else {"leaf": _string_or_empty(leaf)}
+        parsed = self._call("getBranch", payload)
+        if isinstance(parsed, (list, tuple)):
+            return _awaitable_value(list(parsed))
+        if isinstance(parsed, Mapping) and isinstance(parsed.get("entries"), (list, tuple)):
+            return _awaitable_value(list(parsed["entries"]))
+        return _awaitable_value([])
+
+    getBranch = get_branch
+
+    def get_tree(self) -> Any:
+        return self._call("getTree", {})
+
+    getTree = get_tree
+
+    def get_leaf_id(self) -> Any:
+        parsed = self._call("getLeafId", {})
+        if isinstance(parsed, str):
+            return parsed
+        if isinstance(parsed, Mapping):
+            return _awaitable_value(_first_not_none(parsed, "leafId", "leaf") or "")
+        return _awaitable_value("")
+
+    getLeafId = get_leaf_id
+
+    def get_leaf_entry(self) -> Any:
+        parsed = self._call("getLeafEntry", {})
+        if parsed is None:
+            return None
+        return parsed
+
+    getLeafEntry = get_leaf_entry
+
+    def get_label(self, target: Any = None) -> Any:
+        payload = {} if target is None else {"target": _string_or_empty(target)}
+        parsed = self._call("getLabel", payload)
+        if isinstance(parsed, (list, tuple)):
+            return _awaitable_value(list(parsed))
+        if isinstance(parsed, Mapping) and isinstance(parsed.get("labels"), (list, tuple)):
+            return _awaitable_value(list(parsed["labels"]))
+        return _awaitable_value([])
+
+    getLabel = get_label
+
+    def build_context_entries(self) -> Any:
+        parsed = self._call("buildContextEntries", {})
+        if isinstance(parsed, (list, tuple)):
+            return _awaitable_value(list(parsed))
+        if isinstance(parsed, Mapping) and isinstance(parsed.get("entries"), (list, tuple)):
+            return _awaitable_value(list(parsed["entries"]))
+        return _awaitable_value([])
+
+    buildContextEntries = build_context_entries
+
+    def build_session_projection(self) -> Any:
+        return self._call("buildSessionProjection", {})
+
+    buildSessionProjection = build_session_projection
+
+    def get_session_state(self) -> Any:
+        return self._call("state", {})
+
+    getSessionState = get_session_state
+    state = get_session_state
+
+    def is_idle(self) -> bool:
+        try:
+            parsed = self._call("isIdle", {})
+            idle = parsed if isinstance(parsed, bool) else bool(
+                parsed.get("isIdle", parsed.get("idle")) if isinstance(parsed, Mapping) else parsed
+            )
+            self._ctx._is_idle = idle
+            return idle
+        except Exception:
+            return self._ctx._is_idle
+
+    isIdle = is_idle
+
+    def has_pending_messages(self) -> bool:
+        try:
+            parsed = self._call("hasPendingMessages", {})
+            pending = parsed if isinstance(parsed, bool) else bool(
+                parsed.get("hasPendingMessages", parsed.get("pending")) if isinstance(parsed, Mapping) else parsed
+            )
+            self._ctx._has_pending_messages = pending
+            return pending
+        except Exception:
+            return self._ctx._has_pending_messages
+
+    hasPendingMessages = has_pending_messages
+
+    def get_context_usage(self) -> Any:
+        try:
+            parsed = self._call("getContextUsage", {})
+            return parsed if isinstance(parsed, Mapping) else _awaitable_value({})
+        except Exception:
+            return _awaitable_value({})
+
+    getContextUsage = get_context_usage
+
+    def get_system_prompt(self) -> Any:
+        try:
+            parsed = self._call("getSystemPrompt", {})
+            if isinstance(parsed, str):
+                return parsed
+            if isinstance(parsed, Mapping) and isinstance(parsed.get("systemPrompt"), str):
+                return parsed["systemPrompt"]
+            return ""
+        except Exception:
+            return ""
+
+    getSystemPrompt = get_system_prompt
+
+    def get_system_prompt_options(self) -> Any:
+        try:
+            parsed = self._call("getSystemPromptOptions", {})
+            return parsed if isinstance(parsed, Mapping) else _awaitable_value({})
+        except Exception:
+            return _awaitable_value({})
+
+    getSystemPromptOptions = get_system_prompt_options
+
+    def wait_for_idle(self, options: Any = None) -> Any:
+        timeout = options if isinstance(options, (int, float)) and not isinstance(options, bool) else None
+        if isinstance(options, Mapping):
+            timeout = _first_not_none(options, "timeout_ms", "timeout")
+        payload: dict[str, Any] = {}
+        if isinstance(timeout, (int, float)) and not isinstance(timeout, bool) and math.isfinite(timeout) and timeout >= 0:
+            payload["timeout_ms"] = min(int(math.floor(timeout)), MAX_ACTION_WAIT_MS)
+        call_options = _callback_timeout_option({"timeout_ms": payload["timeout_ms"]}) if "timeout_ms" in payload else None
+        try:
+            parsed = self._call("waitForIdle", payload, call_options)
+            if isinstance(parsed, Mapping):
+                if isinstance(parsed.get("isIdle"), bool):
+                    self._ctx._is_idle = parsed["isIdle"]
+                return parsed
+            return _awaitable_value({"isIdle": self._ctx._is_idle, "waitedMs": 0})
+        except Exception:
+            return _awaitable_value({"isIdle": self._ctx._is_idle, "waitedMs": 0})
+
+    waitForIdle = wait_for_idle
+
+    def get_mcp_servers(self) -> Any:
+        return self._call("getMcpServers", {})
+
+    getMcpServers = get_mcp_servers
+
+
+class _ModelRegistry:
+    def __init__(self, context: "ExtensionContext") -> None:
+        self._ctx = context
+        self._session = context._session
+
+    def _update_context(self, parsed: Any) -> None:
+        if not isinstance(parsed, Mapping):
+            return
+        if isinstance(parsed.get("provider"), str):
+            self._ctx.provider = parsed["provider"]
+        if isinstance(parsed.get("model"), str):
+            self._ctx.model = parsed["model"]
+        if isinstance(parsed.get("thinking"), str):
+            self._ctx.thinking_level = parsed["thinking"]
+        if isinstance(parsed.get("mode"), str):
+            self._ctx.mode = parsed["mode"]
+
+    def get_model(self) -> Any:
+        try:
+            parsed = _callback_json(self._session, "model", "getModel", {})
+            self._update_context(parsed)
+            return parsed
+        except Exception as error:
+            return _awaitable_value({
+                "ok": False, "error": _error_message(error),
+                "provider": self._ctx.provider, "model": self._ctx.model,
+                "thinking": self._ctx.thinking_level, "mode": self._ctx.mode,
+            })
+
+    getModel = get_model
+
+    def get_provider(self, provider: Any = None) -> Any:
+        payload = {"provider": provider} if isinstance(provider, str) and provider else {}
+        try:
+            return _callback_json(self._session, "model", "getProvider", payload)
+        except Exception as error:
+            return _awaitable_value({
+                "ok": False, "error": _error_message(error),
+                "provider": self._ctx.provider, "model": self._ctx.model,
+                "configured": bool(self._ctx.provider),
+            })
+
+    getProvider = get_provider
+
+    def get_thinking_level(self) -> Any:
+        try:
+            parsed = _callback_json(self._session, "model", "getThinkingLevel", {})
+            if isinstance(parsed, str):
+                level = parsed
+            elif isinstance(parsed, Mapping):
+                level = parsed.get("thinking") or parsed.get("level") or ""
+            else:
+                level = ""
+            if isinstance(level, str) and len(level) > 0:
+                self._ctx.thinking_level = level
+            return level if isinstance(level, str) else ""
+        except Exception:
+            return self._ctx.thinking_level
+
+    getThinkingLevel = get_thinking_level
+
+    def get_scoped_models(self) -> Any:
+        try:
+            parsed = _callback_json(self._session, "model", "getScopedModels", {})
+            if isinstance(parsed, (list, tuple)):
+                models = list(parsed)
+            elif isinstance(parsed, Mapping) and isinstance(parsed.get("models"), (list, tuple)):
+                models = list(parsed["models"])
+            elif isinstance(parsed, Mapping) and isinstance(parsed.get("scopedModels"), (list, tuple)):
+                models = list(parsed["scopedModels"])
+            else:
+                models = []
+            self._ctx.scoped_models = models
+            return _awaitable_value(models)
+        except Exception:
+            return _awaitable_value(list(self._ctx.scoped_models))
+
+    getScopedModels = get_scoped_models
+
+    def get_provider_auth(self, provider: Any = None) -> Any:
+        payload = {"provider": provider} if isinstance(provider, str) and provider else {}
+        try:
+            return _callback_json(self._session, "model", "getProviderAuth", payload)
+        except Exception as error:
+            return _awaitable_value({
+                "provider": provider if isinstance(provider, str) else self._ctx.provider,
+                "methods": [], "configured": False, "error": _error_message(error),
+            })
+
+    getProviderAuth = get_provider_auth
+
+    def _request(self, operation: str, *args: Any) -> Any:
+        payload = _model_request_payload(args)
+        model_value = payload.get("model")
+        if isinstance(model_value, str):
+            model_id = model_value
+        elif isinstance(model_value, Mapping):
+            model_id = model_value.get("id") or model_value.get("name") or ""
+        else:
+            model_id = ""
+        try:
+            response = self._session.callback("model", operation, payload)
+            if not response.ok:
+                return _awaitable_value({
+                    "ok": False, "error": response.error or f"model/{operation} failed",
+                    "provider": self._ctx.provider, "model": model_id,
+                })
+            parsed = _parse_json_or(response.payload, _MISSING)
+            return _awaitable_value(response.payload if parsed is _MISSING else parsed)
+        except Exception as error:
+            return _awaitable_value({
+                "ok": False, "error": _error_message(error),
+                "provider": self._ctx.provider, "model": model_id,
+            })
+
+    def stream_simple(self, *args: Any) -> Any:
+        return self._request("stream", *args)
+
+    streamSimple = stream_simple
+
+    def complete(self, *args: Any) -> Any:
+        return self._request("complete", *args)
+
+    def stream(self, *args: Any) -> Any:
+        return self._request("stream", *args)
+
+
+class _ToolsContext:
+    def __init__(self, context: "ExtensionContext") -> None:
+        self._ctx = context
+
+    def __call__(self) -> Any:
+        return self._ctx.get_all_tools()
+
+    def list(self) -> Any:
+        return self._ctx.get_all_tools()
+
+    def get_tools(self) -> Any:
+        return self._ctx.get_all_tools()
+
+    getTools = get_tools
+    get_all = get_tools
+    getAll = get_tools
+
+    def get_active(self) -> Any:
+        return self._ctx.get_active_tools()
+
+    getActive = get_active
+    getActiveTools = get_active
+
+    def execute(self, name: Any, args: Any = None, options: Any = None) -> Any:
+        return self._ctx.execute_tool(name, args, options)
+
+    def set_active(self, active: Any, inactive: Any = None, options: Any = None) -> Any:
+        return self._ctx.set_active_tools(active, inactive, options)
+
+    setActive = set_active
+
+
 class ExtensionContext:
     """Per-session context passed to tools, commands, hooks, and ticks."""
 
@@ -2286,10 +4409,23 @@ class ExtensionContext:
         self.extension_id = extension.extension_id or ""
         self.permission_mode = ""
         self.project_trusted = False
+        self.mode = ""
+        self.has_ui = False
+        self.provider = ""
+        self.model = ""
+        self.thinking_level = ""
+        self.scoped_models: list = []
+        self._abort_signal = _create_abort_signal()
+        self.signal = self._abort_signal
+        self._is_idle = True
+        self._has_pending_messages = False
         self.ui = _UiNamespace(self)
         self.events = _ContextEvents(extension, session)
         self.action = ActionContext(session)
         self.registry = _RegistryNamespace(self)
+        self._session_manager = _SessionManager(self)
+        self._model_registry = _ModelRegistry(self)
+        self.tools = _ToolsContext(self)
 
     @property
     def extensionId(self) -> str:
@@ -2315,6 +4451,63 @@ class ExtensionContext:
     def projectTrusted(self, value: bool) -> None:
         self.project_trusted = value
 
+    @property
+    def hasUI(self) -> bool:
+        return self.has_ui
+
+    @hasUI.setter
+    def hasUI(self, value: bool) -> None:
+        self.has_ui = bool(value)
+
+    @property
+    def thinkingLevel(self) -> str:
+        return self.thinking_level
+
+    @thinkingLevel.setter
+    def thinkingLevel(self, value: str) -> None:
+        self.thinking_level = value if isinstance(value, str) else ""
+
+    @property
+    def scopedModels(self) -> list:
+        return self.scoped_models
+
+    @scopedModels.setter
+    def scopedModels(self, value: Any) -> None:
+        self.scoped_models = list(value) if isinstance(value, (list, tuple)) else []
+
+    @property
+    def session_manager(self) -> _SessionManager:
+        return self._session_manager
+
+    sessionManager = session_manager
+
+    @property
+    def model_registry(self) -> _ModelRegistry:
+        return self._model_registry
+
+    modelRegistry = model_registry
+
+    @property
+    def is_project_trusted(self) -> _CallableBool:
+        return _CallableBool(self.project_trusted, self._query_project_trusted)
+
+    def _query_project_trusted(self) -> bool:
+        try:
+            parsed = _callback_json(self._session, "context", "isProjectTrusted", {})
+            if isinstance(parsed, bool):
+                trusted = parsed
+            elif isinstance(parsed, Mapping):
+                trusted = bool(_first_not_none(parsed, "projectTrusted", "project_trusted"))
+            else:
+                trusted = bool(parsed)
+            self.project_trusted = trusted
+            return trusted
+        except Exception:
+            return self.project_trusted
+
+    def isProjectTrusted(self) -> bool:
+        return self._query_project_trusted()
+
     def get_context(self) -> dict:
         response = self._session.callback("context", "getContext", {})
         if not response.ok:
@@ -2334,8 +4527,32 @@ class ExtensionContext:
             self._extension.extension_id = extension_id
         if isinstance(parsed.get("permission_mode"), str):
             self.permission_mode = parsed["permission_mode"]
+        if isinstance(parsed.get("mode"), str):
+            self.mode = parsed["mode"]
         if isinstance(parsed.get("project_trusted"), bool):
             self.project_trusted = parsed["project_trusted"]
+        if isinstance(parsed.get("projectTrusted"), bool):
+            self.project_trusted = parsed["projectTrusted"]
+        if isinstance(parsed.get("hasUI"), bool):
+            self.has_ui = parsed["hasUI"]
+        elif isinstance(parsed.get("has_ui"), bool):
+            self.has_ui = parsed["has_ui"]
+        if isinstance(parsed.get("provider"), str):
+            self.provider = parsed["provider"]
+        if isinstance(parsed.get("model"), str):
+            self.model = parsed["model"]
+        if isinstance(parsed.get("thinking"), str):
+            self.thinking_level = parsed["thinking"]
+        if isinstance(parsed.get("scopedModels"), (list, tuple)):
+            self.scoped_models = list(parsed["scopedModels"])
+        elif isinstance(parsed.get("scopedModelsJson"), str):
+            scoped = _parse_json_or(parsed["scopedModelsJson"], None)
+            if isinstance(scoped, (list, tuple)):
+                self.scoped_models = list(scoped)
+        if isinstance(parsed.get("isIdle"), bool):
+            self._is_idle = parsed["isIdle"]
+        if isinstance(parsed.get("hasPendingMessages"), bool):
+            self._has_pending_messages = parsed["hasPendingMessages"]
         return _awaitable_value(parsed)
 
     getContext = get_context
@@ -2489,6 +4706,282 @@ class ExtensionContext:
         return _get_pending_namespaces_snapshot(self._extension)
 
     getPendingNamespaces = get_pending_namespaces
+
+    def is_idle(self) -> bool:
+        try:
+            parsed = _callback_json(self._session, "session", "isIdle", {})
+            idle = parsed if isinstance(parsed, bool) else bool(
+                parsed.get("isIdle", parsed.get("idle")) if isinstance(parsed, Mapping) else parsed
+            )
+            self._is_idle = idle
+            return idle
+        except Exception:
+            return self._is_idle
+
+    isIdle = is_idle
+
+    def abort(self, options: Any = None) -> Any:
+        payload = dict(options) if isinstance(options, Mapping) else {}
+        return _extension_action_invoke(self._extension, "session.abort", payload)
+
+    def has_pending_messages(self) -> bool:
+        try:
+            parsed = _callback_json(self._session, "session", "hasPendingMessages", {})
+            pending = parsed if isinstance(parsed, bool) else bool(
+                parsed.get("hasPendingMessages", parsed.get("pending")) if isinstance(parsed, Mapping) else parsed
+            )
+            self._has_pending_messages = pending
+            return pending
+        except Exception:
+            return self._has_pending_messages
+
+    hasPendingMessages = has_pending_messages
+
+    def shutdown(self, options: Any = None) -> Any:
+        payload: dict[str, Any] = {}
+        if isinstance(options, str):
+            payload["reason"] = options
+        elif isinstance(options, Mapping):
+            if isinstance(options.get("reason"), str):
+                payload["reason"] = options["reason"]
+            payload.update(_wait_payload_from(options))
+        return _extension_action_invoke(self._extension, "session.shutdown", payload)
+
+    def get_context_usage(self) -> Any:
+        try:
+            parsed = _callback_json(self._session, "session", "getContextUsage", {})
+            return parsed if isinstance(parsed, Mapping) else _awaitable_value({})
+        except Exception:
+            return _awaitable_value({})
+
+    getContextUsage = get_context_usage
+
+    def compact(self, options: Any = None) -> Any:
+        payload: dict[str, Any] = {}
+        if isinstance(options, str):
+            payload["instructions"] = options
+        elif isinstance(options, Mapping):
+            payload = dict(options)
+        return _extension_action_invoke(self._extension, "session.compact", payload)
+
+    def get_system_prompt(self) -> Any:
+        try:
+            parsed = _callback_json(self._session, "session", "getSystemPrompt", {})
+            if isinstance(parsed, str):
+                return parsed
+            if isinstance(parsed, Mapping) and isinstance(parsed.get("systemPrompt"), str):
+                return parsed["systemPrompt"]
+            return ""
+        except Exception:
+            return ""
+
+    getSystemPrompt = get_system_prompt
+
+    def get_system_prompt_options(self) -> Any:
+        try:
+            parsed = _callback_json(self._session, "session", "getSystemPromptOptions", {})
+            return parsed if isinstance(parsed, Mapping) else _awaitable_value({})
+        except Exception:
+            return _awaitable_value({})
+
+    getSystemPromptOptions = get_system_prompt_options
+
+    def wait_for_idle(self, options: Any = None) -> Any:
+        return self._session_manager.wait_for_idle(options)
+
+    waitForIdle = wait_for_idle
+
+    def new_session(self, options: Any = None) -> Any:
+        if isinstance(options, str):
+            payload = {"name": options}
+        elif isinstance(options, Mapping):
+            payload = dict(options)
+        else:
+            payload = {}
+        return _extension_action_invoke(self._extension, "session.new", payload)
+
+    newSession = new_session
+
+    def fork(self, entry_id: Any = None, options: Any = None) -> Any:
+        opts = dict(options) if isinstance(options, Mapping) else {}
+        if isinstance(entry_id, Mapping) and not opts:
+            payload = dict(entry_id)
+        else:
+            payload = {"entry": _string_or_empty(entry_id), **opts}
+        return _extension_action_invoke(self._extension, "session.fork", payload)
+
+    def navigate_tree(self, target_id: Any = None, options: Any = None) -> Any:
+        opts = dict(options) if isinstance(options, Mapping) else {}
+        if isinstance(target_id, Mapping) and not opts:
+            payload = dict(target_id)
+        else:
+            payload = {"target": _string_or_empty(target_id), **opts}
+        return _extension_action_invoke(self._extension, "session.navigateTree", payload)
+
+    navigateTree = navigate_tree
+
+    def switch_session(self, session_path: Any = None, options: Any = None) -> Any:
+        opts = dict(options) if isinstance(options, Mapping) else {}
+        if isinstance(session_path, Mapping) and not opts:
+            payload = dict(session_path)
+        else:
+            payload = {"path": _string_or_empty(session_path), **opts}
+        return _extension_action_invoke(self._extension, "session.switch", payload)
+
+    switchSession = switch_session
+
+    def reload(self, options: Any = None) -> Any:
+        payload = dict(options) if isinstance(options, Mapping) else {}
+        return _extension_action_invoke(self._extension, "session.reload", payload)
+
+    def execute_tool(self, name: Any, args: Any = None, options: Any = None) -> Any:
+        tool_name = name if isinstance(name, str) and len(name) > 0 else ""
+        if len(tool_name) == 0:
+            return _awaitable_value({"content": [{"type": "text", "text": "invalid tool name"}], "isError": True})
+        opts = options if isinstance(options, Mapping) else {}
+        signal = opts.get("signal")
+        if signal is not None and getattr(signal, "aborted", False):
+            return _awaitable_value({"content": [{"type": "text", "text": "aborted"}], "isError": True})
+        payload: dict[str, Any] = {
+            "tool": tool_name,
+            "arguments": dict(args) if isinstance(args, Mapping) else {},
+        }
+        parent = _first_not_none(opts, "parent_call_id", "parentCallId")
+        if isinstance(parent, str) and len(parent) > 0:
+            payload["parent_call_id"] = parent
+        timeout = _first_not_none(opts, "timeout_ms", "timeoutMs")
+        if isinstance(timeout, (int, float)) and not isinstance(timeout, bool) and math.isfinite(timeout) and timeout > 0:
+            payload["timeout_ms"] = max(1, min(60000, int(math.floor(timeout))))
+        listener = _first_not_none(opts, "onUpdate", "on_update")
+        if not callable(listener):
+            listener = None
+        listeners = None
+        if listener is not None:
+            listeners = self._session.tool_update_listeners.setdefault(tool_name, set())
+            listeners.add(listener)
+        try:
+            call_options = _callback_timeout_option({"timeout_ms": payload["timeout_ms"]}) if "timeout_ms" in payload else None
+            response = self._session.callback("tools", "execute", payload, call_options)
+            if signal is not None and getattr(signal, "aborted", False):
+                return _awaitable_value({"content": [{"type": "text", "text": "aborted"}], "isError": True})
+            if not response.ok:
+                return _awaitable_value({
+                    "content": [{"type": "text", "text": response.error or "tool execution failed"}],
+                    "isError": True,
+                })
+            parsed = _parse_json_or(response.payload, _MISSING)
+            if parsed is _MISSING:
+                return _awaitable_value(_normalize_tool_result(response.payload, allow_host_meta=True))
+            return _awaitable_value(_normalize_tool_result(parsed, allow_host_meta=True))
+        except Exception as error:
+            return _awaitable_value({"content": [{"type": "text", "text": _error_message(error)}], "isError": True})
+        finally:
+            if listener is not None and listeners is not None:
+                listeners.discard(listener)
+                if not listeners:
+                    self._session.tool_update_listeners.pop(tool_name, None)
+
+    executeTool = execute_tool
+
+    def get_settings(self) -> Any:
+        return self._extension.get_settings()
+
+    getSettings = get_settings
+
+    def get_mcp_servers(self) -> Any:
+        return self._extension.get_mcp_servers()
+
+    getMcpServers = get_mcp_servers
+
+    def send_message(self, message: Any, options: Any = None) -> Any:
+        return self._extension.send_message(message, options)
+
+    sendMessage = send_message
+
+    def send_user_message(self, content: Any, options: Any = None) -> Any:
+        return self._extension.send_user_message(content, options)
+
+    sendUserMessage = send_user_message
+
+    def append_entry(self, custom_type: Any, data: Any = None) -> Any:
+        return self._extension.append_entry(custom_type, data)
+
+    appendEntry = append_entry
+
+    def append_usage(self, record: Any = None) -> Any:
+        return self._extension.append_usage(record)
+
+    appendUsage = append_usage
+
+    def set_session_name(self, name: Any, options: Any = None) -> Any:
+        return self._extension.set_session_name(name, options)
+
+    setSessionName = set_session_name
+
+    def get_session_name(self) -> Any:
+        return self._extension.get_session_name()
+
+    getSessionName = get_session_name
+
+    def set_label(self, entry_id: Any, label: Any = None, options: Any = None) -> Any:
+        return self._extension.set_label(entry_id, label, options)
+
+    setLabel = set_label
+
+    def exec(self, command: Any, args: Any = None, options: Any = None) -> Any:
+        return self._extension.exec(command, args, options)
+
+    def set_model(self, model: Any, options: Any = None) -> Any:
+        return self._extension.set_model(model, options)
+
+    setModel = set_model
+
+    def get_thinking_level(self) -> Any:
+        return self._extension.get_thinking_level()
+
+    getThinkingLevel = get_thinking_level
+
+    def set_thinking_level(self, level: Any, options: Any = None) -> Any:
+        return self._extension.set_thinking_level(level, options)
+
+    setThinkingLevel = set_thinking_level
+
+    def get_active_tools(self) -> Any:
+        return self._extension.get_active_tools()
+
+    getActiveTools = get_active_tools
+
+    def get_all_tools(self) -> Any:
+        return self._extension.get_all_tools()
+
+    get_all_tools_alias = get_all_tools
+    getTools = get_all_tools
+    getAllTools = get_all_tools
+
+    def set_active_tools(self, active: Any, inactive: Any = None, options: Any = None) -> Any:
+        return self._extension.set_active_tools(active, inactive, options)
+
+    setActiveTools = set_active_tools
+
+    def get_commands(self) -> list[dict]:
+        return self._extension.get_commands()
+
+    getCommands = get_commands
+
+    def register_tool_renderer(self, resolver: Any) -> Any:
+        return self._extension.register_tool_renderer(resolver)
+
+    registerToolRenderer = register_tool_renderer
+
+    def register_virtual_model(self, definition: Any, maybe: Any = None) -> Any:
+        return self._extension.register_virtual_model(definition, maybe)
+
+    registerVirtualModel = register_virtual_model
+
+    def unregister_virtual_model(self, definition: Any, maybe: Any = None) -> bool:
+        return self._extension.unregister_virtual_model(definition, maybe)
+
+    unregisterVirtualModel = unregister_virtual_model
 
     registerTool = register_tool
     registerCommand = register_command
@@ -2674,6 +5167,7 @@ class ExtensionSession:
         self.fail_error: Optional[BaseException] = None
         self._deferred: list[Mapping[str, Any]] = []
         self.event_cursor = 0
+        self.tool_update_listeners: dict[str, set] = {}
         self.extension._session = self
         self.context = create_context(self.extension, self)
 
@@ -2759,6 +5253,7 @@ class ExtensionSession:
         if self.closed:
             return
         self.closed = True
+        _abort_context_signal(self.context, RuntimeError("extension session stopped"))
 
     def handshake(self) -> bool:
         """Read and answer one v3 hello request; returns ``False`` otherwise."""
@@ -2782,10 +5277,12 @@ class ExtensionSession:
     def _handle_end(self) -> None:
         if not self.closed:
             self.closed = True
+            _abort_context_signal(self.context, RuntimeError("extension input closed"))
 
     def _fail(self, error: BaseException) -> None:
         self.fail_error = error
         self.closed = True
+        _abort_context_signal(self.context, error)
 
     # -- writing -----------------------------------------------------------
 
@@ -2864,9 +5361,16 @@ class ExtensionSession:
             return False
         return self.write_frame(frame)
 
-    def callback(self, capability: str, operation: str, payload: Any = None) -> CallbackResponse:
+    def callback(self, capability: str, operation: str, payload: Any = None, options: Any = None) -> CallbackResponse:
         if self.closed:
             raise RuntimeError("extension session is closed")
+        timeout_ms = self.callback_timeout_ms
+        if isinstance(options, Mapping):
+            override = _first_not_none(options, "timeoutMs", "timeout_ms")
+            if isinstance(override, (int, float)) and not isinstance(override, bool) and override > 0:
+                timeout_ms = int(override)
+        elif isinstance(options, (int, float)) and not isinstance(options, bool) and options > 0:
+            timeout_ms = int(options)
         callback_id = self.next_callback_id
         try:
             if isinstance(payload, str):
@@ -2891,7 +5395,7 @@ class ExtensionSession:
         self.next_callback_id += 1
         if not self.write_frame(frame):
             raise RuntimeError("extension session is closed")
-        deadline = time.monotonic() + max(0, self.callback_timeout_ms) / 1000.0
+        deadline = time.monotonic() + max(0, timeout_ms) / 1000.0
         while True:
             try:
                 payload_bytes = self._next_payload(deadline)
@@ -2922,9 +5426,16 @@ class ExtensionSession:
                         if _is_int(version) and version in (1, 2, 3)
                         else 1
                     )
-                    self._send_response(
-                        request_version, request_id, False, "", "extension busy awaiting callback response"
-                    )
+                    if message.get("capability") == "tools" and message.get("operation") == "update":
+                        try:
+                            result = self._dispatch(message)
+                            self._send_dispatch_result(request_version, request_id, result)
+                        except Exception as error:  # noqa: BLE001
+                            self._send_response(request_version, request_id, False, "", str(error))
+                    else:
+                        self._send_response(
+                            request_version, request_id, False, "", "extension busy awaiting callback response"
+                        )
                 continue
 
     # -- request handling --------------------------------------------------
@@ -2972,22 +5483,29 @@ class ExtensionSession:
             return
         try:
             result = self._dispatch(message)
-            if (
-                isinstance(result, dict)
-                and isinstance(result.get("ok"), bool)
-                and ("payload" in result or "error" in result)
-            ):
-                self._send_response(
-                    request_version,
-                    message_id,
-                    result["ok"],
-                    self._payload_text(result.get("payload")),
-                    "" if result["ok"] else str(result.get("error") or ""),
-                )
+            if result is _RESPONSE_HANDLED:
                 return
-            self._send_response(request_version, message_id, True, self._payload_text(result), "")
+            self._send_dispatch_result(request_version, message_id, result)
         except Exception as error:  # noqa: BLE001 - convert handler failures to responses
             self._send_response(request_version, message_id, False, "", str(error))
+
+    def _send_dispatch_result(self, request_version: int, message_id: int, result: Any) -> None:
+        if result is _RESPONSE_HANDLED:
+            return
+        if (
+            isinstance(result, dict)
+            and isinstance(result.get("ok"), bool)
+            and ("payload" in result or "error" in result)
+        ):
+            self._send_response(
+                request_version,
+                message_id,
+                result["ok"],
+                self._payload_text(result.get("payload")),
+                "" if result["ok"] else str(result.get("error") or ""),
+            )
+            return
+        self._send_response(request_version, message_id, True, self._payload_text(result), "")
 
     def _payload_text(self, value: Any) -> str:
         if value is None:
@@ -3104,83 +5622,245 @@ class ExtensionSession:
 
         if capability == "tools":
             if operation == "list":
-                descriptors = []
-                for tool in self.extension.tools.values():
-                    descriptors.append(
-                        {
-                            "name": tool["name"],
-                            "description": tool["description"] if isinstance(tool.get("description"), str) else "",
-                            "parameters": (
-                                tool["parameters"]
-                                if tool.get("parameters") is not None
-                                else _default_tool_parameters()
-                            ),
-                        }
-                    )
-                return descriptors
+                return [_tool_descriptor_payload(tool) for tool in self.extension.tools.values()]
             if operation == "call":
                 root = _parse_json_or(payload_text, None)
-                if not isinstance(root, dict):
+                if not isinstance(root, Mapping):
                     return {"ok": False, "payload": "", "error": "invalid tools/call payload"}
                 name = root.get("name")
                 if not _is_token(name):
                     return {"ok": False, "payload": "", "error": "unknown tool"}
-                tool = self.extension.tools.get(name)
+                tool = _find_extension_tool(self.extension, name)
                 if tool is None:
                     return {"ok": False, "payload": "", "error": "unknown tool"}
                 handler = _first_not_none(tool, "execute", "handler", "run", "call")
                 if not callable(handler):
                     return {"ok": False, "payload": "", "error": "tool is not executable"}
                 arguments = root.get("arguments")
-                args = arguments if isinstance(arguments, dict) else {}
-                meta = {"name": name, "requestId": message.get("id")}
+                args = dict(arguments) if isinstance(arguments, Mapping) else {}
+                tool_call_id = root.get("toolCallId")
+                if not isinstance(tool_call_id, str):
+                    tool_call_id = root.get("id")
+                if not isinstance(tool_call_id, str):
+                    tool_call_id = root.get("callId")
+                if not isinstance(tool_call_id, str):
+                    tool_call_id = root.get("tool_call_id")
+                if not isinstance(tool_call_id, str):
+                    tool_call_id = str(message.get("id", ""))
+                signal = self.context.signal
+
+                def on_update(update: Any) -> None:
+                    try:
+                        self.callback(
+                            "tools", "update",
+                            {"tool": name, "result": _normalize_tool_result(update)},
+                        )
+                    except Exception:
+                        pass
+
+                use_new_signature = (
+                    _required_positional_count(handler) >= 4
+                    or tool.get("executeSignature") in ("v2", "new")
+                    or tool.get("signature") in ("v2", "new")
+                )
                 try:
-                    result = _resolve_result(_invoke_handler(handler, args, self.context, meta))
+                    if use_new_signature:
+                        result = _resolve_result(
+                            _invoke_handler(handler, tool_call_id, args, signal, on_update, self.context)
+                        )
+                    else:
+                        result = _resolve_result(_invoke_handler(
+                            handler,
+                            args,
+                            self.context,
+                            {
+                                "name": name,
+                                "requestId": message.get("id"),
+                                "toolCallId": tool_call_id,
+                                "signal": signal,
+                                "onUpdate": on_update,
+                            },
+                        ))
                 except Exception as error:  # noqa: BLE001 - tool failures become results
                     result = {
-                        "content": [{"type": "text", "text": str(error)}],
+                        "content": [{"type": "text", "text": _error_message(error)}],
                         "isError": True,
                     }
                 return _normalize_tool_result(result)
+            if operation == "prepare_arguments":
+                root = _parse_json_or(payload_text, {})
+                root = root if isinstance(root, Mapping) else {}
+                tool_name = root["tool"] if isinstance(root.get("tool"), str) else (
+                    root["name"] if isinstance(root.get("name"), str) else ""
+                )
+                original = root.get("arguments")
+                original = dict(original) if isinstance(original, Mapping) else {}
+                tool = _find_extension_tool(self.extension, tool_name)
+                handler = _first_not_none(tool, "prepareArguments", "prepare_arguments") if tool else None
+                if tool is None or not callable(handler):
+                    return {"arguments": original}
+                prepared = _resolve_result(_invoke_handler(handler, original, self.context, {"name": tool["name"], "tool": tool}))
+                if isinstance(prepared, str):
+                    parsed_prepared = _parse_json_or(prepared, _MISSING)
+                    if parsed_prepared is _MISSING:
+                        raise RuntimeError("prepared arguments are invalid")
+                    prepared = parsed_prepared
+                if prepared is None:
+                    prepared = original
+                if not isinstance(prepared, Mapping):
+                    raise RuntimeError("prepared arguments must be an object")
+                return {"arguments": dict(prepared)}
+            if operation == "prepare_loadout":
+                root = _parse_json_or(payload_text, {})
+                root = root if isinstance(root, Mapping) else {}
+                tool_name = root["tool"] if isinstance(root.get("tool"), str) else (
+                    root["name"] if isinstance(root.get("name"), str) else ""
+                )
+                loadout = root.get("loadout") if root.get("loadout") is not None else {}
+                tool = _find_extension_tool(self.extension, tool_name)
+                handler = _first_not_none(tool, "prepareLoadout", "prepare_loadout") if tool else None
+                if tool is None or not callable(handler):
+                    return {"descriptions": {}, "hiddenDeclarations": []}
+                result = _resolve_result(_invoke_handler(handler, loadout, self.context, {"name": tool["name"], "tool": tool}))
+                if result is None:
+                    return {"descriptions": {}, "hiddenDeclarations": []}
+                if isinstance(result, str):
+                    return {"descriptions": {tool["name"]: result}, "hiddenDeclarations": []}
+                if isinstance(result, Mapping):
+                    descriptions = _first_not_none(result, "descriptions", "descriptionsByTool")
+                    hidden = _first_not_none(result, "hiddenDeclarations", "hidden_declarations")
+                    return {
+                        "descriptions": dict(descriptions) if isinstance(descriptions, Mapping) else {},
+                        "hiddenDeclarations": list(hidden) if isinstance(hidden, (list, tuple)) else [],
+                    }
+                return {"descriptions": {}, "hiddenDeclarations": []}
+            if operation == "reaches_tools":
+                root = _parse_json_or(payload_text, {})
+                root = root if isinstance(root, Mapping) else {}
+                tool_name = root["tool"] if isinstance(root.get("tool"), str) else (
+                    root["name"] if isinstance(root.get("name"), str) else ""
+                )
+                tool_input = root.get("input")
+                tool = _find_extension_tool(self.extension, tool_name)
+                reaches: Any = None
+                if tool is not None:
+                    handler = _first_not_none(tool, "reachesTools", "reaches_tools")
+                    if callable(handler):
+                        reaches = _resolve_result(_invoke_handler(handler, tool_input, self.context, {"name": tool["name"], "tool": tool}))
+                    elif handler == "all":
+                        reaches = "all"
+                    elif isinstance(handler, (list, tuple)):
+                        reaches = list(handler)
+                    elif tool.get("reachesToolsAll") is True or tool.get("reaches_tools_all") is True:
+                        reaches = "all"
+                    elif tool.get("reaches") == "all" or tool.get("reachesTools") == "all" or tool.get("reaches_tools") == "all":
+                        reaches = "all"
+                if reaches == "all" or reaches is True:
+                    return {"reaches": "all"}
+                if isinstance(reaches, (list, tuple)):
+                    return {"reaches": [item for item in reaches if isinstance(item, str)]}
+                return {"reaches": []}
+            if operation == "direct_call_error":
+                root = _parse_json_or(payload_text, {})
+                root = root if isinstance(root, Mapping) else {}
+                tool_name = root["tool"] if isinstance(root.get("tool"), str) else (
+                    root["name"] if isinstance(root.get("name"), str) else ""
+                )
+                call_name = root["name"] if isinstance(root.get("name"), str) else (
+                    root["callName"] if isinstance(root.get("callName"), str) else ""
+                )
+                loadout = root.get("loadout") if root.get("loadout") is not None else {}
+                tool = _find_extension_tool(self.extension, tool_name)
+                handler = _first_not_none(tool, "directCallError", "direct_call_error") if tool else None
+                if not callable(handler):
+                    return {}
+                result = _resolve_result(_invoke_handler(
+                    handler, call_name, loadout, self.context,
+                    {"name": tool["name"], "tool": tool, "payload": root},
+                ))
+                if isinstance(result, str):
+                    return {"error": result} if len(result) > 0 else {}
+                if isinstance(result, Mapping):
+                    message_text = _first_not_none(result, "error", "message")
+                    if isinstance(message_text, str) and len(message_text) > 0:
+                        return {"error": message_text}
+                    return dict(result) if len(result) > 0 else {}
+                if result is True:
+                    return {"error": "direct call is not allowed"}
+                return {}
+            if operation == "update":
+                root = _parse_json_or(payload_text, {})
+                root = root if isinstance(root, Mapping) else {}
+                tool_name = root["tool"] if isinstance(root.get("tool"), str) else (
+                    root["name"] if isinstance(root.get("name"), str) else ""
+                )
+                update = root["result"] if "result" in root else (root["update"] if "update" in root else root)
+                listeners = self.tool_update_listeners.get(tool_name)
+                if listeners:
+                    for listener in list(listeners):
+                        try:
+                            _resolve_result(_invoke_handler(listener, update, root))
+                        except Exception:
+                            pass
+                return {"ok": True}
             return {"ok": False, "payload": "", "error": "unsupported tools operation"}
 
         if capability == "commands":
             if operation == "list":
-                commands = []
-                for command in self.extension.commands.values():
-                    completions = command.get("completions")
-                    commands.append(
-                        {
-                            "name": command["name"],
-                            "description": command["description"] if isinstance(command.get("description"), str) else "",
-                            "argument_hint": (
-                                command["argument_hint"] if isinstance(command.get("argument_hint"), str) else ""
-                            ),
-                            "completions": [str(item) for item in completions] if isinstance(completions, list) else [],
-                        }
-                    )
-                return commands
+                return [_command_descriptor_payload(command) for command in self.extension.command_list]
             if operation == "call":
                 root = _parse_json_or(payload_text, None)
-                if not isinstance(root, dict):
+                if not isinstance(root, Mapping):
                     return {"ok": False, "payload": "", "error": "invalid commands/call payload"}
                 name = root.get("name")
-                if not _is_token(name):
+                if not isinstance(name, str) or len(name) == 0:
                     return {"ok": False, "payload": "", "error": "unknown command"}
-                command = self.extension.commands.get(name)
+                command = _find_extension_command(self.extension, name)
                 if command is None:
                     return {"ok": False, "payload": "", "error": "unknown command"}
-                if callable(command):
-                    handler = command
-                else:
-                    handler = _first_not_none(command, "handler", "execute", "run")
+                handler = _first_not_none(command, "handler", "execute", "run")
                 if not callable(handler):
                     return {"ok": False, "payload": "", "error": "command is not executable"}
                 raw_arguments = root.get("arguments")
                 arguments = raw_arguments if isinstance(raw_arguments, str) else _string_or_empty(raw_arguments)
-                meta = {"name": name, "requestId": message.get("id")}
+                meta = {"name": command.get("name") or name, "requestId": message.get("id")}
                 result = _resolve_result(_invoke_handler(handler, arguments, self.context, meta))
                 return _normalize_command_result(result)
+            if operation in ("argument_completions", "argumentCompletions", "getArgumentCompletions", "completions", "complete"):
+                root = _parse_json_or(payload_text, {})
+                root = root if isinstance(root, Mapping) else {}
+                name = root["name"] if isinstance(root.get("name"), str) else (
+                    root["command"] if isinstance(root.get("command"), str) else ""
+                )
+                command = _find_extension_command(self.extension, name)
+                if command is None:
+                    return {"items": [], "completions": []}
+                arguments = ""
+                for key in ("arguments", "args", "prefix", "text"):
+                    if isinstance(root.get(key), str):
+                        arguments = root[key]
+                        break
+                handler = _first_not_none(command, "getArgumentCompletions", "get_argument_completions")
+                result: Any = None
+                if callable(handler):
+                    result = _resolve_result(_invoke_handler(handler, arguments, self.context, root))
+                elif isinstance(command.get("completions"), list):
+                    prefix = arguments.strip().lower()
+                    result = [
+                        item for item in command["completions"]
+                        if isinstance(item, str) and (len(prefix) == 0 or item.lower().startswith(prefix))
+                    ]
+                items: list = []
+                if isinstance(result, (list, tuple)):
+                    items = list(result)
+                elif isinstance(result, str):
+                    items = [result]
+                elif isinstance(result, Mapping):
+                    if isinstance(result.get("items"), (list, tuple)):
+                        items = list(result["items"])
+                    elif isinstance(result.get("completions"), (list, tuple)):
+                        items = list(result["completions"])
+                return {"items": items, "completions": items}
             return {"ok": False, "payload": "", "error": "unsupported commands operation"}
 
         if capability == "hooks":
@@ -3206,22 +5886,71 @@ class ExtensionSession:
             return decision
 
         if capability == "providers":
-            if operation == "models":
-                providers = {}
-                for provider_id, definition in self.extension.providers.items():
-                    entry = {}
-                    for key_name in ("baseUrl", "api"):
-                        if key_name in definition and definition[key_name] is not None:
-                            entry[key_name] = definition[key_name]
-                    if "models" in definition and definition["models"] is not None:
-                        entry["models"] = strip_functions(definition["models"])
-                    providers[provider_id] = entry
-                return {"providers": providers}
+            if operation in ("models", "list", "refresh"):
+                return _build_providers_document(self.extension, self.context)
+            if operation == "auth":
+                root = _parse_json_or(payload_text, {})
+                root = root if isinstance(root, Mapping) else {}
+                provider_id = _provider_id_from_payload(root)
+                auth = _resolve_provider_auth(self.extension, provider_id, self.context)
+                if auth is None:
+                    raise RuntimeError(f"unknown provider: {provider_id}")
+                return auth
+            if operation == "login":
+                root = _parse_json_or(payload_text, {})
+                root = root if isinstance(root, Mapping) else {}
+                return _run_provider_login(self.extension, self.context, root)
+            if operation in ("stream", "complete"):
+                root = _parse_json_or(payload_text, {})
+                root = root if isinstance(root, Mapping) else {}
+                return _stream_provider_response(self, message, self.extension, root, self.context)
+            if operation == "unregister":
+                root = _parse_json_or(payload_text, {})
+                root = root if isinstance(root, Mapping) else {}
+                provider_id = _provider_id_from_payload(root)
+                if not _is_token(provider_id, 128):
+                    raise RuntimeError("invalid provider name")
+                self.extension.providers.pop(provider_id, None)
+                return {"status": "unregistered", "kind": "provider", "name": provider_id}
             return {"ok": False, "payload": "", "error": "unsupported providers operation"}
 
         if capability == "mcp":
-            if operation == "servers":
-                return [strip_functions(server) for server in self.extension.mcp_servers]
+            if operation in ("servers", "list", "getMcpServers", "get"):
+                if operation == "get":
+                    root = _parse_json_or(payload_text, {})
+                    if isinstance(root, Mapping) and isinstance(root.get("name"), str) and root["name"]:
+                        for server in self.extension.mcp_servers:
+                            if server.get("name") == root["name"]:
+                                return _mcp_declaration_payload(server)
+                        return None
+                return [_mcp_declaration_payload(server) for server in self.extension.mcp_servers]
+            if operation == "register":
+                root = _parse_json_or(payload_text, {})
+                if not isinstance(root, Mapping):
+                    raise RuntimeError("invalid MCP server definition")
+                entry = dict(root)
+                if not _is_token(entry.get("name"), 128):
+                    raise RuntimeError("invalid MCP server name")
+                replaced = False
+                for index, server in enumerate(self.extension.mcp_servers):
+                    if server.get("name") == entry.get("name"):
+                        self.extension.mcp_servers[index] = entry
+                        replaced = True
+                        break
+                if not replaced:
+                    self.extension.mcp_servers.append(entry)
+                return {"status": "registered", "name": entry["name"]}
+            if operation == "unregister":
+                root = _parse_json_or(payload_text, {})
+                name = root if isinstance(root, str) else (
+                    root.get("name") if isinstance(root, Mapping) and isinstance(root.get("name"), str) else ""
+                )
+                if not _is_token(name, 128):
+                    raise RuntimeError("invalid MCP server name")
+                self.extension.mcp_servers = [
+                    server for server in self.extension.mcp_servers if server.get("name") != name
+                ]
+                return {"status": "unregistered", "name": name}
             return {"ok": False, "payload": "", "error": "unsupported mcp operation"}
 
         if capability == "ui":
@@ -3252,6 +5981,12 @@ class ExtensionSession:
                     return {"ok": False, "payload": "", "error": f"markdown transformer {name} is not executable"}
                 raw_text = payload.get("text")
                 input_text = raw_text if isinstance(raw_text, str) else ("" if raw_text is None else _js_str(raw_text))
+                options = entry.get("options") if isinstance(entry.get("options"), Mapping) else {}
+                message_types = _first_not_none(options, "messageTypes", "message_types")
+                if isinstance(message_types, (list, tuple)) and len(message_types) > 0:
+                    message_type = _first_not_none(payload, "messageType", "message_type", "type", "role")
+                    if isinstance(message_type, str) and len(message_type) > 0 and message_type not in message_types:
+                        return {"text": input_text}
                 try:
                     transformed = _resolve_result(_invoke_handler(transformer, input_text, self.context, payload))
                 except Exception as error:
@@ -3273,6 +6008,37 @@ class ExtensionSession:
                     "component" if payload.get("target") == "component" else "notification"
                 )
                 prefetch_request = payload_kind == "renderer"
+                requested_target = payload.get("target") if isinstance(payload.get("target"), str) else ""
+                requested_name = payload.get("name") if isinstance(payload.get("name"), str) else ""
+                tool_renderer_requested = (
+                    requested_target == "tool" or payload_kind == "tool"
+                    or (isinstance(payload.get("tool"), str) and not requested_target)
+                )
+                if tool_renderer_requested and self.extension.tool_renderers:
+                    tool_name = payload.get("tool") if isinstance(payload.get("tool"), str) else requested_name
+                    resolved = _resolve_tool_renderer(
+                        self.extension, tool_name, payload, self.context, {"kind": kind, "tool": tool_name}
+                    )
+                    if resolved is not None:
+                        if prefetch_request:
+                            base = resolved if isinstance(resolved, Mapping) else {}
+                            doc = dict(base)
+                            doc["version"] = 1
+                            doc["kind"] = "renderer"
+                            doc["renderer"] = {
+                                "target": "tool", "name": tool_name, "capability": "ui",
+                                "operation": "render", "extension": self.extension.extension_id or "",
+                            }
+                            if not _is_token(doc.get("id"), 64):
+                                doc["id"] = "rend1"
+                            if not isinstance(doc.get("title"), str):
+                                doc["title"] = ""
+                            if not isinstance(doc.get("text"), str):
+                                doc["text"] = ""
+                            if not isinstance(doc.get("children"), list):
+                                doc["children"] = []
+                            return doc
+                        return _ensure_ui_document(resolved, kind, payload, self.extension)
                 renderer = None
                 document = None
                 if prefetch_request:
@@ -3301,6 +6067,46 @@ class ExtensionSession:
                     elif "doc" in renderer:
                         document = _clone_json(renderer["doc"])
                 return _ensure_ui_document(document, kind, payload, self.extension)
+            if operation == "autocomplete":
+                payload = _parse_json_or(payload_text, {})
+                payload = payload if isinstance(payload, Mapping) else {}
+                result = _dispatch_autocomplete(self.extension, payload, self.context)
+                return "null" if result is None else result
+            if operation == "applyCompletion":
+                payload = _parse_json_or(payload_text, {})
+                payload = payload if isinstance(payload, Mapping) else {}
+                return _dispatch_apply_completion(self.extension, payload, self.context)
+            if operation == "shouldTriggerFileCompletion":
+                payload = _parse_json_or(payload_text, {})
+                payload = payload if isinstance(payload, Mapping) else {}
+                return _dispatch_should_trigger_file_completion(self.extension, payload, self.context)
+            if operation == "terminal_input":
+                payload = _parse_json_or(payload_text, {})
+                payload = payload if isinstance(payload, Mapping) else {}
+                data = payload["data"] if isinstance(payload.get("data"), str) else (
+                    payload["input"] if isinstance(payload.get("input"), str) else ""
+                )
+                consume = False
+                for handler in list(self.extension.terminal_input_handlers):
+                    try:
+                        result = _resolve_result(_invoke_handler(handler, data, self.context, {**payload, "data": data}))
+                    except Exception:
+                        continue
+                    if result is True:
+                        consume = True
+                        break
+                    if isinstance(result, Mapping):
+                        if result.get("consume") is True:
+                            consume = True
+                            break
+                        if result.get("stop") is True:
+                            break
+                return {"consume": consume}
+            if operation == "custom":
+                payload = _parse_json_or(payload_text, {})
+                payload = payload if isinstance(payload, Mapping) else {}
+                source = payload.get("document") if "document" in payload else payload
+                return _normalize_custom_ui_document(source, self.extension, self.context)
             return {"ok": False, "payload": "", "error": "unsupported ui operation"}
 
         if capability == "runtime":
@@ -3314,6 +6120,9 @@ class ExtensionSession:
                 for handler in self.extension.tick_handlers:
                     last = _resolve_result(_invoke_handler(handler, payload, self.context, {"requestId": message.get("id")}))
                 return {"ok": True} if last is None else last
+            if operation in ("events", "poll"):
+                self._poll_host_events()
+                return {"ok": True}
             return {"ok": False, "payload": "", "error": "unsupported runtime operation"}
 
         if not capability:

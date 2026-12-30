@@ -15,6 +15,7 @@ priv struct HostContext {
     pub parent_prefix: str
     pub pending_namespaces: Vec<str>
     pub catalog_loaded: bool
+    pub usage_path: str
 }
 
 priv struct HelperOutcome {
@@ -108,6 +109,66 @@ priv fn pending_tool_return(name: str, ns: str) -> ps.Return {
     let message = pending_namespace_message(ns)
     if name == "tool" { return ps.Return.Throw { value: ps.str(message) } }
     ps.Return.Value { value: tool_result_value("", false, message) }
+}
+
+priv fn pending_catalog_status(catalog: [CatalogTool], ns: str) -> str {
+    for tool in catalog {
+        if tool.pending && (tool.space == ns || tool.name == ns) {
+            return tool.pending_status.clone()
+        }
+    }
+    for tool in catalog {
+        if !tool.pending && tool_matches_namespace(tool.clone(), ns.clone()) {
+            return "resolved"
+        }
+    }
+    "absent"
+}
+
+priv fn wait_pending_namespace(ctx: HostContext, ns: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let deadline = std.perf.now_ns() + 60_000_000_000u64
+    if deadline > ctx.run_deadline_ns { deadline = ctx.run_deadline_ns }
+    let last = "connecting"
+    let poll = 0u64
+    loop {
+        let catalog = fetch_catalog(ctx.runtime.clone(), ctx.workspace.clone()) ?? Vec.new<CatalogTool>()
+        let status = pending_catalog_status(catalog.view_of(), ns.clone())
+        if status == "failed" { return "failed" }
+        if status == "resolved" { return "resolved" }
+        if status == "absent" && !catalog.is_empty() { return "absent" }
+        last = status
+        if std.perf.now_ns() >= deadline { break }
+        poll += 1u64
+        if poll <= 5u64 {
+            std.time.sleep(std.time.millis(200))
+        } else {
+            std.time.sleep(std.time.millis(1000))
+        }
+    }
+    last
+}
+
+priv fn pending_state_ps(name: str, status: str) -> ps.Value {
+    let keys = Vec.new<str>()
+    let values = Vec.new<ps.Value>()
+    keys.push("name")
+    values.push(ps.str(name))
+    keys.push("pending")
+    values.push(ps.Value.Bool { value: true })
+    keys.push("status")
+    values.push(ps.str(status))
+    let message = if status == "failed" { "pending namespace ${name} failed to connect" } else { pending_namespace_message(name) }
+    keys.push("error")
+    values.push(ps.str(message))
+    keys.push("tools")
+    values.push(ps.Value.Array { items: Vec.new<ps.Value>() })
+    ps.Value.Object { keys, values }
+}
+
+priv fn pending_error_message(name: str, status: str) -> str {
+    if status == "failed" { return "pending namespace ${name} failed to connect" }
+    if status == "absent" { return "no such tool or namespace ${name}" }
+    pending_namespace_message(name)
 }
 
 priv fn run_helper_json(ctx: HostContext, cli_args: Vec<str>, timeout_ns: u64) -> HelperOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
@@ -233,6 +294,95 @@ priv fn extension_call_arguments(args: Vec<ps.Value>) -> Option<(str, str)> {
     .Some((name.clone(), rendered.clone()))
 }
 
+priv fn tool_result_value_outcome(outcome: ToolCallOutcome) -> ps.Value {
+    let failure = outcome.failure.clone()
+    if failure.is_empty() && outcome.is_error && !outcome.content.starts_with("ERROR") { failure = outcome.content.clone() }
+    let is_error = !failure.is_empty() || outcome.content.starts_with("ERROR") || outcome.is_error
+    let keys = Vec.new<str>()
+    let values = Vec.new<ps.Value>()
+    keys.push("ok")
+    values.push(ps.Value.Bool { value: !is_error })
+    let item_keys = Vec.new<str>()
+    let item_values = Vec.new<ps.Value>()
+    item_keys.push("type")
+    item_values.push(ps.str("text"))
+    item_keys.push("text")
+    item_values.push(ps.str(outcome.content.clone()))
+    let items = Vec.new<ps.Value>()
+    items.push(ps.Value.Object { keys: item_keys, values: item_values })
+    keys.push("content")
+    values.push(ps.Value.Array { items })
+    keys.push("isError")
+    values.push(ps.Value.Bool { value: is_error })
+    keys.push("uncertain")
+    values.push(ps.Value.Bool { value: outcome.uncertain })
+    keys.push("error")
+    values.push(ps.str(failure))
+    if !outcome.structured.is_empty() {
+        keys.push("structuredContent")
+        values.push(parse_schema_value(outcome.structured.clone()))
+    }
+    if !outcome.details.is_empty() {
+        keys.push("details")
+        values.push(parse_schema_value(outcome.details.clone()))
+    }
+    if !outcome.usage.is_empty() {
+        keys.push("usage")
+        values.push(parse_schema_value(outcome.usage.clone()))
+    }
+    if outcome.terminate {
+        keys.push("terminate")
+        values.push(ps.Value.Bool { value: true })
+    }
+    ps.Value.Object { keys, values }
+}
+
+priv fn api_search_options(obj: ps.Value, default_namespace: str) -> (str, u64, str) {
+    let query = ""
+    let limit = 8u64
+    let namespace_name = default_namespace.clone()
+    match obj {
+        ps.Value.Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] == "query" {
+                    match values[i].text() {
+                        .Some(text) => query = text.clone(),
+                        .None => (),
+                    }
+                }
+                if keys[i] == "limit" {
+                    match values[i].clone() {
+                        ps.Value.Number { value } if value >= 1.0 => {
+                            if value > 100.0 { limit = 100u64 } else { limit = value.to_u64() }
+                        },
+                        _ => (),
+                    }
+                }
+                if keys[i] == "namespace" {
+                    match values[i].text() {
+                        .Some(text) => namespace_name = text.clone(),
+                        .None => (),
+                    }
+                }
+            }
+        },
+        _ => (),
+    }
+    (query, limit, namespace_name)
+}
+
+priv fn ps_object_has_key(value: ps.Value, key: str) -> bool {
+    match value {
+        ps.Value.Object { keys, .. } => {
+            for candidate in keys.view_of() {
+                if candidate == key { return true }
+            }
+        },
+        _ => (),
+    }
+    false
+}
+
 priv fn host_call_ps(ctx: HostContext, name: str, args: Vec<ps.Value>) -> ps.Return needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Env } {
     if name == "log" {
         let text = if args.len() > 0u64 { args[0].text() ?? "null" } else { "" }
@@ -246,52 +396,226 @@ priv fn host_call_ps(ctx: HostContext, name: str, args: Vec<ps.Value>) -> ps.Ret
     }
     if name == "searchTools" {
         let query = if args.len() > 0u64 { args[0].text() ?? "" } else { "" }
-        let limit = limit_from_arg(args)
+        let opts = search_options_from_arg(args)
+        let limit = opts.0
+        let namespace_name = opts.1.clone()
+        if !namespace_name.is_empty() {
+            let pre = fetch_catalog(ctx.runtime.clone(), ctx.workspace.clone()) ?? Vec.new<CatalogTool>()
+            let st = pending_catalog_status(pre.view_of(), namespace_name.clone())
+            if st == "connecting" || st == "failed" {
+                let ignored = wait_pending_namespace(clone_host_context(ctx.clone()), namespace_name.clone())
+                let _ = ignored
+            }
+        }
         let catalog = fetch_catalog(ctx.runtime.clone(), ctx.workspace.clone()) ?? Vec.new<CatalogTool>()
-        return ps.Return.Value { value: search_catalog(catalog.view_of(), query, limit) }
+        return ps.Return.Value { value: search_catalog(catalog.view_of(), query, limit, namespace_name) }
     }
     if name == "describeTool" {
         if args.len() < 1u64 { return ps.Return.Throw { value: ps.str("describeTool(name) requires a name") } }
         let tool_name = args[0].text() ?? return ps.Return.Throw { value: ps.str("tool name must be a string") }
         let catalog = fetch_catalog(ctx.runtime.clone(), ctx.workspace.clone()) ?? Vec.new<CatalogTool>()
-        return ps.Return.Value { value: describe_tool_ps(catalog.view_of(), tool_name) }
+        let pre_status = pending_catalog_status(catalog.view_of(), tool_name.clone())
+        if pre_status == "connecting" || pre_status == "failed" {
+            let status = wait_pending_namespace(clone_host_context(ctx.clone()), tool_name.clone())
+            if status == "resolved" {
+                let fresh = fetch_catalog(ctx.runtime.clone(), ctx.workspace.clone()) ?? Vec.new<CatalogTool>()
+                return ps.Return.Value { value: describe_tool_ps(fresh.view_of(), tool_name) }
+            }
+            let fresh = fetch_catalog(ctx.runtime.clone(), ctx.workspace.clone()) ?? Vec.new<CatalogTool>()
+            let described = describe_tool_ps(fresh.view_of(), tool_name.clone())
+            match described {
+                ps.Value.Null => {
+                    if status == "connecting" || status == "failed" {
+                        return ps.Return.Value { value: pending_state_ps(tool_name, status) }
+                    }
+                    return ps.Return.Value { value: ps.Value.Null }
+                },
+                other => return ps.Return.Value { value: other },
+            }
+        }
+        let described = describe_tool_ps(catalog.view_of(), tool_name.clone())
+        match described {
+            ps.Value.Null => {
+                match pending_namespace_for_tool(catalog.view_of(), tool_name.clone()) {
+                    .Some(ns) => {
+                        let status = wait_pending_namespace(clone_host_context(ctx.clone()), ns.clone())
+                        if status == "resolved" {
+                            let fresh = fetch_catalog(ctx.runtime.clone(), ctx.workspace.clone()) ?? Vec.new<CatalogTool>()
+                            return ps.Return.Value { value: describe_tool_ps(fresh.view_of(), tool_name) }
+                        }
+                        if status == "connecting" || status == "failed" {
+                            return ps.Return.Value { value: pending_state_ps(tool_name, status) }
+                        }
+                        return ps.Return.Value { value: ps.Value.Null }
+                    },
+                    .None => (),
+                }
+                return ps.Return.Value { value: ps.Value.Null }
+            },
+            other => return ps.Return.Value { value: other },
+        }
     }
     if name == "describeNamespace" {
         if args.len() < 1u64 { return ps.Return.Throw { value: ps.str("describeNamespace(name) requires a namespace") } }
         let group = args[0].text() ?? return ps.Return.Throw { value: ps.str("namespace must be a string") }
         let catalog = fetch_catalog(ctx.runtime.clone(), ctx.workspace.clone()) ?? Vec.new<CatalogTool>()
+        let st = pending_catalog_status(catalog.view_of(), group.clone())
+        if st == "connecting" || st == "failed" {
+            let ignored = wait_pending_namespace(clone_host_context(ctx.clone()), group.clone())
+            let _ = ignored
+            let fresh = fetch_catalog(ctx.runtime.clone(), ctx.workspace.clone()) ?? Vec.new<CatalogTool>()
+            return ps.Return.Value { value: describe_namespace_ps(fresh.view_of(), group) }
+        }
         return ps.Return.Value { value: describe_namespace_ps(catalog.view_of(), group) }
     }
     if name == "api" && args.len() == 1u64 {
-        let tool_name = args[0].text() ?? return ps.Return.Throw { value: ps.str("tool name must be a string") }
-        let catalog = fetch_catalog(ctx.runtime.clone(), ctx.workspace.clone()) ?? Vec.new<CatalogTool>()
-        return ps.Return.Value { value: describe_tool_ps(catalog.view_of(), tool_name) }
+        match args[0].clone() {
+            ps.Value.Object { keys: okeys, values: ovalues } => {
+                let _ = okeys
+                let _ = ovalues
+                let opts = api_search_options(args[0].clone(), "")
+                let namespace_name = opts.2.clone()
+                if !namespace_name.is_empty() {
+                    let pre = fetch_catalog(ctx.runtime.clone(), ctx.workspace.clone()) ?? Vec.new<CatalogTool>()
+                    let st = pending_catalog_status(pre.view_of(), namespace_name.clone())
+                    if st == "connecting" || st == "failed" {
+                        let ignored = wait_pending_namespace(clone_host_context(ctx.clone()), namespace_name.clone())
+                        let _ = ignored
+                    }
+                }
+                let catalog = fetch_catalog(ctx.runtime.clone(), ctx.workspace.clone()) ?? Vec.new<CatalogTool>()
+                return ps.Return.Value { value: search_catalog(catalog.view_of(), opts.0, opts.1, opts.2) }
+            },
+            _ => {
+                let tool_name = args[0].text() ?? return ps.Return.Throw { value: ps.str("tool name must be a string") }
+                let catalog = fetch_catalog(ctx.runtime.clone(), ctx.workspace.clone()) ?? Vec.new<CatalogTool>()
+                let st = pending_catalog_status(catalog.view_of(), tool_name.clone())
+                if st == "connecting" || st == "failed" {
+                    let waited = wait_pending_namespace(clone_host_context(ctx.clone()), tool_name.clone())
+                    if waited == "connecting" || waited == "failed" {
+                        return ps.Return.Value { value: pending_state_ps(tool_name, waited) }
+                    }
+                    if waited == "resolved" {
+                        let fresh = fetch_catalog(ctx.runtime.clone(), ctx.workspace.clone()) ?? Vec.new<CatalogTool>()
+                        let described = describe_tool_ps(fresh.view_of(), tool_name.clone())
+                        match described {
+                            ps.Value.Null => (),
+                            other => return ps.Return.Value { value: other },
+                        }
+                        let namespace_meta = describe_namespace_ps(fresh.view_of(), tool_name.clone())
+                        match namespace_meta {
+                            ps.Value.Null => (),
+                            other => return ps.Return.Value { value: other },
+                        }
+                    }
+                }
+                let described = describe_tool_ps(catalog.view_of(), tool_name.clone())
+                match described {
+                    ps.Value.Null => (),
+                    other => return ps.Return.Value { value: other },
+                }
+                let namespace_meta = describe_namespace_ps(catalog.view_of(), tool_name.clone())
+                match namespace_meta {
+                    ps.Value.Null => return ps.Return.Throw { value: ps.str("no such tool or namespace: ${tool_name}") },
+                    other => return ps.Return.Value { value: other },
+                }
+            },
+        }
     }
     if name == "tool" || name == "toolResult" || name == "api" {
         if args.len() < 2u64 {
             return ps.Return.Throw { value: ps.str("${name}(name, args) requires two arguments") }
         }
         let tool_name = args[0].text() ?? return ps.Return.Throw { value: ps.str("tool name must be a string") }
+        if name == "api" && ps_object_has_key(args[1].clone(), "query") {
+            let catalog = fetch_catalog(ctx.runtime.clone(), ctx.workspace.clone()) ?? Vec.new<CatalogTool>()
+            let pending_status = pending_catalog_status(catalog.view_of(), tool_name.clone())
+            if pending_status == "connecting" || pending_status == "failed" {
+                let ignored = wait_pending_namespace(clone_host_context(ctx.clone()), tool_name.clone())
+                let _ = ignored
+                let fresh = fetch_catalog(ctx.runtime.clone(), ctx.workspace.clone()) ?? Vec.new<CatalogTool>()
+                let opts = api_search_options(args[1].clone(), tool_name.clone())
+                return ps.Return.Value { value: search_catalog(fresh.view_of(), opts.0, opts.1, opts.2) }
+            }
+            let tool_desc = describe_tool_ps(catalog.view_of(), tool_name.clone())
+            let tool_exists = match tool_desc { ps.Value.Null => false, _ => true }
+            if !tool_exists {
+                let ns_desc = describe_namespace_ps(catalog.view_of(), tool_name.clone())
+                let ns_exists = match ns_desc { ps.Value.Null => false, _ => true }
+                if ns_exists {
+                    let opts = api_search_options(args[1].clone(), tool_name.clone())
+                    return ps.Return.Value { value: search_catalog(catalog.view_of(), opts.0, opts.1, opts.2) }
+                }
+            }
+        }
         let args_json = value_to_json(args[1].clone()) ?? return ps.Return.Throw { value: ps.str("tool arguments are not JSON-serializable") }
-        match pending_name_for_tool_name(ctx.pending_namespaces.view_of(), tool_name.clone()) {
-            .Some(ns) => return pending_tool_return(name.clone(), ns),
+        let pre_catalog = if ctx.catalog_loaded || !ctx.pending_namespaces.is_empty() {
+            fetch_catalog(ctx.runtime.clone(), ctx.workspace.clone()) ?? Vec.new<CatalogTool>()
+        } else {
+            Vec.new<CatalogTool>()
+        }
+        let pending_opt = pending_namespace_for_tool(pre_catalog.view_of(), tool_name.clone())
+        match pending_opt {
+            .Some(ns) => {
+                let status = wait_pending_namespace(clone_host_context(ctx.clone()), ns.clone())
+                if status != "resolved" {
+                    if name == "tool" {
+                        return ps.Return.Throw { value: ps.str(pending_error_message(ns, status)) }
+                    }
+                    return ps.Return.Value { value: tool_result_value("", false, pending_error_message(ns, status)) }
+                }
+            },
             .None => (),
         }
-        let result = host_tool_call(ctx.runtime.clone(), ctx.workspace.clone(), ctx.approve, tool_name.clone(), args_json, ctx.counter_path.clone(), ctx.tool_limit, ctx.audit_path.clone(), ctx.secrets.view_of(), ctx.run_deadline_ns, ctx.parent_prefix.clone(), "", "")
-        let (content, uncertain, failure) = result
-        if !ctx.catalog_loaded && (!failure.is_empty() || content.starts_with("ERROR")) {
-            let catalog = fetch_catalog(ctx.runtime.clone(), ctx.workspace.clone()) ?? Vec.new<CatalogTool>()
-            match pending_namespace_for_tool(catalog.view_of(), tool_name.clone()) {
-                .Some(ns) => return pending_tool_return(name.clone(), ns),
+        let mut_result = host_tool_call(ctx.runtime.clone(), ctx.workspace.clone(), ctx.approve, tool_name.clone(), args_json.clone(), ctx.counter_path.clone(), ctx.tool_limit, ctx.audit_path.clone(), ctx.secrets.view_of(), ctx.run_deadline_ns, ctx.parent_prefix.clone(), "", "")
+        if !ctx.catalog_loaded && (mut_result.is_error || !mut_result.failure.is_empty()) && !ctx.pending_namespaces.is_empty() {
+            let fresh = fetch_catalog(ctx.runtime.clone(), ctx.workspace.clone()) ?? Vec.new<CatalogTool>()
+            match pending_namespace_for_tool(fresh.view_of(), tool_name.clone()) {
+                .Some(ns) => {
+                    let status = wait_pending_namespace(clone_host_context(ctx.clone()), ns.clone())
+                    if status == "resolved" {
+                        mut_result = host_tool_call(ctx.runtime.clone(), ctx.workspace.clone(), ctx.approve, tool_name.clone(), args_json.clone(), ctx.counter_path.clone(), ctx.tool_limit, ctx.audit_path.clone(), ctx.secrets.view_of(), ctx.run_deadline_ns, ctx.parent_prefix.clone(), "", "")
+                    } else {
+                        if name == "tool" {
+                            return ps.Return.Throw { value: ps.str(pending_error_message(ns, status)) }
+                        }
+                        return ps.Return.Value { value: tool_result_value("", false, pending_error_message(ns, status)) }
+                    }
+                },
                 .None => (),
             }
         }
+        if !mut_result.usage.is_empty() { record_usage_json(ctx.usage_path.clone(), mut_result.usage.clone()) }
         if name == "tool" {
-            if !failure.is_empty() { return ps.Return.Throw { value: ps.str(failure) } }
-            if content.starts_with("ERROR") { return ps.Return.Throw { value: ps.str(content) } }
-            return ps.Return.Value { value: ps.str(content) }
+            if !mut_result.failure.is_empty() { return ps.Return.Throw { value: ps.str(mut_result.failure.clone()) } }
+            if mut_result.is_error || mut_result.content.starts_with("ERROR") {
+                let message = if mut_result.content.starts_with("ERROR") { mut_result.content.clone() } else { mut_result.failure.clone() }
+                return ps.Return.Throw { value: ps.str(message) }
+            }
+            if !mut_result.structured.is_empty() {
+                let parsed = parse_stored_ps(mut_result.structured.clone())
+                match parsed {
+                    .Some(value) => return ps.Return.Value { value },
+                    .None => (),
+                }
+            }
+            return ps.Return.Value { value: ps.str(mut_result.content) }
         }
-        return ps.Return.Value { value: tool_result_value(content, uncertain, failure) }
+        return ps.Return.Value { value: tool_result_value_outcome(mut_result) }
+    }
+    if name == "__cm_pending_wait" {
+        if args.len() < 1u64 { return ps.Return.Throw { value: ps.str("__cm_pending_wait requires a namespace") } }
+        let ns = args[0].text() ?? return ps.Return.Throw { value: ps.str("namespace must be a string") }
+        let status = wait_pending_namespace(clone_host_context(ctx.clone()), ns.clone())
+        if status == "resolved" {
+            let catalog = fetch_catalog(ctx.runtime.clone(), ctx.workspace.clone()) ?? Vec.new<CatalogTool>()
+            let described = describe_namespace_ps(catalog.view_of(), ns.clone())
+            match described {
+                ps.Value.Null => (),
+                other => return ps.Return.Value { value: other },
+            }
+        }
+        return ps.Return.Throw { value: ps.str(pending_error_message(ns, status)) }
     }
     if name == "store" || name == "__cm_store_raw" {
         let min_args = if name == "__cm_store_raw" { 3u64 } else { 2u64 }
@@ -386,7 +710,11 @@ priv fn host_call_ps(ctx: HostContext, name: str, args: Vec<ps.Value>) -> ps.Ret
         let operation = if name == "__cm_models_decide" { "decide" } else { "image" }
         let cli_args = str_vec(["tool", "--models", operation, provider.clone(), model.clone(), request_json.clone(), "--workspace", ctx.workspace.clone(), "--json", "--yes"])
         let outcome = run_helper_json(ctx, cli_args, 120_000_000_000u64)
-        if outcome.ok { return ps.Return.Value { value: outcome.value } }
+        if outcome.ok {
+            let rendered = value_to_json(outcome.value.clone()) ?? ""
+            if !rendered.is_empty() { record_usage_from_result_json(ctx.usage_path.clone(), rendered) }
+            return ps.Return.Value { value: outcome.value }
+        }
         return ps.Return.Throw { value: ps.str(outcome.error) }
     }
     ps.Return.Fail { failure: ps.failure("HostFailure", "unknown host function '${name}'") }

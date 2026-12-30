@@ -33,9 +33,15 @@ intact. The sidecar uses the dependency-free Python SDK in `sdk/python`
 
 `harness extension init` currently scaffolds `ts` and `blood` starters; Python
 plugins start from this template and `sdk/python`. The starter implements an
-`echo_text` tool, an `echo` command, and an `input` hook. Add `action` and
-`registry` to `capabilities` when calling `ctx.action.*` or
-`ctx.register_tool/register_command/register_provider/register_mcp_server/
-register_renderer/register_shortcut` (camelCase aliases also exist).
+`echo_text` tool (using the current `(tool_call_id, params, signal, on_update,
+ctx)` execute signature and tool metadata), an `echo` command with static
+argument completions, and an `input` hook. Add `action` and `registry` to
+`capabilities` when calling `ctx.action.*`, `api.send_message(...)`,
+`api.exec(...)`, or `ctx.register_tool/register_command/register_provider/
+register_mcp_server/register_renderer/register_shortcut` (camelCase aliases
+also exist). Context helpers include `ctx.session_manager`,
+`ctx.model_registry`, `ctx.tools`, `ctx.execute_tool()`, dialog options
+(`timeout_ms`/`blocked_kind`), and the newer UI/theme/autocomplete/terminal
+input helpers.
 See `sdk/python/README.md` and `docs/plugin-authoring.md` for the complete
 protocol v3 context, callback, and registry API.

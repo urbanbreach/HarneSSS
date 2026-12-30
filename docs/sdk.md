@@ -59,6 +59,7 @@ needed):
 | `approve_all` | Automatic approval policy for `Permission` events in `prompt`; `step` leaves decisions to the caller. |
 | `extension_hooks` | Default true: route non-custom hook events through `harness.app.extension_hook_decision`, which dispatches installed extension hooks. |
 | `hook_override` | Optional pure `fn(str, str) -> str` returning a hook decision JSON string; replaces default extension dispatch when set. |
+| `scoped_models` / `default_tools` / `mode` | `scoped_models` restricts selectable model ids; `default_tools` seeds the active tool filter; `mode` sets the host context mode string (default `"print"`). |
 
 When `config` and `model_runtime` are absent, the session loads the workspace
 provider through `harness.app.load_provider`. On resume, the session restores
@@ -75,9 +76,11 @@ them.
   creates a session under the session root or explicit `session_dir`. `resume`
   requires existing state. The manager owns the `SessionStore`, active leaf, and
   persisted tree.
-- Helpers: `is_persistent`, `storage`, `label`, `resumed`, `initialized`,
-  `log_path`, `snapshot_path`, `secrets`, `take_resume_state`, `tree`,
-  `record`, `flush`, `initialize`, `select_leaf`.
+- Helpers: `is_persistent`, `storage`, `label`, `session_dir`, `resumed`,
+  `initialized`, `log_path`, `snapshot_path`, `secrets`, `take_resume_state`,
+  `tree`, `record`, `flush`, `initialize`, `select_leaf`, `append_entry`,
+  `append_custom_message`, `custom_messages`, `set_label`, `set_session_name`,
+  `open`, `continue_latest`, `list_all`, `list`, and `fork`.
 
 The session path is flushed after every agent step (`record` + `flush`), with
 forced snapshots on terminal, permission, and tool-result events. Transient
@@ -104,8 +107,13 @@ All methods take a mutable session receiver (dot-call) and return typed values:
 | `set_tools(include, exclude, no_tools) -> bool` | Update the active tool filter. |
 | `reload_resources() -> bool` | Re-run the configured `ResourceLoader` and replace instruction blocks. |
 | `steer(input)` / `follow_up(input)` | Queue a steering or follow-up turn (non-empty input), emitting `Queue`. Steering takes priority when a run finishes. |
+| `steer_result(input)` / `follow_up_result(input) -> str` | Same, returning `"queued"` when a run is active or `"handled"` when idle (and emitting `Queue`/`QueueUpdate`). |
 | `clear_queue` / `pending_queue` | Clear or inspect queued steering/follow-up inputs. |
 | `is_idle() -> bool` | True when no turn/run/provider operation is active. |
+| `wait_for_idle(timeout_ms?) -> bool` | Polls until idle or the timeout expires (0 returns immediately when busy). |
+| `get_last_assistant_text() -> str` | Last non-empty assistant text, redacted with session secrets. |
+| `set_session_name(name) -> bool` | Update the session label and persist it. |
+| `shutdown() -> bool` | Abort the live provider and persist/close the session. |
 
 State accessors: `workspace`, `config`, `model`, `provider`, `thinking_level`,
 `available_thinking_levels`, `system_prompt`, `messages`, `state`
@@ -121,8 +129,14 @@ State accessors: `workspace`, `config`, `model`, `provider`, `thinking_level`,
 `SessionEvent` variants:
 
 - `SessionStart`, `SessionEnd`
-- `AgentStart`, `AgentEnd { status }`, `Settled { status }`
-- `UserMessage { text }`, `Queue { steering, follow_up }`
+- `AgentStart`, `AgentEnd { status }`, `Settled { status }`,
+  `AgentSettled { status }`
+- `UserMessage { text }`, `Queue { steering, follow_up }`,
+  `QueueUpdate { steering, follow_up }`
+- `MessageUpdate { delta }`, `ToolExecutionStart { name, arguments }`,
+  `ToolExecutionUpdate { name, content }`, `ToolExecutionEnd { name,
+  content }`, `Compaction { reason, summary_upto, changed }`, `Retry {
+  attempt, message }`
 - `Agent { event: harness.agent.AgentEvent }` — every agent event (`Pending`,
   `Thinking`, `Text`, `Retry`, `Usage`, `Compaction`, `Permission`,
   `ToolResult`, `Done`, `Error`, `Cancelled`)
@@ -184,24 +198,40 @@ Extension hooks seam:
 ### Resource loading
 
 `ResourceLoader` fields: `discover`, `include_context_files`, `no_skills`,
-`no_prompt_templates`, `no_extensions`, `no_themes`, `custom_blocks`.
+`no_prompt_templates`, `no_extensions`, `no_themes`, `custom_blocks`, plus
+`extension_factories`, `inline_extensions`, `additional_extension_paths`,
+`builtin_extensions`, `replaceable`, and `builtin`.
 
-- `ResourceLoader.default()` uses the manager/content resolution path
+- `ResourceLoader.default()` / `default_resource_loader()` /
+  `DefaultResourceLoader.new()` use the manager/content resolution path
   (`harness.app.resolve_blocks_timeout_with_context`, `prompt_commands`,
-  `list_content_rows`) and applies the same instruction filters as the CLI.
+  `list_content_rows`) and apply the same instruction filters as the CLI.
 - `ResourceLoader.inline(blocks)` skips workspace discovery and uses only
   explicit `InstructionBlock`s (useful for deterministic tests and embedded
   hosts).
-- `with_extra_block(loader, block)` appends a custom block.
+- `with_extra_block(loader, block)` appends a custom block;
+  `with_extension_factory`, `with_inline_extension`, `with_extension_path`,
+  `with_builtin_extension`, `with_replaceable`, and `with_builtin` add
+  extension/resource loader configuration.
+- Built-in extension factories: `create_codemode_extension()`,
+  `create_tool_search_extension()`, and `create_mcp_extension()` return
+  `InlineExtension` descriptors (`name`, `kind`, `source`, `path`, `tools`,
+  `commands`, `flags`, `active`, `builtin`, `replaceable`,
+  `connects_on_start`).
 - `load(loader, workspace) -> LoadedResources` returns `resolve_ok`, filtered
   `blocks`, `prompt_commands`, `content_rows`, and raw listing text/truncation.
   A failed resolution makes `AgentSession.create` return `None`.
 
 ### Settings, model runtime, and registry
 
-- `SettingsManager.in_memory()` provides defaults; setters: `with_provider`,
-  `with_base_url`, `with_model`, `with_thinking`, `with_timeout_ms`,
-  `with_context_window`, `with_compaction`.
+- `SettingsManager.in_memory()` provides defaults; getters/setters include
+  `with_provider`, `with_base_url`, `with_model`, `with_thinking`,
+  `with_permission_mode`, `with_timeout_ms`, `with_context_window`,
+  `with_compaction`, `theme`/`with_theme`, `scoped_models`/`with_scoped_models`
+  /`with_scoped_model`, `default_tools`/`with_default_tools`,
+  `enable_skill_commands`/`with_enable_skill_commands`,
+  `packages`/`with_packages`, `extensions`/`with_extensions`, and
+  `sandbox`/`with_sandbox`.
 - `SettingsManager.disk(workspace)` builds a redacted view from the user and
   workspace config snapshots (secrets stay with provider credentials).
 - `SettingsManager.apply(config)` applies model, thinking, timeout, context
@@ -214,6 +244,30 @@ Extension hooks seam:
   `harness.app.load_provider`), `provider`, `model`, `thinking`,
   `with_model`, `available_thinking_levels`. Passed via
   `AgentSessionOptions.model_runtime` or obtained from `session.model_runtime()`.
+
+### Session runtime wrapper
+
+`AgentSessionRuntime` wraps one `AgentSession` for embedded hosts that switch
+conversations: `AgentSessionRuntime.new(session)` constructs it,
+`session()`/`active_session()`/`into_session()`/`take_session()` access the
+inner session, and `new_session(name?, resume?)`, `switch_session(target,
+resume?)`, `fork(name?, entry?)`, and `import_from_jsonl(path)` return an
+updated runtime after applying the transition (errors are emitted as session
+action errors). Pass-through helpers mirror the session surface: workspace,
+config, model, provider, thinking level, messages, state, stats, system
+prompt, idle/events, session manager, loaded resources, extensions, scoped
+models, `get_last_assistant_text`, `wait_for_idle`, prompt/step, steering/
+follow-up result helpers, abort, compact, model/thinking setters, and
+`dispose`.
+
+### Hook context population
+
+SDK hook callbacks receive payloads enriched with `mode`, `sessionDir`,
+`sessionId`, `isIdle`, `hasPendingMessages`, `contextUsageJson`,
+`systemPrompt`, `systemPromptOptionsJson`, `scopedModelsJson`, plus workspace/
+cwd/provider/model/thinking/tools/permission mode fields; existing payload
+fields are preserved. Custom-tool and extension-hook dispatch share the same
+enriched context and fail-closed parsing.
 
 ## Existing low-level helpers
 
@@ -238,33 +292,49 @@ hosts that only need one prompt with an explicit approval policy.
 Blood plugins so authors do not repeat framing or descriptor rules; the main
 `harness.sdk` package adds `extension_manifest_json` plus the agent/app helpers:
 
-- framing: `extension_request_frame`, `extension_request_v3_frame`,
-  `extension_response_frame`, `extension_response_v3_frame`,
-  `extension_callback_request_frame`, `extension_callback_request_v3_frame`,
+- framing: `extension_request_frame`/`_for`/`_v3_frame`,
+  `extension_response_frame`/`_for`/`_v3_frame`,
+  `extension_callback_request_frame`/`_v3_frame`,
   `extension_callback_response_frame`, and matching decoders
 - manifest: `extension_manifest_json` (returns canonical validated JSON)
-- tools: `tool_descriptor`, `tools_list_payload`, `tool_call_payload`,
-  `tool_result_text`
+- tools: `tool_descriptor`, `tool_descriptor_with_metadata`,
+  `tools_list_payload`, `tool_call_payload`, `tool_result_text`,
+  `tool_result_with_metadata`, `tool_result_text_with_metadata`,
+  `tool_callback_operation_allowed`, `tools_update_descriptor`,
+  `tools_update_callback_frame`
 - commands/UI: `command_descriptor`, `command_descriptor_with_completions`,
   `command_call_payload`, `command_prompt_result`, `command_message_result`,
-  `ui_component_descriptor`
-- v3 callbacks: `action_operation_allowed`, `action_payload_descriptor`,
-  `action_queued_response`, `action_callback_frame`,
-  `registry_kind_allowed`, `registry_name_valid`,
+  `ui_component_descriptor`, `ui_operation_allowed`, `ui_payload_descriptor`,
+  `ui_callback_frame`, `ui_notification_payload`
+- v3 callbacks: `action_operations`, `action_operation_allowed`,
+  `action_payload_descriptor`, `action_queued_response`,
+  `action_callback_frame`, `action_wait_descriptor`,
+  `action_wait_callback_frame`, `registry_kind_allowed`, `registry_name_valid`,
   `registry_register_descriptor`, `registry_register_callback_frame`,
-  `registry_unregister_descriptor`, `registry_unregister_callback_frame`
+  `registry_unregister_descriptor`, `registry_unregister_callback_frame`,
+  `host_capability_allowed`, `host_callback_frame`,
+  `settings_get_callback_frame`, `flag_callback_frame`,
+  `process_exec_callback_frame`, `events_emit_callback_frame`,
+  `events_poll_callback_frame`, `mcp_servers_callback_frame`,
+  `provider_models_callback_frame`, `provider_unregister_callback_frame`
 - conformance test harness: `ExtensionFixtureCase`, `conformance_fixtures`,
-  `conformance_request_frame`, `conformance_matches`
+  `conformance_request_frame`, `conformance_v3_fixtures`,
+  `conformance_v3_request_frame`, `conformance_matches`
 
 The protocol itself (`extension/protocol.blood`, `extension/serve.blood`,
-`extension/session.blood`) exposes `serve_v3` and `Session.start_v3` for
-explicit protocol-3 sidecars, plus `Session.action`/`Session.registry`/
-`Session.register`/`Session.unregister` and `Session.call_host` (for
-`context`/`host` `flag`, `events` `emit`/`poll`, and `ui`
-`render`/`transform` callbacks) for v3 host callbacks. `registry_kind_allowed`
-accepts `flag` and `pending_namespace` alongside tools/commands/shortcuts/
-providers/MCP/renderers. `serve_main` and `Session.start` remain
-v1/v2-compatible. The authoring CLI
+`extension/session.blood`) exposes `serve_v2`/`serve_v3` and
+`Session.start_v3`, plus `Session.action`/`action_wait`/`action_with_wait`,
+`Session.registry`/`register`/`unregister`, `Session.context`/`session`/
+`model`/`tools`/`tools_execute`/`settings_get`/`flag`/`process_exec`,
+`Session.events_emit`/`events_poll`, `Session.providers_*`/
+`virtual_model_*`/`mcp_*`, `Session.tools_update` and tool callback responses
+(`prepare_arguments`, `loadout`, `reaches`, `direct_call_error`), and
+dialog/UI helpers (`ui_select_with_options` and siblings, `ui_get_editor_text`,
+`ui_get_tools_expanded`/`set_tools_expanded`, working-row/hidden-thinking
+setters, `ui_get_all_themes`/`get_theme`/`set_theme`, editor component
+get/set, `ui_add_autocomplete_provider`, `ui_on_terminal_input`, `ui_custom`).
+`registry_kind_allowed` accepts all eight registry kinds. `serve_main` and
+`Session.start` remain v1/v2-compatible. The authoring CLI
 (`harness extension init`, `manifest`, `dev`) scaffolds and validates API
 version 3 packages; see [plugin-authoring.md](plugin-authoring.md) and
 [extensions.md](extensions.md) for the full v3 wire contract, action whitelist,
@@ -326,14 +396,25 @@ const extension = defineExtension({
 serveExtension(extension);
 ```
 
-Handler context (`ctx`) provides `getContext()`, host-mediated `ui.select/
-confirm/input/editor` and fire-and-forget `ui.notify/setStatus/setWidget/
-setHeader/setFooter/setTitle/setEditorText`, `action.*` wrappers for all
-whitelisted host actions plus `action.settings.get()`, and
+Handler context (`ctx`) provides `getContext()`, session/model/tool reads
+(`sessionManager`, `modelRegistry`, `tools`, `executeTool`), host-mediated UI
+dialogs with `{timeout?, timeout_ms?, signal?, blockedKind?, blocked_kind?}`
+plus `getEditorText`/`getToolsExpanded`/`setToolsExpanded`/working-row/
+hidden-thinking/theme/editor-component/autocomplete/terminal-input/custom
+helpers and fire-and-forget notifications, `action.*` wrappers for all 30
+whitelisted host actions with `wait_ms`/`wait` and `action.settings.get()`,
+`exec`/`sendMessage`/`appendEntry`/`appendUsage`/session controls, and
 `registerTool/Command/Shortcut/Provider/McpServer/Renderer` / unregister
-helpers. Hooks are normalized from snake_case to protocol operations
+helpers. `defineTool` normalizes full tool metadata; tool hooks
+(`prepareArguments`, `prepareLoadout`, `reachesTools`, `directCallError`),
+new-signature `execute(toolCallId, params, signal, onUpdate, ctx)`, result
+fields (`structuredContent`, `details`, `usage`, `terminate`, `isError`),
+unsubscribe-returning `on`, provider auth/login/stream/refresh, virtual
+models, MCP register/unregister/notifications, and renderer resolvers are
+supported. Hooks are normalized from snake_case to protocol operations
 (`before_tool_call` -> `before-tool`). Manifest declarations must include
-`action` and/or `registry` for those callbacks to be authorized.
+`action` and/or `registry` for those callbacks to be authorized. See
+`sdk/typescript/README.md`.
 
 Exports include `encodeFrame`, `decodeFrame`, `FrameDecoder`, `crc32c`,
 `FrameError`, `defineExtension`, `createExtensionState`,
@@ -425,12 +506,20 @@ serve(extension)
 ```
 
 Handlers receive `(payload, ctx, meta)` (shorter signatures are accepted; async
-handlers are resolved too). Context helpers provide `ctx.getContext()`, host
-`ctx.ui.select/confirm/input/editor` callbacks, fire-and-forget
-`ctx.ui.notify/setStatus/setWidget/setHeader/setFooter/setTitle/setEditorText`,
-`ctx.action.*` queued callbacks for the whitelisted host actions plus
-`ctx.action.settings.get()`, and `ctx.registerTool/Command/Shortcut/Provider/
-McpServer/Renderer` / unregister helpers (snake_case and camelCase aliases).
+handlers are resolved too). Context helpers provide `ctx.getContext()`, session/
+model/tool reads and `ctx.execute_tool()`, host `ctx.ui.select/confirm/input/
+editor` callbacks with dialog options, `getEditorText`/`getToolsExpanded`/
+`setToolsExpanded`/working-row/hidden-thinking/theme/editor-component/
+autocomplete/terminal-input/custom helpers and fire-and-forget notifications,
+`ctx.action.*` queued callbacks for all 30 host actions with `wait_ms` plus
+`ctx.action.settings.get()`, `ctx.exec`/`send_message`/`append_entry`/
+`append_usage`/session controls, and `ctx.register_tool/command/shortcut/
+provider/mcp_server/renderer` / unregister helpers (snake_case and camelCase
+aliases). `define_tool`/`defineTool` accept full tool metadata, tool hooks,
+new-signature execution with `on_update`, and result normalization; provider
+auth/login/stream/refresh, virtual models, MCP register/unregister/
+notifications, renderer resolvers, and unsubscribe-returning `on` are
+mirrored. See `sdk/python/README.md`.
 Hooks match the same wire operations as the TypeScript SDK
 (`before_tool_call`/`tool_call` -> `before-tool`, `after_tool_call` ->
 `after-tool`, `user_shell` -> `user-shell`, `user_bash` -> `user-bash`, other

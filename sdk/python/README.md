@@ -314,6 +314,59 @@ bounded tokens (<= 64 chars), at most 64 tools are handled, and
 `define_extension` flushes at the first dispatched host request (never before
 the `hello` answer).
 
+## Full extension API support
+
+The Python SDK mirrors the TypeScript extension contract. `define_tool(...)` /
+`defineTool(...)` and `register_tool(...)` accept metadata fields (`label`,
+`promptSnippet`, `promptGuidelines`, `exposure`, `namespace`, `annotations`,
+`outputSchema`, `executionMode`, `defaultActive`, `reachesTools`,
+`constrainedSampling`, `idempotent`) and tool hooks `prepareArguments`,
+`prepareLoadout`, `reachesTools`, `directCallError`. Tool execution accepts the
+new signature `(tool_call_id, params, signal, on_update, ctx)` or the legacy
+`(args, ctx, meta)`; `on_update` emits a `tools`/`update` callback. Results may
+carry `content`, `structuredContent`, `details`, `usage`, `terminate`, and
+`isError`. `register_tool_renderer(resolver)` resolves tool UI documents.
+
+`ExtensionState` / `ExtensionContext` also expose `on()` unsubscribe handles,
+`send_message`/`sendMessage`, `send_user_message`/`sendUserMessage`,
+`append_entry`/`appendEntry`, `append_usage`/`appendUsage`,
+`set_session_name`/`get_session_name`, `set_label`, duplicate-preserving
+`register_command` with sync/async `getArgumentCompletions`, `get_commands`,
+`register_shortcut`, `register_flag`/`get_flag`, `exec(command, args, options)`,
+`get_active_tools`/`get_all_tools`/`set_active_tools`, `set_model`,
+`get_thinking_level`/`set_thinking_level`, `register_provider` /
+`unregister_provider` (models, auth, login, streaming, `refreshModels`,
+`oauth`), `register_virtual_model` / `unregister_virtual_model`,
+`register_mcp_server` / `unregister_mcp_server` / `get_mcp_servers`,
+`get_settings`, and `reload`.
+
+Context fields include `mode`, `has_ui`/`hasUI`, `cwd`, `is_project_trusted`,
+`provider`, `model`, `thinking_level`, `scoped_models`, and a signal-like
+`signal`; `session_manager` (`getCwd`..`buildSessionProjection`, `is_idle`,
+`has_pending_messages`, `get_context_usage`, `get_system_prompt`,
+`get_system_prompt_options`, `wait_for_idle`, `get_mcp_servers`) and
+`model_registry` (`get_model`, `get_provider`, `get_provider_auth`,
+`get_thinking_level`, `get_scoped_models`, `stream_simple`/`complete` with
+error fallbacks) mirror host callbacks. Command helpers include
+`new_session`, `fork`, `navigate_tree`, `switch_session`, `reload`, and
+`wait_for_idle`; tool context adds `ctx.tools` and `ctx.execute_tool()`.
+
+UI helpers cover dialog options (`timeout`/`timeout_ms`, `blocked_kind`/
+`blockedKind`, `signal`), `getEditorText`, `getToolsExpanded`/`setToolsExpanded`,
+`setWorkingMessage`/`setWorkingVisible`/`setWorkingIndicator`,
+`setHiddenThinkingLabel`, `getAllThemes`/`getTheme`/`setTheme` (theme objects
+with ANSI `fg`/`bg`/style helpers), `getEditorComponent`/`setEditorComponent`,
+stacked `addAutocompleteProvider`, `custom` documents/factories, and
+`onTerminalInput`/`terminal_input`. Incoming host requests dispatch tools
+`list`/`call`/`prepare_arguments`/`prepare_loadout`/`reaches_tools`/
+`direct_call_error`/`update`, commands `list`/`call`/`argument_completions`,
+providers `models`/`auth`/`login`/`stream`, MCP `servers`/`register`/
+`unregister`/`get`, UI `render`/`transform`/`autocomplete`/`applyCompletion`/
+`shouldTriggerFileCompletion`/`terminal_input`/`custom`, and runtime
+`tick`/`events`. Action helpers forward optional `wait_ms` (clamped to 30000)
+and return `{status:"ok"|"error"|"timeout", id, result?, error?}` or
+`{status:"queued", id}`.
+
 ## Self-test and integration
 
 ```sh
@@ -324,10 +377,12 @@ the `hello` answer).
 The self-test verifies CRC32C/framing vectors, malformed frame rejection, hook
 aliases for all 53 canonical events, protocol message bounds, in-process
 callback/notification framing, extras coverage for flags, inter-extension
-events, markdown/entry renderers, `ui.canvas`/`ui.component`, and pending
-namespaces, plus a child-process v3 extension simulation covering hello, tools,
-commands, hooks, providers, MCP, UI render, runtime ticks,
-UI/context/action/registry callbacks, and clean EOF shutdown. The integration
+events, markdown/entry renderers, `ui.canvas`/`ui.component`, pending
+namespaces, and full API coverage (metadata tools, prepare hooks, providers,
+autocomplete/terminal/custom UI, context managers, action wait_ms), plus a
+child-process v3 extension simulation covering hello, tools, commands, hooks,
+providers, MCP, UI render, runtime ticks, UI/context/action/registry callbacks,
+and clean EOF shutdown. The integration
 suite builds a sidecar importing `sdk/python`, generates and installs its
 manifest through the CLI, and exercises tools/commands/hooks and extras over
 `./harness`.

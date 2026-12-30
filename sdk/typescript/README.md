@@ -101,20 +101,29 @@ serveExtension(extension);
 Or with an imperative setup function:
 
 ```js
-import { defineExtension, serveExtension } from "@harness/extension-sdk";
+import { defineExtension, defineTool, serveExtension } from "@harness/extension-sdk";
 
 const extension = defineExtension((api) => {
-  api.on("input", async (event, ctx) => ({ action: "allow" }));
-  api.registerTool({
+  const off = api.on("input", async (event, ctx) => ({ action: "allow" }));
+  // off() removes only this registration; off also chains extension methods.
+
+  api.registerTool(defineTool({
     name: "echo_text",
     description: "Echo text through protocol v3",
     parameters: { type: "object", properties: { text: { type: "string" } } },
-    async execute(args, ctx) {
+    label: "Echo",
+    annotations: { readOnlyHint: true },
+    async execute(toolCallId, params, signal, onUpdate, ctx) {
       const info = await ctx.getContext(); // { cwd, workspace, extension, ... }
       await ctx.action.session.compact({ reason: "demo" });
-      return { content: [{ type: "text", text: `echo:${args.text}@${info.workspace}` }], isError: false };
+      onUpdate({ text: "working" }); // sends tools/update to the host (best effort)
+      return {
+        content: [{ type: "text", text: `echo:${params.text}@${info.workspace}` }],
+        details: { toolCallId },
+        isError: false,
+      };
     },
-  });
+  }));
 });
 
 extension.registerCommand("echo", (args) => ({ action: "prompt", text: args }));
@@ -136,36 +145,118 @@ Supported capability operations:
 
 | capability | operations |
 |---|---|
-| `tools` | `list`, `call` |
-| `commands` | `list`, `call` |
+| `tools` | `list`, `call`, `prepare_arguments`, `prepare_loadout`, `reaches_tools`, `direct_call_error`, `update` |
+| `commands` | `list`, `call`, `argument_completions` (aliases `completions`, `getArgumentCompletions`) |
 | `hooks` | `input`, `before-tool`, `after-tool`, `user-shell`, `user-bash`, `model-response`, etc. (handlers match the host's wire operations: `tool_call`/`before_tool_call` → `before-tool`, `after_tool_call` → `after-tool`, `user_bash` → `user-bash`, `user_shell` → `user-shell`, other canonical events replace `_` with `-`) |
-| `providers` | `models` |
-| `mcp` | `servers` |
-| `ui` | `render`, `transform` |
-| `runtime` | `tick` (also dispatches inter-extension `events`) |
+| `providers` | `models`, `list`, `refresh`, `auth`, `login`, `stream`, `complete`, `unregister` |
+| `mcp` | `servers`/`getMcpServers` (plus sidecar `mcp.register`/`mcp.unregister` notifications) |
+| `ui` | `render`, `transform`, `autocomplete`, `applyCompletion`, `shouldTriggerFileCompletion`, `terminal_input`, `custom` |
+| `runtime` | `tick`, `events` (also dispatches inter-extension `events`) |
 
 Handlers receive `(payload, ctx, meta)`. Tools return a string or a tool-result
 envelope; commands return a string or `{ action: "prompt" | "message", text }`;
 hooks return `{ action: "allow" | "modify" | "deny", ... }`.
 
+### Tool definitions
+
+Tool definitions accept all host descriptor metadata: `idempotent`,
+`annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`,
+`openWorldHint`), `namespace`, `label`, `promptSnippet`, `promptGuidelines`,
+`exposure`, `outputSchema`, `executionMode`, `defaultActive`, `reachesTools`,
+and `constrainedSampling`. `defineTool` validates/normalizes a definition and
+returns it for `registerTool` or declarative `tools`.
+
+`execute` accepts either the new signature
+`(toolCallId, params, signal, onUpdate, ctx)` (functions with 4+ parameters or
+`executeSignature: "v2"`) or the legacy `(args, ctx, meta)`. `onUpdate` sends a
+`tools`/`update` callback `{ tool, result }` to the host and ignores host errors.
+Results normalize `content` text blocks, `structuredContent`, `details`,
+`usage`, `terminate`, and `isError`.
+
+Optional per-tool hooks are exposed through sidecar operations:
+
+- `prepareArguments(args, ctx, meta)` → `tools`/`prepare_arguments` → `{ arguments }`
+- `prepareLoadout(loadout, ctx, meta)` → `tools`/`prepare_loadout` → `{ descriptions, hiddenDeclarations }`
+- `reachesTools(input, ctx, meta)` (or descriptor metadata) → `tools`/`reaches_tools` → `{ reaches: "all" | string[] }`
+- `directCallError(name, loadout, ctx, meta)` → `tools`/`direct_call_error` → `{ error? }`
+
+### Commands
+
+`registerCommand` keeps every registration in `commandList` (duplicates are
+preserved; the host applies suffixing) while `commands` maps the latest name to
+its definition. Commands may define `getArgumentCompletions(args, ctx, payload)`
+(sync or async) or static `completions`; the host queries dynamic completions
+through the `commands` completion operation. `getCommands()` returns local
+command descriptors.
+
 ## Context
 
 Every handler receives a context object:
 
-- `ctx.cwd`, `ctx.workspace`, `ctx.extensionId`
-- `ctx.getContext()` — v3 host callback returning the full host context
-- `ctx.ui.select(title, options)`, `ctx.ui.confirm(title, message)`,
-  `ctx.ui.input(title, placeholder)`, `ctx.ui.editor(title, prefill)` — wait for
-  the host's `callback_response` and return the parsed result
+- `ctx.cwd`, `ctx.workspace`, `ctx.extensionId`, `ctx.mode`, `ctx.hasUI`,
+  `ctx.provider`, `ctx.model`, `ctx.thinkingLevel`, `ctx.scopedModels`
+- `ctx.getContext()` — v3 host callback returning the full host context and
+  refreshing the properties above
+- `ctx.isProjectTrusted()` — host callback `context`/`isProjectTrusted`
+- `ctx.signal` — AbortSignal-like object (`aborted`, `addEventListener`) that
+  aborts when the session stops or closes
+- `ctx.ui.select(title, options, dialogOptions?)`, `ctx.ui.confirm(title, message, dialogOptions?)`,
+  `ctx.ui.input(title, placeholder, dialogOptions?)`, `ctx.ui.editor(title, prefill, dialogOptions?)` —
+  wait for the host's `callback_response`. Dialog options accept
+  `{ timeout?, timeout_ms?, signal?, blockedKind?, blocked_kind? }`; the payload
+  includes `timeout_ms`/`blocked_kind`, and an already-aborted local signal
+  resolves the default `{ cancelled: true, ... }` result immediately.
+- `ctx.ui.getEditorText()`, `getToolsExpanded()`, `setToolsExpanded(expanded)`,
+  `setWorkingMessage(text)`, `setWorkingVisible(visible)`,
+  `setWorkingIndicator(frames, intervalMs?)`, `setHiddenThinkingLabel(text)` —
+  host UI callbacks
+- `ctx.ui.getAllThemes()`, `getTheme(name?)`, `setTheme(name)` — theme objects
+  expose `name`, `appearance`, `colors`, and render-side text helpers
+  `fg(color, text)`, `bold`, `italic`, `underline`, `strikethrough`, `style`;
+  host UI documents remain semantic (use theme tokens/styles, not ANSI)
+- `ctx.ui.getEditorComponent()`, `setEditorComponent(component?)`,
+  `ctx.ui.custom(factoryOrOptions, options?)` — declarative component document
+  or factory returning a document (or `{ document, overlay, overlay_options }`);
+  `custom` calls `ui`/`custom` and returns `{ action, value?, focus?, cancelled? }`
+- `ctx.ui.addAutocompleteProvider(provider)` — stacks a provider; host
+  `ui`/`autocomplete`, `applyCompletion`, and `shouldTriggerFileCompletion`
+  requests delegate newest-first and fall through on `null`/`undefined`
+- `ctx.ui.onTerminalInput(handler)` — handles host `ui`/`terminal_input`
+  `{ data }` requests; return `true` or `{ consume: true }` to consume
 - `ctx.ui.notify(message, type)`, `ctx.ui.setStatus(key, text)`,
-  `ctx.ui.setWidget(key, lines)` — fire-and-forget v3 notifications
-  (`setWidget`/`setHeader`/`setFooter` also accept component UI documents)
-- `ctx.action.session.compact()/new()/switch()/fork()/navigateTree()/rename()/label()/appendEntry()/appendUsage()/abort()/reload()`,
+  `ctx.ui.setWidget(key, lines)`, `ctx.ui.setHeader`, `ctx.ui.setFooter`,
+  `ctx.ui.setTitle`, `ctx.ui.setEditorText`, `ctx.ui.pasteToEditor`,
+  `ctx.ui.document`, `ctx.ui.component`, `ctx.ui.canvas` — existing UI
+  notifications and helpers
+- `ctx.action.session.compact()/new()/switch()/fork()/navigateTree()/rename()/label()/appendEntry()/appendUsage()/abort()/reload()/message()/setName()/setModel()/setThinking()/shutdown()/waitForIdle()/getContextUsage()/getSystemPrompt()/getSystemPromptOptions()/getMcpServers()/getCommands()/getSettings()`,
   `ctx.action.model.set()`, `ctx.action.thinking.set()`,
-  `ctx.action.tools.setActive()`, `ctx.action.tools.execute()`,
-  `ctx.action.process.exec()` — enqueue a host action via a `action` callback
-  and resolve with `{ status: "queued", id }`
+  `ctx.action.tools.setActive()/execute()/getActive()/getAll()`,
+  `ctx.action.process.exec()` — enqueue a host action via an `action` callback.
+  Include `wait_ms` (≤ 30000) in the payload (or use `ctx.action.wait(op, payload, waitMs)`)
+  to have the host wait and return `{ status: "ok" | "error" | "timeout", id, result?, error? }`;
+  without it the answer is `{ status: "queued", id }`
 - `ctx.action.settings.get()` — read-only settings/context read
+- `ctx.sessionManager` — read-only host callbacks: `getCwd()`, `getSessionDir()`,
+  `getSessionId()`, `getSessionFile()`, `getSessionName()`, `getHeader()`,
+  `getEntries()`, `getEntry(id)`, `getBranch(leaf?)`, `getTree()`,
+  `getLeafId()`, `getLeafEntry()`, `getLabel(target)`, `buildContextEntries()`,
+  `buildSessionProjection()`, `getSessionState()`
+- `ctx.modelRegistry` — `getModel()`, `getProvider()`, `getThinkingLevel()`,
+  `getScopedModels()`, `getProviderAuth(provider?)`, plus `streamSimple` /
+  `stream` / `complete` which return structured `{ ok: false, error }` objects
+  when the host reports that model streaming is unavailable
+- `ctx.tools` — callable (`await ctx.tools()`) and `list`/`getTools`/`getAll`/
+  `getActive`/`getActiveTools`/`execute`/`setActive`; `ctx.executeTool(name, args, { signal, onUpdate, timeout_ms?, parent_call_id? })`
+  calls host `tools`/`execute` and normalizes host results/errors into
+  `{ content, isError, structuredContent?, details?, usage?, nestedCalls? }`
+- `ctx.isIdle()`, `ctx.hasPendingMessages()`, `ctx.abort()`, `ctx.shutdown()`,
+  `ctx.getContextUsage()`, `ctx.compact()`, `ctx.getSystemPrompt()`,
+  `ctx.getSystemPromptOptions()`, `ctx.waitForIdle()`, `ctx.newSession()`,
+  `ctx.fork(entryId)`, `ctx.navigateTree(targetId)`, `ctx.switchSession(path)`,
+  `ctx.reload()`, `ctx.getSettings()`, `ctx.exec(command, args, options)`
+  (`{ stdout, stderr, code, killed, truncated }`), `ctx.sendMessage`,
+  `ctx.sendUserMessage`, `ctx.appendEntry`, `ctx.appendUsage`,
+  `ctx.setSessionName`, `ctx.getSessionName`, `ctx.setLabel`
 - `ctx.registerTool/Command/Provider/McpServer/Renderer/Shortcut(...)` — dynamic
   registry callbacks to the host (`registry` capability); all require the
   extension manifest to declare `registry` (and `action` for actions). The
@@ -178,6 +269,40 @@ and wait for the matching `CallbackResponse`. Errors reject with the host's
 error message. An extension manifest must declare `action` and/or `registry`
 for those callbacks to be authorized; otherwise the host answers with a
 callback error while keeping the sidecar alive.
+
+## Extension API methods
+
+The object returned by `defineExtension` (and passed to `setup`) exposes the
+full imperative API:
+
+- `on(event, handler)` — returns an unsubscribe function that removes only that
+  registration; the function inherits extension methods so it also chains
+- `sendMessage(message, { deliverAs, triggerTurn, display, details, customType })`,
+  `sendUserMessage(content, { deliverAs, expandPromptTemplates })`,
+  `appendEntry(customType, data)`, `appendUsage(record)`,
+  `setSessionName(name)`, `getSessionName()`, `setLabel(entryId, label?)`
+- `exec(command, args, { signal, timeout, cwd, maxBuffer })` →
+  `{ stdout, stderr, code, killed, truncated }` via host `process.exec`
+- `getActiveTools()`, `getAllTools()`, `setActiveTools(active, inactive?)`
+- `setModel(model)` → boolean, `getThinkingLevel()`,
+  `setThinkingLevel(level)` → boolean
+- `registerProvider(id, definition)` / `unregisterProvider(id)` — providers
+  support `apiKey` (literal, `$ENV`/`${ENV}` interpolation, `!command`, or
+  function), `headers`, `authHeader`, `models`, `refreshModels`, `oauth`,
+  and `streamSimple`; sidecar `providers` dispatch handles `models`, `auth`,
+  `login`, and `stream`
+- `registerVirtualModel(definition)` / `unregisterVirtualModel(id)` — virtual
+  model descriptors (`type: "virtual"`) merged into provider documents
+- `registerMcpServer(definition)` / `unregisterMcpServer(name)` /
+  `getMcpServers()` — local declarations plus `mcp.register` /
+  `mcp.unregister` notifications and host `mcp`/`getMcpServers` reads
+- `registerToolRenderer(resolver)` — `resolver(toolName, next)` chains tool
+  renderers newest-first for `ui`/`render` target `tool`
+- `registerMessageRenderer`, `registerEntryRenderer`,
+  `registerMarkdownTransformer(transformer, { name?, messageTypes? })`
+  (`messageTypes` filters transforms by payload message type), `registerShortcut`,
+  `registerFlag`/`getFlag`/`getAllFlags`, `registerPendingNamespace`/
+  `getPendingNamespaces`, `getCommands()`, `getSettings()`, `reload()`
 
 ## Extras
 
@@ -229,8 +354,12 @@ extension.registerEntryRenderer("summary", (payload, ctx, meta) => ({
   version: 1, kind: "notification", id: "sum1", title: payload.title, text: payload.text,
 }));
 extension.registerMessageRenderer("card", { version: 1, kind: "widget", id: "card1", children: [] });
-extension.registerMarkdownTransformer((text, ctx) => text.toUpperCase(), { name: "md" });
+extension.registerMarkdownTransformer((text, ctx) => text.toUpperCase(), { name: "md", messageTypes: ["assistant"] });
 extension.registerComponent("panel", () => ({ kind: "component", children: [] }));
+extension.registerToolRenderer((toolName, next) => {
+  if (toolName !== "echo_text") return next();
+  return (payload) => ({ version: 1, kind: "component", id: "echo-card", title: "", text: String(payload.text ?? ""), children: [] });
+});
 
 const canvas = ctx.ui.canvas(["row1", "row2"], { id: "cv" });
 const component = ctx.ui.component({ id: "c1", text: "hello", children: [canvas] });
@@ -247,7 +376,8 @@ const component = ctx.ui.component({ id: "c1", text: "hello", children: [canvas]
   `"markdown"`) handles host `ui`/`transform` requests
   `{ target: "markdown", name, text, ... }`, calling `transformer(text, ctx, payload)`
   and returning `{ text }`. Unknown names and non-string results fail; output is
-  bounded to 64 KiB.
+  bounded to 64 KiB. `options.messageTypes` leaves other message types
+  unchanged.
 - `ctx.ui.component(documentOrFn)` normalizes UI documents to kind `"component"`.
   `ctx.ui.canvas(rows, options)` returns `{ kind: "canvas", text: rows.join("\n"), ...options }`
   (bounded printable UTF-8, one `\n` per row). Canvas nodes are host-mediated
@@ -285,9 +415,13 @@ the `hello` answer).
 /usr/bin/node sdk/typescript/self-test.mjs
 ```
 
-The self-test verifies CRC32C/framing vectors, malformed frame rejection, and
-in-process extras coverage for flags, inter-extension events, markdown/entry
-renderers, `ui.canvas`/`ui.component`, and pending namespaces, plus a
-child-process v3 extension simulation covering hello, tools, commands, hooks,
-providers, MCP, UI render, runtime ticks, UI/context/action/registry callbacks,
-and clean EOF shutdown.
+The self-test verifies CRC32C/framing vectors, malformed frame rejection,
+in-process coverage for flags, inter-extension events, markdown/entry
+renderers, `ui.canvas`/`ui.component`, pending namespaces, plus extension API
+support: unsubscribe handlers, tool metadata/prepare hooks/updates, duplicate
+commands and argument completions, context session/model/tool APIs, UI
+dialogs/options/themes/custom/autocomplete/terminal input, provider
+auth/login/stream and virtual models, MCP notifications, and a child-process
+v3 extension simulation covering hello, tools, commands, hooks, providers, MCP,
+UI render, runtime ticks, UI/context/action/registry callbacks, and clean EOF
+shutdown.

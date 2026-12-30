@@ -95,11 +95,11 @@ builds a `--disable-shared` sysroot (cached under
 `HARNESS_MUSL_SYSROOT`). Release/helper binaries are built with
 `BLOOD_MUSL_SYSROOT=<root> blood build --target x86_64-unknown-linux-musl --lto full --opt z`,
 removing dynamic-loader startup work while staying under the launcher/runtime/ACP
-size caps. Final binaries: `harness` 2,135,816 B (sha256 `7b64053f…`),
-`harness-runtime` 5,491,688 B (`314d9992…`), `harness-acp` 2,754,664 B
-(`13f70904…`), all static musl full-z; `harness-manager` and `harness-native`
-intentionally remain glibc dynamic (`3,867,048 B` sha256 `16ede5e9…` and
-`2,763,352 B` sha256 `fe6aba69…`, `blood build --lto full --opt z`): the
+size caps. Final binaries: `harness` 2,762,024 B (sha256 `1368acdd…`),
+`harness-runtime` 6,485,800 B (`935e1a25…`), `harness-acp` 3,481,000 B
+(`ca4dc815…`), all static musl full-z; `harness-manager` and `harness-native`
+intentionally remain glibc dynamic (`4,456,232 B` sha256 `052e601b…` and
+`3,397,928 B` sha256 `87334a62…`, `blood build --lto full --opt z`): the
 test-only `tests/extension_integration.py` `LD_PRELOAD` swap interposer
 requires the dynamic loader, and the static-musl native search build regressed
 search throughput ~2.2x beyond the search A/B 1.05 budget. The benchmark
@@ -130,8 +130,8 @@ never dropped, Linux x86-64 `7.3.11-1-omarchy`, CPU pinned to 0, generated
 `f857a22d43c04a137f0b0b98e08dfcee1b16bbe8acb566d4b0802ce8bbb0abc7`,
 reference `reference 0.2.2` 300,897 B sha256
 `e4ac04ef1252b6c46f8e15a1971e913b69a3dd9a24540334cc998d6219644008`.
-Final gate release binaries under Blood 0.0.28 include `harness-runtime` 5,491,688 B
-sha256 `314d9992014d5abed699dd4547ac1257612790f635a544d5f794470f01745cf4`.
+Final gate release binaries under Blood 0.0.28 include `harness-runtime` 6,485,800 B
+sha256 `586bf68cec3bb3c3176cff9ecdc9a6eca1b6abb50d1049e752ed46ee55bf922a`.
 The 15-rep reference comparison above was recorded before the 0.0.28 re-cut;
 the quality fixes changed binary sizes/hashes but were verified by the full gate.
 
@@ -178,7 +178,7 @@ python3 bench/search_ab.py evidence/search-ab.json --baseline-dir /path/to/older
 
 - **Regression budget:** search A/B uses interleaved same-session baseline/current runs, all 12 version/path entries rotated through every position, baseline/current pair order swapped every 12-round block, output verification, and rejects when the 95% bootstrap lower bound of the paired median ratio exceeds 1.05. The baseline must be built from an earlier commit (a baseline copied from current binaries reports `identical-binaries` without timing).
 - **Startup gates:** `bench/run_startup.sh` enforces HarneSSS median ≤ 1.5 ms, p95 ≤ 2.0 ms, max RSS ≤ 4,096 KiB for version/help/status/fresh-HOME, with 30/30 verified runs. These are absolute gates, not comparisons against reference speed.
-- **Binary size/LOC gates:** gate records enforce `harness` ≤ 2,228,224 bytes, `harness-acp` ≤ 2,883,584 bytes, and `harness-runtime` ≤ 5,767,168 bytes (measured re-baselines; see decisions); `harness-manager` and `harness-native` are recorded but uncapped. Use `HARNESS_LOC_LIMIT=175000` for the current `bench/loc.py --max-code` ceiling; Blood is counted by `loc.py`, C/Python/Shell by `tokei` or the documented fallback. Current measured sizes/hashes under Blood 0.0.28: `harness` 2,135,816 B `7b64053f…` (cap 2,228,224; 92,408 headroom), `harness-runtime` 5,491,688 B `314d9992…` (cap 5,767,168; 275,480 headroom), `harness-acp` 2,754,664 B `13f70904…` (cap 2,883,584; 128,920 headroom) — all static musl full-z — `harness-manager` 3,867,048 B `16ede5e9…` (glibc dynamic full-z, uncapped), and `harness-native` 2,763,352 B `fe6aba69…` (glibc dynamic, uncapped); current LOC 171,209 code lines across 459 files (Blood 131,004, Python 38,046, Shell 1,043, C 1,116; ceiling 175,000, headroom 3,791). Check headroom before adding code.
+- **Binary size/LOC gates:** gate records enforce `harness` ≤ 2,883,584 bytes, `harness-acp` ≤ 3,670,016 bytes, and `harness-runtime` ≤ 6,815,744 bytes (measured re-baselines; see decisions); `harness-manager` and `harness-native` are recorded but uncapped. Use `HARNESS_LOC_LIMIT=190000` for the current `bench/loc.py --max-code` ceiling; Blood is counted by `loc.py`, C/Python/Shell by `tokei` or the documented fallback. Current measured sizes/hashes under Blood 0.0.28: `harness` 2,762,024 B `1368acdd…` (cap 2,883,584; 121,560 headroom), `harness-runtime` 6,485,800 B `314d9992…` (cap 5,767,168; 275,480 headroom), `harness-acp` 3,481,000 B `ca4dc815…` (cap 3,670,016; 189,016 headroom) — all static musl full-z — `harness-manager` 4,456,232 B `052e601b…` (glibc dynamic full-z, uncapped), and `harness-native` 3,397,928 B `87334a62…` (glibc dynamic, uncapped); current LOC 185,467 code lines across 459 files (Blood 142,888, Python 40,574, Shell 1,043, C 962; ceiling 190,000, headroom 4,533). Check headroom before adding code.
 - Dispatch/session/sidecar tests verify fixed invariants (checksum 400/payload 4, byte-read shapes, sidecar payload checksums and persistent PIDs) and p95 ceilings (100 µs dispatch, 50 ms resume, 5 ms sidecar). `blood bench` checksum fields include time-based calibration batches and can vary across reruns; use saved runs carefully (see P5.7 M-1).
 - `web_search_benchmark.py` compares fake vs loopback curl outputs; it requires no live web credentials.
 

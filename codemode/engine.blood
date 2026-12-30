@@ -62,6 +62,7 @@ priv fn clone_host_context(ctx: HostContext) -> HostContext {
         parent_prefix: ctx.parent_prefix.clone(),
         pending_namespaces: ctx.pending_namespaces.clone(),
         catalog_loaded: ctx.catalog_loaded,
+        usage_path: ctx.usage_path.clone(),
     }
 }
 
@@ -99,12 +100,18 @@ priv fn outcome_to_script(out: ps.OutcomeData, prelude_lines: u32) -> ScriptOutc
     if out.ok {
         return ScriptOutcome { state: "done", value_json: normalize_value_json(out.value_json.clone()), error_kind: "", error_message: "", error_line: 0u32, error_column: 0u32, logs: out.logs.clone(), pending_json: "[]" }
     }
+    if out.error.message.starts_with("__CM_EXIT__") {
+        return ScriptOutcome { state: "done", value_json: "null", error_kind: "", error_message: "", error_line: 0u32, error_column: 0u32, logs: out.logs.clone(), pending_json: "[]" }
+    }
     let line = if out.error.has_loc && out.error.line > prelude_lines { out.error.line - prelude_lines } else { out.error.line }
     let kind = diagnostic_kind(out.error.clone())
     ScriptOutcome { state: "failed", value_json: "null", error_kind: kind.clone(), error_message: out.error.message.clone(), error_line: line, error_column: out.error.col, logs: out.logs.clone(), pending_json: "[]" }
 }
 
-priv fn make_limits(timeout_ms: u64, max_steps: u64, max_value_depth: u64, max_source_bytes: u64) -> ps.VmLimits {
+priv const MAX_OUTPUT_CHARS: u64 = 16_777_216u64
+priv const MAX_ASYNC_CALLS: u64 = 100_000u64
+
+priv fn make_limits_with_output(timeout_ms: u64, max_steps: u64, max_value_depth: u64, max_source_bytes: u64, max_output_bytes: u64) -> ps.VmLimits {
     let lim = ps.diag_limits_default()
     lim.has_timeout_ms = true
     lim.timeout_ms = timeout_ms
@@ -113,9 +120,9 @@ priv fn make_limits(timeout_ms: u64, max_steps: u64, max_value_depth: u64, max_s
     lim.has_max_heap_bytes = true
     lim.max_heap_bytes = 64u64 * 1024u64 * 1024u64
     lim.has_max_output_bytes = true
-    lim.max_output_bytes = 4u64 * 1024u64 * 1024u64
+    lim.max_output_bytes = max_output_bytes
     lim.has_max_result_bytes = true
-    lim.max_result_bytes = 4u64 * 1024u64 * 1024u64
+    lim.max_result_bytes = max_output_bytes
     lim.has_max_objects = true
     lim.max_objects = 100_000u64
     lim.has_max_strings = true
@@ -126,8 +133,12 @@ priv fn make_limits(timeout_ms: u64, max_steps: u64, max_value_depth: u64, max_s
     lim
 }
 
+priv fn make_limits(timeout_ms: u64, max_steps: u64, max_value_depth: u64, max_source_bytes: u64) -> ps.VmLimits {
+    make_limits_with_output(timeout_ms, max_steps, max_value_depth, max_source_bytes, MAX_OUTPUT_CHARS)
+}
+
 priv fn register_code_hosts(mut rt: ps.Runtime) {
-    for name in ["tool", "toolResult", "api", "searchTools", "describeTool", "describeNamespace", "store", "__cm_store_raw", "load", "image", "log", "text", "__cm_host_call", "__cm_models_list", "__cm_models_decide", "__cm_models_image"] {
+    for name in ["tool", "toolResult", "api", "searchTools", "describeTool", "describeNamespace", "store", "__cm_store_raw", "load", "image", "log", "text", "__cm_host_call", "__cm_models_list", "__cm_models_decide", "__cm_models_image", "__cm_pending_wait"] {
         ps.rt_register_host_fn(mut rt, name.clone(), 0u32, 4u32, 4096u64, 0u64)
     }
     for name in ["toolAsync", "toolResultAsync", "apiAsync"] {
@@ -215,33 +226,37 @@ priv fn execute_pending_call(ctx: HostContext, catalog: [CatalogTool], call: Pen
     let tool_args = value_to_json(args[1].clone()) ?? return (true, "HostFailure", std.json.encode<str>("tool arguments are not JSON-serializable"))
     let pending_ns: Option<str> = match pending_namespace_for_tool(catalog, tool_name.clone()) {
         .Some(ns) => .Some(ns),
-        .None => if catalog.is_empty() {
+        .None => {
             let fresh = fetch_catalog(ctx.runtime.clone(), ctx.workspace.clone()) ?? Vec.new<CatalogTool>()
             pending_namespace_for_tool(fresh.view_of(), tool_name.clone())
-        } else {
-            .None
         },
     }
     match pending_ns {
         .Some(ns) => {
-            let msg = pending_namespace_message(ns)
-            if call.path == "toolAsync" {
-                return (true, "HostFailure", std.json.encode<str>(msg))
+            let status = wait_pending_namespace(clone_host_context(ctx.clone()), ns.clone())
+            if status != "resolved" {
+                let msg = pending_error_message(ns, status)
+                if call.path == "toolAsync" {
+                    return (true, "HostFailure", std.json.encode<str>(msg))
+                }
+                let rendered = value_to_json(tool_result_value("", false, msg)) ?? "{\"ok\":false,\"content\":[],\"isError\":true,\"uncertain\":false,\"error\":\"pending namespace is connecting\"}"
+                return (false, "", rendered)
             }
-            let rendered = value_to_json(tool_result_value("", false, msg)) ?? "{\"ok\":false,\"content\":[],\"isError\":true,\"uncertain\":false,\"error\":\"pending namespace is connecting\"}"
-            return (false, "", rendered)
         },
         .None => (),
     }
     let result = host_tool_call(ctx.runtime.clone(), ctx.workspace.clone(), ctx.approve, tool_name, tool_args, ctx.counter_path.clone(), ctx.tool_limit, ctx.audit_path.clone(), ctx.secrets.view_of(), ctx.run_deadline_ns, ctx.parent_prefix.clone(), parent_override.clone(), idempotency_key.clone())
-    let (content, uncertain, failure) = result
+    if !result.usage.is_empty() { record_usage_json(ctx.usage_path.clone(), result.usage.clone()) }
     if call.path == "toolAsync" {
-        if !failure.is_empty() { return (true, "HostFailure", std.json.encode<str>(failure.clone())) }
-        if content.starts_with("ERROR") { return (true, "HostFailure", std.json.encode<str>(content.clone())) }
-        let encoded = std.json.encode<str>(content.clone())
+        if !result.failure.is_empty() { return (true, "HostFailure", std.json.encode<str>(result.failure.clone())) }
+        if result.is_error || result.content.starts_with("ERROR") {
+            let message = if result.content.starts_with("ERROR") { result.content.clone() } else { result.failure.clone() }
+            return (true, "HostFailure", std.json.encode<str>(message.clone()))
+        }
+        let encoded = std.json.encode<str>(result.content.clone())
         return (false, "", encoded)
     }
-    let value = tool_result_value(content, uncertain, failure)
+    let value = tool_result_value_outcome(result)
     let rendered = value_to_json(value) ?? "{\"ok\":false,\"content\":[],\"isError\":true,\"uncertain\":true,\"error\":\"tool result is not JSON-serializable\"}"
     (false, "", rendered)
 }
@@ -397,8 +412,9 @@ priv fn run_initial_script(ctx: HostContext, source: str, limits: ps.VmLimits, b
             mut_out = ps.rt_resume_call(mut rt, call.call_id, is_error, error_kind, result_json)
         }
         let more = pending_calls_from_json(ps.rt_pending_calls_json(rt))
+        let async_limit = if ctx.tool_limit == 0u64 { MAX_ASYNC_CALLS } else if ctx.tool_limit > MAX_ASYNC_CALLS { MAX_ASYNC_CALLS } else { ctx.tool_limit }
         let guard = 0u64
-        while !more.is_empty() && guard < 64u64 {
+        while !more.is_empty() && guard < async_limit {
             guard += 1u64
             for call in more.view_of() {
                 let (is_error, error_kind, result_json) = execute_pending_call(ctx, catalog, call.clone(), "", "")

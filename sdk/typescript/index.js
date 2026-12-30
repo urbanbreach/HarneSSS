@@ -1,4 +1,5 @@
 import process from "node:process";
+import { exec as execProcess } from "node:child_process";
 
 export const API_VERSION = 1;
 export const PROTOCOL_V2 = 2;
@@ -25,10 +26,24 @@ export const ACTION_OPERATIONS = Object.freeze([
   "session.appendUsage",
   "session.abort",
   "session.reload",
+  "session.message",
+  "session.setName",
+  "session.setModel",
+  "session.setThinking",
+  "session.shutdown",
+  "session.waitForIdle",
+  "session.getContextUsage",
+  "session.getSystemPrompt",
+  "session.getSystemPromptOptions",
+  "session.getMcpServers",
+  "session.getCommands",
+  "session.getSettings",
   "model.set",
   "thinking.set",
   "tools.setActive",
   "tools.execute",
+  "tools.getActive",
+  "tools.getAll",
   "process.exec",
 ]);
 
@@ -48,6 +63,8 @@ const MAX_FLAG_TEXT_BYTES = 4096;
 const MAX_MARKDOWN_OUTPUT_BYTES = MAX_CONTROL_BYTES;
 const MAX_EVENT_BATCH = 64;
 const MAX_PENDING_NAMESPACE_TOOLS = 64;
+const MAX_ACTION_WAIT_MS = 30000;
+const RESPONSE_HANDLED = Symbol("response_handled");
 const RENDERER_TARGETS = Object.freeze(["tool", "message", "entry", "markdown", "component"]);
 const UI_DOCUMENT_KINDS = new Set([
   "dialog", "picker", "notification", "widget", "component", "overlay",
@@ -226,22 +243,111 @@ function registryIdentity(kind, definition) {
   return pick("name", "id");
 }
 
+function cloneJsonSafe(value) {
+  try {
+    return cloneJson(value);
+  } catch {
+    return plainObject(stripFunctions(value));
+  }
+}
+
+const TOOL_ANNOTATION_KEYS = Object.freeze(["readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"]);
+
+function normalizeToolAnnotations(source) {
+  const annotations = plainObject(source);
+  if (!annotations) return null;
+  const normalized = {};
+  for (const key of TOOL_ANNOTATION_KEYS) {
+    if (typeof annotations[key] === "boolean") normalized[key] = annotations[key];
+  }
+  return Object.keys(normalized).length > 0 ? normalized : null;
+}
+
+function normalizeToolNamespace(source) {
+  if (typeof source === "string" && source.length > 0) return source;
+  const ns = plainObject(source);
+  if (!ns) return undefined;
+  const normalized = {};
+  if (typeof ns.name === "string" && ns.name.length > 0) normalized.name = ns.name;
+  if (Array.isArray(ns.aliases)) normalized.aliases = ns.aliases.filter((item) => typeof item === "string");
+  if (typeof ns.description === "string") normalized.description = ns.description;
+  if (typeof ns.instructions === "string") normalized.instructions = ns.instructions;
+  return Object.keys(normalized).length > 0 ? normalized : undefined;
+}
+
+function toolMetadataPayload(source) {
+  const payload = {};
+  const src = plainObject(source) ?? {};
+  if (typeof src.idempotent === "boolean") payload.idempotent = src.idempotent;
+  const annotations = normalizeToolAnnotations(src.annotations);
+  if (annotations) payload.annotations = annotations;
+  const namespace = normalizeToolNamespace(src.namespace);
+  if (namespace !== undefined) payload.namespace = namespace;
+  if (typeof src.label === "string") payload.label = src.label;
+  const promptSnippet = src.promptSnippet ?? src.prompt_snippet;
+  if (typeof promptSnippet === "string") payload.promptSnippet = promptSnippet;
+  const promptGuidelines = src.promptGuidelines ?? src.prompt_guidelines;
+  if (Array.isArray(promptGuidelines)) {
+    payload.promptGuidelines = promptGuidelines.filter((item) => typeof item === "string");
+  }
+  if (typeof src.exposure === "string" && src.exposure.length > 0) payload.exposure = src.exposure;
+  const outputSchema = src.outputSchema ?? src.output_schema;
+  if (plainObject(outputSchema)) payload.outputSchema = cloneJsonSafe(outputSchema) ?? outputSchema;
+  const executionMode = src.executionMode ?? src.execution_mode;
+  if (typeof executionMode === "string" && executionMode.length > 0) payload.executionMode = executionMode;
+  const defaultActive = src.defaultActive ?? src.default_active;
+  if (typeof defaultActive === "boolean") payload.defaultActive = defaultActive;
+  const reaches = src.reachesTools ?? src.reaches_tools;
+  if (reaches === "all") payload.reachesTools = "all";
+  else if (Array.isArray(reaches)) payload.reachesTools = reaches.filter((item) => typeof item === "string");
+  const constrainedSampling = src.constrainedSampling ?? src.constrained_sampling;
+  if (plainObject(constrainedSampling)) {
+    payload.constrainedSampling = cloneJsonSafe(constrainedSampling) ?? constrainedSampling;
+  }
+  return payload;
+}
+
 function registryToolPayload(source) {
   const parameters = source.parameters ?? source.inputSchema ?? source.schema;
   const payload = {
     description: typeof source.description === "string" ? source.description : "",
     parameters: plainObject(parameters) ?? defaultToolParameters(),
   };
-  if (typeof source.idempotent === "boolean") payload.idempotent = source.idempotent;
-  const annotations = plainObject(source.annotations);
-  if (annotations) {
-    const normalized = {};
-    if (typeof annotations.readOnlyHint === "boolean") normalized.readOnlyHint = annotations.readOnlyHint;
-    if (typeof annotations.idempotentHint === "boolean") normalized.idempotentHint = annotations.idempotentHint;
-    if (Object.keys(normalized).length > 0) payload.annotations = normalized;
-  }
-  if (typeof source.defaultActive === "boolean") payload.defaultActive = source.defaultActive;
+  Object.assign(payload, toolMetadataPayload(source));
   return payload;
+}
+
+function toolDescriptorPayload(tool) {
+  const payload = {
+    name: tool.name,
+    description: typeof tool.description === "string" ? tool.description : "",
+    parameters: tool.parameters ?? defaultToolParameters(),
+  };
+  Object.assign(payload, toolMetadataPayload(tool));
+  return payload;
+}
+
+function normalizeToolDefinition(nameOrDefinition, maybeExecute) {
+  let definition;
+  if (typeof nameOrDefinition === "string") {
+    definition =
+      typeof maybeExecute === "function"
+        ? { name: nameOrDefinition, execute: maybeExecute }
+        : { name: nameOrDefinition, ...(plainObject(maybeExecute) ?? {}) };
+  } else if (plainObject(nameOrDefinition)) {
+    definition = { ...nameOrDefinition };
+  } else {
+    throw new TypeError("invalid tool definition");
+  }
+  if (!isToken(definition.name)) throw new Error("invalid extension tool name");
+  if (typeof definition.description !== "string") definition.description = "";
+  const parameters = definition.parameters ?? definition.inputSchema ?? definition.schema;
+  definition.parameters = plainObject(parameters) ?? defaultToolParameters();
+  return definition;
+}
+
+export function defineTool(nameOrDefinition, maybeExecute) {
+  return normalizeToolDefinition(nameOrDefinition, maybeExecute);
 }
 
 function commandTextValid(value, maxLength) {
@@ -314,6 +420,12 @@ function registryMcpPayload(source) {
   if (typeof timeout === "number" && Number.isInteger(timeout) && timeout >= 0) payload.timeout_ms = timeout;
   const protocol = source.protocol_version ?? source.protocolVersion;
   if (typeof protocol === "string") payload.protocol_version = protocol;
+  return payload;
+}
+
+function mcpDeclarationPayload(entry) {
+  const payload = registryMcpPayload(entry);
+  if (typeof entry.name === "string") payload.name = entry.name;
   return payload;
 }
 
@@ -512,32 +624,95 @@ function defaultToolParameters() {
   return { type: "object", properties: {}, additionalProperties: false };
 }
 
-function normalizeToolResult(result) {
+function normalizeToolContentBlocks(content) {
+  if (typeof content === "string") {
+    return content.length > 0 ? [{ type: "text", text: content }] : [];
+  }
+  if (!Array.isArray(content)) return null;
+  const blocks = [];
+  for (const item of content) {
+    if (typeof item === "string") {
+      blocks.push({ type: "text", text: item });
+    } else if (plainObject(item)) {
+      blocks.push({ ...item });
+    }
+  }
+  return blocks;
+}
+
+function normalizeToolResult(result, options = {}) {
+  const allowHostMeta = options.allowHostMeta === true;
   if (result === undefined || result === null) {
     return { content: [], isError: false };
   }
   if (typeof result === "string") {
-    return { content: [{ type: "text", text: result }], isError: false };
+    return { content: result.length > 0 ? [{ type: "text", text: result }] : [], isError: false };
   }
-  if (typeof result === "object") {
-    if (Array.isArray(result.content)) {
-      const envelope = { ...result };
-      if (typeof envelope.isError !== "boolean") envelope.isError = false;
-      return envelope;
-    }
-    if (typeof result.text === "string") {
-      return {
-        content: [{ type: "text", text: result.text }],
-        isError: Boolean(result.isError),
-      };
-    }
-    return {
-      content: [{ type: "text", text: JSON.stringify(result) }],
-      structuredContent: result,
-      isError: false,
-    };
+  if (typeof result !== "object" || Array.isArray(result)) {
+    return { content: [{ type: "text", text: String(result) }], isError: false };
   }
-  return { content: [{ type: "text", text: String(result) }], isError: false };
+  const source = result;
+  let blocks = null;
+  if (source.content !== undefined) blocks = normalizeToolContentBlocks(source.content);
+  if (blocks === null && typeof source.text === "string") blocks = normalizeToolContentBlocks(source.text);
+  let structuredFallback;
+  if (blocks === null) {
+    structuredFallback = source;
+    let text;
+    try {
+      text = JSON.stringify(source);
+    } catch {
+      text = String(source);
+    }
+    blocks = [{ type: "text", text }];
+  }
+  const envelope = { content: blocks, isError: Boolean(source.isError) };
+  if (source.structuredContent !== undefined) envelope.structuredContent = source.structuredContent;
+  else if (structuredFallback !== undefined) envelope.structuredContent = structuredFallback;
+  if (source.details !== undefined) envelope.details = source.details;
+  if (source.usage !== undefined) envelope.usage = source.usage;
+  if (typeof source.terminate === "boolean") envelope.terminate = source.terminate;
+  if (allowHostMeta && source.nestedCalls !== undefined) envelope.nestedCalls = source.nestedCalls;
+  return envelope;
+}
+
+function findExtensionTool(extension, name) {
+  if (typeof name !== "string" || name.length === 0) return null;
+  const exact = extension.tools.get(name);
+  if (exact) return exact;
+  for (const tool of extension.tools.values()) {
+    if (tool.name === name) return tool;
+  }
+  for (const tool of extension.tools.values()) {
+    if (name.endsWith(`__${tool.name}`) || name.endsWith(`.${tool.name}`)) return tool;
+  }
+  return null;
+}
+
+function findExtensionCommand(extension, name) {
+  if (typeof name !== "string" || name.length === 0) return null;
+  const direct = extension.commands.get(name);
+  if (direct) return direct;
+  for (const command of extension.commandList) {
+    if (command.name === name) return command;
+  }
+  const match = /^(.*?)(?:[:#~-](\d+))$/.exec(name);
+  if (match) {
+    const base = match[1];
+    const index = Number(match[2]);
+    const matches = extension.commandList.filter((command) => command.name === base);
+    if (matches.length > 0) return matches[Math.max(0, Math.min(index - 1, matches.length - 1))];
+  }
+  return null;
+}
+
+function commandDescriptorPayload(command) {
+  return {
+    name: command.name,
+    description: typeof command.description === "string" ? command.description : "",
+    argument_hint: typeof command.argument_hint === "string" ? command.argument_hint : "",
+    completions: Array.isArray(command.completions) ? command.completions.map(String) : [],
+  };
 }
 
 function normalizeCommandResult(result) {
@@ -1239,6 +1414,763 @@ function selectPrefetchRenderer(extension, payload) {
   return null;
 }
 
+function createAbortSignal() {
+  const listeners = new Set();
+  let aborted = false;
+  const signal = {
+    get aborted() {
+      return aborted;
+    },
+    reason: undefined,
+    onabort: null,
+    addEventListener(type, listener) {
+      if (type !== "abort") return;
+      if (typeof listener === "function") listeners.add(listener);
+      else if (listener && typeof listener.handleEvent === "function") listeners.add(listener);
+    },
+    removeEventListener(type, listener) {
+      if (type === "abort") listeners.delete(listener);
+    },
+    throwIfAborted() {
+      if (aborted) {
+        const error = new Error("The operation was aborted");
+        error.name = "AbortError";
+        throw error;
+      }
+    },
+    dispatchEvent(event) {
+      if (!event || event.type !== "abort") return true;
+      for (const listener of [...listeners]) {
+        try {
+          if (typeof listener === "function") listener.call(signal, event);
+          else if (listener && typeof listener.handleEvent === "function") listener.handleEvent(event);
+        } catch {
+          // Abort listeners are best effort.
+        }
+      }
+      return true;
+    },
+  };
+  const abort = (reason) => {
+    if (aborted) return;
+    aborted = true;
+    signal.reason = reason;
+    const event = { type: "abort", target: signal, currentTarget: signal };
+    if (typeof signal.onabort === "function") {
+      try {
+        signal.onabort.call(signal, event);
+      } catch {
+        // Abort listeners are best effort.
+      }
+    }
+    signal.dispatchEvent(event);
+  };
+  return { signal, abort };
+}
+
+function abortContextSignal(context, reason) {
+  try {
+    context?._abortSignal?.abort?.(reason);
+  } catch {
+    // Context abort is best effort.
+  }
+}
+
+const ANSI_RESET = "\x1b[0m";
+const ANSI_FG_NAMES = Object.freeze({
+  black: 30, red: 31, green: 32, yellow: 33, blue: 34, magenta: 35, cyan: 36, white: 37,
+  gray: 90, grey: 90, brightblack: 90, brightred: 91, brightgreen: 92, brightyellow: 93,
+  brightblue: 94, brightmagenta: 95, brightcyan: 96, brightwhite: 97,
+});
+const ANSI_BG_NAMES = Object.freeze({
+  black: 40, red: 41, green: 42, yellow: 43, blue: 44, magenta: 45, cyan: 46, white: 47,
+  gray: 100, grey: 100, brightblack: 100, brightred: 101, brightgreen: 102, brightyellow: 103,
+  brightblue: 104, brightmagenta: 105, brightcyan: 106, brightwhite: 107,
+});
+
+function ansiColorCode(color, colors, background) {
+  let value = colors && Object.prototype.hasOwnProperty.call(colors, color) ? colors[color] : color;
+  if (typeof value === "function") {
+    try {
+      value = value();
+    } catch {
+      value = undefined;
+    }
+  }
+  const prefix = background ? "48" : "38";
+  const fallback = background ? "\x1b[49m" : "\x1b[39m";
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (trimmed.startsWith("\x1b[")) return trimmed;
+    const hex = /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.exec(trimmed);
+    if (hex) {
+      const raw = hex[1].length === 3 ? hex[1].split("").map((ch) => ch + ch).join("") : hex[1];
+      const r = parseInt(raw.slice(0, 2), 16);
+      const g = parseInt(raw.slice(2, 4), 16);
+      const b = parseInt(raw.slice(4, 6), 16);
+      return `\x1b[${prefix};2;${r};${g};${b}m`;
+    }
+    const rgb = /^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i.exec(trimmed);
+    if (rgb) {
+      const r = Math.max(0, Math.min(255, Number(rgb[1])));
+      const g = Math.max(0, Math.min(255, Number(rgb[2])));
+      const b = Math.max(0, Math.min(255, Number(rgb[3])));
+      return `\x1b[${prefix};2;${r};${g};${b}m`;
+    }
+    const lower = trimmed.toLowerCase();
+    const names = background ? ANSI_BG_NAMES : ANSI_FG_NAMES;
+    if (names[lower] !== undefined) return `\x1b[${names[lower]}m`;
+    if (/^\d+$/.test(trimmed)) return `\x1b[${prefix};5;${Number(trimmed)}m`;
+    return fallback;
+  }
+  if (typeof value === "number" && Number.isFinite(value)) {
+    if (value > 255) {
+      const r = (value >> 16) & 255;
+      const g = (value >> 8) & 255;
+      const b = value & 255;
+      return `\x1b[${prefix};2;${r};${g};${b}m`;
+    }
+    return `\x1b[${prefix};5;${value}m`;
+  }
+  return fallback;
+}
+
+function createThemeObject(raw) {
+  const source = plainObject(raw) ?? {};
+  const colors = plainObject(source.colors) ? { ...source.colors } : {};
+  const name = typeof source.name === "string" ? source.name : "";
+  const appearance = source.appearance === "light" ? "light" : "dark";
+  const styleCodes = Object.freeze({
+    bold: ["1", "22"], dim: ["2", "22"], italic: ["3", "23"], underline: ["4", "24"],
+    blink: ["5", "25"], reverse: ["7", "27"], inverse: ["7", "27"], hidden: ["8", "28"],
+    strikethrough: ["9", "29"],
+  });
+  const wrap = (open, close, text) => (text === undefined ? open : `${open}${String(text)}${close}`);
+  const applyStyle = (styles, text) => {
+    let tokens;
+    if (Array.isArray(styles)) tokens = styles;
+    else if (typeof styles === "string") tokens = styles.split(/[\s,]+/).filter(Boolean);
+    else if (plainObject(styles)) tokens = Object.keys(styles).filter((key) => styles[key]);
+    else tokens = [];
+    const opens = [];
+    const closes = [];
+    for (const token of tokens) {
+      if (typeof token !== "string" || token.length === 0) continue;
+      const lower = token.toLowerCase();
+      if (lower.startsWith("fg:")) {
+        opens.push(ansiColorCode(token.slice(3), colors, false));
+        closes.push("\x1b[39m");
+      } else if (lower.startsWith("bg:")) {
+        opens.push(ansiColorCode(token.slice(3), colors, true));
+        closes.push("\x1b[49m");
+      } else if (styleCodes[lower]) {
+        opens.push(`\x1b[${styleCodes[lower][0]}m`);
+        closes.push(`\x1b[${styleCodes[lower][1]}m`);
+      }
+    }
+    return wrap(opens.join(""), closes.reverse().join("") || ANSI_RESET, text);
+  };
+  return {
+    name,
+    appearance,
+    colors,
+    fg(color, text) {
+      return wrap(ansiColorCode(color, colors, false), ANSI_RESET, text);
+    },
+    bg(color, text) {
+      return wrap(ansiColorCode(color, colors, true), ANSI_RESET, text);
+    },
+    bold(text) {
+      return wrap("\x1b[1m", "\x1b[22m", text);
+    },
+    dim(text) {
+      return wrap("\x1b[2m", "\x1b[22m", text);
+    },
+    italic(text) {
+      return wrap("\x1b[3m", "\x1b[23m", text);
+    },
+    underline(text) {
+      return wrap("\x1b[4m", "\x1b[24m", text);
+    },
+    strikethrough(text) {
+      return wrap("\x1b[9m", "\x1b[29m", text);
+    },
+    reverse(text) {
+      return wrap("\x1b[7m", "\x1b[27m", text);
+    },
+    style(styles, text) {
+      return applyStyle(styles, text);
+    },
+    reset: ANSI_RESET,
+  };
+}
+
+function interpolateSecretEnv(text) {
+  return String(text)
+    .replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g, (_match, name) => process.env[name] ?? "")
+    .replace(/\$([A-Za-z_][A-Za-z0-9_]*)/g, (_match, name) => process.env[name] ?? "");
+}
+
+function runSecretCommand(command, timeoutMs = 10000) {
+  return new Promise((resolve, reject) => {
+    try {
+      execProcess(
+        command,
+        {
+          shell: "/bin/sh",
+          timeout: timeoutMs,
+          maxBuffer: 8192,
+          env: { ...process.env, PATH: process.env.PATH ?? "/usr/bin:/bin" },
+        },
+        (error, stdout) => {
+          if (error) {
+            reject(error);
+            return;
+          }
+          const lines = String(stdout ?? "").split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+          if (lines.length !== 1 || lines[0].length === 0 || lines[0].length > 4096) {
+            reject(new Error("secret command must print one non-empty line"));
+            return;
+          }
+          resolve(lines[0]);
+        },
+      );
+    } catch (error) {
+      reject(error);
+    }
+  });
+}
+
+async function resolveSecretValue(value, context, provider) {
+  let resolved = value;
+  if (typeof resolved === "function") resolved = await resolved(context, provider);
+  if (resolved === undefined || resolved === null) return "";
+  if (typeof resolved !== "string") return String(resolved);
+  if (resolved.startsWith("!")) return await runSecretCommand(resolved.slice(1));
+  if (resolved.includes("${") || /\$[A-Za-z_]/.test(resolved)) return interpolateSecretEnv(resolved);
+  if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(resolved) && process.env[resolved] !== undefined) return process.env[resolved];
+  return resolved;
+}
+
+function providerIdFromPayload(root) {
+  if (!plainObject(root)) return "";
+  for (const key of ["provider", "id", "name"]) {
+    if (typeof root[key] === "string" && root[key].length > 0) return root[key];
+  }
+  if (plainObject(root.provider) && typeof root.provider.id === "string") return root.provider.id;
+  return "";
+}
+
+async function resolveProviderAuth(extension, providerId, context) {
+  const definition = extension.providers.get(providerId);
+  if (!definition) return null;
+  const source = plainObject(definition) ?? {};
+  const apiKeyRaw = source.apiKey ?? source.api_key;
+  let apiKey = "";
+  if (apiKeyRaw !== undefined) apiKey = await resolveSecretValue(apiKeyRaw, context, definition);
+  const rawHeaders = source.headers;
+  const headers = {};
+  let resolvedHeaders = rawHeaders;
+  if (typeof rawHeaders === "function") resolvedHeaders = await rawHeaders(context, definition);
+  if (plainObject(resolvedHeaders)) {
+    for (const [key, value] of Object.entries(resolvedHeaders)) {
+      headers[key] = await resolveSecretValue(value, context, definition);
+    }
+  }
+  const authHeaderRaw = source.authHeader ?? source.auth_header;
+  const authHeaderEnabled = authHeaderRaw === true || (typeof authHeaderRaw === "string" && authHeaderRaw.length > 0 && authHeaderRaw !== "false");
+  if (authHeaderEnabled && apiKey.length > 0) {
+    const lowerKeys = Object.keys(headers).map((key) => key.toLowerCase());
+    if (!lowerKeys.includes("authorization")) {
+      const lower = typeof authHeaderRaw === "string" ? authHeaderRaw.toLowerCase() : "";
+      if (lower && lower !== "true" && lower !== "bearer" && lower !== "authorization") {
+        headers[authHeaderRaw] = apiKey;
+      } else {
+        headers.Authorization = `Bearer ${apiKey}`;
+      }
+    }
+  }
+  return {
+    provider: providerId,
+    baseUrl: typeof source.baseUrl === "string" ? source.baseUrl : "",
+    api: typeof source.api === "string" ? source.api : "",
+    apiKey,
+    headers,
+    authHeader: authHeaderEnabled,
+    configured: apiKey.length > 0 || Object.keys(headers).length > 0,
+  };
+}
+
+async function buildProvidersDocument(extension, context) {
+  const providers = {};
+  const topModels = [];
+  const virtualByProvider = new Map();
+  for (const model of extension.virtualModels.values()) {
+    const provider = model.provider;
+    if (!virtualByProvider.has(provider)) virtualByProvider.set(provider, []);
+    virtualByProvider.get(provider).push(model);
+  }
+  for (const [id, definition] of extension.providers.entries()) {
+    const source = plainObject(definition) ?? {};
+    let models = Array.isArray(source.models) ? source.models : [];
+    const refresh = source.refreshModels ?? source.refresh_models;
+    if (typeof refresh === "function") {
+      try {
+        const refreshed = await refresh(
+          { provider: id, baseUrl: source.baseUrl, api: source.api, models: stripFunctions(models) },
+          context,
+        );
+        if (Array.isArray(refreshed)) models = refreshed;
+        else if (plainObject(refreshed) && Array.isArray(refreshed.models)) models = refreshed.models;
+      } catch {
+        // Refresh failures fall back to the declared models.
+      }
+    }
+    const merged = [];
+    const seen = new Set();
+    for (const model of [...models, ...(virtualByProvider.get(id) ?? [])]) {
+      if (!plainObject(model)) continue;
+      const key = typeof model.id === "string" ? model.id : JSON.stringify(stripFunctions(model));
+      if (seen.has(key)) continue;
+      seen.add(key);
+      merged.push(stripFunctions(model));
+    }
+    const entry = {};
+    if (source.baseUrl !== undefined) entry.baseUrl = source.baseUrl;
+    if (source.api !== undefined) entry.api = source.api;
+    entry.models = merged;
+    providers[id] = entry;
+  }
+  for (const [providerId, models] of virtualByProvider) {
+    if (extension.providers.has(providerId)) continue;
+    for (const model of models) topModels.push(stripFunctions(model));
+  }
+  const document = { providers };
+  if (topModels.length > 0) document.models = topModels;
+  return document;
+}
+
+async function runProviderLogin(extension, context, payload) {
+  const root = plainObject(payload) ?? {};
+  const id = providerIdFromPayload(root);
+  const definition = extension.providers.get(id);
+  if (!definition) throw new Error(`unknown provider: ${id}`);
+  const source = plainObject(definition) ?? {};
+  const oauth = source.oauth;
+  const handler = plainObject(oauth) && typeof oauth.login === "function"
+    ? oauth.login
+    : typeof oauth === "function"
+      ? oauth
+      : typeof source.login === "function"
+        ? source.login
+        : null;
+  if (typeof handler !== "function") throw new Error(`provider ${id} does not support login`);
+  const receiver = plainObject(oauth) && oauth.login === handler ? oauth : definition;
+  let result;
+  if (handler.length === 0) result = await handler.call(receiver);
+  else if (handler.length === 1) result = await handler.call(receiver, context);
+  else result = await handler.call(receiver, root, context, { provider: id });
+  if (result === undefined || result === null) return { status: "ok", provider: id };
+  if (typeof result === "string") return { status: "ok", provider: id, value: result };
+  if (plainObject(result)) {
+    const output = { provider: id, ...result };
+    if (typeof output.ok === "boolean") delete output.ok;
+    return output;
+  }
+  return { status: "ok", provider: id, value: result };
+}
+
+async function streamProviderResponse(session, message, extension, payload, context) {
+  const root = plainObject(payload) ?? {};
+  const id = providerIdFromPayload(root);
+  const definition = extension.providers.get(id);
+  if (!definition) throw new Error(`unknown provider: ${id}`);
+  const source = plainObject(definition) ?? {};
+  const handler = source.streamSimple ?? source.stream_simple ?? source.stream ?? source.complete;
+  if (typeof handler !== "function") throw new Error(`provider ${id} does not implement streamSimple`);
+  const modelValue = root.model ?? root.modelId ?? "";
+  const model = plainObject(modelValue)
+    ? stripFunctions(modelValue)
+    : { id: String(modelValue ?? ""), name: String(modelValue ?? ""), provider: id };
+  const requestContext = root.context ?? root.request ?? {
+    messages: Array.isArray(root.messages) ? root.messages : [],
+    system: root.system,
+    tools: root.tools,
+  };
+  const options = root.options ?? root;
+  const result = await handler.call(definition, model, requestContext, options, context);
+  const asyncIterable = result && typeof result[Symbol.asyncIterator] === "function";
+  const syncIterable = !asyncIterable && result && typeof result !== "string" && !plainObject(result)
+    && typeof result[Symbol.iterator] === "function";
+  if (asyncIterable || syncIterable) {
+    const iterator = asyncIterable ? result[Symbol.asyncIterator]() : result[Symbol.iterator]();
+    let seq = 0;
+    let pending = null;
+    while (true) {
+      const step = await iterator.next();
+      if (step.done) break;
+      const text = typeof step.value === "string" ? step.value : `${JSON.stringify(step.value ?? null)}\n`;
+      if (pending !== null) {
+        if (!session.stream(message.id, seq, pending, false)) return RESPONSE_HANDLED;
+        seq += 1;
+        if (seq >= MAX_STREAM_CHUNKS - 1) break;
+      }
+      pending = text;
+    }
+    session.stream(message.id, seq, pending === null ? "" : pending, true);
+    return RESPONSE_HANDLED;
+  }
+  return result === undefined ? "" : result;
+}
+
+function dialogOptionsPayload(options) {
+  const opts = plainObject(options) ?? {};
+  const payload = {};
+  const timeout = opts.timeout_ms ?? opts.timeout;
+  if (typeof timeout === "number" && Number.isFinite(timeout) && timeout >= 0) {
+    payload.timeout_ms = Math.floor(timeout);
+  }
+  const blocked = opts.blocked_kind ?? opts.blockedKind;
+  if (typeof blocked === "string" && blocked.length > 0) payload.blocked_kind = blocked;
+  return payload;
+}
+
+function callbackTimeoutOption(options) {
+  const opts = plainObject(options) ?? {};
+  const timeout = opts.timeout_ms ?? opts.timeout;
+  if (typeof timeout !== "number" || !Number.isFinite(timeout) || timeout <= 0) return undefined;
+  return { timeoutMs: Math.max(30000, Math.floor(timeout) + 5000) };
+}
+
+function raceCallbackWithSignal(promise, signal, fallback) {
+  if (!signal || typeof signal.addEventListener !== "function") return promise;
+  if (signal.aborted) return Promise.resolve(typeof fallback === "function" ? fallback() : fallback);
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const cleanup = () => {
+      try {
+        signal.removeEventListener("abort", onAbort);
+      } catch {
+        // Signal cleanup is best effort.
+      }
+    };
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(typeof fallback === "function" ? fallback() : fallback);
+    };
+    try {
+      signal.addEventListener("abort", onAbort, { once: true });
+    } catch {
+      // Ignore signals without event support.
+    }
+    promise.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(value);
+      },
+      (error) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(error);
+      },
+    );
+  });
+}
+
+function abortableUiCallback(session, operation, payload, options, fallback) {
+  const opts = plainObject(options) ?? {};
+  const fallbackValue = () => (typeof fallback === "function" ? fallback() : fallback);
+  if (opts.signal && opts.signal.aborted) return Promise.resolve(fallbackValue());
+  const promise = session.callback("ui", operation, payload, callbackTimeoutOption(opts));
+  if (!opts.signal || typeof opts.signal.addEventListener !== "function") {
+    return promise.then(uiCallbackResult);
+  }
+  const marker = { __uiFallback: true };
+  return raceCallbackWithSignal(promise, opts.signal, marker).then((value) => {
+    if (value === marker) return fallbackValue();
+    return uiCallbackResult(value);
+  });
+}
+
+function normalizeCustomUiDocument(source, extension, context) {
+  if (typeof source === "function") {
+    return Promise.resolve(source(context)).then((value) => normalizeCustomUiDocument(value, extension, context));
+  }
+  if (typeof source === "string") return ensureUiDocument(source, "component", {}, extension);
+  if (plainObject(source)) {
+    let doc;
+    try {
+      doc = cloneJson(source);
+    } catch {
+      doc = plainObject(stripFunctions(source)) ?? {};
+    }
+    return ensureUiDocument(doc, "component", {}, extension);
+  }
+  return { version: 1, kind: "component", id: "comp1", title: "", text: "", children: [] };
+}
+
+function waitPayloadFrom(options) {
+  const opts = plainObject(options) ?? {};
+  const wait = opts.wait_ms ?? opts.waitMs;
+  if (typeof wait !== "number" || !Number.isFinite(wait) || wait < 0) return {};
+  return { wait_ms: Math.min(Math.floor(wait), MAX_ACTION_WAIT_MS) };
+}
+
+function buildMessagePayload(message, options = {}) {
+  const opts = plainObject(options) ?? {};
+  let body = {};
+  if (typeof message === "string") body.content = message;
+  else if (Array.isArray(message)) body.content = message;
+  else if (plainObject(message)) {
+    body = { ...message };
+    if (body.content === undefined && typeof body.text === "string") {
+      body.content = body.text;
+      delete body.text;
+    }
+  } else {
+    body.content = String(message ?? "");
+  }
+  for (const key of ["deliverAs", "triggerTurn", "display", "details", "customType", "expandPromptTemplates", "images"]) {
+    if (opts[key] !== undefined) body[key] = opts[key];
+  }
+  const wait = waitPayloadFrom(opts);
+  if (wait.wait_ms !== undefined) body.wait_ms = wait.wait_ms;
+  return body;
+}
+
+function requireExtensionSession(extension) {
+  const session = extension.__session;
+  if (!session || session.closed) throw new Error("extension session is not active");
+  return session;
+}
+
+function extensionActionInvoke(extension, operation, payload = {}) {
+  const session = requireExtensionSession(extension);
+  return session.context.action(operation, payload);
+}
+
+function actionSucceeded(response) {
+  if (!response || typeof response !== "object") return false;
+  if (response.status === "ok") {
+    if (response.result === false) return false;
+    if (plainObject(response.result) && response.result.success === false) return false;
+    return true;
+  }
+  if (response.status === "queued") return true;
+  return false;
+}
+
+async function extensionExec(extension, command, args = [], options = {}) {
+  const session = requireExtensionSession(extension);
+  let commandText = command;
+  let argList = args;
+  let opts = options;
+  if (Array.isArray(command)) {
+    commandText = command[0];
+    argList = command.slice(1);
+    if (plainObject(args)) opts = args;
+  } else if (plainObject(args)) {
+    opts = args;
+    argList = [];
+  }
+  if (typeof argList === "string") argList = [argList];
+  if (!Array.isArray(argList)) argList = [];
+  const source = plainObject(opts) ?? {};
+  const payload = { command: String(commandText ?? ""), args: argList.map(String) };
+  if (typeof source.cwd === "string" && source.cwd.length > 0) payload.cwd = source.cwd;
+  const timeout = source.timeout_ms ?? source.timeout;
+  if (typeof timeout === "number" && Number.isFinite(timeout) && timeout > 0) {
+    payload.timeout_ms = Math.max(1, Math.min(60000, Math.floor(timeout)));
+  }
+  const maxBuffer = source.max_buffer ?? source.maxBuffer;
+  if (typeof maxBuffer === "number" && Number.isFinite(maxBuffer) && maxBuffer > 0) {
+    payload.max_buffer = Math.max(1, Math.min(1048576, Math.floor(maxBuffer)));
+  }
+  const abortedResult = { stdout: "", stderr: "aborted", code: 130, killed: true, truncated: false };
+  if (source.signal && source.signal.aborted) return abortedResult;
+  const timeoutOption = payload.timeout_ms ? { timeoutMs: Math.max(30000, payload.timeout_ms + 5000) } : undefined;
+  const call = session.callback("context", "process.exec", payload, timeoutOption);
+  const response = await raceCallbackWithSignal(call, source.signal, { ok: false, aborted: true });
+  if (response && response.aborted === true) return abortedResult;
+  if (!response.ok) throw new Error(response.error || "process.exec failed");
+  const parsed = parseJsonOr(response.payload, undefined);
+  const result = plainObject(parsed) ?? {};
+  return {
+    stdout: typeof result.stdout === "string" ? result.stdout : "",
+    stderr: typeof result.stderr === "string" ? result.stderr : "",
+    code: typeof result.code === "number" ? result.code : 0,
+    killed: Boolean(result.killed),
+    truncated: Boolean(result.truncated),
+  };
+}
+
+function callbackJson(session, capability, operation, payload = {}, options) {
+  return session.callback(capability, operation, payload, options).then((response) => {
+    if (!response.ok) throw new Error(response.error || `${capability}/${operation} failed`);
+    const parsed = parseJsonOr(response.payload, undefined);
+    return parsed === undefined ? response.payload : parsed;
+  });
+}
+
+function modelRequestPayload(args) {
+  if (args.length === 1 && plainObject(args[0])) return stripFunctions(args[0]);
+  const first = args[0];
+  if (typeof first === "string" || typeof first === "number") {
+    const payload = { model: String(first) };
+    if (args[1] !== undefined) payload.messages = stripFunctions(args[1]);
+    if (args[2] !== undefined) payload.options = stripFunctions(args[2]);
+    return payload;
+  }
+  if (plainObject(first)) {
+    const payload = { model: stripFunctions(first) };
+    if (args[1] !== undefined) payload.messages = stripFunctions(args[1]);
+    if (args[2] !== undefined) payload.options = stripFunctions(args[2]);
+    return payload;
+  }
+  return {};
+}
+
+function toolRendererResultToDocument(result, payload, context, meta) {
+  if (result === undefined || result === null) return null;
+  if (typeof result === "function") {
+    return Promise.resolve(result(payload, context, meta)).then((value) => toolRendererResultToDocument(value, payload, context, meta));
+  }
+  if (typeof result === "string") return result;
+  if (!plainObject(result)) return null;
+  const handler = result.render ?? result.handler ?? result.execute;
+  if (typeof handler === "function") return Promise.resolve(handler(payload, context, meta));
+  if (result.document !== undefined) return cloneJsonSafe(result.document) ?? result.document;
+  if (result.doc !== undefined) return cloneJsonSafe(result.doc) ?? result.doc;
+  if (isUiDocumentObject(result)) return result;
+  return null;
+}
+
+async function resolveToolRenderer(extension, toolName, payload, context, meta) {
+  if (!Array.isArray(extension.toolRenderers) || extension.toolRenderers.length === 0) return null;
+  const invoke = async (index, name) => {
+    if (index < 0) return null;
+    const resolver = extension.toolRenderers[index];
+    const next = (nextName) => invoke(index - 1, typeof nextName === "string" && nextName.length > 0 ? nextName : name);
+    try {
+      return await resolver(typeof name === "string" ? name : toolName, next);
+    } catch {
+      return null;
+    }
+  };
+  const result = await invoke(extension.toolRenderers.length - 1, toolName);
+  return toolRendererResultToDocument(result, payload, context, meta);
+}
+
+function autocompleteLines(payload) {
+  if (Array.isArray(payload?.lines)) return payload.lines.map(String);
+  if (typeof payload?.lines === "string") return payload.lines.split("\n");
+  return [];
+}
+
+function autocompleteCursor(payload) {
+  const lines = autocompleteLines(payload);
+  const line = Number.isInteger(payload?.line) ? payload.line : Number.isInteger(payload?.cursorLine) ? payload.cursorLine : 0;
+  const col = Number.isInteger(payload?.col) ? payload.col : Number.isInteger(payload?.cursorCol) ? payload.cursorCol : 0;
+  return { lines, line, col };
+}
+
+function autocompletePrefix(lines, line, col) {
+  const text = typeof lines[line] === "string" ? lines[line] : "";
+  return text.slice(0, Math.max(0, Math.min(col, text.length)));
+}
+
+async function dispatchAutocomplete(extension, payload, context) {
+  const { lines, line, col } = autocompleteCursor(payload);
+  for (let index = extension.autocompleteProviders.length - 1; index >= 0; index -= 1) {
+    const provider = extension.autocompleteProviders[index]?.provider;
+    if (!provider) continue;
+    const handler = typeof provider === "function"
+      ? provider
+      : provider.getSuggestions ?? provider.autocomplete ?? provider.getCompletions ?? provider.complete;
+    if (typeof handler !== "function") continue;
+    let result;
+    try {
+      result = await handler.call(typeof provider === "function" ? undefined : provider, lines, line, col, context);
+    } catch {
+      continue;
+    }
+    if (result === null || result === undefined) continue;
+    let items;
+    let prefix;
+    if (Array.isArray(result)) {
+      items = result;
+    } else if (plainObject(result)) {
+      items = Array.isArray(result.items) ? result.items : Array.isArray(result.completions) ? result.completions : null;
+      if (typeof result.prefix === "string") prefix = result.prefix;
+    }
+    if (!Array.isArray(items)) continue;
+    return { prefix: prefix !== undefined ? prefix : autocompletePrefix(lines, line, col), items };
+  }
+  return null;
+}
+
+async function dispatchApplyCompletion(extension, payload, context) {
+  const { lines, line, col } = autocompleteCursor(payload);
+  const item = payload?.item;
+  const prefix = typeof payload?.prefix === "string" ? payload.prefix : "";
+  for (let index = extension.autocompleteProviders.length - 1; index >= 0; index -= 1) {
+    const provider = extension.autocompleteProviders[index]?.provider;
+    if (!provider) continue;
+    const handler = provider.applyCompletion ?? provider.apply ?? provider.applyCompletionItem;
+    if (typeof handler !== "function") continue;
+    let result;
+    try {
+      result = await handler.call(provider, lines, line, col, item, prefix, context);
+    } catch {
+      continue;
+    }
+    if (result === null || result === undefined) continue;
+    if (Array.isArray(result) && result.length >= 3) {
+      return { lines: result[0], line: result[1], col: result[2] };
+    }
+    if (plainObject(result) && Array.isArray(result.lines)) {
+      return {
+        lines: result.lines,
+        line: Number.isInteger(result.line) ? result.line : line,
+        col: Number.isInteger(result.col) ? result.col : col,
+      };
+    }
+    if (plainObject(result) && typeof result.text === "string") {
+      const nextLines = lines.slice();
+      nextLines[line] = result.text;
+      return { lines: nextLines, line, col: Number.isInteger(result.col) ? result.col : col };
+    }
+  }
+  return { lines, line, col };
+}
+
+async function dispatchShouldTriggerFileCompletion(extension, payload, context) {
+  const { lines, line, col } = autocompleteCursor(payload);
+  for (let index = extension.autocompleteProviders.length - 1; index >= 0; index -= 1) {
+    const provider = extension.autocompleteProviders[index]?.provider;
+    if (!provider) continue;
+    const handler = provider.shouldTriggerFileCompletion ?? provider.shouldTrigger;
+    if (typeof handler !== "function") continue;
+    let result;
+    try {
+      result = await handler.call(provider, lines, line, col, context);
+    } catch {
+      continue;
+    }
+    if (typeof result === "boolean") return { bool: result };
+    if (plainObject(result)) {
+      if (typeof result.bool === "boolean") return { bool: result.bool };
+      if (typeof result.trigger === "boolean") return { bool: result.trigger };
+    }
+  }
+  return { bool: true };
+}
+
 export function createExtensionState() {
   const extension = {
     __harnessExtension: true,
@@ -1247,10 +2179,15 @@ export function createExtensionState() {
     explicitCapabilities: false,
     tools: new Map(),
     commands: new Map(),
+    commandList: [],
     providers: new Map(),
     mcpServers: [],
     renderers: [],
+    toolRenderers: [],
     shortcuts: [],
+    virtualModels: new Map(),
+    autocompleteProviders: [],
+    terminalInputHandlers: [],
     hooks: new Map(),
     tickHandlers: [],
     customHandlers: new Map(),
@@ -1263,18 +2200,36 @@ export function createExtensionState() {
   };
 
   extension.on = (event, handler) => {
-    if (Array.isArray(event)) {
-      for (const item of event) extension.on(item, handler);
-      return extension;
-    }
+    const events = Array.isArray(event) ? event : [event];
     const handlers = Array.isArray(handler) ? handler : [handler];
     if (handlers.length === 0 || handlers.some((item) => typeof item !== "function")) {
       throw new TypeError("extension event handler must be a function");
     }
-    const key = normalizeEventName(event);
-    if (!extension.hooks.has(key)) extension.hooks.set(key, []);
-    extension.hooks.get(key).push(...handlers);
-    return extension;
+    const registrations = [];
+    for (const item of events) {
+      const key = normalizeEventName(item);
+      if (!extension.hooks.has(key)) extension.hooks.set(key, []);
+      const list = extension.hooks.get(key);
+      for (const fn of handlers) {
+        list.push(fn);
+        registrations.push([key, fn]);
+      }
+    }
+    let active = true;
+    const unsubscribe = () => {
+      if (!active) return;
+      active = false;
+      for (const [key, fn] of registrations) {
+        const list = extension.hooks.get(key);
+        if (!list) continue;
+        const index = list.indexOf(fn);
+        if (index >= 0) list.splice(index, 1);
+        if (list.length === 0) extension.hooks.delete(key);
+      }
+      registrations.length = 0;
+    };
+    Object.setPrototypeOf(unsubscribe, extension);
+    return unsubscribe;
   };
 
   extension.onTick = (handler) => {
@@ -1293,22 +2248,7 @@ export function createExtensionState() {
   };
 
   extension.registerTool = (nameOrDefinition, maybeExecute) => {
-    let definition;
-    if (typeof nameOrDefinition === "string") {
-      definition =
-        typeof maybeExecute === "function"
-          ? { name: nameOrDefinition, execute: maybeExecute }
-          : { name: nameOrDefinition, ...(maybeExecute && typeof maybeExecute === "object" ? maybeExecute : {}) };
-    } else if (nameOrDefinition && typeof nameOrDefinition === "object") {
-      definition = { ...nameOrDefinition };
-    } else {
-      throw new TypeError("invalid tool definition");
-    }
-    if (!isToken(definition.name)) throw new Error("invalid extension tool name");
-    if (typeof definition.description !== "string") definition.description = "";
-    const parameters = definition.parameters ?? definition.inputSchema ?? definition.schema;
-    definition.parameters =
-      parameters && typeof parameters === "object" && !Array.isArray(parameters) ? parameters : defaultToolParameters();
+    const definition = normalizeToolDefinition(nameOrDefinition, maybeExecute);
     extension.tools.set(definition.name, definition);
     return extension;
   };
@@ -1333,7 +2273,16 @@ export function createExtensionState() {
       definition.argument_hint = definition.argumentHint;
     }
     if (typeof definition.argument_hint !== "string") definition.argument_hint = "";
-    if (!Array.isArray(definition.completions)) definition.completions = [];
+    if (!Array.isArray(definition.completions)) {
+      definition.completions = Array.isArray(definition.argumentCompletions)
+        ? definition.argumentCompletions.slice()
+        : [];
+    }
+    if (typeof definition.getArgumentCompletions !== "function") {
+      const alias = definition.get_argument_completions ?? definition.argumentCompletions;
+      if (typeof alias === "function") definition.getArgumentCompletions = alias;
+    }
+    extension.commandList.push(definition);
     extension.commands.set(name, definition);
     return extension;
   };
@@ -1361,7 +2310,11 @@ export function createExtensionState() {
     }
     const entry = { ...definition };
     if (!isToken(entry.name, 128)) throw new Error("invalid MCP server name");
-    extension.mcpServers.push(entry);
+    const index = extension.mcpServers.findIndex((server) => server.name === entry.name);
+    if (index >= 0) extension.mcpServers[index] = entry;
+    else extension.mcpServers.push(entry);
+    const session = extension.__session;
+    if (session && !session.closed) session.notify("mcp.register", mcpDeclarationPayload(entry));
     return extension;
   };
 
@@ -1418,8 +2371,250 @@ export function createExtensionState() {
     if (!definition || typeof definition !== "object") {
       throw new TypeError("invalid shortcut definition");
     }
-    extension.shortcuts.push({ ...definition });
+    const entry = { ...definition };
+    extension.shortcuts.push(entry);
+    const name = entry.name ?? entry.id ?? entry.chord;
+    if (isToken(name, 128)) queueHostRegistration(extension, "shortcut", name, registryShortcutPayload(entry));
     return extension;
+  };
+
+  extension.registerToolRenderer = (resolver) => {
+    if (typeof resolver !== "function") throw new TypeError("tool renderer resolver must be a function");
+    extension.toolRenderers.push(resolver);
+    return extension;
+  };
+
+  extension.unregisterProvider = async (id) => {
+    if (!isToken(id, 128)) throw new Error("invalid extension provider id");
+    extension.providers.delete(id);
+    const session = extension.__session;
+    if (!session || session.closed) return false;
+    try {
+      const response = await session.callback("providers", "unregister", { name: id });
+      return Boolean(response.ok);
+    } catch {
+      return false;
+    }
+  };
+
+  extension.registerVirtualModel = (definitionOrId, maybeDefinition) => {
+    let definition;
+    if (typeof definitionOrId === "string") {
+      definition = { id: definitionOrId, ...(plainObject(maybeDefinition) ?? {}) };
+    } else if (plainObject(definitionOrId)) {
+      definition = { ...definitionOrId };
+    } else {
+      throw new TypeError("invalid virtual model definition");
+    }
+    const id = definition.id ?? definition.model ?? definition.name;
+    if (!isToken(id, 128)) throw new Error("invalid virtual model id");
+    const provider = definition.provider ?? definition.providerId ?? definition.provider_id ?? extension.extensionId ?? "virtual";
+    if (!isToken(provider, 128)) throw new Error("invalid virtual model provider");
+    const model = { ...stripFunctions(definition), id, provider, type: "virtual" };
+    if (typeof model.name !== "string" || model.name.length === 0) model.name = id;
+    extension.virtualModels.set(`${provider}:${id}`, model);
+    const providerDefinition = extension.providers.get(provider);
+    if (providerDefinition) {
+      if (!Array.isArray(providerDefinition.models)) providerDefinition.models = [];
+      const index = providerDefinition.models.findIndex((item) => plainObject(item) && (item.id === id || item.model === id));
+      if (index >= 0) providerDefinition.models[index] = model;
+      else providerDefinition.models.push(model);
+    }
+    return extension;
+  };
+
+  extension.unregisterVirtualModel = (definitionOrId, maybeId) => {
+    let provider;
+    let id;
+    if (typeof definitionOrId === "string") {
+      if (typeof maybeId === "string") {
+        provider = definitionOrId;
+        id = maybeId;
+      } else {
+        id = definitionOrId;
+      }
+    } else if (plainObject(definitionOrId)) {
+      provider = definitionOrId.provider ?? definitionOrId.providerId;
+      id = definitionOrId.id ?? definitionOrId.model;
+    }
+    if (typeof id !== "string" || id.length === 0) return false;
+    let removed = false;
+    for (const [key, model] of extension.virtualModels) {
+      if (model.id !== id) continue;
+      if (provider && model.provider !== provider) continue;
+      extension.virtualModels.delete(key);
+      removed = true;
+      const providerDefinition = extension.providers.get(model.provider);
+      if (providerDefinition && Array.isArray(providerDefinition.models)) {
+        providerDefinition.models = providerDefinition.models.filter(
+          (item) => !(plainObject(item) && (item.id === id || item.model === id)),
+        );
+      }
+    }
+    return removed;
+  };
+
+  extension.unregisterMcpServer = (name) => {
+    if (!isToken(name, 128)) throw new Error("invalid MCP server name");
+    const before = extension.mcpServers.length;
+    extension.mcpServers = extension.mcpServers.filter((server) => server.name !== name);
+    const removed = extension.mcpServers.length !== before;
+    const session = extension.__session;
+    if (session && !session.closed) session.notify("mcp.unregister", { name });
+    return removed;
+  };
+
+  extension.getMcpServers = async () => {
+    const session = extension.__session;
+    if (session && !session.closed) {
+      try {
+        const parsed = await callbackJson(session, "mcp", "getMcpServers", {});
+        if (Array.isArray(parsed)) return parsed;
+        if (plainObject(parsed) && Array.isArray(parsed.servers)) return parsed.servers;
+      } catch {
+        // Fall back to locally declared servers.
+      }
+    }
+    return extension.mcpServers.map((server) => stripFunctions(server));
+  };
+
+  extension.getCommands = () => extension.commandList.map(commandDescriptorPayload);
+
+  extension.sendMessage = (message, options = {}) =>
+    extensionActionInvoke(extension, "session.message", buildMessagePayload(message, options));
+
+  extension.sendUserMessage = (content, options = {}) => {
+    const opts = plainObject(options) ?? {};
+    const payload = buildMessagePayload(content, {
+      ...opts,
+      expandPromptTemplates: opts.expandPromptTemplates ?? false,
+    });
+    return extensionActionInvoke(extension, "session.message", payload);
+  };
+
+  extension.appendEntry = (customType, data) => {
+    let payload;
+    if (plainObject(customType) && data === undefined) {
+      payload = { type: customType.type ?? customType.customType, data: customType.data };
+    } else {
+      payload = { type: String(customType ?? ""), data: data === undefined ? null : data };
+    }
+    return extensionActionInvoke(extension, "session.appendEntry", payload);
+  };
+
+  extension.appendUsage = (record = {}) =>
+    extensionActionInvoke(extension, "session.appendUsage", plainObject(record) ?? {});
+
+  extension.setSessionName = (name, options = {}) =>
+    extensionActionInvoke(extension, "session.setName", {
+      name: String(name ?? ""),
+      ...waitPayloadFrom(options),
+    });
+
+  extension.getSessionName = async () => {
+    const session = requireExtensionSession(extension);
+    const parsed = await callbackJson(session, "session", "getSessionName", {});
+    if (typeof parsed === "string") return parsed;
+    if (plainObject(parsed)) return parsed.sessionName ?? parsed.name ?? "";
+    return "";
+  };
+
+  extension.setLabel = (entryId, label, options = {}) => {
+    let payload;
+    if (plainObject(entryId) && label === undefined) {
+      payload = { ...entryId };
+    } else {
+      payload = { entry: String(entryId ?? "") };
+      if (label !== undefined) payload.label = String(label);
+      Object.assign(payload, waitPayloadFrom(options));
+    }
+    return extensionActionInvoke(extension, "session.label", payload);
+  };
+
+  extension.exec = (command, args = [], options = {}) => extensionExec(extension, command, args, options);
+
+  extension.getActiveTools = async () => {
+    const session = requireExtensionSession(extension);
+    const parsed = await callbackJson(session, "tools", "getActiveTools", {});
+    if (Array.isArray(parsed)) return parsed;
+    if (plainObject(parsed) && Array.isArray(parsed.tools)) return parsed.tools;
+    return [];
+  };
+
+  extension.getAllTools = async () => {
+    const session = requireExtensionSession(extension);
+    const parsed = await callbackJson(session, "tools", "listTools", {});
+    if (Array.isArray(parsed)) return parsed;
+    if (plainObject(parsed) && Array.isArray(parsed.tools)) return parsed.tools;
+    return [];
+  };
+  extension.getTools = extension.getAllTools;
+
+  extension.setActiveTools = (activeOrOptions, inactive, options = {}) => {
+    let payload = {};
+    if (Array.isArray(activeOrOptions)) {
+      payload.active = activeOrOptions.map(String);
+    } else if (typeof activeOrOptions === "string") {
+      payload.active = [activeOrOptions];
+    } else if (plainObject(activeOrOptions)) {
+      payload = { ...activeOrOptions };
+      if (Array.isArray(payload.active)) payload.active = payload.active.map(String);
+      if (Array.isArray(payload.inactive)) payload.inactive = payload.inactive.map(String);
+    }
+    if (Array.isArray(inactive)) payload.inactive = inactive.map(String);
+    else if (plainObject(inactive)) Object.assign(payload, waitPayloadFrom(inactive));
+    Object.assign(payload, waitPayloadFrom(options));
+    return extensionActionInvoke(extension, "tools.setActive", payload);
+  };
+
+  extension.setModel = async (model, options = {}) => {
+    let payload = {};
+    if (typeof model === "string") {
+      payload.model = model;
+    } else if (plainObject(model)) {
+      const provider = model.provider ?? model.providerId ?? model.provider_id;
+      if (typeof provider === "string" && provider.length > 0) payload.provider = provider;
+      const id = model.model ?? model.id ?? model.name;
+      if (typeof id === "string" && id.length > 0) payload.model = id;
+    } else if (model !== undefined && model !== null) {
+      payload.model = String(model);
+    }
+    Object.assign(payload, waitPayloadFrom(options));
+    const response = await extensionActionInvoke(extension, "model.set", payload);
+    return actionSucceeded(response);
+  };
+
+  extension.getThinkingLevel = async () => {
+    const session = requireExtensionSession(extension);
+    try {
+      const parsed = await callbackJson(session, "model", "getThinkingLevel", {});
+      const level = typeof parsed === "string" ? parsed : parsed?.thinking ?? parsed?.level ?? "";
+      if (typeof level === "string" && level.length > 0) session.context.thinkingLevel = level;
+      return typeof level === "string" ? level : "";
+    } catch {
+      return session.context.thinkingLevel ?? "";
+    }
+  };
+
+  extension.setThinkingLevel = async (level, options = {}) => {
+    const response = await extensionActionInvoke(extension, "thinking.set", {
+      level: String(level ?? ""),
+      ...waitPayloadFrom(options),
+    });
+    return actionSucceeded(response);
+  };
+
+  extension.getSettings = async () => {
+    const session = requireExtensionSession(extension);
+    const response = await session.callback("action", "settings.get", {});
+    if (!response.ok) throw new Error(response.error || "settings.get failed");
+    const parsed = parseJsonOr(response.payload, {});
+    return plainObject(parsed) ?? {};
+  };
+
+  extension.reload = (options = {}) => {
+    const payload = plainObject(options) ? { ...options } : {};
+    return extensionActionInvoke(extension, "session.reload", payload);
   };
 
   extension.resolveCapabilities = () => {
@@ -1432,7 +2627,7 @@ export function createExtensionState() {
       add("runtime");
     }
     if (extension.flags.size > 0 || extension.pendingNamespaces.size > 0) add("registry");
-    if (extension.markdownTransformers.size > 0) add("ui");
+    if (extension.markdownTransformers.size > 0 || extension.toolRenderers.length > 0) add("ui");
     if (extension.explicitCapabilities) {
       extension.capabilities = caps;
       return extension.capabilities;
@@ -1440,7 +2635,7 @@ export function createExtensionState() {
     if (extension.tools.size > 0) add("tools");
     if (extension.commands.size > 0) add("commands");
     if (extension.hooks.size > 0) add("hooks");
-    if (extension.providers.size > 0) add("providers");
+    if (extension.providers.size > 0 || extension.virtualModels.size > 0) add("providers");
     if (extension.mcpServers.length > 0) add("mcp");
     if (extension.renderers.length > 0) add("ui");
     if (extension.tickHandlers.length > 0) add("runtime");
@@ -1525,6 +2720,13 @@ function applyDeclarativeSpec(extension, spec) {
       extension.registerProvider(id, provider ?? {});
     }
   }
+  if (Array.isArray(spec.virtualModels)) {
+    for (const model of spec.virtualModels) extension.registerVirtualModel(model);
+  } else if (spec.virtualModels && typeof spec.virtualModels === "object") {
+    for (const [id, model] of Object.entries(spec.virtualModels)) {
+      extension.registerVirtualModel({ id, ...(plainObject(model) ?? {}) });
+    }
+  }
   const servers = spec.mcpServers ?? spec.mcp_servers ?? spec.mcp;
   if (Array.isArray(servers)) {
     for (const server of servers) extension.registerMcpServer(server);
@@ -1571,12 +2773,23 @@ export function defineExtension(spec = {}) {
 }
 
 export function createContext(extension, session) {
+  const abortSignal = createAbortSignal();
   const ctx = {
     cwd: process.cwd(),
     workspace: process.cwd(),
     extensionId: extension.extensionId ?? "",
     permissionMode: "",
     projectTrusted: false,
+    mode: "",
+    hasUI: false,
+    provider: "",
+    model: "",
+    thinkingLevel: "",
+    scopedModels: [],
+    signal: abortSignal.signal,
+    _abortSignal: abortSignal,
+    _isIdle: true,
+    _hasPendingMessages: false,
     async getContext() {
       const response = await session.callback("context", "getContext", {});
       if (!response.ok) throw new Error(response.error || "context callback failed");
@@ -1589,28 +2802,212 @@ export function createContext(extension, session) {
         extension.extensionId = extensionId;
       }
       if (typeof parsed.permission_mode === "string") ctx.permissionMode = parsed.permission_mode;
+      if (typeof parsed.mode === "string") ctx.mode = parsed.mode;
       if (typeof parsed.project_trusted === "boolean") ctx.projectTrusted = parsed.project_trusted;
+      if (typeof parsed.projectTrusted === "boolean") ctx.projectTrusted = parsed.projectTrusted;
+      if (typeof parsed.hasUI === "boolean") ctx.hasUI = parsed.hasUI;
+      else if (typeof parsed.has_ui === "boolean") ctx.hasUI = parsed.has_ui;
+      if (typeof parsed.provider === "string") ctx.provider = parsed.provider;
+      if (typeof parsed.model === "string") ctx.model = parsed.model;
+      if (typeof parsed.thinking === "string") ctx.thinkingLevel = parsed.thinking;
+      if (Array.isArray(parsed.scopedModels)) ctx.scopedModels = parsed.scopedModels;
+      else if (typeof parsed.scopedModelsJson === "string") {
+        const scoped = parseJsonOr(parsed.scopedModelsJson, null);
+        if (Array.isArray(scoped)) ctx.scopedModels = scoped;
+      }
+      if (typeof parsed.isIdle === "boolean") ctx._isIdle = parsed.isIdle;
+      if (typeof parsed.hasPendingMessages === "boolean") ctx._hasPendingMessages = parsed.hasPendingMessages;
       return parsed;
     },
+    async isProjectTrusted() {
+      try {
+        const response = await session.callback("context", "isProjectTrusted", {});
+        if (!response.ok) throw new Error(response.error || "isProjectTrusted callback failed");
+        const parsed = parseJsonOr(response.payload, undefined);
+        const trusted = typeof parsed === "boolean"
+          ? parsed
+          : Boolean(plainObject(parsed) ? parsed.projectTrusted ?? parsed.project_trusted : parsed);
+        ctx.projectTrusted = trusted;
+        return trusted;
+      } catch {
+        return ctx.projectTrusted;
+      }
+    },
     ui: {
-      async select(title, options = []) {
-        const values = Array.isArray(options) ? options.map((value) => String(value)) : [];
-        return uiCallbackResult(await session.callback("ui", "select", { title: String(title ?? ""), options: values }));
+      async select(title, choices = [], options = {}) {
+        let values;
+        let opts = options;
+        if (plainObject(choices) && !Array.isArray(choices)) {
+          opts = { ...choices, ...(plainObject(options) ?? {}) };
+          const raw = choices.options ?? choices.choices ?? [];
+          values = Array.isArray(raw) ? raw.map((value) => String(value)) : [];
+        } else {
+          values = Array.isArray(choices) ? choices.map((value) => String(value)) : [];
+        }
+        const payload = { title: String(title ?? ""), options: values, ...dialogOptionsPayload(opts) };
+        return abortableUiCallback(session, "select", payload, opts, () => ({ cancelled: true, value: "" }));
       },
-      async confirm(title, message = "") {
-        return uiCallbackResult(
-          await session.callback("ui", "confirm", { title: String(title ?? ""), message: String(message ?? "") }),
-        );
+      async confirm(title, message = "", options = {}) {
+        let text = message;
+        let opts = options;
+        if (plainObject(message)) {
+          opts = { ...message, ...(plainObject(options) ?? {}) };
+          text = "";
+        }
+        const payload = { title: String(title ?? ""), message: String(text ?? ""), ...dialogOptionsPayload(opts) };
+        return abortableUiCallback(session, "confirm", payload, opts, () => ({ cancelled: true, confirmed: false }));
       },
-      async input(title, placeholder = "") {
-        return uiCallbackResult(
-          await session.callback("ui", "input", { title: String(title ?? ""), placeholder: String(placeholder ?? "") }),
-        );
+      async input(title, placeholder = "", options = {}) {
+        let text = placeholder;
+        let opts = options;
+        if (plainObject(placeholder)) {
+          opts = { ...placeholder, ...(plainObject(options) ?? {}) };
+          text = "";
+        }
+        const payload = { title: String(title ?? ""), placeholder: String(text ?? ""), ...dialogOptionsPayload(opts) };
+        return abortableUiCallback(session, "input", payload, opts, () => ({ cancelled: true, value: "" }));
       },
-      async editor(title, prefill = "") {
-        return uiCallbackResult(
-          await session.callback("ui", "editor", { title: String(title ?? ""), prefill: String(prefill ?? "") }),
-        );
+      async editor(title, prefill = "", options = {}) {
+        let text = prefill;
+        let opts = options;
+        if (plainObject(prefill)) {
+          opts = { ...prefill, ...(plainObject(options) ?? {}) };
+          text = "";
+        }
+        const payload = { title: String(title ?? ""), prefill: String(text ?? ""), ...dialogOptionsPayload(opts) };
+        return abortableUiCallback(session, "editor", payload, opts, () => ({ cancelled: true, value: "" }));
+      },
+      async getEditorText() {
+        const parsed = await uiCallbackResult(await session.callback("ui", "getEditorText", {}));
+        if (typeof parsed === "string") return parsed;
+        return plainObject(parsed) && typeof parsed.text === "string" ? parsed.text : "";
+      },
+      async getToolsExpanded() {
+        const parsed = await uiCallbackResult(await session.callback("ui", "getToolsExpanded", {}));
+        if (typeof parsed === "boolean") return parsed;
+        return Boolean(plainObject(parsed) ? parsed.expanded : parsed);
+      },
+      async setToolsExpanded(expanded) {
+        return uiCallbackResult(await session.callback("ui", "setToolsExpanded", { expanded: Boolean(expanded) }));
+      },
+      async setWorkingMessage(text) {
+        return uiCallbackResult(await session.callback("ui", "setWorkingMessage", { text: String(text ?? "") }));
+      },
+      async setWorkingVisible(visible) {
+        return uiCallbackResult(await session.callback("ui", "setWorkingVisible", { visible: Boolean(visible) }));
+      },
+      async setWorkingIndicator(frames, intervalMs) {
+        let list = frames;
+        let interval = intervalMs;
+        if (plainObject(frames)) {
+          list = frames.frames;
+          interval = frames.interval_ms ?? frames.intervalMs ?? intervalMs;
+        }
+        const payload = { frames: Array.isArray(list) ? list.map((value) => String(value)) : [] };
+        if (typeof interval === "number" && Number.isFinite(interval) && interval >= 0) {
+          payload.interval_ms = Math.floor(interval);
+        }
+        return uiCallbackResult(await session.callback("ui", "setWorkingIndicator", payload));
+      },
+      async setHiddenThinkingLabel(text) {
+        return uiCallbackResult(await session.callback("ui", "setHiddenThinkingLabel", { text: String(text ?? "") }));
+      },
+      async getAllThemes() {
+        const parsed = await uiCallbackResult(await session.callback("ui", "getAllThemes", {}));
+        const list = Array.isArray(parsed)
+          ? parsed
+          : plainObject(parsed) && Array.isArray(parsed.themes)
+            ? parsed.themes
+            : [];
+        return list.map((item) => createThemeObject(item));
+      },
+      async getTheme(name) {
+        const payload = { name: typeof name === "string" ? name : "" };
+        const parsed = await uiCallbackResult(await session.callback("ui", "getTheme", payload));
+        const source = plainObject(parsed) && parsed.theme !== undefined ? parsed.theme : parsed;
+        return createThemeObject(source);
+      },
+      async setTheme(name) {
+        return uiCallbackResult(await session.callback("ui", "setTheme", { name: String(name ?? "") }));
+      },
+      async getEditorComponent() {
+        const parsed = await uiCallbackResult(await session.callback("ui", "getEditorComponent", {}));
+        if (parsed === null || parsed === undefined) return null;
+        if (typeof parsed === "string") return parsed;
+        if (plainObject(parsed) && Object.prototype.hasOwnProperty.call(parsed, "document")) return parsed.document ?? null;
+        if (isUiDocumentObject(parsed)) return parsed;
+        return null;
+      },
+      async setEditorComponent(component) {
+        const payload = {};
+        if (component !== undefined && component !== null) {
+          let doc = component;
+          if (typeof doc === "function") doc = await doc(ctx);
+          payload.document = await normalizeComponentDocument(doc, ctx);
+        }
+        return uiCallbackResult(await session.callback("ui", "setEditorComponent", payload));
+      },
+      async addAutocompleteProvider(provider, options = {}) {
+        if (!provider || (typeof provider !== "object" && typeof provider !== "function")) {
+          throw new TypeError("invalid autocomplete provider");
+        }
+        const opts = plainObject(options) ?? {};
+        const id = typeof provider.id === "string" && provider.id.length > 0
+          ? provider.id
+          : typeof opts.id === "string" && opts.id.length > 0
+            ? opts.id
+            : `autocomplete-${extension.autocompleteProviders.length + 1}`;
+        extension.autocompleteProviders.push({ id, provider });
+        const response = await session.callback("ui", "addAutocompleteProvider", { id });
+        return uiCallbackResult(response);
+      },
+      async custom(factoryOrOptions, options = {}) {
+        const opts = plainObject(options) ?? {};
+        let source = factoryOrOptions;
+        let wrapper = {};
+        if (plainObject(factoryOrOptions)) {
+          const object = factoryOrOptions;
+          const looksLikeOptions = !isUiDocumentObject(object)
+            && ("document" in object || typeof object.factory === "function" || "overlay" in object
+              || "overlay_options" in object || "overlayOptions" in object || "timeout_ms" in object || "timeout" in object);
+          if (looksLikeOptions) {
+            wrapper = { ...object };
+            source = object.document ?? object.factory;
+          }
+        }
+        const merged = { ...opts, ...wrapper };
+        if (typeof source === "function") source = await source(ctx, merged);
+        if (source && typeof source.then === "function") source = await source;
+        if (plainObject(source) && !isUiDocumentObject(source)
+            && ("document" in source || "overlay" in source || "overlay_options" in source || "overlayOptions" in source)) {
+          wrapper = { ...wrapper, ...source };
+          source = source.document;
+        }
+        const document = source === undefined || source === null
+          ? { version: 1, kind: "component", id: "comp1", title: "", text: "", children: [] }
+          : await normalizeCustomUiDocument(source, extension, ctx);
+        const payload = { document };
+        const overlay = merged.overlay ?? wrapper.overlay;
+        if (overlay !== undefined) payload.overlay = overlay;
+        const overlayOptions = merged.overlay_options ?? merged.overlayOptions ?? wrapper.overlay_options ?? wrapper.overlayOptions;
+        if (overlayOptions !== undefined) payload.overlay_options = overlayOptions;
+        const timeout = merged.timeout_ms ?? merged.timeout ?? wrapper.timeout_ms ?? wrapper.timeout;
+        if (typeof timeout === "number" && Number.isFinite(timeout) && timeout >= 0) payload.timeout_ms = Math.floor(timeout);
+        return abortableUiCallback(session, "custom", payload, merged, () => ({ action: "cancel", cancelled: true }));
+      },
+      onTerminalInput(handler) {
+        if (typeof handler !== "function") throw new TypeError("terminal input handler must be a function");
+        extension.terminalInputHandlers.push(handler);
+        let active = true;
+        const unsubscribe = () => {
+          if (!active) return;
+          active = false;
+          const list = extension.terminalInputHandlers;
+          const index = list.indexOf(handler);
+          if (index >= 0) list.splice(index, 1);
+        };
+        Object.setPrototypeOf(unsubscribe, ctx.ui);
+        return unsubscribe;
       },
       notify(message, type = "info") {
         const notifyType = typeof type === "string" && type.length > 0 ? type : "info";
@@ -1711,6 +3108,319 @@ export function createContext(extension, session) {
     getPendingNamespaces() {
       return getPendingNamespacesSnapshot(extension);
     },
+    sessionManager: {
+      async getCwd() {
+        const parsed = await sessionCallback("getCwd", {});
+        return typeof parsed === "string" ? parsed : plainObject(parsed) ? parsed.cwd ?? "" : "";
+      },
+      async getSessionDir() {
+        const parsed = await sessionCallback("getSessionDir", {});
+        return typeof parsed === "string" ? parsed : plainObject(parsed) ? parsed.sessionDir ?? parsed.session_dir ?? parsed.dir ?? "" : "";
+      },
+      async getSessionId() {
+        const parsed = await sessionCallback("getSessionId", {});
+        return typeof parsed === "string" ? parsed : plainObject(parsed) ? parsed.sessionId ?? parsed.session_id ?? parsed.id ?? "" : "";
+      },
+      async getSessionFile() {
+        const parsed = await sessionCallback("getSessionFile", {});
+        return typeof parsed === "string" ? parsed : plainObject(parsed) ? parsed.sessionFile ?? parsed.session_file ?? "" : "";
+      },
+      async getSessionName() {
+        const parsed = await sessionCallback("getSessionName", {});
+        return typeof parsed === "string" ? parsed : plainObject(parsed) ? parsed.sessionName ?? parsed.session_name ?? parsed.name ?? "" : "";
+      },
+      async getHeader() {
+        return await sessionCallback("getHeader", {});
+      },
+      async getEntries() {
+        const parsed = await sessionCallback("getEntries", {});
+        if (Array.isArray(parsed)) return parsed;
+        return plainObject(parsed) && Array.isArray(parsed.entries) ? parsed.entries : [];
+      },
+      async getEntry(id) {
+        const parsed = await sessionCallback("getEntry", { id: String(id ?? "") });
+        return parsed === undefined ? null : parsed;
+      },
+      async getBranch(leaf) {
+        const payload = leaf === undefined || leaf === null ? {} : { leaf: String(leaf) };
+        const parsed = await sessionCallback("getBranch", payload);
+        if (Array.isArray(parsed)) return parsed;
+        return plainObject(parsed) && Array.isArray(parsed.entries) ? parsed.entries : [];
+      },
+      async getTree() {
+        return await sessionCallback("getTree", {});
+      },
+      async getLeafId() {
+        const parsed = await sessionCallback("getLeafId", {});
+        if (typeof parsed === "string") return parsed;
+        return plainObject(parsed) ? parsed.leafId ?? parsed.leaf ?? "" : "";
+      },
+      async getLeafEntry() {
+        const parsed = await sessionCallback("getLeafEntry", {});
+        return parsed === undefined ? null : parsed;
+      },
+      async getLabel(target) {
+        const payload = target === undefined || target === null ? {} : { target: String(target) };
+        const parsed = await sessionCallback("getLabel", payload);
+        if (Array.isArray(parsed)) return parsed;
+        return plainObject(parsed) && Array.isArray(parsed.labels) ? parsed.labels : [];
+      },
+      async buildContextEntries() {
+        const parsed = await sessionCallback("buildContextEntries", {});
+        if (Array.isArray(parsed)) return parsed;
+        return plainObject(parsed) && Array.isArray(parsed.entries) ? parsed.entries : [];
+      },
+      async buildSessionProjection() {
+        return await sessionCallback("buildSessionProjection", {});
+      },
+      async getSessionState() {
+        return await sessionCallback("state", {});
+      },
+    },
+    modelRegistry: {
+      async getModel() {
+        try {
+          const parsed = await modelCallback("getModel", {});
+          updateModelContext(parsed);
+          return parsed;
+        } catch (error) {
+          return { ok: false, error: errorMessage(error), provider: ctx.provider, model: ctx.model, thinking: ctx.thinkingLevel, mode: ctx.mode };
+        }
+      },
+      async getProvider() {
+        try {
+          return await modelCallback("getProvider", {});
+        } catch (error) {
+          return { ok: false, error: errorMessage(error), provider: ctx.provider, model: ctx.model, configured: Boolean(ctx.provider) };
+        }
+      },
+      async getThinkingLevel() {
+        try {
+          const parsed = await modelCallback("getThinkingLevel", {});
+          const level = typeof parsed === "string" ? parsed : plainObject(parsed) ? parsed.thinking ?? parsed.level ?? "" : "";
+          if (typeof level === "string" && level.length > 0) ctx.thinkingLevel = level;
+          return typeof level === "string" ? level : "";
+        } catch {
+          return ctx.thinkingLevel;
+        }
+      },
+      async getScopedModels() {
+        try {
+          const parsed = await modelCallback("getScopedModels", {});
+          const list = Array.isArray(parsed)
+            ? parsed
+            : plainObject(parsed) && Array.isArray(parsed.models)
+              ? parsed.models
+              : plainObject(parsed) && Array.isArray(parsed.scopedModels)
+                ? parsed.scopedModels
+                : [];
+          ctx.scopedModels = list;
+          return list;
+        } catch {
+          return ctx.scopedModels;
+        }
+      },
+      async getProviderAuth(provider) {
+        const payload = typeof provider === "string" && provider.length > 0 ? { provider } : {};
+        try {
+          return await modelCallback("getProviderAuth", payload);
+        } catch (error) {
+          return {
+            provider: typeof provider === "string" ? provider : ctx.provider,
+            methods: [],
+            configured: false,
+            error: errorMessage(error),
+          };
+        }
+      },
+      streamSimple: (...args) => modelRequestCall("stream", ...args),
+      complete: (...args) => modelRequestCall("complete", ...args),
+      stream: (...args) => modelRequestCall("stream", ...args),
+    },
+    async isIdle() {
+      try {
+        const parsed = await sessionCallback("isIdle", {});
+        const idle = typeof parsed === "boolean" ? parsed : Boolean(plainObject(parsed) ? parsed.isIdle ?? parsed.idle : parsed);
+        ctx._isIdle = idle;
+        return idle;
+      } catch {
+        return ctx._isIdle;
+      }
+    },
+    async abort(options = {}) {
+      return extensionActionInvoke(extension, "session.abort", plainObject(options) ?? {});
+    },
+    async hasPendingMessages() {
+      try {
+        const parsed = await sessionCallback("hasPendingMessages", {});
+        const pending = typeof parsed === "boolean"
+          ? parsed
+          : Boolean(plainObject(parsed) ? parsed.hasPendingMessages ?? parsed.pending : parsed);
+        ctx._hasPendingMessages = pending;
+        return pending;
+      } catch {
+        return ctx._hasPendingMessages;
+      }
+    },
+    async shutdown(options = {}) {
+      let payload = {};
+      if (typeof options === "string") payload.reason = options;
+      else if (plainObject(options)) {
+        if (typeof options.reason === "string") payload.reason = options.reason;
+        Object.assign(payload, waitPayloadFrom(options));
+      }
+      return extensionActionInvoke(extension, "session.shutdown", payload);
+    },
+    async getContextUsage() {
+      try {
+        const parsed = await sessionCallback("getContextUsage", {});
+        return plainObject(parsed) ?? {};
+      } catch {
+        return {};
+      }
+    },
+    async compact(options = {}) {
+      let payload = {};
+      if (typeof options === "string") payload.instructions = options;
+      else if (plainObject(options)) payload = { ...options };
+      return extensionActionInvoke(extension, "session.compact", payload);
+    },
+    async getSystemPrompt() {
+      try {
+        const parsed = await sessionCallback("getSystemPrompt", {});
+        if (typeof parsed === "string") return parsed;
+        return plainObject(parsed) && typeof parsed.systemPrompt === "string" ? parsed.systemPrompt : "";
+      } catch {
+        return "";
+      }
+    },
+    async getSystemPromptOptions() {
+      try {
+        const parsed = await sessionCallback("getSystemPromptOptions", {});
+        return plainObject(parsed) ?? {};
+      } catch {
+        return {};
+      }
+    },
+    async waitForIdle(options = {}) {
+      let timeout;
+      if (typeof options === "number") timeout = options;
+      else if (plainObject(options)) timeout = options.timeout_ms ?? options.timeout;
+      const payload = {};
+      if (typeof timeout === "number" && Number.isFinite(timeout) && timeout >= 0) {
+        payload.timeout_ms = Math.min(Math.floor(timeout), MAX_ACTION_WAIT_MS);
+      }
+      try {
+        const parsed = await sessionCallback("waitForIdle", payload, payload.timeout_ms ? callbackTimeoutOption({ timeout_ms: payload.timeout_ms }) : undefined);
+        if (plainObject(parsed) && typeof parsed.isIdle === "boolean") ctx._isIdle = parsed.isIdle;
+        return plainObject(parsed) ?? { isIdle: ctx._isIdle, waitedMs: 0 };
+      } catch {
+        return { isIdle: ctx._isIdle, waitedMs: 0 };
+      }
+    },
+    async newSession(options = {}) {
+      const payload = typeof options === "string"
+        ? { name: options }
+        : plainObject(options)
+          ? { ...options }
+          : {};
+      return extensionActionInvoke(extension, "session.new", payload);
+    },
+    async fork(entryId, options = {}) {
+      const opts = plainObject(options) ?? {};
+      const payload = plainObject(entryId) && Object.keys(opts).length === 0
+        ? { ...entryId }
+        : { entry: String(entryId ?? ""), ...opts };
+      return extensionActionInvoke(extension, "session.fork", payload);
+    },
+    async navigateTree(targetId, options = {}) {
+      const opts = plainObject(options) ?? {};
+      const payload = plainObject(targetId) && Object.keys(opts).length === 0
+        ? { ...targetId }
+        : { target: String(targetId ?? ""), ...opts };
+      return extensionActionInvoke(extension, "session.navigateTree", payload);
+    },
+    async switchSession(sessionPath, options = {}) {
+      const opts = plainObject(options) ?? {};
+      const payload = plainObject(sessionPath) && Object.keys(opts).length === 0
+        ? { ...sessionPath }
+        : { path: String(sessionPath ?? ""), ...opts };
+      return extensionActionInvoke(extension, "session.switch", payload);
+    },
+    async reload(options = {}) {
+      const payload = plainObject(options) ? { ...options } : {};
+      return extensionActionInvoke(extension, "session.reload", payload);
+    },
+    async executeTool(name, args = {}, options = {}) {
+      const toolName = typeof name === "string" && name.length > 0 ? name : "";
+      if (toolName.length === 0) {
+        return { content: [{ type: "text", text: "invalid tool name" }], isError: true };
+      }
+      const opts = plainObject(options) ?? {};
+      if (opts.signal && opts.signal.aborted) {
+        return { content: [{ type: "text", text: "aborted" }], isError: true };
+      }
+      const payload = { tool: toolName, arguments: plainObject(args) ?? {} };
+      const parent = opts.parent_call_id ?? opts.parentCallId;
+      if (typeof parent === "string" && parent.length > 0) payload.parent_call_id = parent;
+      const timeout = opts.timeout_ms ?? opts.timeoutMs;
+      if (typeof timeout === "number" && Number.isFinite(timeout) && timeout > 0) {
+        payload.timeout_ms = Math.max(1, Math.min(60000, Math.floor(timeout)));
+      }
+      let listener = null;
+      if (typeof opts.onUpdate === "function") {
+        listener = opts.onUpdate;
+        if (!session.toolUpdateListeners) session.toolUpdateListeners = new Map();
+        if (!session.toolUpdateListeners.has(toolName)) session.toolUpdateListeners.set(toolName, new Set());
+        session.toolUpdateListeners.get(toolName).add(listener);
+      }
+      try {
+        const timeoutOption = payload.timeout_ms ? { timeoutMs: Math.max(30000, payload.timeout_ms + 5000) } : undefined;
+        const call = session.callback("tools", "execute", payload, timeoutOption);
+        const response = await raceCallbackWithSignal(call, opts.signal, { ok: false, aborted: true });
+        if (response && response.aborted === true) {
+          return { content: [{ type: "text", text: "aborted" }], isError: true };
+        }
+        if (!response.ok) {
+          return { content: [{ type: "text", text: response.error || "tool execution failed" }], isError: true };
+        }
+        const parsed = parseJsonOr(response.payload, undefined);
+        if (parsed === undefined) return normalizeToolResult(response.payload, { allowHostMeta: true });
+        return normalizeToolResult(parsed, { allowHostMeta: true });
+      } catch (error) {
+        return { content: [{ type: "text", text: errorMessage(error) }], isError: true };
+      } finally {
+        if (listener) {
+          const set = session.toolUpdateListeners?.get(toolName);
+          if (set) {
+            set.delete(listener);
+            if (set.size === 0) session.toolUpdateListeners.delete(toolName);
+          }
+        }
+      }
+    },
+    async getSettings() {
+      return extension.getSettings();
+    },
+    getMcpServers: () => extension.getMcpServers(),
+    sendMessage: (message, options = {}) => extension.sendMessage(message, options),
+    sendUserMessage: (content, options = {}) => extension.sendUserMessage(content, options),
+    appendEntry: (customType, data) => extension.appendEntry(customType, data),
+    appendUsage: (record = {}) => extension.appendUsage(record),
+    setSessionName: (name, options = {}) => extension.setSessionName(name, options),
+    getSessionName: () => extension.getSessionName(),
+    setLabel: (entryId, label, options = {}) => extension.setLabel(entryId, label, options),
+    exec: (command, args = [], options = {}) => extension.exec(command, args, options),
+    setModel: (model, options = {}) => extension.setModel(model, options),
+    getThinkingLevel: () => extension.getThinkingLevel(),
+    setThinkingLevel: (level, options = {}) => extension.setThinkingLevel(level, options),
+    getActiveTools: () => extension.getActiveTools(),
+    getAllTools: () => extension.getAllTools(),
+    setActiveTools: (active, inactive, options = {}) => extension.setActiveTools(active, inactive, options),
+    getCommands: () => extension.getCommands(),
+    registerToolRenderer: (resolver) => extension.registerToolRenderer(resolver),
+    registerVirtualModel: (definition, maybe) => extension.registerVirtualModel(definition, maybe),
+    unregisterVirtualModel: (definition, maybe) => extension.unregisterVirtualModel(definition, maybe),
     action: createActionContext(extension, session),
     registryRegister,
     registryUnregister,
@@ -1728,6 +3438,63 @@ export function createContext(extension, session) {
     unregisterMcpServer: (name) => registryUnregister("mcp", name),
     unregisterRenderer: (name) => registryUnregister("renderer", name),
   };
+
+  async function sessionCallback(operation, payload = {}, options) {
+    const response = await session.callback("session", operation, payload, options);
+    if (!response.ok) throw new Error(response.error || `session/${operation} failed`);
+    const parsed = parseJsonOr(response.payload, undefined);
+    return parsed === undefined ? response.payload : parsed;
+  }
+
+  async function modelCallback(operation, payload = {}) {
+    const response = await session.callback("model", operation, payload);
+    if (!response.ok) throw new Error(response.error || `model/${operation} failed`);
+    const parsed = parseJsonOr(response.payload, undefined);
+    return parsed === undefined ? response.payload : parsed;
+  }
+
+  function updateModelContext(parsed) {
+    if (!plainObject(parsed)) return;
+    if (typeof parsed.provider === "string") ctx.provider = parsed.provider;
+    if (typeof parsed.model === "string") ctx.model = parsed.model;
+    if (typeof parsed.thinking === "string") ctx.thinkingLevel = parsed.thinking;
+    if (typeof parsed.mode === "string") ctx.mode = parsed.mode;
+  }
+
+  async function modelRequestCall(operation, ...args) {
+    const payload = modelRequestPayload(args);
+    const modelId = typeof payload.model === "string"
+      ? payload.model
+      : plainObject(payload.model)
+        ? payload.model.id ?? payload.model.name ?? ""
+        : "";
+    try {
+      const response = await session.callback("model", operation, payload);
+      if (!response.ok) {
+        return {
+          ok: false,
+          error: response.error || `model/${operation} failed`,
+          provider: ctx.provider,
+          model: modelId,
+        };
+      }
+      const parsed = parseJsonOr(response.payload, undefined);
+      if (parsed === undefined) return response.payload;
+      return parsed;
+    } catch (error) {
+      return { ok: false, error: errorMessage(error), provider: ctx.provider, model: modelId };
+    }
+  }
+
+  const toolsContext = async () => ctx.getAllTools();
+  toolsContext.list = () => ctx.getAllTools();
+  toolsContext.getTools = () => ctx.getAllTools();
+  toolsContext.getAll = () => ctx.getAllTools();
+  toolsContext.getActive = () => ctx.getActiveTools();
+  toolsContext.getActiveTools = () => ctx.getActiveTools();
+  toolsContext.execute = (name, args, options) => ctx.executeTool(name, args, options);
+  toolsContext.setActive = (active, inactive, options) => ctx.setActiveTools(active, inactive, options);
+  ctx.tools = toolsContext;
 
   async function registryRegister(kind, nameOrDefinition, definition) {
     if (!REGISTRY_KINDS.includes(kind)) throw new Error(`unsupported registry kind: ${kind}`);
@@ -1774,20 +3541,28 @@ function uiCallbackResult(response) {
 }
 
 function createActionContext(extension, session) {
-  async function invoke(operation, payload = {}) {
+  async function invoke(operation, payload = {}, waitMs) {
     if (operation !== "settings.get" && !ACTION_OPERATIONS.includes(operation)) {
       throw new Error(`unsupported action operation: ${operation}`);
     }
     if (!printableString(operation, 128)) throw new Error("invalid action operation");
-    const body = payload && typeof payload === "object" && !Array.isArray(payload) ? payload : {};
-    const response = await session.callback("action", operation, body);
+    const body = payload && typeof payload === "object" && !Array.isArray(payload) ? { ...payload } : {};
+    if (typeof waitMs === "number" && Number.isFinite(waitMs) && waitMs >= 0) {
+      body.wait_ms = Math.min(Math.floor(waitMs), MAX_ACTION_WAIT_MS);
+    }
+    const wait = typeof body.wait_ms === "number" && Number.isFinite(body.wait_ms)
+      ? Math.max(0, Math.min(Math.floor(body.wait_ms), MAX_ACTION_WAIT_MS))
+      : 0;
+    const options = wait > 0 ? { timeoutMs: Math.max(30000, wait + 5000) } : undefined;
+    const response = await session.callback("action", operation, body, options);
     if (!response.ok) throw new Error(response.error || `action ${operation} failed`);
     return parseJsonOr(response.payload, { status: "ok" }) ?? { status: "ok" };
   }
 
-  const callable = (operation, payload = {}) => invoke(operation, payload);
+  const callable = (operation, payload = {}, waitMs) => invoke(operation, payload, waitMs);
   const action = Object.assign(callable, {
     invoke,
+    wait: (operation, payload = {}, waitMs = MAX_ACTION_WAIT_MS) => invoke(operation, payload, waitMs),
     session: {
       compact: (payload = {}) => invoke("session.compact", payload),
       new: (payload = {}) => invoke("session.new", payload),
@@ -1800,12 +3575,26 @@ function createActionContext(extension, session) {
       appendUsage: (payload = {}) => invoke("session.appendUsage", payload),
       abort: (payload = {}) => invoke("session.abort", payload),
       reload: (payload = {}) => invoke("session.reload", payload),
+      message: (payload = {}) => invoke("session.message", payload),
+      setName: (payload = {}) => invoke("session.setName", payload),
+      setModel: (payload = {}) => invoke("session.setModel", payload),
+      setThinking: (payload = {}) => invoke("session.setThinking", payload),
+      shutdown: (payload = {}) => invoke("session.shutdown", payload),
+      waitForIdle: (payload = {}) => invoke("session.waitForIdle", payload),
+      getContextUsage: (payload = {}) => invoke("session.getContextUsage", payload),
+      getSystemPrompt: (payload = {}) => invoke("session.getSystemPrompt", payload),
+      getSystemPromptOptions: (payload = {}) => invoke("session.getSystemPromptOptions", payload),
+      getMcpServers: (payload = {}) => invoke("session.getMcpServers", payload),
+      getCommands: (payload = {}) => invoke("session.getCommands", payload),
+      getSettings: (payload = {}) => invoke("session.getSettings", payload),
     },
     model: { set: (payload = {}) => invoke("model.set", payload) },
     thinking: { set: (payload = {}) => invoke("thinking.set", payload) },
     tools: {
       setActive: (payload = {}) => invoke("tools.setActive", payload),
       execute: (payload = {}) => invoke("tools.execute", payload),
+      getActive: (payload = {}) => invoke("tools.getActive", payload),
+      getAll: (payload = {}) => invoke("tools.getAll", payload),
     },
     process: { exec: (payload = {}) => invoke("process.exec", payload) },
     settings: { get: () => invoke("settings.get", {}) },
@@ -1823,6 +3612,7 @@ export class ExtensionSession {
     this.callbackTimeoutMs = options.callbackTimeoutMs ?? 30000;
     this.decoder = new FrameDecoder({ maxPayload: options.maxFramePayload ?? MAX_MESSAGE_FRAME_BYTES });
     this.pendingCallbacks = new Map();
+    this.toolUpdateListeners = new Map();
     this.nextCallbackId = 1;
     this.nextNotificationId = 1;
     this.closed = false;
@@ -1850,6 +3640,7 @@ export class ExtensionSession {
   stop() {
     if (this.closed) return;
     this.closed = true;
+    abortContextSignal(this.context, new Error("extension session stopped"));
     if (typeof this.input.off === "function") {
       this.input.off("data", this._onData);
       this.input.off("end", this._onEnd);
@@ -1880,6 +3671,7 @@ export class ExtensionSession {
   _handleEnd() {
     if (this.closed) return;
     this.closed = true;
+    abortContextSignal(this.context, new Error("extension input closed"));
     this._rejectPending(new Error("extension input closed"));
     this._resolveDone();
   }
@@ -1887,6 +3679,7 @@ export class ExtensionSession {
   _fail(error) {
     this.failError = error;
     this.closed = true;
+    abortContextSignal(this.context, error instanceof Error ? error : new Error(String(error)));
     this._rejectPending(error instanceof Error ? error : new Error(String(error)));
     this._resolveDone();
   }
@@ -1964,7 +3757,7 @@ export class ExtensionSession {
     }
   }
 
-  callback(capability, operation, payload = {}) {
+  callback(capability, operation, payload = {}, options = {}) {
     if (this.closed) return Promise.reject(new Error("extension session is closed"));
     const id = this.nextCallbackId;
     let body;
@@ -1977,12 +3770,18 @@ export class ExtensionSession {
     } catch (error) {
       return Promise.reject(error);
     }
+    const timeoutOverride = typeof options === "number"
+      ? options
+      : options && typeof options.timeoutMs === "number"
+        ? options.timeoutMs
+        : 0;
+    const timeoutMs = timeoutOverride > 0 ? Math.max(this.callbackTimeoutMs, timeoutOverride) : this.callbackTimeoutMs;
     this.nextCallbackId += 1;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pendingCallbacks.delete(id);
         reject(new Error(`extension callback ${capability}.${operation} timed out`));
-      }, this.callbackTimeoutMs);
+      }, timeoutMs);
       if (typeof timer.unref === "function") timer.unref();
       this.pendingCallbacks.set(id, { resolve, reject, timer });
       try {
@@ -2038,6 +3837,7 @@ export class ExtensionSession {
     }
     try {
       const result = await this._dispatch(message);
+      if (result === RESPONSE_HANDLED) return;
       if (result && typeof result === "object" && typeof result.ok === "boolean" && ("payload" in result || "error" in result)) {
         this._sendResponse(
           requestVersion,
@@ -2154,13 +3954,7 @@ export class ExtensionSession {
     if (capability === "tools") {
       if (operation === "list") {
         const tools = [];
-        for (const tool of this.extension.tools.values()) {
-          tools.push({
-            name: tool.name,
-            description: typeof tool.description === "string" ? tool.description : "",
-            parameters: tool.parameters ?? defaultToolParameters(),
-          });
-        }
+        for (const tool of this.extension.tools.values()) tools.push(toolDescriptorPayload(tool));
         return tools;
       }
       if (operation === "call") {
@@ -2170,16 +3964,48 @@ export class ExtensionSession {
         }
         const name = root.name;
         if (!isToken(name)) return { ok: false, payload: "", error: "unknown tool" };
-        const tool = this.extension.tools.get(name);
+        const tool = findExtensionTool(this.extension, name);
         if (!tool) return { ok: false, payload: "", error: "unknown tool" };
         const handler = tool.execute ?? tool.handler ?? tool.run ?? tool.call;
         if (typeof handler !== "function") {
           return { ok: false, payload: "", error: "tool is not executable" };
         }
-        const args = root.arguments && typeof root.arguments === "object" ? root.arguments : {};
+        const args = plainObject(root.arguments) ?? {};
+        const toolCallId = typeof root.toolCallId === "string"
+          ? root.toolCallId
+          : typeof root.id === "string"
+            ? root.id
+            : typeof root.callId === "string"
+              ? root.callId
+              : typeof root.tool_call_id === "string"
+                ? root.tool_call_id
+                : String(message.id ?? "");
+        const signal = this.context.signal;
+        const onUpdate = async (update) => {
+          try {
+            await this.callback("tools", "update", { tool: name, result: normalizeToolResult(update) });
+          } catch {
+            // Tool updates are best effort.
+          }
+        };
+        const useNewSignature = handler.length >= 4
+          || tool.executeSignature === "v2"
+          || tool.executeSignature === "new"
+          || tool.signature === "v2"
+          || tool.signature === "new";
         let result;
         try {
-          result = await handler(args, this.context, { name, requestId: message.id });
+          if (useNewSignature) {
+            result = await handler(toolCallId, args, signal, onUpdate, this.context);
+          } else {
+            result = await handler(args, this.context, {
+              name,
+              requestId: message.id,
+              toolCallId,
+              signal,
+              onUpdate,
+            });
+          }
         } catch (error) {
           result = {
             content: [{ type: "text", text: error instanceof Error ? error.message : String(error) }],
@@ -2188,21 +4014,108 @@ export class ExtensionSession {
         }
         return normalizeToolResult(result);
       }
+      if (operation === "prepare_arguments") {
+        const root = parseJsonOr(payloadText, {}) ?? {};
+        const toolName = typeof root.tool === "string" ? root.tool : typeof root.name === "string" ? root.name : "";
+        const original = plainObject(root.arguments) ?? {};
+        const tool = findExtensionTool(this.extension, toolName);
+        const handler = tool && (tool.prepareArguments ?? tool.prepare_arguments);
+        if (!tool || typeof handler !== "function") return { arguments: original };
+        let prepared = await handler(original, this.context, { name: tool.name, tool });
+        if (typeof prepared === "string") {
+          const parsed = parseJsonOr(prepared, undefined);
+          if (parsed === undefined) throw new Error("prepared arguments are invalid");
+          prepared = parsed;
+        }
+        if (prepared === undefined || prepared === null) prepared = original;
+        if (!plainObject(prepared)) throw new Error("prepared arguments must be an object");
+        return { arguments: prepared };
+      }
+      if (operation === "prepare_loadout") {
+        const root = parseJsonOr(payloadText, {}) ?? {};
+        const toolName = typeof root.tool === "string" ? root.tool : typeof root.name === "string" ? root.name : "";
+        const loadout = root.loadout ?? {};
+        const tool = findExtensionTool(this.extension, toolName);
+        const handler = tool && (tool.prepareLoadout ?? tool.prepare_loadout);
+        if (!tool || typeof handler !== "function") return { descriptions: {}, hiddenDeclarations: [] };
+        const result = await handler(loadout, this.context, { name: tool.name, tool });
+        if (result === undefined || result === null) return { descriptions: {}, hiddenDeclarations: [] };
+        if (typeof result === "string") return { descriptions: { [tool.name]: result }, hiddenDeclarations: [] };
+        if (plainObject(result)) {
+          return {
+            descriptions: plainObject(result.descriptions)
+              ?? plainObject(result.descriptionsByTool)
+              ?? {},
+            hiddenDeclarations: Array.isArray(result.hiddenDeclarations)
+              ? result.hiddenDeclarations
+              : Array.isArray(result.hidden_declarations)
+                ? result.hidden_declarations
+                : [],
+          };
+        }
+        return { descriptions: {}, hiddenDeclarations: [] };
+      }
+      if (operation === "reaches_tools") {
+        const root = parseJsonOr(payloadText, {}) ?? {};
+        const toolName = typeof root.tool === "string" ? root.tool : typeof root.name === "string" ? root.name : "";
+        const input = root.input;
+        const tool = findExtensionTool(this.extension, toolName);
+        let reaches = null;
+        if (tool) {
+          const handler = tool.reachesTools ?? tool.reaches_tools;
+          if (typeof handler === "function") reaches = await handler(input, this.context, { name: tool.name, tool });
+          else if (handler === "all") reaches = "all";
+          else if (Array.isArray(handler)) reaches = handler;
+          else if (tool.reachesToolsAll === true || tool.reaches_tools_all === true) reaches = "all";
+          else if (tool.reaches === "all" || tool.reachesTools === "all" || tool.reaches_tools === "all") reaches = "all";
+        }
+        if (reaches === "all" || reaches === true) return { reaches: "all" };
+        if (Array.isArray(reaches)) return { reaches: reaches.filter((item) => typeof item === "string") };
+        return { reaches: [] };
+      }
+      if (operation === "direct_call_error") {
+        const root = parseJsonOr(payloadText, {}) ?? {};
+        const toolName = typeof root.tool === "string" ? root.tool : typeof root.name === "string" ? root.name : "";
+        const callName = typeof root.name === "string" ? root.name : typeof root.callName === "string" ? root.callName : "";
+        const loadout = root.loadout ?? {};
+        const tool = findExtensionTool(this.extension, toolName);
+        const handler = tool && (tool.directCallError ?? tool.direct_call_error);
+        if (typeof handler !== "function") return {};
+        const result = await handler(callName, loadout, this.context, { name: tool.name, tool, payload: root });
+        if (typeof result === "string") return result.length > 0 ? { error: result } : {};
+        if (plainObject(result)) {
+          const message = result.error ?? result.message;
+          if (typeof message === "string" && message.length > 0) return { error: message };
+          return Object.keys(result).length > 0 ? result : {};
+        }
+        if (result === true) return { error: "direct call is not allowed" };
+        return {};
+      }
+      if (operation === "update") {
+        const root = parseJsonOr(payloadText, {}) ?? {};
+        const toolName = typeof root.tool === "string" ? root.tool : typeof root.name === "string" ? root.name : "";
+        const update = root.result !== undefined ? root.result : root.update !== undefined ? root.update : root;
+        const listeners = this.toolUpdateListeners?.get(toolName);
+        if (listeners) {
+          for (const listener of [...listeners]) {
+            try {
+              await listener(update, root);
+            } catch {
+              // Tool update listeners are best effort.
+            }
+          }
+        }
+        return { ok: true };
+      }
       return { ok: false, payload: "", error: "unsupported tools operation" };
     }
 
     if (capability === "commands") {
       if (operation === "list") {
-        const commands = [];
-        for (const command of this.extension.commands.values()) {
-          commands.push({
-            name: command.name,
-            description: typeof command.description === "string" ? command.description : "",
-            argument_hint: typeof command.argument_hint === "string" ? command.argument_hint : "",
-            completions: Array.isArray(command.completions) ? command.completions.map(String) : [],
-          });
-        }
-        return commands;
+        const list = this.extension.commandList.length > 0
+          ? this.extension.commandList
+          : [...this.extension.commands.values()];
+        return list.map(commandDescriptorPayload);
       }
       if (operation === "call") {
         const root = parseJsonOr(payloadText, null);
@@ -2210,8 +4123,10 @@ export class ExtensionSession {
           return { ok: false, payload: "", error: "invalid commands/call payload" };
         }
         const name = root.name;
-        if (!isToken(name)) return { ok: false, payload: "", error: "unknown command" };
-        const command = this.extension.commands.get(name);
+        if (typeof name !== "string" || name.length === 0) {
+          return { ok: false, payload: "", error: "unknown command" };
+        }
+        const command = findExtensionCommand(this.extension, name);
         if (!command) return { ok: false, payload: "", error: "unknown command" };
         const handler =
           typeof command === "function" ? command : command.handler ?? command.execute ?? command.run;
@@ -2219,8 +4134,42 @@ export class ExtensionSession {
           return { ok: false, payload: "", error: "command is not executable" };
         }
         const args = typeof root.arguments === "string" ? root.arguments : String(root.arguments ?? "");
-        const result = await handler(args, this.context, { name, requestId: message.id });
+        const result = await handler(args, this.context, { name: command.name ?? name, requestId: message.id });
         return normalizeCommandResult(result);
+      }
+      if (operation === "argument_completions" || operation === "argumentCompletions"
+          || operation === "getArgumentCompletions" || operation === "completions" || operation === "complete") {
+        const root = parseJsonOr(payloadText, {}) ?? {};
+        const name = typeof root.name === "string" ? root.name : typeof root.command === "string" ? root.command : "";
+        const command = findExtensionCommand(this.extension, name);
+        if (!command) return { items: [], completions: [] };
+        const args = typeof root.arguments === "string"
+          ? root.arguments
+          : typeof root.args === "string"
+            ? root.args
+            : typeof root.prefix === "string"
+              ? root.prefix
+              : typeof root.text === "string"
+                ? root.text
+                : "";
+        const handler = command.getArgumentCompletions ?? command.get_argument_completions;
+        let result;
+        if (typeof handler === "function") {
+          result = await handler(args, this.context, root);
+        } else if (Array.isArray(command.completions)) {
+          const prefix = args.trim().toLowerCase();
+          result = command.completions.filter(
+            (item) => typeof item === "string" && (prefix.length === 0 || item.toLowerCase().startsWith(prefix)),
+          );
+        }
+        let items = [];
+        if (Array.isArray(result)) items = result;
+        else if (typeof result === "string") items = [result];
+        else if (plainObject(result)) {
+          if (Array.isArray(result.items)) items = result.items;
+          else if (Array.isArray(result.completions)) items = result.completions;
+        }
+        return { items, completions: items };
       }
       return { ok: false, payload: "", error: "unsupported commands operation" };
     }
@@ -2246,23 +4195,54 @@ export class ExtensionSession {
     }
 
     if (capability === "providers") {
-      if (operation === "models") {
-        const providers = {};
-        for (const [id, definition] of this.extension.providers.entries()) {
-          const entry = {};
-          if (definition.baseUrl !== undefined) entry.baseUrl = definition.baseUrl;
-          if (definition.api !== undefined) entry.api = definition.api;
-          if (definition.models !== undefined) entry.models = stripFunctions(definition.models);
-          providers[id] = entry;
-        }
-        return { providers };
+      if (operation === "models" || operation === "list" || operation === "refresh") {
+        return await buildProvidersDocument(this.extension, this.context);
+      }
+      if (operation === "auth") {
+        const root = parseJsonOr(payloadText, {}) ?? {};
+        const id = providerIdFromPayload(root);
+        const auth = await resolveProviderAuth(this.extension, id, this.context);
+        if (!auth) throw new Error(`unknown provider: ${id}`);
+        return auth;
+      }
+      if (operation === "login") {
+        const root = parseJsonOr(payloadText, {}) ?? {};
+        return await runProviderLogin(this.extension, this.context, root);
+      }
+      if (operation === "stream" || operation === "complete") {
+        const root = parseJsonOr(payloadText, {}) ?? {};
+        return await streamProviderResponse(this, message, this.extension, root, this.context);
+      }
+      if (operation === "unregister") {
+        const root = parseJsonOr(payloadText, {}) ?? {};
+        const id = providerIdFromPayload(root);
+        if (!isToken(id, 128)) throw new Error("invalid provider name");
+        this.extension.providers.delete(id);
+        return { status: "unregistered", kind: "provider", name: id };
       }
       return { ok: false, payload: "", error: "unsupported providers operation" };
     }
 
     if (capability === "mcp") {
-      if (operation === "servers") {
-        return this.extension.mcpServers.map((server) => stripFunctions(server));
+      if (operation === "servers" || operation === "list" || operation === "getMcpServers") {
+        return this.extension.mcpServers.map((server) => mcpDeclarationPayload(server));
+      }
+      if (operation === "register") {
+        const root = parseJsonOr(payloadText, {}) ?? {};
+        if (!plainObject(root)) throw new Error("invalid MCP server definition");
+        const entry = { ...root };
+        if (!isToken(entry.name, 128)) throw new Error("invalid MCP server name");
+        const index = this.extension.mcpServers.findIndex((server) => server.name === entry.name);
+        if (index >= 0) this.extension.mcpServers[index] = entry;
+        else this.extension.mcpServers.push(entry);
+        return { status: "registered", name: entry.name };
+      }
+      if (operation === "unregister") {
+        const root = parseJsonOr(payloadText, {}) ?? {};
+        const name = typeof root === "string" ? root : typeof root.name === "string" ? root.name : "";
+        if (!isToken(name, 128)) throw new Error("invalid MCP server name");
+        this.extension.mcpServers = this.extension.mcpServers.filter((server) => server.name !== name);
+        return { status: "unregistered", name };
       }
       return { ok: false, payload: "", error: "unsupported mcp operation" };
     }
@@ -2294,6 +4274,13 @@ export class ExtensionSession {
           : payload.text === undefined || payload.text === null
             ? ""
             : String(payload.text);
+        const messageTypes = entry.options?.messageTypes ?? entry.options?.message_types;
+        if (Array.isArray(messageTypes) && messageTypes.length > 0) {
+          const messageType = payload.messageType ?? payload.message_type ?? payload.type ?? payload.role;
+          if (typeof messageType === "string" && messageType.length > 0 && !messageTypes.includes(messageType)) {
+            return { text: inputText };
+          }
+        }
         let transformed;
         try {
           transformed = await transformer(inputText, this.context, payload);
@@ -2314,6 +4301,43 @@ export class ExtensionSession {
             ? "component"
             : "notification";
         const prefetchRequest = payloadKind === "renderer";
+        const requestedTarget = typeof payload.target === "string" ? payload.target : "";
+        const requestedName = typeof payload.name === "string" ? payload.name : "";
+        const toolRendererRequested = requestedTarget === "tool" || payloadKind === "tool"
+          || (typeof payload.tool === "string" && !requestedTarget);
+        if (toolRendererRequested && this.extension.toolRenderers.length > 0) {
+          const toolName = typeof payload.tool === "string" ? payload.tool : requestedName;
+          const resolved = await resolveToolRenderer(
+            this.extension,
+            toolName,
+            payload,
+            this.context,
+            { kind, tool: toolName },
+          );
+          if (resolved !== null && resolved !== undefined) {
+            if (prefetchRequest) {
+              const base = plainObject(resolved) ?? {};
+              const doc = {
+                ...base,
+                version: 1,
+                kind: "renderer",
+                renderer: {
+                  target: "tool",
+                  name: toolName,
+                  capability: "ui",
+                  operation: "render",
+                  extension: this.extension.extensionId ?? "",
+                },
+              };
+              if (!isToken(doc.id, 64)) doc.id = "rend1";
+              if (typeof doc.title !== "string") doc.title = "";
+              if (typeof doc.text !== "string") doc.text = "";
+              if (!Array.isArray(doc.children)) doc.children = [];
+              return doc;
+            }
+            return ensureUiDocument(resolved, kind, payload, this.extension);
+          }
+        }
         let renderer = null;
         let document = null;
         if (prefetchRequest) {
@@ -2347,6 +4371,49 @@ export class ExtensionSession {
         }
         return ensureUiDocument(document, kind, payload, this.extension);
       }
+      if (operation === "autocomplete") {
+        const payload = parseJsonOr(payloadText, {}) ?? {};
+        const result = await dispatchAutocomplete(this.extension, payload, this.context);
+        return result === null ? "null" : result;
+      }
+      if (operation === "applyCompletion") {
+        const payload = parseJsonOr(payloadText, {}) ?? {};
+        return await dispatchApplyCompletion(this.extension, payload, this.context);
+      }
+      if (operation === "shouldTriggerFileCompletion") {
+        const payload = parseJsonOr(payloadText, {}) ?? {};
+        return await dispatchShouldTriggerFileCompletion(this.extension, payload, this.context);
+      }
+      if (operation === "terminal_input") {
+        const payload = parseJsonOr(payloadText, {}) ?? {};
+        const data = typeof payload.data === "string" ? payload.data : typeof payload.input === "string" ? payload.input : "";
+        let consume = false;
+        for (const handler of [...this.extension.terminalInputHandlers]) {
+          let result;
+          try {
+            result = await handler(data, this.context, { ...payload, data });
+          } catch {
+            continue;
+          }
+          if (result === true) {
+            consume = true;
+            break;
+          }
+          if (plainObject(result)) {
+            if (result.consume === true) {
+              consume = true;
+              break;
+            }
+            if (result.stop === true) break;
+          }
+        }
+        return { consume };
+      }
+      if (operation === "custom") {
+        const payload = parseJsonOr(payloadText, {}) ?? {};
+        const source = payload.document !== undefined ? payload.document : payload;
+        return await normalizeCustomUiDocument(source, this.extension, this.context);
+      }
       return { ok: false, payload: "", error: "unsupported ui operation" };
     }
 
@@ -2363,6 +4430,10 @@ export class ExtensionSession {
           last = await handler(payload, this.context, { requestId: message.id });
         }
         return last === undefined ? { ok: true } : last;
+      }
+      if (operation === "events" || operation === "poll") {
+        await this._pollHostEvents();
+        return { ok: true };
       }
       return { ok: false, payload: "", error: "unsupported runtime operation" };
     }
@@ -2405,6 +4476,7 @@ export default {
   encodeFrame,
   decodeFrame,
   defineExtension,
+  defineTool,
   createExtensionState,
   createContext,
   createExtensionServer,

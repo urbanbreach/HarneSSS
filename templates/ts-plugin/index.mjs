@@ -2,7 +2,7 @@
 // Starter HarneSSS extension built with the dependency-free TypeScript/Node SDK.
 // When copied outside this repository, point the import at `@harness/extension-sdk`
 // or the installed `sdk/typescript/index.js` path.
-import { defineExtension, serveExtension } from "../../sdk/typescript/index.js";
+import { defineExtension, defineTool, serveExtension } from "../../sdk/typescript/index.js";
 
 const extension = defineExtension({
   extensionId: "ts-plugin-template",
@@ -16,7 +16,7 @@ const extension = defineExtension({
     },
   },
   tools: [
-    {
+    defineTool({
       name: "echo_text",
       description: "Echo text from the TypeScript template plugin",
       parameters: {
@@ -25,14 +25,18 @@ const extension = defineExtension({
         required: ["text"],
         additionalProperties: false,
       },
-      async execute(args, ctx) {
+      label: "Echo text",
+      annotations: { readOnlyHint: true },
+      async execute(toolCallId, params, signal, onUpdate, ctx) {
         const context = await ctx.getContext();
+        await onUpdate({ text: `template:${params.text}` });
         return {
-          content: [{ type: "text", text: `template:${args.text}@${context.extension ?? "ts-plugin-template"}` }],
+          content: [{ type: "text", text: `template:${params.text}@${context.extension ?? "ts-plugin-template"}` }],
+          details: { toolCallId },
           isError: false,
         };
       },
-    },
+    }),
   ],
   commands: [
     {

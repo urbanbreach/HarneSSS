@@ -64,25 +64,45 @@ and respects workspace trust.
   reload via TUI `/reload`, and feed both TUI palettes and HTML session export.
   Direct workspace/user themes override package themes; workspace package
   themes override user package themes; package directories are visited in
-  sorted order and an invalid first match fails closed.
+  sorted order and an invalid first match fails closed. The `theme` setting
+  accepts a theme name or the literal pair `light/dark`, which resolves to
+  `light` or `dark` from the terminal background preference (`COLORFGBG` or
+  terminal background reporting). The `system` palette selects the built-in
+  light or dark palette from terminal background luminance (with a dark
+  fallback), and custom themes without an explicit `appearance` infer light or
+  dark from their surface/text colors.
 - **Skills:** Agent Skills are discovered lazily from
   `<workspace>/.agents/skills/<name>/SKILL.md`,
   `<workspace>/.harness/skills/<name>/SKILL.md`,
   `<workspace>/.harness/packages/<pkg>/skills/<name>/SKILL.md`,
   `$HOME/.agents/skills/<name>/SKILL.md`,
   `<config home>/harness/skills/<name>/SKILL.md`, and
-  `<config home>/harness/packages/<pkg>/skills/<name>/SKILL.md`. Only
-  metadata (name, description, path) is advertised to the model in a bounded
-  kind-7 index block; full instructions load on demand through model file
-  reads or `/skill:<name> [ARGS...]` (which strips frontmatter and expands
-  prompt placeholders). Required frontmatter is `name` (matching the
-  directory) and `description`; optional `argument-hint` and
-  `disable-model-invocation` / `user-invocable` booleans control completion
-  and invocation. Workspace-scoped skills require an exact workspace trust
-  grant and untrusted project skills shadow/fail closed rather than falling
-  through to user skills; symlinked files/directories and malformed or
-  control/bidi-bearing metadata are rejected. Bundled `references/` and
-  `  assets/` directories remain available beside the advertised SKILL.md path.
+  `<config home>/harness/packages/<pkg>/skills/<name>/SKILL.md`. Ancestor
+  `.agents/skills` directories are also discovered from the workspace parents
+  up to (but not past) the repository root or `$HOME`, and standalone
+  `<name>.md` skill files directly inside any skill root are supported in
+  addition to `<name>/SKILL.md` directories. Only metadata (name, description,
+  path) is advertised to the model in a bounded kind-7 index block; full
+  instructions load on demand through model file reads or
+  `/skill:<name> [ARGS...]` (which strips frontmatter and expands prompt
+  placeholders). Required frontmatter is `name` (matching the directory) and
+  `description`; optional `argument-hint` and `disable-model-invocation` /
+  `user-invocable` booleans control completion and invocation. Optional
+  `license`, `compatibility`, `metadata` (a bounded `key: value` mapping), and
+  `allowed-tools` (parsed for discovery, never enforced as a permission) are
+  accepted; unknown keys and their nested scalar blocks are ignored. Directory
+  `SKILL.md` files require valid required metadata; standalone `.md` files are
+  parsed leniently, falling back to the file stem for a missing/invalid name
+  and tolerating missing/invalid optional fields with recorded warnings.
+  Workspace-scoped skills require an exact workspace trust grant and untrusted
+  project skills shadow/fail closed rather than falling through to user
+  skills; symlinked files/directories and malformed or control/bidi-bearing
+  required metadata are rejected. Bundled `references/` and `assets/`
+  directories remain available beside the advertised SKILL.md path.
+  `/skill:<name>` command rows are gated by the `enableSkillCommands`
+  setting (compatible alias `enable_skill_commands`, default true); when false
+  skill commands are omitted from prompt command listing while skill discovery
+  and lazy loading remain available.
   Installed content-store skill records continue to resolve as selected
   kind-1 instruction blocks. Repeatable `--skill PATH` flags accept a skill
   directory containing `SKILL.md` or a `SKILL.md` file directly; validated
