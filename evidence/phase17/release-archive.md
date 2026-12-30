@@ -17,11 +17,11 @@ from an explicitly `LC_ALL=C`-sorted member list with fixed mtime/owner modes
   SHA-256, and byte size; version/channel/platform metadata; core/helpers/
   catalog/license required; optional components marked `required: false`)
 
-Current canonical archive: **15,925,031 bytes**, SHA-256
-`d6f3e7ae712b3b44dc6a0e491680c6e3458a6d84629f9b6145dc00593eabb7ff`,
+Current canonical archive: **16,829,041 bytes**, SHA-256
+`0be22909ca53d996640ea2f6929e2e7cae013daec0156e90bfb2f7a7479d2a5c`,
 matching `release.lock` (version `0.1.0`, platform `linux-x86_64-v3`, channel
 `stable`, lock SHA-256
-`003194ffb929fbd0bed78ebb864c724c7015304f6c5099db14a9c0dd70e7c603`) and
+`78ff02865ff413dab5d69b717ca089bd77765204a3eea359155ab369776bbf99`) and
 both Homebrew/AUR packaging pins. This final release-gate archive supersedes
 all earlier re-cuts, including the interim 15,847,846-byte
 `7129d9cef238...` archive, the prior final 15,223,450-byte
@@ -39,8 +39,8 @@ regression coverage.
 Fresh-gate note: the `evidence/phase17/release-gate/` artifacts now contain the
 final full-gate pass of **87/87 records**
 (`evidence/phase17/release-gate/logs/gate-status.json`), including check/lint
-rc 0 with 5,673 visible advisories, debug 1107/1107 (1,038 executed, 69 cached)
-and release 1098/1098 tests, binary caps, LOC 163,066/175,000 across 455 files,
+rc 0 with 6,466 visible advisories, debug 1201/1201 (1,130 executed, 71 cached)
+and release 1192/1192 tests, binary caps, LOC 171,209/175,000 across 459 files,
 search A/B within 1.05, startup/idle-RSS/cold-cache, contract freeze over 139
 parity rows, clean-room 58 checks + 206 ACP checks, archive/lock bundle pin,
 and bootstrap integration 74 checks.
@@ -69,14 +69,14 @@ python3 tests/bootstrap_integration.py --project . \
 
 Observed: two consecutive bundle builds are byte-identical and match
 `release.lock` (canonical SHA-256
-`d6f3e7ae712b3b44dc6a0e491680c6e3458a6d84629f9b6145dc00593eabb7ff`); the
+`0be22909ca53d996640ea2f6929e2e7cae013daec0156e90bfb2f7a7479d2a5c`); the
 manifest lists every archived file exactly once with matching SHA-256/size;
 **303 release reproducibility checks** passed (archive layout, gzip header,
 manifest, script/packaging/workflow static review); regenerated bootstrap
 integration passed **74 checks** against the canonical archive and lock
 (`evidence/phase17/release-gate/bootstrap-integration.json`: `archive_sha256`
-`d6f3e7ae...`, `archive_bytes` 15,925,031, `lock_sha256`
-`003194ffb929fbd0bed78ebb864c724c7015304f6c5099db14a9c0dd70e7c603`), covering
+`0be22909...`, `archive_bytes` 16,829,041, `lock_sha256`
+`78ff02865ff413dab5d69b717ca089bd77765204a3eea359155ab369776bbf99`), covering
 HTTPS/loopback download, local `--archive`, `--offline`, local-catalog plugin
 install, checksum/manifest/channel rejection, traversal/symlink/hardlink/FIFO
 rejection, clean-HOME dry-run/install/idempotence, installer failure rollback,

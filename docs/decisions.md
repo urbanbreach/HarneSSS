@@ -1906,3 +1906,86 @@ and all integration/conformance/benchmark gates. `tests/platform_matrix_integrat
 plugin exact-version adapters require one coordinated contract change; session
 log appends remain O(n) I/O after bounded-memory scanning; public effect
 signatures and blanket needless-clone advice were intentionally not changed.
+
+### Blood 0.0.28 upgrade, MCP modern protocol, and redaction hardening
+
+**Toolchain and package migration (accepted).** `workspace.blood` and
+`package.lock` now pin Blood `0.0.28` across 11 dependencies; `toolchain.lock`,
+CI/release workflows, platform matrix, installer docs, and refreshed
+`.agents/skills/blood/` references match `0.0.28`. Blood `0.0.28` rejects a
+non-root package `main` with `needs`, so a root `package.blood` declares
+`Package { name: "harness.workspace", entry: "harness.app.main" }` instead of
+moving `main`. Dependency/capability checks were updated for `.Env` propagation,
+the core `terminal` path dependency, codemode FFI/dependency metadata, and
+verify test deps. The `walk.RawEntry`/`RawWalk` API migration uses `walk.Entry`
+and `walk.Walk` in `plugin/find/main.blood` and `native/search.blood`, with
+local fake provider copies in `core/agent/agent_tests.blood`.
+
+**MCP 0.0.27/0.0.28 protocol surface (accepted).** Added opt-in modern MCP
+(`2026-07-28`) selected by `newest` or the explicit version; `auto`/empty keeps
+the existing `2025-06-18` handshake for compatibility and `legacy` selects
+`2024-11-05`. Modern requests carry `_meta` protocol/client capabilities/client
+identity, send `MCP-Protocol-Version: 2026-07-28`, skip
+`initialize`/`notifications/initialized`, ignore inbound server-initiated
+requests, and use `server/discover` for instructions. Runtime and CLI
+tools/resources/templates/prompts use bounded cursor pagination
+(`mcp_list_all`), merging pages while rejecting repeated/oversized cursors
+fail-closed. OAuth discovery follows RFC 9728 protected-resource candidates
+(path-inserted then origin root fallback) and OIDC path-inserted auth-server
+order; automatic discovery accepts the root resource only when metadata
+matches the canonical origin, while explicit metadata URLs and auth-server
+overrides remain strict. Docs and MCP/OAuth fixtures and integration tests
+updated.
+
+**Session/redaction hardening fixes (accepted).** Deferred on-disk scrubbing
+(`SessionStore.scrub_if_needed`) now marks `needs_scrub` only when the loaded
+snapshot or tail records actually contain a current secret, so a blocked
+deselected prompt invocation leaves `session.log` and `snapshot.bin`
+byte-identical. Literal redaction is idempotent and skips existing
+`[REDACTED]` markers, preventing a re-scrub from turning a marker into
+`[[REDACTED]]` when a credential equals marker text. TUI integration helpers
+accept both startup-help hints and the current `model changed | saved` notice;
+the resident backoff test timeout is relaxed to 2 s.
+
+**Measured re-baselines and artifact refresh.** Blood `0.0.28` growth moved
+the enforced caps to `harness` 2,228,224 B (2.125 MiB), `harness-acp`
+2,883,584 B (2.75 MiB), and `harness-runtime` 5,767,168 B (5.5 MiB); the ACP
+reachability marker now tracks `harness.app:harness.app.acp_apply_action`
+because `acp_main` is inlined under `0.0.28`, and core/runtime forbidden
+markers were updated accordingly. Rebuilt catalog plugins are
+`harness-echo` 174,240 B `a0e7caba…` and `harness-web-search` 456,944 B
+`089e4e57…`, with refreshed manifests, `catalog/SHA256SUMS`, and x86_64
+embedded digests (arm64 digests remain unchanged because arm64 binaries were
+not rebuilt). Release binaries rebuilt with `0.0.28`: `harness` 2,135,816 B
+`7b64053f…`, `harness-runtime` 5,491,688 B `314d9992…`, `harness-acp`
+2,754,664 B `13f70904…`, glibc-dynamic `harness-manager` 3,867,048 B
+`16ede5e9…`, and `harness-native` 2,763,352 B `fe6aba69…`. The deterministic
+release archive is 16,829,041 B SHA-256
+`0be22909ca53d996640ea2f6929e2e7cae013daec0156e90bfb2f7a7479d2a5c`;
+`release.lock` SHA-256 is
+`78ff02865ff413dab5d69b717ca089bd77765204a3eea359155ab369776bbf99`.
+Homebrew/AUR pins, active docs, tracked release bundle evidence, and
+acceptance/parity notes match.
+
+**Verification.** Full `bench/gates.sh` passed **87/87** records under Blood
+`0.0.28` with the pre-change HEAD baseline for search A/B (all outputs
+verified, within 1.05): check/lint rc 0 with **6,466** visible advisories,
+debug **1201/1201** (1130 executed, 71 cached), release **1192/1192**, LOC
+**171,209/175,000** over 459 files (production 114,423 / tests 56,786),
+clean-room 58 checks + 206 ACP checks, contracts-v2 0 failures, release
+reproducibility 303 checks, bootstrap 74 checks, curated catalog cmp,
+`tests/platform_matrix_integration.py` 45 checks,
+`tests/parity_closure_audit.py` 18/18 checks, MCP/OAuth integration,
+Find 119/119 conformance, and all remaining integration/conformance/benchmark
+gates. `tests/harness_integration.py` and `tests/content_runtime_integration.py`
+now assert current TUI notices and single-redaction behavior.
+
+**Deferred design items.** JPEG quality remains unwired because
+`image.normalize` exposes no quality parameter and its internals are private
+(documented in `bimgcodec/codec.blood`); catalog min-version/PATH checks versus
+plugin exact-version adapters require one coordinated contract change; session
+log appends remain O(n) I/O after bounded-memory scanning; public effect
+signatures and blanket needless-clone advice were intentionally not changed.
+Modern MCP remains opt-in to preserve `2025-06-18` compatibility for existing
+servers; arm64 catalog digests remain unchanged until arm64 plugin binaries are
+rebuilt.
