@@ -6,9 +6,12 @@ mode-0600 lock file. Manifests strictly declare id, version, API version,
 entry point, capabilities, declarative permissions, dependencies, config schema,
 commands, shortcuts, hooks, renderer descriptors, and hashes; unknown fields
 fail closed. The framed `HNS1` protocol has bounded message sizes and
-deadlines; child environments are scrubbed. Extensions are trusted user
-executables, not OS-sandboxed (the Linux shell command fence does not cover
-extension sidecars), and permissions remain declarative.
+deadlines; child environments are scrubbed. Extension sidecars are wrapped in
+a permission-derived Landlock + seccomp fence (`fs.read`, `fs.write`, and
+`network` enforced; `process` remains declarative), fail closed when the fence
+is unavailable, and support an optional publisher-signature trust anchor
+(`publisher`, `key_id`, `signature`) verified against mode-0700
+`extensions/trusted-publishers/<key_id>.pem` keys via fixed-host OpenSSL.
 
 The manager CLI is exposed under `harness extension ...` (top-level aliases
 exist for `list`, `update`, `remove`, and `config`):
@@ -17,18 +20,21 @@ exist for `list`, `update`, `remove`, and `config`):
 harness extension discover|list [--json] [--rows] [--workspace DIR]
 harness extension commands [--rows|--json] [--workspace DIR]
 harness extension shortcuts [--rows|--json] [--workspace DIR]
-harness extension install MANIFEST ENTRY [--json] [--project [--trust-project]]
-harness extension update MANIFEST ENTRY [--json] [--project [--trust-project]]
+harness extension install MANIFEST ENTRY [--json] [--project [--trust-project]] [--trust-publisher]
+harness extension update MANIFEST ENTRY [--json] [--project [--trust-project]] [--trust-publisher]
 harness extension enable|disable|remove ID [--json]
+harness extension verify [ID] [--json] [--strict]
 harness extension call ID CAPABILITY OPERATION PAYLOAD [--yes] [--json]
 harness extension doctor [--json]
 harness extension config ID [KEY=VALUE ...] [--schema|--json|--reset]
 harness extension config-rows
 harness extension config-cycle ID KEY
-harness extension init [DIR] [--id ID] [--language ts|blood]
+harness extension init [DIR] [--id ID] [--language ts|python|blood]
 harness extension manifest --entry ENTRY --id ID [--version V] [--api-version 3]
-  [--capabilities CSV] [--permissions CSV] [--commands CSV] [--hooks CSV]
-  [--out FILE]
+  [--capabilities CSV] [--permissions CSV] [--dependencies CSV]
+  [--commands CSV] [--commands-json JSON] [--hooks CSV] [--hooks-json JSON]
+  [--shortcuts-json JSON] [--renderers-json JSON] [--config-schema-json JSON]
+  [--entry-point PATH] [--out FILE]
 harness extension dev DIR [--once] [--iterations N] [--interval-ms 250] [--seconds 30] [--json]
 harness extension tools [--json] [--all] [--workspace DIR]
 harness extension tools activate|deactivate|enable|disable EXT TOOL [--json] [--workspace DIR]
@@ -87,12 +93,22 @@ Manifest fields (strict `deny_unknown_fields`, max 64 KiB):
   capabilities; `action`, `registry`, and `events` authorize v3 callbacks
   (`events` gates inter-extension emit/poll callbacks).
 - `permissions`: unique subset of `fs.read`, `fs.write`, `process`, `network`.
-  `network` and `web-search` require explicit `--yes` approval before spawn;
-  other permissions are declarative.
+  `fs.read`/`fs.write` scope workspace access and `network` gates IP sockets in
+  the sidecar Landlock + seccomp fence; `network` and `web-search` also require
+  explicit `--yes` approval before spawn; `process` has no fence equivalent and
+  remains declarative.
 - `dependencies`: unique `id@version` pins; no self-dependency; enabled
   dependents protect updates/disable/remove.
 - `sha256`: exactly 64 lowercase hex for the exact entry bytes; verified at
   install/update/doctor and every call.
+- `publisher`, `key_id`, `signature` (optional, all three or none): `publisher`
+  and `key_id` are slugs (<=64); `signature` is bounded base64 RSA PKCS#1 v1.5
+  SHA-256 over the canonical manifest payload (all fields except `signature`).
+  Signed installs require `--trust-publisher` and a mode-0600 public key at
+  `$XDG_CONFIG_HOME/harness/extensions/trusted-publishers/<key_id>.pem` inside
+  a mode-0700 directory; verification uses fixed-host `/usr/bin/openssl` and
+  fails closed. Unsigned manifests retain SHA-256 integrity only; signing never
+  makes an extension OS-trusted.
 - `config_schema`: strict bounded object schema (at most 64 properties).
 - `commands` (API v2+, requires `commands`): up to 64 static slash-command
   descriptors `{name, description, argument_hint, completions}`. Names use the
@@ -278,8 +294,8 @@ resident call.
 
 Blood helpers in `extension/`:
 
-- `harness.extension.serve` / `serve_main` serve protocol v1; `serve_v3`
-  advertises protocol 3 and normalizes responses to v3.
+- `harness.extension.serve` / `serve_main` serve protocol v1; `serve_v3` /
+  `serve_main_v3` advertise protocol 3 and normalize responses to v3.
 - `harness.extension.Session.start_v3` performs the v3 hello; `Session.start`
   performs v2. `next_message`, `ok`, `error`, `notify`, `call_host`, `action`,
   `registry`, `register`, `unregister`, and the `ui_*` helpers expose framed
@@ -654,9 +670,9 @@ and hook-based modify/deny decisions do not apply to them. Single-agent
 `ask`/`resume`/`tui`/`rpc`/`json-v2`/`acp` runs continue to dispatch hooks as
 documented with the active approval flag; a parent session still dispatches
 hooks around a `task` tool call, while the child workers themselves do not.
-Extension trust, enabled/capability checks, verified entries, and declarative
-permissions are unchanged; extensions remain trusted user executables and are
-not OS-sandboxed or covered by the shell command fence.
+Extension trust, enabled/capability checks, verified entries, and permissions
+are unchanged; sidecars still run under their own permission-derived Landlock +
+seccomp fence (not the shell command profile), with `process` declarative.
 
 The 53 canonical events (`HOOK_EVENT_NAMES`):
 
@@ -880,8 +896,13 @@ Bridge operations (camelCase and snake_case aliases accepted): `select`,
 `{document?}`, `setEditorComponent` `{document?: UiDocument|null}` ->
 `{ok, error?}`, `addAutocompleteProvider` `{id?}` -> `{ok: true}`,
 `onTerminalInput`/`terminal_input` -> `{ok: true}` subscription, `custom`
-(`{document, overlay?, overlay_options? <=4 KiB, timeout_ms?}`), and
-`document`/`render`.
+(`{document, overlay?, overlay_options? <=4 KiB, timeout_ms?, interactive?}`),
+`custom_event` (extension-side event poll returning key/mouse/paste/focus/document
+or timeout), `custom_update` (validated interactive document replacement with
+optional close/result), `renderer_update` (replace a live renderer document),
+and `document`/`render`. Interactive `custom` returns `{ok: true, session}`
+immediately; the TUI polls and forwards key/mouse events, applies updates, and
+closes on timeout or result. Non-interactive custom keeps the one-shot reply.
 
 Host-to-sidecar `ui` calls use bounded payloads and timeouts:
 `autocomplete` `{lines, line, col}` -> `{prefix, items:[{value, label,
@@ -910,7 +931,7 @@ Before drawing, the TUI `prepare_extension_ui_render` pass invokes dynamic
 `ui` callbacks only when entry or markdown renderers are active: `ui.render`
 for `entry` (payload includes `target`, `name`, `title`, `kind`, `text`,
 `workspace`, `extension`) and `ui.transform` for `markdown` (`target`, `name`,
-`text`, ...). Each call uses a 150 ms timeout, a <=64 KiB payload and response,
+`text`, ...). Each call uses a 1 s timeout, a <=64 KiB payload and response,
 and a bounded 16-entry/256 KiB cache cleared when renderer/registry state
 changes. Entry handlers return a UiDocument or `{text}` (wrapped into a
 document); markdown transformers return `{text}`; unknown names, invalid
@@ -919,7 +940,11 @@ payloads, oversize responses, or timeout fall back to the original row.
 Static renderer prefetch (`ui.render` of kind `renderer`) sends optional
 `target` and `name` hints in the request payload so one extension can serve
 multiple static renderers; the host validates hints and requires the returned
-renderer descriptor to match requested target/name.
+renderer descriptor to match requested target/name. `renderer_update` replaces
+a settled renderer document and clears cached transforms. Streaming markdown
+renderers re-invoke on growth (>=16 bytes and >=250 ms throttle, forced on
+finalization); static tool renderers defer while a row is streaming so the
+dynamic `ui.render` path sees partial output.
 
 Component and overlay documents use the same validation/layout rules and can
 be delivered through UI bridge callbacks/notifications (`ui.document`,
@@ -1000,7 +1025,7 @@ caller metadata for request-scoped calls, `extension_host_context_with_extension
 pins identity for CLI/runtime callbacks, and `ExtensionHostContext` handles
 legacy payloads without new fields by defaulting them. Stateful Blood
 extensions use `Session.start_v3`/`Session.start` (`extension/session.blood`);
-stateless `serve_main`/`serve_v3` extensions remain supported.
+stateless `serve_main`/`serve_main_v3`/`serve_v3` extensions remain supported.
 
 ## TypeScript SDK
 
@@ -1061,11 +1086,14 @@ serveExtension(ext);
 ```
 
 The SDK self-test is `/usr/bin/node sdk/typescript/self-test.mjs`; the copyable
-starter is `templates/ts-plugin/`, and the end-to-end CLI integration suite is
+starter is `templates/ts-plugin/` (a self-contained inline-framing entry with no
+SDK import, runnable as shipped), and the end-to-end CLI integration suite is
 `tests/typescript_sdk_integration.py`. TypeScript declarations live in
 `sdk/typescript/index.d.ts`; the runtime is plain Node ESM, so no build step is
-required. Hosted CI lanes need Node.js at `/usr/bin/node` to run the TypeScript
-integration suite.
+required. `sdk/typescript/package.json` carries `publishConfig`, repository,
+and packed-files metadata; `npm pack --dry-run` is checked by
+`tests/template_manifests.py`. Hosted CI lanes need Node.js at `/usr/bin/node`
+to run the TypeScript integration suite.
 
 The SDK also implements the full protocol-v3 API: unsubscribe-returning
 `on`/`events.on` handlers, `defineTool` and complete tool metadata,
@@ -1161,10 +1189,14 @@ serve(ext)
 
 Handlers may be sync or async and accept `(payload, ctx, meta)` with shorter
 signatures tolerated. The self-test is `/usr/bin/python3 sdk/python/self-test.py`;
-the copyable starter is `templates/python-plugin/`, and the end-to-end CLI
-integration suite is `tests/python_sdk_integration.py`. Entries need a
-`#!/usr/bin/env python3` shebang and executable mode; the sidecar environment's
-`PATH=/usr/bin:/bin` resolves Python through `/usr/bin/python3`.
+the copyable starter is `templates/python-plugin/` (a self-contained
+inline-framing entry with no SDK import, runnable as shipped), and the
+end-to-end CLI integration suite is `tests/python_sdk_integration.py`.
+`harness extension init --language python` scaffolds the same starter. Entries
+need a `#!/usr/bin/env python3` shebang and executable mode; the sidecar
+environment's `PATH=/usr/bin:/bin` resolves Python through `/usr/bin/python3`.
+The Python package metadata and wheel import surface are checked by
+`tests/template_manifests.py`.
 
 The Python SDK mirrors the full TypeScript contract with snake_case and
 camelCase aliases: `define_tool`/`defineTool`, tool metadata and
@@ -1183,21 +1215,30 @@ component documents for `set_widget`/`set_header`/`set_footer`, and
 
 ## Authoring CLI and development loop
 
-- `harness extension init [DIR] [--id ID] [--language ts|blood]` creates a
-  starter directory (refusing to overwrite a non-empty directory): `index.mjs`
+- `harness extension init [DIR] [--id ID] [--language ts|python|blood]` creates
+  a starter directory (refusing to overwrite a non-empty directory): `index.mjs`
   (dependency-free executable Node ESM, mode 0755, runnable with plain Node
-  >=18, protocol v3 handshake) or `main.blood`,
-  `manifest.json` (API v3, capabilities `tools,commands,hooks,registry`, `echo`
-  command, `input` hook, real entry SHA-256), `README.md`, and `package.blood`
-  for Blood. Default id derives from the directory name; invalid ids fail
+  >=18, protocol v3 handshake), `index.py` (self-contained standard-library
+  Python 3, mode 0755, protocol v3, no SDK import), or `main.blood` (using
+  `harness.extension.serve_main_v3`), `manifest.json` (API v3, capabilities
+  `tools,commands,hooks,registry`, `echo` command, `input` hook, real entry
+  SHA-256), `README.md`, and `package.blood` for Blood. Blood starters resolve
+  `frame`, `extension`, and `sdk/ext` deps relative to the nearest checkout root
+  containing all three `package.blood` markers and fail clearly when no such
+  root exists. Default id derives from the directory name; invalid ids fail
   closed.
 - `harness extension manifest --entry ENTRY --id ID [--version 1.0.0]
-  [--api-version 3] [--capabilities CSV] [--permissions CSV] [--commands CSV]
-  [--hooks CSV] [--out FILE]` computes the entry SHA-256, uses the entry
-  basename as `entry_point`, adds `commands`/`hooks` capabilities automatically
-  when those CSVs are supplied, validates the manifest with the same strict
-  decoder used by install, prints canonical JSON, and optionally writes it
-  mode-0600.
+  [--api-version 3] [--capabilities CSV] [--permissions CSV]
+  [--dependencies CSV] [--commands CSV] [--commands-json JSON] [--hooks CSV]
+  [--hooks-json JSON] [--shortcuts-json JSON] [--renderers-json JSON]
+  [--config-schema-json JSON] [--entry-point PATH] [--out FILE]` computes the
+  entry SHA-256, uses `--entry-point` or the entry basename as `entry_point`,
+  auto-adds required capabilities (`commands` for commands/shortcuts, `hooks`
+  and each hook's capability for hooks, each renderer's capability for
+  renderers), validates the manifest with the same strict decoder used by
+  install, prints canonical JSON, and optionally writes it mode-0600. JSON
+  flags decode typed command/hook/shortcut/renderer specs and a config-schema
+  object; malformed JSON fails closed with a clear diagnostic.
 - `harness extension dev DIR [--once] [--iterations N] [--interval-ms 250]
   [--seconds 30] [--json]` watches a package directory: it validates
   `manifest.json`, hashes the entry, installs or updates when the effective
@@ -1214,13 +1255,14 @@ component documents for `set_widget`/`set_header`/`set_footer`, and
   models/auth/login/stream; `mcp-*` manages per-session server declarations;
   `ui ...` validates/renders/descriptors; `command-call` invokes extension
   commands with raw stdin arguments.
-- Template starters: `templates/blood-plugin/` (buildable
-  `harness.plugin_template.main`, API v3 manifest, `serve_v3`, commands/hooks),
-  `templates/ts-plugin/` (dependency-free Node ESM starter; the SDK package
-  itself remains available for custom `index.mjs` extensions), and
-  `templates/python-plugin/` (dependency-free Python 3 starter using
-  `sdk/python/harness_ext.py`; `extension init` scaffolds `ts` and `blood`, so
-  copy this starter for Python).
+- Template starters, all runnable as shipped with real pinned SHA-256
+  manifests: `templates/blood-plugin/` (buildable
+  `harness.plugin_template.main` plus prebuilt `bin/template-plugin`, API v3
+  manifest, `serve_main_v3`, commands/hooks), `templates/ts-plugin/`
+  (dependency-free inline-framing Node ESM starter, no SDK import), and
+  `templates/python-plugin/` (dependency-free inline-framing Python 3 starter,
+  no SDK import; `extension init --language python` scaffolds it). The optional
+  SDK packages remain available for custom entries.
 
 ## Verification and boundaries
 
@@ -1230,6 +1272,9 @@ Focused tests for the extension platform:
   install, v3 hello/echo, action queue and RPC drain, dynamic registry rows,
   tool activation, commands/shortcuts, hooks, providers, MCP, rich UI, flags,
   events, renderers, and pending namespaces.
+- `python3 tests/template_manifests.py` — template zero-hash rejection, pinned
+  SHA-256 matches, self-contained runnability markers and live v3 exchanges,
+  plus npm pack dry-run and Python wheel/import-surface packaging checks.
 - `python3 tests/typescript_sdk_integration.py ./harness` — Node SDK sidecar
   generated manifest/install, tools/commands/hooks via CLI, v3 framing.
 - `python3 tests/python_sdk_integration.py ./harness` — Python SDK sidecar
@@ -1257,8 +1302,10 @@ Focused tests for the extension platform:
 
 Network and web-search permissions still require explicit approval before
 spawning or streaming; project-origin plugins require trust. Extension
-sidecars are not fenced by the shell command sandbox, and fleet/race/subagent
-worker runs skip hook dispatch as noted under Hooks. Remaining
+sidecars use their own permission-derived Landlock + seccomp fence (filesystem
+and IP-network permissions enforced, process spawn declarative, fail closed if
+unavailable), and fleet/race/subagent worker runs skip hook dispatch as noted
+under Hooks. Remaining
 external platform-runner work is tracked in [docs/parity.md](parity.md) (CI and
 release workflows install Node.js for the TypeScript SDK suites), while the
 extension rows for protocol

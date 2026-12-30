@@ -38,6 +38,8 @@ priv fn config_clear_env() needs { std.sys.Env.TestControl } {
         "HARNESS_BEDROCK_BASE_URL",
         "HARNESS_BEDROCK_API_KEY",
         "HARNESS_BEDROCK_MODEL",
+        "HARNESS_BEDROCK_GUARDRAIL_ID",
+        "HARNESS_BEDROCK_GUARDRAIL_VERSION",
         "GOOGLE_API_KEY",
         "GEMINI_API_KEY",
         "GOOGLE_APPLICATION_CREDENTIALS",
@@ -83,6 +85,31 @@ priv fn config_read(path: str) -> str needs { std.sys.Fs } {
         std.Malformed { .. } => .None,
     }
     result ?? ""
+}
+
+priv struct ConfigCloudServer {
+    child: std.sys.IoChild
+    port: u64
+}
+
+priv fn config_cloud_start(root: str, mode: str) -> ConfigCloudServer needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let project = std.sys.Env.var("HARNES_PROJECT_ROOT") ?? "."
+    let script = std.path.join(project, "tests/fixtures/provider_cloud_server.py")
+    let cmd = harness.process.command("python3", [script, mode.clone(), root.clone()])
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    let bytes = std.bytes.Bytes.new()
+    let port = try {
+        child.read_stdout_within(mut bytes, 2_000_000_000u64)?
+        let text = bytes.to_str()?.trim()
+        if text.is_empty() { fail std.sys.io(std.sys.IoKind.TimedOut, "cloud fixture port") }
+        std.num.parse_u64(text)?
+    } catch {
+        err => {
+            child.abort()
+            fail err
+        }
+    }
+    ConfigCloudServer { child, port }
 }
 
 priv fn config_rejected(workspace: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
@@ -1005,6 +1032,67 @@ test "cloud provider startup resolves ambient credentials and fails closed" {
         assert amazon_bedrock_opt.is_some()
         let amazon_bedrock = amazon_bedrock_opt ?? return
         assert amazon_bedrock.wire == "bedrock"
+        config_clear_env()
+    }
+}
+
+test "cloud provider config records refresh metadata and bedrock guardrails" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.os.Libc } {
+        config_clear_env()
+        let temp = config_home_temp("harness-cloud-fields")?
+        defer temp.close()?
+        let config_path = temp.join("harness/config.json")?
+        let cloud_root = temp.join("cloud")?
+        std.sys.Fs.make_dir_all(cloud_root.clone())?
+        let server = config_cloud_start(cloud_root.clone(), "success")?
+        let port = server.port
+        defer server.child.abort()
+        let project = std.sys.Env.var("HARNES_PROJECT_ROOT") ?? "."
+        let key = config_read(std.path.join(project, "tests/fixtures/google_test_key.pem"))
+        let token_uri = "http://127.0.0.1:${port}/token"
+        let adc = "{\"type\":\"service_account\",\"client_email\":\"svc@example.invalid\",\"private_key\":${std.json.encode<str>(key)},\"token_uri\":${std.json.encode<str>(token_uri.clone())},\"project_id\":\"proj-1\"}\n"
+        let adc_path = temp.join("adc.json")?
+        config_write(adc_path.clone(), adc, 384u32)?
+        std.sys.Env.Test.set("GOOGLE_APPLICATION_CREDENTIALS", adc_path)
+        config_write(config_path.clone(), "{\"provider\":\"google\",\"model\":\"gemini-2.5-flash\"}", 384u32)?
+        let google = load_provider(temp.path())?
+        assert google.cloud_refreshable && google.cloud_expires_at > 0u64
+        assert !harness.provider.ProviderConfig.cloud_direct_token(google)
+        assert !harness.provider.ProviderConfig.cloud_api_key_present(google)
+        assert google.cloud_source == "env:GOOGLE_APPLICATION_CREDENTIALS"
+        std.sys.Env.Test.set("HARNESS_RUNTIME_API_KEY", "runtime-token")
+        let runtime = load_provider(temp.path())?
+        assert !runtime.cloud_refreshable && runtime.cloud_expires_at == 0u64
+        assert harness.provider.ProviderConfig.cloud_direct_token(runtime)
+        assert harness.provider.ProviderConfig.cloud_api_key_present(runtime)
+        assert runtime.cloud_source == "runtime-token"
+        std.sys.Env.Test.unset("HARNESS_RUNTIME_API_KEY")
+        std.sys.Env.Test.unset("GOOGLE_APPLICATION_CREDENTIALS")
+
+        config_write(config_path.clone(), "{\"provider\":\"bedrock\",\"model\":\"anthropic.claude-3-5-sonnet\"}", 384u32)?
+        std.sys.Env.Test.set("AWS_REGION", "us-east-1")
+        std.sys.Env.Test.set("AWS_CONTAINER_CREDENTIALS_FULL_URI", "http://127.0.0.1:${port}/creds")
+        std.sys.Env.Test.set("AWS_CONTAINER_AUTHORIZATION_TOKEN", "container-token")
+        let container = load_provider(temp.path())?
+        assert container.cloud_refreshable && container.cloud_expires_at > 0u64
+        assert !harness.provider.ProviderConfig.cloud_direct_token(container)
+        assert !harness.provider.ProviderConfig.cloud_api_key_present(container)
+        assert container.cloud_source == "env:container-full"
+        std.sys.Env.Test.unset("AWS_CONTAINER_CREDENTIALS_FULL_URI")
+        std.sys.Env.Test.unset("AWS_CONTAINER_AUTHORIZATION_TOKEN")
+
+        std.sys.Env.Test.set("AWS_BEARER_TOKEN_BEDROCK", "bed-token")
+        std.sys.Env.Test.set("HARNESS_BEDROCK_GUARDRAIL_ID", "gr-123")
+        std.sys.Env.Test.set("HARNESS_BEDROCK_GUARDRAIL_VERSION", "2")
+        let guarded = load_provider(temp.path())?
+        assert guarded.bedrock_guardrail_id == "gr-123" && guarded.bedrock_guardrail_version == "2"
+        assert !guarded.cloud_refreshable && guarded.cloud_expires_at == 0u64
+        std.sys.Env.Test.unset("HARNESS_BEDROCK_GUARDRAIL_VERSION")
+        assert config_rejected(temp.path())
+        std.sys.Env.Test.set("HARNESS_BEDROCK_GUARDRAIL_VERSION", "bad version")
+        assert config_rejected(temp.path())
+        std.sys.Env.Test.unset("HARNESS_BEDROCK_GUARDRAIL_ID")
+        std.sys.Env.Test.unset("HARNESS_BEDROCK_GUARDRAIL_VERSION")
         config_clear_env()
     }
 }

@@ -976,7 +976,8 @@ pub fn render_extension_ui_hinted(extension: str, kind: str, target: str, name: 
     if !target.is_empty() { payload.push(",\"target\":${std.json.encode<str>(target.clone())}") }
     if !name.is_empty() { payload.push(",\"name\":${std.json.encode<str>(name.clone())}") }
     payload.push("}")
-    let host_context = extension_host_context_from_payload(std.sys.Env.var("PWD") ?? ".", payload.clone())
+    let render_workspace = std.sys.Env.var("PWD") ?? "."
+    let host_context = extension_host_context_from_payload(render_workspace.clone(), payload.clone())
     let host_json = std.json.encode<ExtensionHostContext>(host_context)
     let reply_opt: Option<harness.extension.Response> = .None
     let reply_error: Option<str> = .None
@@ -985,7 +986,7 @@ pub fn render_extension_ui_hinted(extension: str, kind: str, target: str, name: 
         reply_opt = normalized
         reply_error = failure
     } else {
-        let (resident_opt, open_error) = open_extension_resident_error(extension.clone(), "ui", approved, "extension UI resident failed to open")
+        let (resident_opt, open_error) = open_extension_resident_error(extension.clone(), "ui", approved, render_workspace.clone(), "extension UI resident failed to open")
         let .Some(resident) = resident_opt else { return (.None, open_error) }
         let (normalized, failure) = extension_resident_call(move resident, "ui", "render", payload, 5_000_000_000u64, "extension UI returned no response")
         reply_opt = normalized
@@ -1027,6 +1028,10 @@ pub struct UiBridgeRequest {
     /// True when the caller waits for a response file; fire-and-forget
     /// notifications leave this false and never leave stray responses.
     pub expect_reply: bool = false
+    /// Interactive custom session identifier (empty for one-shot requests).
+    @std.Json(omit_empty) pub session: str = ""
+    /// True for interactive custom requests that return a session immediately.
+    pub interactive: bool = false
 }
 
 @derive(std.Json)
@@ -1157,7 +1162,15 @@ pub fn ui_bridge_request_path(root: str, id: str) -> str {
     std.path.join(root, "req-${id}.json")
 }
 
-priv fn ui_bridge_enqueue_payload_at(root: str, method: str, timeout_ms: u64, document: Option<UiDocument>, payload: str, extension: str, expect_reply: bool) -> Option<str> needs { std.sys.Fs, std.os.Libc } {
+pub fn ui_bridge_event_path(root: str, session: str, seq: u64) -> str {
+    std.path.join(root, "evt-${session}-${std.text.show(seq)}.json")
+}
+
+pub fn ui_bridge_update_path(root: str, session: str) -> str {
+    std.path.join(root, "upd-${session}.json")
+}
+
+priv fn ui_bridge_enqueue_payload_at(root: str, method: str, timeout_ms: u64, document: Option<UiDocument>, payload: str, extension: str, expect_reply: bool, session: str, interactive: bool) -> Option<str> needs { std.sys.Fs, std.os.Libc } {
     if root.is_empty() { return .None }
     if payload.len() > 65_536u64 { return .None }
     let id = "u${std.perf.now_ns()}"
@@ -1173,6 +1186,8 @@ priv fn ui_bridge_enqueue_payload_at(root: str, method: str, timeout_ms: u64, do
         payload: payload.clone(),
         extension: extension.clone(),
         expect_reply,
+        session: session.clone(),
+        interactive,
     }
     let encoded = std.json.encode<UiBridgeRequest>(req)
     let path = ui_bridge_request_path(root, id.clone())
@@ -1225,6 +1240,194 @@ priv fn ui_bridge_wait_at(root: str, id: str, timeout_ms: u64) -> Option<UiBridg
         }
         std.time.sleep(std.time.millis(10))
     }
+}
+
+priv fn ui_bridge_custom_event_reply(version: u64, id: u64, root: str, payload: str) -> harness.extension.CallbackResponse needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    if root.is_empty() { return ui_bridge_cb_error(version, id, "extension UI is unavailable") }
+    let .Some(payload_root) = ui_payload_value(payload) else {
+        return ui_bridge_cb_error(version, id, "extension UI custom_event payload is invalid")
+    }
+    let session = match payload_root.get_view("session") {
+        .Some(value) => match value.as_str() {
+            .Some(text) => text.clone(),
+            .None => return ui_bridge_cb_error(version, id, "extension UI custom_event session is invalid"),
+        },
+        .None => return ui_bridge_cb_error(version, id, "extension UI custom_event session is invalid"),
+    }
+    if !ui_token_valid(session.clone(), 80u64) {
+        return ui_bridge_cb_error(version, id, "extension UI custom_event session is invalid")
+    }
+    let seq = match payload_root.get_view("seq") {
+        .Some(value) => match value.as_u64() {
+            .Some(number) => number,
+            .None => return ui_bridge_cb_error(version, id, "extension UI custom_event seq is invalid"),
+        },
+        .None => 0u64,
+    }
+    if seq > 1_000_000u64 {
+        return ui_bridge_cb_error(version, id, "extension UI custom_event seq is invalid")
+    }
+    let timeout_ms = match payload_root.get_view("timeout_ms") {
+        .Some(value) => match value.as_u64() {
+            .Some(number) => if number == 0u64 { 200u64 } else if number > 1_000u64 { 1_000u64 } else { number },
+            .None => return ui_bridge_cb_error(version, id, "extension UI custom_event timeout_ms is invalid"),
+        },
+        .None => 200u64,
+    }
+    let path = ui_bridge_event_path(root.clone(), session, seq)
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    loop {
+        let exists: bool = try { std.sys.Fs.exists(path.clone())? } catch { std.sys.IoError { .. } => false }
+        if exists {
+            let bytes_opt: Option<std.bytes.Bytes> = try {
+                .Some(std.sys.Fs.read_regular_bounded_nofollow(path.clone(), 65_536u64)?)
+            } catch {
+                std.sys.IoError { .. } => .None,
+            }
+            if bytes_opt is .Some(bytes) {
+                let text_opt: Option<str> = try bytes.to_str()
+                if text_opt is .Some(text) {
+                    let _: Option<()> = try { std.sys.Fs.remove(path.clone())?; .Some(()) } catch { std.sys.IoError { .. } => .None }
+                    if json_value_parse(text.clone()) is .Some(_) {
+                        return ui_bridge_cb_ok(version, id, text)
+                    }
+                }
+            }
+        }
+        if std.sys.Clock.now() >= deadline { break }
+        std.time.sleep(std.time.millis(5))
+    }
+    ui_bridge_cb_ok(version, id, "{\"kind\":\"timeout\"}")
+}
+
+priv fn ui_bridge_custom_update_reply(version: u64, id: u64, root: str, payload: str) -> harness.extension.CallbackResponse needs { std.sys.Fs, std.os.Libc } {
+    if root.is_empty() { return ui_bridge_cb_error(version, id, "extension UI is unavailable") }
+    let .Some(payload_root) = ui_payload_value(payload) else {
+        return ui_bridge_cb_error(version, id, "extension UI custom_update payload is invalid")
+    }
+    let session = match payload_root.get_view("session") {
+        .Some(value) => match value.as_str() {
+            .Some(text) => text.clone(),
+            .None => return ui_bridge_cb_error(version, id, "extension UI custom_update session is invalid"),
+        },
+        .None => return ui_bridge_cb_error(version, id, "extension UI custom_update session is invalid"),
+    }
+    if !ui_token_valid(session.clone(), 80u64) {
+        return ui_bridge_cb_error(version, id, "extension UI custom_update session is invalid")
+    }
+    let out = "{\"session\":${std.json.encode<str>(session.clone())}"
+    if payload_root.get_view("document") is .Some(doc_value) {
+        if doc_value.encode() != "null" {
+            let raw_doc = if doc_value.is_str() {
+                match doc_value.as_str() {
+                    .Some(text) => text.clone(),
+                    .None => return ui_bridge_cb_error(version, id, "extension UI custom_update document is invalid"),
+                }
+            } else {
+                doc_value.encode()
+            }
+            let .Some(document) = parse_ui_document(raw_doc) else {
+                return ui_bridge_cb_error(version, id, "extension UI custom_update document is invalid")
+            }
+            out.push(",\"document\":${std.json.encode<UiDocument>(document)}")
+        }
+    }
+    if payload_root.get_view("focus") is .Some(focus_value) {
+        let .Some(focus) = focus_value.as_str() else {
+            return ui_bridge_cb_error(version, id, "extension UI custom_update focus is invalid")
+        }
+        if !focus.is_empty() && !ui_token_valid(focus.clone(), 64u64) {
+            return ui_bridge_cb_error(version, id, "extension UI custom_update focus is invalid")
+        }
+        out.push(",\"focus\":${std.json.encode<str>(focus.clone())}")
+    }
+    if payload_root.get_view("close") is .Some(close_value) {
+        let .Some(close) = close_value.as_bool() else {
+            return ui_bridge_cb_error(version, id, "extension UI custom_update close is invalid")
+        }
+        out.push(",\"close\":${if close { "true" } else { "false" }}")
+    }
+    if payload_root.get_view("result") is .Some(result_value) {
+        let encoded_result = result_value.encode()
+        if encoded_result.len() > 16_384u64 {
+            return ui_bridge_cb_error(version, id, "extension UI custom_update result exceeds its bound")
+        }
+        out.push(",\"result\":${encoded_result}")
+    }
+    out.push("}")
+    let path = ui_bridge_update_path(root.clone(), session)
+    if !harness.tools.atomic_private_write_quiet(path, out, 384u32, false, false) {
+        return ui_bridge_cb_error(version, id, "extension UI custom_update is unavailable")
+    }
+    ui_bridge_cb_ok(version, id, "{\"ok\":true}")
+}
+
+priv fn ui_bridge_renderer_update_reply(version: u64, id: u64, root: str, payload: str, extension: str) -> harness.extension.CallbackResponse needs { std.sys.Fs, std.os.Libc } {
+    if root.is_empty() { return ui_bridge_cb_error(version, id, "extension UI is unavailable") }
+    let .Some(payload_root) = ui_payload_value(payload) else {
+        return ui_bridge_cb_error(version, id, "extension UI renderer_update payload is invalid")
+    }
+    let target = match payload_root.get_view("target") {
+        .Some(value) => match value.as_str() {
+            .Some(text) => text.clone(),
+            .None => return ui_bridge_cb_error(version, id, "extension UI renderer_update target is invalid"),
+        },
+        .None => return ui_bridge_cb_error(version, id, "extension UI renderer_update target is invalid"),
+    }
+    if !ui_renderer_target_allowed(target.clone()) {
+        return ui_bridge_cb_error(version, id, "extension UI renderer_update target is invalid")
+    }
+    let name = match payload_root.get_view("name") {
+        .Some(value) => match value.as_str() {
+            .Some(text) => text.clone(),
+            .None => return ui_bridge_cb_error(version, id, "extension UI renderer_update name is invalid"),
+        },
+        .None => return ui_bridge_cb_error(version, id, "extension UI renderer_update name is invalid"),
+    }
+    if !ui_token_valid(name.clone(), 64u64) {
+        return ui_bridge_cb_error(version, id, "extension UI renderer_update name is invalid")
+    }
+    let owner = match payload_root.get_view("extension") {
+        .Some(value) => match value.as_str() {
+            .Some(text) => if text.is_empty() { extension.clone() } else { text.clone() },
+            .None => extension.clone(),
+        },
+        .None => extension.clone(),
+    }
+    if !owner.is_empty() && !ui_token_valid(owner.clone(), 64u64) {
+        return ui_bridge_cb_error(version, id, "extension UI renderer_update extension is invalid")
+    }
+    let .Some(doc_value) = payload_root.get_view("document") else {
+        return ui_bridge_cb_error(version, id, "extension UI renderer_update document is invalid")
+    }
+    let raw_doc = if doc_value.is_str() {
+        match doc_value.as_str() {
+            .Some(text) => text.clone(),
+            .None => return ui_bridge_cb_error(version, id, "extension UI renderer_update document is invalid"),
+        }
+    } else {
+        doc_value.encode()
+    }
+    let .Some(document) = parse_ui_document(raw_doc) else {
+        return ui_bridge_cb_error(version, id, "extension UI renderer_update document is invalid")
+    }
+    let updated = document.clone()
+    updated.kind = "renderer"
+    updated.renderer = .Some(UiRenderer {
+        target: target.clone(),
+        name: name.clone(),
+        capability: "ui",
+        operation: if target == "markdown" { "transform" } else { "render" },
+        extension: owner.clone(),
+    })
+    if !validate_ui_values(updated.clone()) {
+        return ui_bridge_cb_error(version, id, "extension UI renderer_update document is invalid")
+    }
+    let queued = ui_bridge_enqueue_payload_at(root.clone(), "renderer", 300_000u64, .Some(updated), "", owner.clone(), false, "", false)
+    if queued is .None {
+        return ui_bridge_cb_error(version, id, "extension UI renderer_update is unavailable")
+    }
+    ui_bridge_cb_ok(version, id, "{\"ok\":true}")
 }
 
 priv fn ui_bridge_cb_ok(version: u64, id: u64, move payload: str) -> harness.extension.CallbackResponse {
@@ -1583,7 +1786,7 @@ pub fn extension_ui_sidecar_call(workspace: str, extension: str, capability: str
         if !reply.ok || reply.payload.len() > 65_536u64 { return .None }
         return .Some(reply.payload.clone())
     }
-    let (resident_opt, _open_error) = open_extension_resident_error(extension, capability, approved, "extension UI resident failed to open")
+    let (resident_opt, _open_error) = open_extension_resident_error(extension, capability, approved, workspace.clone(), "extension UI resident failed to open")
     let .Some(resident) = resident_opt else { return .None }
     let (normalized, _failure) = extension_resident_call(move resident, capability.clone(), operation.clone(), payload.clone(), timeout_ns, "extension UI host call failed")
     let .Some(reply) = normalized else { return .None }
@@ -1663,10 +1866,22 @@ pub fn extension_ui_bridge_callback_at_extension(root: str, extension: str, requ
         else if operation == "addAutocompleteProvider" || operation == "add_autocomplete_provider" { "add_autocomplete_provider" }
         else if operation == "onTerminalInput" || operation == "on_terminal_input" { "on_terminal_input" }
         else if operation == "custom" { "custom" }
+        else if operation == "customEvent" || operation == "custom_event" { "custom_event" }
+        else if operation == "customUpdate" || operation == "custom_update" { "custom_update" }
+        else if operation == "rendererUpdate" || operation == "renderer_update" { "renderer_update" }
         else if operation == "document" || operation == "render" { "document" }
         else { "" }
     if method.is_empty() {
         return ui_bridge_cb_error(version, id, "unsupported extension UI callback operation")
+    }
+    if method == "custom_event" {
+        return ui_bridge_custom_event_reply(version, id, root.clone(), payload.clone())
+    }
+    if method == "custom_update" {
+        return ui_bridge_custom_update_reply(version, id, root.clone(), payload.clone())
+    }
+    if method == "renderer_update" {
+        return ui_bridge_renderer_update_reply(version, id, root.clone(), payload.clone(), extension.clone())
     }
     let doc_opt: Option<UiDocument> = if method == "select" {
         ui_make_select(payload.clone())
@@ -1814,6 +2029,17 @@ pub fn extension_ui_bridge_callback_at_extension(root: str, extension: str, requ
             blocked_kind = "question"
         }
     }
+    let interactive = if method == "custom" {
+        match payload_root.get_view("interactive") {
+            .Some(value) => match value.as_bool() {
+                .Some(flag) => flag,
+                .None => return ui_bridge_cb_error(version, id, "extension UI custom interactive must be boolean"),
+            },
+            .None => false,
+        }
+    } else {
+        false
+    }
     let doc_method = method == "select" || method == "confirm" || method == "input" || method == "editor"
         || method == "notify" || method == "set_status" || method == "set_widget"
         || method == "set_header" || method == "set_footer" || method == "set_title"
@@ -1893,7 +2119,10 @@ pub fn extension_ui_bridge_callback_at_extension(root: str, extension: str, requ
         extra.push("}")
         enqueue_payload = extra
     }
-    let reply_expected = if method == "document" || method == "render" {
+    let interactive_session = if method == "custom" && interactive { "s${std.perf.now_ns()}" } else { "" }
+    let reply_expected = if method == "custom" && interactive {
+        false
+    } else if method == "document" || method == "render" {
         match final_doc_opt.clone() {
             .Some(doc) => doc.kind == "dialog" || doc.kind == "picker" || doc.kind == "custom",
             .None => false,
@@ -1911,9 +2140,13 @@ pub fn extension_ui_bridge_callback_at_extension(root: str, extension: str, requ
     } else {
         method.clone()
     }
-    let queued = ui_bridge_enqueue_payload_at(root.clone(), enqueue_method, timeout_ms, final_doc_opt.clone(), enqueue_payload, extension.clone(), reply_expected)
+    let queued = ui_bridge_enqueue_payload_at(root.clone(), enqueue_method, timeout_ms, final_doc_opt.clone(), enqueue_payload, extension.clone(), reply_expected, interactive_session.clone(), interactive)
     let .Some(request_id) = queued else {
         return ui_bridge_cb_error(version, id, "extension UI is unavailable")
+    }
+    if method == "custom" && interactive {
+        let session_json = std.json.encode<str>(interactive_session)
+        return ui_bridge_cb_ok(version, id, "{\"ok\":true,\"session\":${session_json}}")
     }
     if !reply_expected {
         let legacy_ff = method == "notify" || method == "set_status" || method == "set_widget"

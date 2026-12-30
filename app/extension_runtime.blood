@@ -113,8 +113,8 @@ pub fn extension_prewarm_capability(id: str) -> Option<str> needs { std.sys.Env,
     .None
 }
 
-pub fn open_extension_resident_error(id: str, capability: str, approved: bool, move fallback: str) -> (Option<Resident>, Option<str>) needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process } {
-    let (resident_opt, open_error) = open_extension_resident(id, capability, approved)
+pub fn open_extension_resident_error(id: str, capability: str, approved: bool, workspace: str, move fallback: str) -> (Option<Resident>, Option<str>) needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process } {
+    let (resident_opt, open_error) = open_extension_resident(id, capability, approved, workspace)
     let .Some(resident) = resident_opt else {
         let message = match open_error { .Some(value) => value.message, .None => fallback }
         return (.None, .Some(message))
@@ -144,7 +144,7 @@ pub fn extension_try_call_in(workspace: str, extension: str, capability: str, ap
     if extension_host_call(extension.clone(), capability.clone(), operation.clone(), payload.clone(), timeout_ns, approved, host_json) is .Some(result) {
         return result.response
     }
-    let (resident_opt, open_error) = open_extension_resident(extension, capability.clone(), approved)
+    let (resident_opt, open_error) = open_extension_resident(extension, capability.clone(), approved, workspace.clone())
     let _ = open_error
     let .Some(resident) = resident_opt else { return .None }
     let (reply_opt, reply_error) = extension_resident_call_in(workspace, move resident, capability.clone(), operation.clone(), payload.clone(), timeout_ns, "")
@@ -159,7 +159,7 @@ pub fn extension_try_call(extension: str, capability: str, approved: bool, opera
 /// Prepare a verified, permission-checked resident without issuing a request.
 /// The returned resident holds the shared extension guard and verified entry
 /// descriptor until aborted or closed. Callers must still use Resident.call.
-pub fn open_extension_resident(id: str, capability: str, approved: bool) -> (Option<Resident>, Option<harness.extension.ClientError>) needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process } {
+pub fn open_extension_resident(id: str, capability: str, approved: bool, workspace: str) -> (Option<Resident>, Option<harness.extension.ClientError>) needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process } {
     let guard: Option<std.os.Fd> = try acquire_extension_guard(std.os.FlockMode.Shared)
     defer release_extension_guard_option(move guard)
     if guard.is_none() { return runtime_resident_error(.Remote, "extension guard is unavailable") }
@@ -190,6 +190,7 @@ pub fn open_extension_resident(id: str, capability: str, approved: bool) -> (Opt
     defer harness.tools.close_fd_option(move held_entry)
     let program = "/usr/bin/env"
     let args = extension_sandbox_env_args()
+    let web_search_auth_path = ""
     if web_search {
         let capability_token: Option<str> = match std.sys.Env.var(harness.tools.CAPABILITY_TOKEN_ENV) {
             .Some(value) => {
@@ -205,6 +206,9 @@ pub fn open_extension_resident(id: str, capability: str, approved: bool) -> (Opt
                 .Some(value) => {
                     if trusted_web_value(name, value) {
                         args.push("${name}=${value}")
+                        if name == "HARNESS_WEB_SEARCH_AUTH_FILE" {
+                            web_search_auth_path = value.clone()
+                        }
                     } else if name == "HARNESS_WEB_SEARCH_TIMEOUT_MS" {
                         return runtime_resident_error(.Protocol, "invalid: invalid web-search timeout")
                     } else {
@@ -223,12 +227,26 @@ pub fn open_extension_resident(id: str, capability: str, approved: bool) -> (Opt
         args.push("HARNESS_MANAGER_DELEGATING=1")
     }
     args.push(entry_name.clone())
+    let fence_permissions = manifest.permissions.clone()
+    if (network || web_search) && !str_list_contains(fence_permissions.view_of(), "network") {
+        fence_permissions.push("network")
+    }
+    let entry_dir: Option<str> = try extension_version_dir(manifest.clone())
+    let .Some(entry_dir) = entry_dir else { return runtime_resident_error(.Protocol, "extension entry path is invalid") }
+    let extra_reads = Vec.new<str>()
+    if !web_search_auth_path.is_empty() {
+        extra_reads.push(web_search_auth_path.clone())
+    }
+    let spawn_plan = harness.sandbox.extension_spawn_with_reads(program, args.view_of(), fence_permissions.view_of(), workspace.clone(), entry_dir, extra_reads.view_of())
+    let .Some((fenced_program, fenced_args)) = spawn_plan else {
+        return runtime_resident_error(.Transport, "extension sandbox fence is unavailable")
+    }
     let transferred_entry = std.mem.replace<Option<std.os.Fd>>(mut held_entry, .None)
     let .Some(entry) = transferred_entry else { return runtime_resident_error(.Transport, "extension entry is missing or unreadable") }
     let transferred = std.mem.replace<Option<std.os.Fd>>(mut guard, .None)
     match move transferred {
         .Some(guard_fd) => {
-            let resident = Resident.new(program, args, 10u64, .Some(move guard_fd), .Some(move entry))
+            let resident = Resident.new(fenced_program, fenced_args, 10u64, .Some(move guard_fd), .Some(move entry))
             (.Some(Resident.with_extension(move resident, id.clone())), .None)
         },
         .None => {
@@ -240,11 +258,12 @@ pub fn open_extension_resident(id: str, capability: str, approved: bool) -> (Opt
 
 pub fn call_extension_with_host(id: str, capability: str, operation: str, payload: str, timeout_ns: u64, host_context: ExtensionHostContext) -> (Option<Resident>, Option<harness.extension.Response>, Option<harness.extension.ClientError>) needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock } {
     let host_context = extension_host_context_pinned(host_context, extension_current_workspace(), id.clone())
+    let call_workspace = if !host_context.workspace.is_empty() { host_context.workspace.clone() } else { extension_current_workspace() }
     let host_json = std.json.encode<ExtensionHostContext>(host_context)
     if extension_host_call(id.clone(), capability.clone(), operation.clone(), payload.clone(), timeout_ns, false, host_json.clone()) is .Some(result) {
         return (.None, result.response, result.error)
     }
-    let (resident_opt, open_error) = open_extension_resident(id, capability.clone(), false)
+    let (resident_opt, open_error) = open_extension_resident(id, capability.clone(), false, call_workspace)
     let .Some(resident) = resident_opt else { return (.None, .None, open_error) }
     let outcome = Resident.call_host(move resident, capability.clone(), operation.clone(), payload.clone(), timeout_ns, host_json)
     let ResidentOutcome { resident, response, error } = move outcome
@@ -252,12 +271,12 @@ pub fn call_extension_with_host(id: str, capability: str, operation: str, payloa
 }
 
 pub fn call_extension_with_permission_in(workspace: str, id: str, capability: str, operation: str, payload: str, timeout_ns: u64, approved: bool) -> (Option<Resident>, Option<harness.extension.Response>, Option<harness.extension.ClientError>) needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock } {
-    let host_context = extension_host_context_for_request(workspace, id.clone(), payload.clone())
+    let host_context = extension_host_context_for_request(workspace.clone(), id.clone(), payload.clone())
     let host_json = std.json.encode<ExtensionHostContext>(host_context)
     if extension_host_call(id.clone(), capability.clone(), operation.clone(), payload.clone(), timeout_ns, approved, host_json.clone()) is .Some(result) {
         return (.None, result.response, result.error)
     }
-    let (resident_opt, open_error) = open_extension_resident(id, capability.clone(), approved)
+    let (resident_opt, open_error) = open_extension_resident(id, capability.clone(), approved, workspace)
     let .Some(resident) = resident_opt else { return (.None, .None, open_error) }
     let outcome = Resident.call_host(move resident, capability.clone(), operation.clone(), payload.clone(), timeout_ns, host_json)
     let ResidentOutcome { resident, response, error } = move outcome

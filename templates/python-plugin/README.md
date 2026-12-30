@@ -1,15 +1,20 @@
 # Python plugin template
 
 Copy this directory, rename the extension id, and keep the framed stdio loop
-intact. The sidecar uses the dependency-free Python SDK in `sdk/python`
-(`harness_ext`) and speaks protocol v3 while keeping the v1 hello envelope.
+intact. `index.py` is a self-contained, dependency-free Python 3 starter
+(standard library only, no SDK imports) with inline HNS1 framing/CRC32C. It
+speaks protocol v3 while keeping the v1 hello envelope. The optional Python SDK
+in `sdk/python` (`harness_ext`) remains available if you outgrow the inline
+starter.
 
-1. Update the SDK path in `index.py` if you move the starter outside this
-   checkout: the host copies the entry into its immutable extension directory,
-   so the installed entry must import `sdk/python` by absolute path (or vendor
-   `harness_ext.py` next to the entry). Rename `py-plugin-template` in
-   `index.py` and `manifest.json`.
-2. Make the entry executable and regenerate the manifest hash:
+The shipped `manifest.json` pins `index.py` with its real SHA-256, so the
+template is runnable as shipped. `harness extension init --language python`
+scaffolds an equivalent starter.
+
+1. Rename `py-plugin-template` in `index.py` and `manifest.json` and edit
+   `index.py`; no SDK path adjustment is needed because the entry has no SDK
+   dependency.
+2. Make sure the entry is executable and regenerate the manifest hash:
 
    ```sh
    chmod +x index.py
@@ -31,17 +36,11 @@ intact. The sidecar uses the dependency-free Python SDK in `sdk/python`
    harness extension hooks dispatch input '{"text":"deny"}' --json
    ```
 
-`harness extension init` currently scaffolds `ts` and `blood` starters; Python
-plugins start from this template and `sdk/python`. The starter implements an
-`echo_text` tool (using the current `(tool_call_id, params, signal, on_update,
-ctx)` execute signature and tool metadata), an `echo` command with static
-argument completions, and an `input` hook. Add `action` and `registry` to
-`capabilities` when calling `ctx.action.*`, `api.send_message(...)`,
-`api.exec(...)`, or `ctx.register_tool/register_command/register_provider/
-register_mcp_server/register_renderer/register_shortcut` (camelCase aliases
-also exist). Context helpers include `ctx.session_manager`,
-`ctx.model_registry`, `ctx.tools`, `ctx.execute_tool()`, dialog options
+The starter implements an `echo_text` tool (with tool metadata), an `echo`
+command, and an `input` hook (denying `{"text":"deny"}`). The Python SDK
+exposes the full context API (`ctx.session_manager`, `ctx.model_registry`,
+`ctx.tools`, `ctx.execute_tool()`, dialog options
 (`timeout_ms`/`blocked_kind`), and the newer UI/theme/autocomplete/terminal
-input helpers.
-See `sdk/python/README.md` and `docs/plugin-authoring.md` for the complete
-protocol v3 context, callback, and registry API.
+input helpers), plus `action` and `registry` callbacks when those capabilities
+are declared. See `sdk/python/README.md` and `docs/plugin-authoring.md` for the
+complete protocol v3 context, callback, and registry API.

@@ -42,6 +42,26 @@ def respond(request_id, payload="", ok=True, error="", version=2):
     send_json({"version": version, "id": request_id, "ok": ok, "payload": payload, "error": error, "protocol": version})
 
 
+def interactive_document(title, focus):
+    return {
+        "version": 1,
+        "kind": "dialog",
+        "id": "interactive",
+        "title": title,
+        "focus": focus,
+        "children": [
+            {
+                "kind": "list_item", "id": "item1", "text": "Row one", "value": "one",
+                "focusable": True, "selected": focus == "item1",
+            },
+            {
+                "kind": "list_item", "id": "item2", "text": "Row two", "value": "two",
+                "focusable": True, "selected": focus == "item2",
+            },
+        ],
+    }
+
+
 def ui_callback(operation, payload):
     NEXT_CALLBACK[0] += 1
     callback_id = NEXT_CALLBACK[0]
@@ -103,6 +123,66 @@ def handle(request):
             text = "ask:{} confirmed:{} value:{}".format(STATE["asked"], str(body.get("confirmed", False)).lower(), body.get("value", ""))
             respond(request_id, json.dumps({"action": "message", "text": text}, separators=(",", ":")), version=version)
             return
+        if name == "interactive":
+            STATE["interactive"] = 0
+            focus = "item1"
+            start = ui_callback("custom", json.dumps({
+                "document": interactive_document("INTERACTIVE 0", focus),
+                "interactive": True,
+                "timeout_ms": 15000,
+            }, separators=(",", ":")))
+            if start is None:
+                respond(request_id, "", ok=False, error="custom failed", version=version)
+                return
+            try:
+                started = json.loads(start.get("payload", "{}") or "{}")
+            except Exception:
+                started = {}
+            session = started.get("session", "")
+            if not session:
+                respond(request_id, "", ok=False, error="no interactive session", version=version)
+                return
+            seq = 0
+            last_key = ""
+            while True:
+                event_response = ui_callback("custom_event", json.dumps({
+                    "session": session, "seq": seq, "timeout_ms": 200,
+                }, separators=(",", ":")))
+                if event_response is None:
+                    respond(request_id, "", ok=False, error="event failed", version=version)
+                    return
+                try:
+                    event = json.loads(event_response.get("payload", "{}") or "{}")
+                except Exception:
+                    event = {}
+                kind = event.get("kind", "")
+                if kind == "timeout":
+                    continue
+                if kind in ("close", "cancelled"):
+                    break
+                seq += 1
+                if kind != "key":
+                    continue
+                key = event.get("key", "")
+                if event.get("focus"):
+                    focus = event.get("focus", focus)
+                last_key = key
+                STATE["interactive"] += 1
+                if key in ("escape", "q"):
+                    result = {"action": "submit", "value": "closed:" + str(STATE["interactive"]), "cancelled": False}
+                    ui_callback("custom_update", json.dumps({
+                        "session": session, "close": True, "result": result,
+                    }, separators=(",", ":")))
+                    text = "interactive:{} key:{} focus:{}".format(STATE["interactive"], last_key, focus)
+                    respond(request_id, json.dumps({"action": "message", "text": text}, separators=(",", ":")), version=version)
+                    return
+                title = "{} key:{} focus:{}".format(STATE["interactive"], key, focus)
+                ui_callback("custom_update", json.dumps({
+                    "session": session,
+                    "document": interactive_document(title, focus),
+                    "focus": focus,
+                    "close": False,
+                }, separators=(",", ":")))
         if name == "status":
             ok = STATE["bumps"] > 0
             respond(request_id, json.dumps({"action": "message", "text": "state:" + ("warm" if ok else "cold")}, separators=(",", ":")), version=version)

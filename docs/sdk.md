@@ -334,23 +334,30 @@ dialog/UI helpers (`ui_select_with_options` and siblings, `ui_get_editor_text`,
 setters, `ui_get_all_themes`/`get_theme`/`set_theme`, editor component
 get/set, `ui_add_autocomplete_provider`, `ui_on_terminal_input`, `ui_custom`).
 `registry_kind_allowed` accepts all eight registry kinds. `serve_main` and
-`Session.start` remain v1/v2-compatible. The authoring CLI
-(`harness extension init`, `manifest`, `dev`) scaffolds and validates API
-version 3 packages; see [plugin-authoring.md](plugin-authoring.md) and
+`Session.start` remain v1/v2-compatible; `serve_main_v3` is the protocol v3
+entry-point wrapper. The authoring CLI (`harness extension init`, `manifest`,
+`dev`) scaffolds and validates API version 3 packages (`init` supports `ts`,
+`python`, and `blood`); see [plugin-authoring.md](plugin-authoring.md) and
 [extensions.md](extensions.md) for the full v3 wire contract, action whitelist,
 dynamic registry kinds, hook semantics, and rich UI schema.
 
-Copyable starters:
+Copyable starters (runnable as shipped, with real pinned SHA-256 manifests):
 
-- `templates/blood-plugin/` — buildable `harness.plugin_template.main`
-  (`serve_v3`, tools/commands/hooks, manifest skeleton, README).
-- `templates/ts-plugin/` — Node ESM starter using the TypeScript SDK.
-- `templates/python-plugin/` — Python 3 starter using the Python SDK.
+- `templates/blood-plugin/` — buildable `harness.plugin_template.main` plus
+  prebuilt `bin/template-plugin` (`serve_main_v3`, tools/commands/hooks,
+  manifest, README).
+- `templates/ts-plugin/` — self-contained inline-framing Node ESM starter (no
+  SDK import; the TypeScript SDK remains available for custom entries).
+- `templates/python-plugin/` — self-contained inline-framing Python 3 starter
+  (no SDK import; `extension init --language python` scaffolds it).
 
 Conformance fixture data is recorded in `evidence/phase10/sdk-conformance.json`.
-Starter manifests carry a placeholder SHA-256 until you build the entry binary;
-regenerate it with `harness extension manifest --entry ... --id ...`
-(or replace it with the exact lowercase hex SHA-256) before installing.
+Template manifests pin the exact shipped entry bytes; regenerate a manifest
+after editing or rebuilding an entry with
+`harness extension manifest --entry ... --id ...`. `tests/template_manifests.py`
+checks zero-hash rejection, hash matches, self-contained runnability markers,
+live v3 exchanges, and SDK packaging (`npm pack --dry-run`, wheel/import
+surface).
 
 ## TypeScript / Node extension SDK
 
@@ -423,7 +430,10 @@ Exports include `encodeFrame`, `decodeFrame`, `FrameDecoder`, `crc32c`,
 declarations are in `sdk/typescript/index.d.ts`. The SDK self-test is
 `/usr/bin/node sdk/typescript/self-test.mjs`, the end-to-end CLI suite is
 `tests/typescript_sdk_integration.py`, and `templates/ts-plugin/` is the
-copyable starter.
+self-contained copyable starter. `sdk/typescript/package.json` declares
+`publishConfig`, repository metadata, and the packed `files` list (excluding
+the self-test); `tests/template_manifests.py` runs `npm pack --dry-run` when
+npm is available.
 
 Extras APIs (same wire contract as the Python SDK; see
 `sdk/typescript/README.md`):
@@ -530,8 +540,11 @@ executable entry with a `#!/usr/bin/env python3` shebang; the host's scrubbed
 
 The Python SDK self-test is `/usr/bin/python3 sdk/python/self-test.py`, the
 end-to-end CLI suite is `python3 tests/python_sdk_integration.py ./harness`,
-and `templates/python-plugin/` is the copyable starter (`harness extension init`
-itself scaffolds `ts` and `blood`).
+and `templates/python-plugin/` is the self-contained copyable starter;
+`harness extension init --language python` scaffolds the same shape.
+`sdk/python/pyproject.toml` carries build metadata for the `harness_ext`
+module, and `tests/template_manifests.py` checks the pyproject metadata, wheel
+build, and installed/repository import surfaces when pip is available.
 
 Extras APIs (snake_case with camelCase aliases; see
 `sdk/python/README.md`):

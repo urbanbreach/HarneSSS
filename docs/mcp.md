@@ -28,9 +28,19 @@ harness mcp templates SERVER [--json]
 harness mcp prompts SERVER [--json]
 harness mcp read-resource SERVER URI [--json]
 harness mcp instructions SERVER [--json]
+harness mcp add NAME --from-stdin
 harness mcp add NAME --transport stdio --command CMD [--arg A]... [--env K=V]... | --transport http --url URL [--header K:V]... [--timeout-ms N] [--protocol-version V] [--stateless] [--exposure MODE] [--tool-override PATTERN=MODE]...
 harness mcp remove|enable|disable|reconnect NAME
 ```
+
+`mcp add NAME --from-stdin` reads one strict JSON server object (maximum 64 KiB)
+from stdin using the user-level server schema (`transport`, `command`, `args`,
+`env`, `url`, `headers`, `enabled`, `timeout_ms`, `protocol_version`,
+`stateless`, `exposure`, `tool_overrides`, and OAuth fields), rejecting unknown
+or duplicate keys and never echoing secret values in diagnostics. It cannot be
+combined with other add flags. The legacy `--env`/`--header` flags remain
+supported but warn on stderr that their values are visible in process argv and
+advise `--from-stdin`.
 
 Transport behavior: bounded newline-framed stdio via fixed `/usr/bin/env`
 with configured env values passed through the child environment (not argv);
@@ -46,7 +56,8 @@ ignored, and instructions come from `server/discover`. `tools`,
 `resources`, `templates`, and `prompts` follow `nextCursor` across bounded
 pages (64 pages / 4096 items / 4 MiB; repeated cursors and oversized pages
 fail closed) and print the complete merged list without `nextCursor`. HTTP headers and negotiated session /
-protocol tokens are staged in a mode-0600 temporary header file passed to
+protocol tokens are staged in a mode-0600 temporary header file inside a unique
+mode-0700 directory under `TMPDIR`, passed to
 `/usr/bin/curl --header @path`; curl runs through `/usr/bin/env -i` with
 fixed environment, `--disable`, `--globoff`, `--noproxy`, `--max-redirs 0`,
 `--proto =https,http`, and bounded (8 MiB) response capture. Negotiated
@@ -74,7 +85,7 @@ RPC, ACP, and non-TUI calls never pass the flag and continue to answer
 elicitation with JSON-RPC error `-32001` (fail-closed). HTTP transports do not
 support interactive server-initiated elicitation and fail closed.
 
-## Current boundaries
+## Current coverage and residuals
 
 Runtime-exposed MCP tools/resources/instructions (including system-prompt
 injection of fetched instructions), Code Mode structured namespaces and
@@ -85,9 +96,19 @@ feeds the `/mcp` TUI menu with configured server name, transport, enabled
 state, effective exposure, timeout, protocol override, and source attribution
 (no secrets); the menu mirrors `/mcp` status rows and shows the ACP
 mcpServers refusal.
-`mcp add --env/--header` values are accepted on the invoking process argv as
-a convenience; put secrets in the mode-0600 user config or managed APIs when
-argv/history exposure matters.
+Server launch passes stdio environment secrets through the child process
+environment and HTTP headers/session values through a mode-0600 temporary file,
+never argv. `mcp add --from-stdin` keeps server secrets off argv; the legacy
+`mcp add --env/--header` flags still accept values on the invoking process argv
+as a documented residual (shell/history exposure) and warn on stderr. Put
+secrets in the mode-0600 user config or managed APIs when that matters.
+Temporary HTTP headers, OAuth bodies/headers, cloud auth/signing inputs, and
+truncated full MCP results use cryptographically random names in a unique
+mode-0700 directory under `TMPDIR` with mode-0600 files and fail closed on
+RNG/mkdir failure. Transient temp directories are removed on structured return
+(leaving same-user crash-residue windows); truncated full MCP results are
+explicitly retained so the truncation marker remains resolvable. Stdio servers
+run as trusted user executables outside the shell command fence.
 
 Exposure: server `exposure` defaults to `direct`; `tool_overrides` maps exact
 tool names or `*`/`?` globs to a mode. Exact matches win, otherwise the longest

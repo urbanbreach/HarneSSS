@@ -1,6 +1,6 @@
 # Platform support
 
-HarneSSS currently supports **Linux x86-64-v3 (glibc)** only. The baseline uses
+HarneSSS currently supports **Linux x86-64-v3** only. The baseline uses
 Linux descriptor-relative no-follow filesystem operations, process-group and
 signal cleanup, PTY handling, terminal discovery/capability detection, shell
 discovery, and fixed host tools `/usr/bin/curl`, `/usr/bin/sha256sum`, `/bin/sh`,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -213,8 +214,11 @@ def main() -> int:
             except Exception as error:  # pragma: no cover - diagnostic path
                 raise AssertionError(f"invalid JSON from {args}: {error}: {result.stdout[:400]!r}") from error
 
+        installed_sdk = root / "config" / "harness" / "extensions" / "py-v3" / "1.0.0" / "sdk" / "python"
+        installed_sdk.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(SDK_PYTHON, installed_sdk)
         entry = root / "py_entry.py"
-        entry.write_text(SIDECAR_TEMPLATE.format(sdk_dir=str(SDK_PYTHON)))
+        entry.write_text(SIDECAR_TEMPLATE.format(sdk_dir=str(installed_sdk)))
         entry.chmod(0o755)
         manifest_path = root / "manifest.json"
         generated = run(

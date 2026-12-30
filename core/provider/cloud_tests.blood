@@ -67,7 +67,7 @@ priv struct CloudRun {
     closed: ClosedSession
 }
 
-priv fn cloud_test_run(move config: ProviderConfig, messages: [Message]) -> CloudRun needs { std.sys.Process, std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+priv fn cloud_test_run(move config: ProviderConfig, messages: [Message]) -> CloudRun needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let session = ProviderSession.start(mut config, 0u64, messages)?
     let events = Vec.new<ModelEvent>()
     loop {
@@ -80,7 +80,7 @@ priv fn cloud_test_run(move config: ProviderConfig, messages: [Message]) -> Clou
     CloudRun { events, closed }
 }
 
-priv fn cloud_test_session_error(move config: ProviderConfig, messages: [Message]) -> str needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
+priv fn cloud_test_session_error(move config: ProviderConfig, messages: [Message]) -> str needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.os.Libc } {
     try {
         let _ = cloud_test_run(move config, messages)?
         ""
@@ -136,14 +136,14 @@ priv fn cloud_test_find(text: str, needle: str) -> u64 {
     found ?? std.u64.MAX
 }
 
-priv fn cloud_test_fake(move chunks: Vec<std.bytes.Bytes>, kind: WireKind) -> CloudRun needs { std.sys.Process, std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+priv fn cloud_test_fake(move chunks: Vec<std.bytes.Bytes>, kind: WireKind) -> CloudRun needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let turns = Vec.new<FakeTurn>()
     turns.push(FakeTurn { chunks })
     let config = ProviderConfig.fake_with_kind(move turns, kind)
     cloud_test_run(config, [])?
 }
 
-priv fn cloud_test_fake_rejected(move chunks: Vec<std.bytes.Bytes>, kind: WireKind) -> bool needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
+priv fn cloud_test_fake_rejected(move chunks: Vec<std.bytes.Bytes>, kind: WireKind) -> bool needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.os.Libc } {
     try {
         let _ = cloud_test_fake(move chunks, kind)?
         false
@@ -152,6 +152,72 @@ priv fn cloud_test_fake_rejected(move chunks: Vec<std.bytes.Bytes>, kind: WireKi
         std.Malformed { .. } => true,
         std.json.Bad { .. } => true,
     }
+}
+
+priv fn cloud_test_drive(mut config: ProviderConfig, messages: [Message]) -> CloudRun needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let session = ProviderSession.start(mut config, 0u64, messages)?
+    let events = Vec.new<ModelEvent>()
+    loop {
+        let (returned, event) = session.next()?
+        session = returned
+        if event is .Eof { break }
+        events.push(event)
+    }
+    let closed = session.close()?
+    CloudRun { events, closed }
+}
+
+priv fn cloud_test_exists(path: str) -> bool needs { std.sys.Fs } {
+    let exists: Option<bool> = try {
+        .Some(std.sys.Fs.exists(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    exists ?? false
+}
+
+priv fn cloud_test_count(root: str, needle: str) -> u64 needs { std.sys.Fs } {
+    let count = 0u64
+    let index = 1u64
+    loop {
+        let path = std.path.join(root, "req${index}.json")
+        let text_opt: Option<str> = try {
+            .Some(std.sys.Fs.read_text(path)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+            std.Malformed { .. } => .None,
+        }
+        let .Some(text) = text_opt else { break }
+        if text.contains(needle.clone()) { count += 1u64 }
+        index += 1u64
+    }
+    count
+}
+
+priv fn cloud_test_material_files(root: str, name: str, material: CloudAuthMaterial) -> (str, str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let auth_path = ""
+    if !material.header.is_empty() {
+        auth_path = std.path.join(root, "${name}.header")
+        cloud_test_write_private(auth_path.clone(), material.header.clone(), 384u32)?
+    }
+    let sign_path = ""
+    if !material.signing_config.is_empty() {
+        sign_path = std.path.join(root, "${name}.config")
+        cloud_test_write_private(sign_path.clone(), material.signing_config.clone(), 384u32)?
+    }
+    (auth_path, sign_path)
+}
+
+priv fn cloud_test_apply_material(config: ProviderConfig, signing_file: str, material: CloudAuthMaterial) -> ProviderConfig {
+    let next = config.clone()
+    next.signing_file = signing_file.clone()
+    next.cloud_source = material.source.clone()
+    next.cloud_expires_at = material.expires_at
+    next.cloud_refreshable = material.refreshable
+    next.cloud_direct_token = false
+    next.cloud_api_key = ""
+    next.timeout_ns = 5_000_000_000u64
+    next
 }
 
 priv fn cloud_test_clear_provider_env() needs { std.sys.Env.TestControl } {
@@ -605,4 +671,373 @@ test "Bedrock ambient auth resolves bearer profile keys ECS IRSA and region prec
         let direct = direct_opt ?? return
         assert direct.header == "Authorization: Bearer oauth-token\n"
     }
+}
+
+test "Google service account auth refreshes on expiry and skips refresh when far future" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.os.Libc } {
+        cloud_test_clear_provider_env()
+        let temp = std.r#test.TempDir.with_prefix("harness-google-sa-refresh")?
+        defer temp.close()?
+        let root = temp.path()
+        std.sys.Env.Test.set("HOME", root.clone())
+        let server = cloud_test_start(root.clone(), "rotating")?
+        let port = server.port
+        defer server.child.abort()
+        let token_uri = "http://127.0.0.1:${port}/token"
+        let adc_path = std.path.join(root.clone(), "adc.json")
+        let adc = "{\"type\":\"service_account\",\"client_email\":\"svc@example.invalid\",\"private_key\":${std.json.encode<str>(CLOUD_TEST_PRIVATE_KEY)},\"token_uri\":${std.json.encode<str>(token_uri.clone())},\"project_id\":\"proj-1\"}\n"
+        cloud_test_write_private(adc_path.clone(), adc, 384u32)?
+        std.sys.Env.Test.set("GOOGLE_APPLICATION_CREDENTIALS", adc_path)
+        let material_opt = resolve_google_auth("", false)
+        assert material_opt.is_some()
+        let material = material_opt ?? return
+        assert material.refreshable && material.expires_at > 0u64
+        assert material.header == "Authorization: Bearer ya29.test-token-1\n"
+        let (auth_path, sign_path) = cloud_test_material_files(root.clone(), "sa", material.clone())?
+        let base = "http://127.0.0.1:${port}/v1beta"
+        let config = ProviderConfig.google(move base, move auth_path, move "gemini-2.5-flash")
+        let config = cloud_test_apply_material(config, sign_path, material)
+        config.cloud_expires_at = 4_000_000_000u64
+        let old_auth = config.auth_file.clone()
+        let first = cloud_test_drive(mut config, [])?
+        assert first.closed.completed && first.closed.reason == "tool_calls"
+        assert config.auth_file == old_auth
+        assert cloud_test_count(root.clone(), "\"path\": \"/token\"") == 1u64
+        let second = cloud_test_drive(mut config, [])?
+        assert second.closed.completed
+        assert cloud_test_count(root.clone(), "\"path\": \"/token\"") == 1u64
+        assert cloud_test_count(root.clone(), ":streamGenerateContent") == 2u64
+        config.cloud_expires_at = 0u64
+        let third = cloud_test_drive(mut config, [])?
+        assert third.closed.completed
+        assert cloud_test_count(root.clone(), "\"path\": \"/token\"") == 2u64
+        assert cloud_test_count(root.clone(), ":streamGenerateContent") == 3u64
+        assert config.auth_file != old_auth
+        assert !cloud_test_exists(old_auth)
+        assert cloud_test_exists(config.auth_file.clone())
+        assert std.sys.Fs.read_text(config.auth_file.clone())? == "Authorization: Bearer ya29.test-token-2\n"
+        let first_provider = cloud_test_request(root.clone(), 2u64)?
+        let second_provider = cloud_test_request(root.clone(), 3u64)?
+        let third_provider = cloud_test_request(root.clone(), 5u64)?
+        assert first_provider.authorization == "Bearer ya29.test-token-1"
+        assert second_provider.authorization == "Bearer ya29.test-token-1"
+        assert third_provider.authorization == "Bearer ya29.test-token-2"
+    }
+}
+
+test "Google authorized user auth refreshes ambient tokens across requests" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.os.Libc } {
+        cloud_test_clear_provider_env()
+        let temp = std.r#test.TempDir.with_prefix("harness-google-user-refresh")?
+        defer temp.close()?
+        let root = temp.path()
+        std.sys.Env.Test.set("HOME", root.clone())
+        let server = cloud_test_start(root.clone(), "rotating")?
+        let port = server.port
+        defer server.child.abort()
+        let token_uri = "http://127.0.0.1:${port}/token"
+        let user_path = std.path.join(root.clone(), "user.json")
+        let user = "{\"type\":\"authorized_user\",\"client_id\":\"cid\",\"client_secret\":\"csecret\",\"refresh_token\":\"rtoken\",\"token_uri\":${std.json.encode<str>(token_uri.clone())}}\n"
+        cloud_test_write_private(user_path.clone(), user, 384u32)?
+        std.sys.Env.Test.set("GOOGLE_APPLICATION_CREDENTIALS", user_path)
+        let material_opt = resolve_google_auth("", false)
+        assert material_opt.is_some()
+        let material = material_opt ?? return
+        assert material.refreshable && material.expires_at > 0u64
+        assert material.header == "Authorization: Bearer ya29.test-token-1\n"
+        let (auth_path, sign_path) = cloud_test_material_files(root.clone(), "user", material.clone())?
+        let base = "http://127.0.0.1:${port}/v1beta"
+        let config = ProviderConfig.google(move base, move auth_path, move "gemini-2.5-flash")
+        let config = cloud_test_apply_material(config, sign_path, material)
+        config.cloud_expires_at = 4_000_000_000u64
+        let old_auth = config.auth_file.clone()
+        let first = cloud_test_drive(mut config, [])?
+        assert first.closed.completed && first.closed.reason == "tool_calls"
+        assert cloud_test_count(root.clone(), "\"path\": \"/token\"") == 1u64
+        config.cloud_expires_at = 0u64
+        let second = cloud_test_drive(mut config, [])?
+        assert second.closed.completed
+        assert cloud_test_count(root.clone(), "\"path\": \"/token\"") == 2u64
+        assert config.auth_file != old_auth
+        assert !cloud_test_exists(old_auth)
+        assert std.sys.Fs.read_text(config.auth_file.clone())? == "Authorization: Bearer ya29.test-token-2\n"
+        let first_provider = cloud_test_request(root.clone(), 2u64)?
+        let second_provider = cloud_test_request(root.clone(), 4u64)?
+        assert first_provider.authorization == "Bearer ya29.test-token-1"
+        assert second_provider.authorization == "Bearer ya29.test-token-2"
+    }
+}
+
+test "Google metadata auth refreshes ambient tokens across requests" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.os.Libc } {
+        cloud_test_clear_provider_env()
+        let temp = std.r#test.TempDir.with_prefix("harness-google-metadata-refresh")?
+        defer temp.close()?
+        let root = temp.path()
+        std.sys.Env.Test.set("HOME", root.clone())
+        let server = cloud_test_start(root.clone(), "rotating")?
+        let port = server.port
+        defer server.child.abort()
+        std.sys.Env.Test.set("GCE_METADATA_HOST", "127.0.0.1:${port}")
+        let material_opt = resolve_google_auth("", false)
+        assert material_opt.is_some()
+        let material = material_opt ?? return
+        assert material.refreshable && material.expires_at > 0u64
+        assert material.header == "Authorization: Bearer ya29.metadata-token-1\n"
+        let (auth_path, sign_path) = cloud_test_material_files(root.clone(), "meta", material.clone())?
+        let base = "http://127.0.0.1:${port}/v1beta"
+        let config = ProviderConfig.google(move base, move auth_path, move "gemini-2.5-flash")
+        let config = cloud_test_apply_material(config, sign_path, material)
+        config.cloud_expires_at = 4_000_000_000u64
+        let old_auth = config.auth_file.clone()
+        let first = cloud_test_drive(mut config, [])?
+        assert first.closed.completed && first.closed.reason == "tool_calls"
+        assert cloud_test_count(root.clone(), "computeMetadata") == 1u64
+        config.cloud_expires_at = 0u64
+        let second = cloud_test_drive(mut config, [])?
+        assert second.closed.completed
+        assert cloud_test_count(root.clone(), "computeMetadata") == 2u64
+        assert config.auth_file != old_auth
+        assert !cloud_test_exists(old_auth)
+        assert std.sys.Fs.read_text(config.auth_file.clone())? == "Authorization: Bearer ya29.metadata-token-2\n"
+        let first_provider = cloud_test_request(root.clone(), 2u64)?
+        let second_provider = cloud_test_request(root.clone(), 4u64)?
+        assert first_provider.authorization == "Bearer ya29.metadata-token-1"
+        assert second_provider.authorization == "Bearer ya29.metadata-token-2"
+    }
+}
+
+test "Google and Bedrock static credentials do not call token endpoints" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.os.Libc } {
+        cloud_test_clear_provider_env()
+        let temp = std.r#test.TempDir.with_prefix("harness-cloud-static")?
+        defer temp.close()?
+        let root = temp.path()
+        std.sys.Env.Test.set("HOME", root.clone())
+        let server = cloud_test_start(root.clone(), "success")?
+        let port = server.port
+        defer server.child.abort()
+        std.sys.Env.Test.set("GEMINI_API_KEY", "fixture-google-key")
+        let google_opt = resolve_google_auth("", false)
+        assert google_opt.is_some()
+        let google_material = google_opt ?? return
+        assert !google_material.refreshable && google_material.expires_at == 0u64
+        let (google_auth, google_sign) = cloud_test_material_files(root.clone(), "gkey", google_material.clone())?
+        let google_base = "http://127.0.0.1:${port}/v1beta"
+        let google_config = ProviderConfig.google(move google_base, move google_auth, move "gemini-2.5-flash")
+        let google_config = cloud_test_apply_material(google_config, google_sign, google_material)
+        assert cloud_test_drive(mut google_config, [])?.closed.completed
+        assert cloud_test_drive(mut google_config, [])?.closed.completed
+        assert cloud_test_count(root.clone(), "\"path\": \"/token\"") == 0u64
+        assert cloud_test_count(root.clone(), ":streamGenerateContent") == 2u64
+        std.sys.Env.Test.unset("GEMINI_API_KEY")
+
+        std.sys.Env.Test.set("AWS_REGION", "us-east-1")
+        std.sys.Env.Test.set("AWS_BEARER_TOKEN_BEDROCK", "fixture-bedrock-bearer")
+        let bearer_opt = resolve_bedrock_auth("us-east-1", "", false)
+        assert bearer_opt.is_some()
+        let bearer_material = bearer_opt ?? return
+        assert !bearer_material.refreshable && bearer_material.expires_at == 0u64
+        let (bearer_auth, bearer_sign) = cloud_test_material_files(root.clone(), "bbearer", bearer_material.clone())?
+        let bedrock_base = "http://127.0.0.1:${port}/bedrock"
+        let bearer_config = ProviderConfig.bedrock(move bedrock_base, move bearer_auth, move "anthropic.claude-3-5-sonnet")
+        let bearer_config = cloud_test_apply_material(bearer_config, bearer_sign, bearer_material)
+        assert cloud_test_drive(mut bearer_config, [])?.closed.completed
+        assert cloud_test_drive(mut bearer_config, [])?.closed.completed
+        std.sys.Env.Test.unset("AWS_BEARER_TOKEN_BEDROCK")
+
+        std.sys.Env.Test.set("AWS_ACCESS_KEY_ID", "AKPROFILE")
+        std.sys.Env.Test.set("AWS_SECRET_ACCESS_KEY", "profile-secret")
+        std.sys.Env.Test.set("AWS_SESSION_TOKEN", "profile-session")
+        let keys_opt = resolve_bedrock_auth("us-east-1", "", false)
+        assert keys_opt.is_some()
+        let keys_material = keys_opt ?? return
+        assert !keys_material.refreshable && keys_material.expires_at == 0u64
+        let (keys_auth, keys_sign) = cloud_test_material_files(root.clone(), "bkeys", keys_material.clone())?
+        let keys_base = "http://127.0.0.1:${port}/bedrock"
+        let keys_config = ProviderConfig.bedrock(move keys_base, move keys_auth, move "anthropic.claude-3-5-sonnet")
+        let keys_config = cloud_test_apply_material(keys_config, keys_sign, keys_material)
+        assert cloud_test_drive(mut keys_config, [])?.closed.completed
+        assert cloud_test_drive(mut keys_config, [])?.closed.completed
+        assert cloud_test_count(root.clone(), "\"path\": \"/creds\"") == 0u64
+        assert cloud_test_count(root.clone(), "\"path\": \"/sts\"") == 0u64
+        assert cloud_test_count(root.clone(), "/converse-stream") == 4u64
+    }
+}
+
+test "Bedrock STS auth refreshes signing files on expiry" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.os.Libc } {
+        cloud_test_clear_provider_env()
+        let temp = std.r#test.TempDir.with_prefix("harness-bedrock-sts-refresh")?
+        defer temp.close()?
+        let root = temp.path()
+        std.sys.Env.Test.set("HOME", root.clone())
+        let server = cloud_test_start(root.clone(), "rotating")?
+        let port = server.port
+        defer server.child.abort()
+        let identity = std.path.join(root.clone(), "identity.token")
+        cloud_test_write_private(identity.clone(), "web-identity-token\n", 384u32)?
+        std.sys.Env.Test.set("AWS_WEB_IDENTITY_TOKEN_FILE", identity)
+        std.sys.Env.Test.set("AWS_ROLE_ARN", "arn:aws:iam::123456789012:role/test")
+        std.sys.Env.Test.set("AWS_STS_ENDPOINT", "http://127.0.0.1:${port}/sts")
+        let material_opt = resolve_bedrock_auth("us-east-1", "", false)
+        assert material_opt.is_some()
+        let material = material_opt ?? return
+        assert material.refreshable && material.expires_at > 0u64
+        assert material.header == "x-amz-security-token: sts-session-token-1\n"
+        assert material.signing_config.contains("user = \"ASIASTS1:sts-secret\"")
+        let (auth_path, sign_path) = cloud_test_material_files(root.clone(), "sts", material.clone())?
+        let base = "http://127.0.0.1:${port}/bedrock"
+        let config = ProviderConfig.bedrock(move base, move auth_path, move "anthropic.claude-3-5-sonnet")
+        let config = cloud_test_apply_material(config, sign_path, material)
+        config.cloud_expires_at = 4_000_000_000u64
+        let old_auth = config.auth_file.clone()
+        let old_sign = config.signing_file.clone()
+        let first = cloud_test_drive(mut config, [])?
+        assert first.closed.completed && first.closed.reason == "tool_calls"
+        assert cloud_test_count(root.clone(), "\"path\": \"/sts\"") == 1u64
+        config.cloud_expires_at = 0u64
+        let second = cloud_test_drive(mut config, [])?
+        assert second.closed.completed
+        assert cloud_test_count(root.clone(), "\"path\": \"/sts\"") == 2u64
+        assert cloud_test_count(root.clone(), "/converse-stream") == 2u64
+        assert config.auth_file != old_auth && config.signing_file != old_sign
+        assert !cloud_test_exists(old_auth) && !cloud_test_exists(old_sign)
+        assert std.sys.Fs.read_text(config.auth_file.clone())? == "x-amz-security-token: sts-session-token-2\n"
+        assert std.sys.Fs.read_text(config.signing_file.clone())?.contains("user = \"ASIASTS2:sts-secret\"")
+        let first_provider = cloud_test_request(root.clone(), 2u64)?
+        let second_provider = cloud_test_request(root.clone(), 4u64)?
+        assert first_provider.authorization.contains("Credential=ASIASTS1/")
+        assert first_provider.x_amz_security_token == "sts-session-token-1"
+        assert second_provider.authorization.contains("Credential=ASIASTS2/")
+        assert second_provider.x_amz_security_token == "sts-session-token-2"
+    }
+}
+
+test "Bedrock container auth refreshes signing files on expiry" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.os.Libc } {
+        cloud_test_clear_provider_env()
+        let temp = std.r#test.TempDir.with_prefix("harness-bedrock-container-refresh")?
+        defer temp.close()?
+        let root = temp.path()
+        std.sys.Env.Test.set("HOME", root.clone())
+        let server = cloud_test_start(root.clone(), "rotating")?
+        let port = server.port
+        defer server.child.abort()
+        std.sys.Env.Test.set("AWS_CONTAINER_CREDENTIALS_FULL_URI", "http://127.0.0.1:${port}/creds")
+        std.sys.Env.Test.set("AWS_CONTAINER_AUTHORIZATION_TOKEN", "container-token")
+        let material_opt = resolve_bedrock_auth("us-east-1", "", false)
+        assert material_opt.is_some()
+        let material = material_opt ?? return
+        assert material.refreshable && material.expires_at > 0u64
+        assert material.header == "x-amz-security-token: ecs-session-token-1\n"
+        assert material.signing_config.contains("user = \"ASIAECS1:ecs-secret\"")
+        let (auth_path, sign_path) = cloud_test_material_files(root.clone(), "ecs", material.clone())?
+        let base = "http://127.0.0.1:${port}/bedrock"
+        let config = ProviderConfig.bedrock(move base, move auth_path, move "anthropic.claude-3-5-sonnet")
+        let config = cloud_test_apply_material(config, sign_path, material)
+        config.cloud_expires_at = 4_000_000_000u64
+        let old_auth = config.auth_file.clone()
+        let old_sign = config.signing_file.clone()
+        let first = cloud_test_drive(mut config, [])?
+        assert first.closed.completed && first.closed.reason == "tool_calls"
+        assert cloud_test_count(root.clone(), "\"path\": \"/creds\"") == 1u64
+        config.cloud_expires_at = 0u64
+        let second = cloud_test_drive(mut config, [])?
+        assert second.closed.completed
+        assert cloud_test_count(root.clone(), "\"path\": \"/creds\"") == 2u64
+        assert cloud_test_count(root.clone(), "/converse-stream") == 2u64
+        assert config.auth_file != old_auth && config.signing_file != old_sign
+        assert !cloud_test_exists(old_auth) && !cloud_test_exists(old_sign)
+        assert std.sys.Fs.read_text(config.auth_file.clone())? == "x-amz-security-token: ecs-session-token-2\n"
+        assert std.sys.Fs.read_text(config.signing_file.clone())?.contains("user = \"ASIAECS2:ecs-secret\"")
+        let first_provider = cloud_test_request(root.clone(), 2u64)?
+        let second_provider = cloud_test_request(root.clone(), 4u64)?
+        assert first_provider.authorization.contains("Credential=ASIAECS1/")
+        assert first_provider.x_amz_security_token == "ecs-session-token-1"
+        assert second_provider.authorization.contains("Credential=ASIAECS2/")
+        assert second_provider.x_amz_security_token == "ecs-session-token-2"
+    }
+}
+
+test "cloud refresh failure fails closed before provider request" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.os.Libc } {
+        cloud_test_clear_provider_env()
+        let temp = std.r#test.TempDir.with_prefix("harness-cloud-refresh-fail")?
+        defer temp.close()?
+        let root = temp.path()
+        std.sys.Env.Test.set("HOME", root.clone())
+        let server = cloud_test_start(root.clone(), "refreshfail")?
+        let port = server.port
+        defer server.child.abort()
+        let token_uri = "http://127.0.0.1:${port}/token"
+        let adc_path = std.path.join(root.clone(), "adc.json")
+        let adc = "{\"type\":\"service_account\",\"client_email\":\"svc@example.invalid\",\"private_key\":${std.json.encode<str>(CLOUD_TEST_PRIVATE_KEY)},\"token_uri\":${std.json.encode<str>(token_uri.clone())},\"project_id\":\"proj-1\"}\n"
+        cloud_test_write_private(adc_path.clone(), adc, 384u32)?
+        std.sys.Env.Test.set("GOOGLE_APPLICATION_CREDENTIALS", adc_path)
+        let material_opt = resolve_google_auth("", false)
+        assert material_opt.is_some()
+        let material = material_opt ?? return
+        assert material.refreshable && material.expires_at > 0u64
+        let (auth_path, sign_path) = cloud_test_material_files(root.clone(), "fail", material.clone())?
+        let google_base = "http://127.0.0.1:${port}/v1beta"
+        let google_config = ProviderConfig.google(move google_base, move auth_path, move "gemini-2.5-flash")
+        let google_config = cloud_test_apply_material(google_config, sign_path, material)
+        let google_detail = cloud_test_session_error(google_config, [])
+        assert google_detail.contains("cloud credential refresh failed")
+        assert cloud_test_count(root.clone(), "\"path\": \"/token\"") == 2u64
+        assert cloud_test_count(root.clone(), ":streamGenerateContent") == 0u64
+
+        std.sys.Env.Test.unset("GOOGLE_APPLICATION_CREDENTIALS")
+        std.sys.Env.Test.set("AWS_CONTAINER_CREDENTIALS_FULL_URI", "http://127.0.0.1:${port}/creds")
+        std.sys.Env.Test.set("AWS_CONTAINER_AUTHORIZATION_TOKEN", "container-token")
+        let bedrock_opt = resolve_bedrock_auth("us-east-1", "", false)
+        assert bedrock_opt.is_some()
+        let bedrock_material = bedrock_opt ?? return
+        assert bedrock_material.refreshable && bedrock_material.expires_at > 0u64
+        let (bedrock_auth, bedrock_sign) = cloud_test_material_files(root.clone(), "failb", bedrock_material.clone())?
+        let bedrock_base = "http://127.0.0.1:${port}/bedrock"
+        let bedrock_config = ProviderConfig.bedrock(move bedrock_base, move bedrock_auth, move "anthropic.claude-3-5-sonnet")
+        let bedrock_config = cloud_test_apply_material(bedrock_config, bedrock_sign, bedrock_material)
+        let bedrock_detail = cloud_test_session_error(bedrock_config, [])
+        assert bedrock_detail.contains("cloud credential refresh failed")
+        assert cloud_test_count(root.clone(), "\"path\": \"/creds\"") == 2u64
+        assert cloud_test_count(root.clone(), "/converse-stream") == 0u64
+    }
+}
+
+test "Bedrock Nova reasoning and guardrail encoder fields" {
+    let messages = [Message.new(.User, "hi")]
+    let nova = encode_bedrock_request_for_thinking("amazon.nova-2-lite-v1:0", 1024u64, messages, harness.tools.Capabilities.disabled(), "medium", "")?
+    assert nova.contains("\"additionalModelRequestFields\":{\"reasoningConfig\":{\"type\":\"enabled\",\"maxReasoningEffort\":\"medium\"}}")
+    assert !nova.contains("\"thinking\"")
+    let nova_high = encode_bedrock_request_for_thinking("us.amazon.nova-pro-v1:0", 1024u64, messages, harness.tools.Capabilities.disabled(), "high", "")?
+    assert nova_high.contains("\"reasoningConfig\":{\"type\":\"enabled\",\"maxReasoningEffort\":\"high\"}")
+    let nova_micro = encode_bedrock_request_for_thinking("amazon.nova-micro-v1:0", 1024u64, messages, harness.tools.Capabilities.disabled(), "high", "")?
+    assert !nova_micro.contains("additionalModelRequestFields")
+    let claude = encode_bedrock_request_for_thinking("anthropic.claude-3-5-sonnet", 2048u64, messages, harness.tools.Capabilities.disabled(), "medium", "")?
+    assert claude.contains("\"additionalModelRequestFields\":{\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":2048}}")
+    let titan = encode_bedrock_request_for_thinking("amazon.titan-text-premier-v1:0", 1024u64, messages, harness.tools.Capabilities.disabled(), "high", "")?
+    assert !titan.contains("additionalModelRequestFields")
+
+    let config = ProviderConfig.bedrock("http://127.0.0.1:9/bedrock", "", "amazon.nova-2-lite-v1:0")
+    config.max_tokens = 1024u64
+    config.thinking = "medium"
+    config.bedrock_guardrail_id = "gr-123"
+    config.bedrock_guardrail_version = "2"
+    let guarded = encode_bedrock_request_for_config(config, messages)?
+    assert guarded.contains("\"guardrailConfig\":{\"guardrailIdentifier\":\"gr-123\",\"guardrailVersion\":\"2\"}")
+    assert guarded.contains("\"reasoningConfig\":{\"type\":\"enabled\",\"maxReasoningEffort\":\"medium\"}")
+
+    let partial = ProviderConfig.bedrock("http://127.0.0.1:9/bedrock", "", "amazon.nova-2-lite-v1:0")
+    partial.bedrock_guardrail_id = "gr-123"
+    let rejected = try {
+        let _ = encode_bedrock_request_for_config(partial, messages)?
+        false
+    } catch {
+        std.sys.IoError { .. } => true,
+        std.Malformed { .. } => true,
+        std.json.Bad { .. } => true,
+    }
+    assert rejected
 }

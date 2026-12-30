@@ -1,6 +1,6 @@
 # Platform support
 
-HarneSSS currently claims **Linux x86-64-v3 (glibc)** as its supported runtime
+HarneSSS currently claims **Linux x86-64-v3** as its supported runtime
 platform. The baseline uses Linux descriptor-relative no-follow filesystem
 operations, process-group and signal cleanup, a POSIX PTY, fixed host tools,
 and `/usr/bin/env`.
@@ -44,7 +44,7 @@ verification host.
 
 | Target | Probe/configuration | Executed on host | Remaining gaps |
 |---|---|---|---|
-| Linux x86-64-v3 | Complete baseline probes | Yes: platform, process, PTY, shell, TUI, installer, self-update suites | Terminal image *rendering* in the TUI is not implemented in this slice; see below. |
+| Linux x86-64-v3 | Complete baseline probes | Yes: platform, process, PTY, shell, TUI, installer, self-update suites | None for the claimed Linux x86-64-v3 baseline. |
 | Linux arm64 | Pure classification, path, shell, cleanup, PTY, clipboard, graphics probes | No | No arm64 host/runner; no pinned arm64 Blood toolchain digest; release archive and clean-room install absent. Local cross-command compilation reaches the link step but fails without target CRT/libc (`crtbeginS.o`, `-lgcc`); see evidence. |
 | macOS arm64 | Pure classification plus macOS pbcopy/PTY/path probes | No | No macOS runner, toolchain digest, PTY/path suite execution, clean-room install, or release packaging. |
 | Windows x64 | Pure PowerShell/WSL shell config, Job Object, ConPTY, path rules, reserved-name handling | No | No Windows runner/toolchain digest. `core/tools/shell.blood` still invokes `/bin/sh`; PowerShell execution, job-object cancellation, reparse-point/reserved-name enforcement in file tools, Windows PTY input, and packaging are not wired/tested. |
@@ -75,17 +75,17 @@ reparse-point handling. These are configuration/probe outputs only: the
 current shell tool still uses the POSIX `/bin/sh` launcher, and Windows path
 and PTY tests have not run. Native Windows execution mode remains blocked.
 
-### Terminal image protocol gap (Linux x86-64 row)
+### Terminal image protocol support (Linux x86-64 row)
 
-The terminal capability probe now reports when the attached terminal advertises
-an inline image protocol and whether a multiplexer requires passthrough.
-Rendering remains open: the vendored `terminal` package pinned by
-`package.lock` provides terminal capabilities and frame encoding but no image
-protocol encoder, and `app/ui` owns TUI rendering but is outside this change
-slice. The TUI therefore still renders text content and image inputs as model
-data rather than inline terminal images. This row must not be marked complete
-for terminal image support until the UI layer consumes the probe and emits a
-bounded protocol payload with mux/SSH fallback tests.
+The terminal capability probe reports when the attached terminal advertises an
+inline image protocol and whether a multiplexer requires passthrough. The TUI
+host loop consumes that probe and emits bounded payloads through `app/ui/imageemit.blood`:
+kitty APC graphics (base64 chunks <=4096 bytes), iTerm2 inline OSC 1337 with
+cell geometry, and sixel from a bounded first-party PNG decoder and 3-3-2 palette
+quantizer. `HARNESS_IMAGE_PROTOCOL=apc|inline|sixel|none` and `/image` override
+selection; `/image clear` removes placement; auto-detected protocols refuse
+tmux/screen/mux passthrough unless explicitly overridden; malformed rasters and
+oversized payloads fail closed. Regular inline mode suppresses image emission.
 
 ## CI matrix
 

@@ -2289,6 +2289,110 @@ def extras_coverage_tests() -> None:
     check("action wait_ms is forwarded", json.loads(compact_callback["payload"])["wait_ms"] == 5000)
 
 
+def interactive_custom_tests() -> None:
+    def setup(api):
+        def probe(_args, ctx, meta=None):
+            holder = {}
+
+            def factory(event, _ctx=None, _opts=None):
+                state = {"count": 0}
+                event["requestRender"]()
+
+                def handle_input(key, _event=None):
+                    if key == "x":
+                        state["count"] += 1
+                    if key == "enter":
+                        holder["handler"]["close"]({"action": "submit", "value": "done", "cancelled": False})
+
+                handler = {
+                    "update": lambda _event: None,
+                    "invalidate": lambda: None,
+                    "render": lambda width=80: {
+                        "document": {
+                            "version": 1, "kind": "component", "id": "int", "title": "",
+                            "text": f"count:{state['count']}", "children": [],
+                        }
+                    },
+                    "handleInput": handle_input,
+                }
+                holder["handler"] = handler
+                return handler
+
+            result = ctx.ui.custom(factory, {"interactive": True, "timeout_ms": 2000})
+            renderer_result = ctx.ui.updateRenderer(
+                "tool", "read_file",
+                {"version": 1, "kind": "component", "id": "r-upd", "title": "", "text": "new tool", "children": []},
+            )
+            return {
+                "content": [{"type": "text", "text": json.dumps({"result": result, "rendererOk": renderer_result.get("ok")})}],
+                "isError": False,
+            }
+
+        api.register_tool({
+            "name": "probe",
+            "description": "Interactive custom probe",
+            "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
+            "execute": probe,
+        })
+
+    extension = define_extension(setup)
+    messages = [
+        {"version": PROTOCOL_V3, "id": 1, "capability": "tools", "operation": "call", "payload": json.dumps({"name": "probe", "arguments": {}})},
+        _callback_response(1, {"ok": True, "session": "sess-py"}),
+        _callback_response(2, {"ok": True}),
+        _callback_response(3, {"kind": "key", "key": "x", "focus": "in1"}),
+        _callback_response(4, {"ok": True}),
+        _callback_response(5, {"kind": "key", "key": "enter", "focus": "in1"}),
+        _callback_response(6, {"ok": True}),
+        _callback_response(7, {"ok": True}),
+    ]
+    _session, output = _run_scripted_session(extension, messages)
+    result_text = json.loads(_response_for(output, 1)["payload"])["content"][0]["text"]
+    result = json.loads(result_text)
+    check(
+        "interactive custom loop returns close result",
+        result["result"]["action"] == "submit"
+        and result["result"]["value"] == "done"
+        and result["result"]["cancelled"] is False
+        and result["rendererOk"] is True,
+    )
+    custom_calls = _callbacks_with(output, "ui", "custom")
+    custom_payload = json.loads(custom_calls[0]["payload"])
+    check(
+        "interactive custom payload advertises interactive document",
+        custom_payload.get("interactive") is True
+        and custom_payload.get("document", {}).get("id") == "int"
+        and custom_payload.get("timeout_ms") == 2000,
+    )
+    event_calls = [json.loads(item["payload"]) for item in _callbacks_with(output, "ui", "custom_event")]
+    check(
+        "interactive custom polls events with increasing seq",
+        len(event_calls) == 2
+        and event_calls[0]["session"] == "sess-py" and event_calls[0]["seq"] == 0
+        and event_calls[1]["session"] == "sess-py" and event_calls[1]["seq"] == 1
+        and event_calls[0]["timeout_ms"] == 200,
+    )
+    update_calls = [json.loads(item["payload"]) for item in _callbacks_with(output, "ui", "custom_update")]
+    check(
+        "interactive custom updates documents and closes with result",
+        len(update_calls) == 3
+        and update_calls[0]["session"] == "sess-py"
+        and update_calls[0]["document"]["text"] == "count:0"
+        and update_calls[1]["document"]["text"] == "count:1"
+        and update_calls[2].get("close") is True
+        and update_calls[2].get("result", {}).get("value") == "done",
+    )
+    renderer_calls = [json.loads(item["payload"]) for item in _callbacks_with(output, "ui", "renderer_update")]
+    check(
+        "updateRenderer forwards target name extension and document",
+        len(renderer_calls) == 1
+        and renderer_calls[0]["target"] == "tool"
+        and renderer_calls[0]["name"] == "read_file"
+        and renderer_calls[0]["document"]["id"] == "r-upd"
+        and renderer_calls[0]["document"]["text"] == "new tool",
+    )
+
+
 def main() -> int:
     framing_tests()
     hook_alias_tests()
@@ -2301,6 +2405,7 @@ def main() -> int:
     extras_coverage_tests()
     in_process_callback_tests()
     async_handler_tests()
+    interactive_custom_tests()
     child_process_tests()
     print(f"ok: {len(CHECKS)} Python SDK self-test checks")
     return 0

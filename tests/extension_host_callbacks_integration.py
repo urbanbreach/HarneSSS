@@ -54,7 +54,7 @@ def main() -> int:
             (root / name).mkdir()
         sidecar = root / "host-sidecar"
         sidecar.write_text(
-            f"#!{sys.executable}\n"
+            "#!/usr/bin/python3\n"
             "import json, sys\n"
             f"MAGIC = {MAGIC!r}\n"
             "DATA = sys.stdin.buffer\n"

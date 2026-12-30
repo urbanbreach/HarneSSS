@@ -1,8 +1,16 @@
 # Changelog
 
-## [Unreleased]
+## [0.1.0] - 2026-12-30
 
 ### Added
+
+- TUI customization parity: tri-state `fullscreenScrollbar` (`auto`/`always`/`hidden`) and `quietStartup` (`full`/`header`/`none`, legacy booleans accepted), `showHardwareCursor`, markdown/images toggles, launch-time `tuiMode` precedence, validated `shellPath`/`shellCommandPrefix`, OSC 11 background re-resolution for `system` and arbitrary `light/dark` theme pairs, and full-height inline `--regular` mode.
+- Interactive extension UI: session-based `custom_event`/`custom_update`/`renderer_update` bridge operations, key/mouse/paste/focus routing, overlay options, streaming markdown/tool renderer throttling, and TypeScript/Python/Blood SDK interactive `ctx.ui.custom` controllers and live renderer updates.
+- Extension DX: Python `extension init` starter, Blood `serve_main_v3`, checkout-relative Blood dependency scaffolding, expanded manifest CLI fields, self-contained runnable templates with real pinned hashes, bounded sidecar stderr diagnostics, and publishable SDK package metadata.
+- Extension security: optional publisher signatures verified through fixed-host OpenSSL with explicit `--trust-publisher`, `extension verify`, lock trust binding, and a permission-derived Landlock+seccomp sidecar fence.
+- Provider lifecycle: Google/Vertex and Bedrock cloud credential expiry tracking, pre-request refresh with single 401/403 retry, Bedrock Nova reasoning and guardrail configuration, and streaming/loopback coverage.
+- MCP secret safety: `mcp add --from-stdin`, legacy argv-secret warnings, and random mode-0700/mode-0600 private temp directories for MCP/OAuth/cloud/auth and truncated result files.
+- Release engineering: single-source binary/LOC caps, dynamic gate-status records, `scripts/update_release_pin.sh`, generated release metric blocks and consistency checks, GitHub artifact attestations, live-provider smoke, and an offline apples-to-apples coding-task benchmark suite.
 
 - Extension manifests accept API versions 1–3 with strict API-gated command/shortcut/hook/renderer validation; discovery supports conventional package `skills/`, `prompts/`, `themes/`, and `extensions/<id>/manifest.json` layouts, reference package resource filters (`[]`, `!`, `+`, `-`), `git:` source shorthand, package metadata (`keywords`, `preview`, `changelog_path`), settings-declared package reconciliation/changelog helpers, and startup warnings.
 - Extension tool descriptors now support label/prompt guidance, exposure (`direct`/`model-only`/`codemode`/`deferred`/`hidden`), namespace metadata and aliases, four annotation hints, `outputSchema`, `executionMode`, `defaultActive`, `reachesTools`, `constrainedSampling`, built-in overrides, strict registry validation, deferred `tool_search` discovery, `prepare_arguments`, structured result fields, and full metadata catalog output.
@@ -13,9 +21,6 @@
 - Code Mode adds catalog metadata/exposure/callable/deferred/namespace/prompt/output-schema/reaches fields, identifier-safe aliases, structured returns/errors, console/exit/`// @options` handling, result headers/console markers, richer `api`/search/describe, 60 s pending-namespace waits, nested call IDs `<parent>/<n>` with usage aggregation, model error shapes/non-chat aliases, and `codemode.mode` (`on`/`only`) and `codemode.inlineBudget` settings.
 - Skills add ancestor `.agents/skills` discovery, standalone `.md` skills, lenient frontmatter (`license`, `compatibility`, `metadata`, `allowed-tools`), and `enableSkillCommands` gating; themes add the `light/dark` pair setting and contrast-aware `system`/appearance selection.
 
-## [0.1.0] - 2026-12-26
-
-### Added
 
 - Built-in Stencil (OMP Pass) OAuth provider preset (`harness auth oauth login stencil`), `stencil` provider profile with bearer auth and per-family wire routing, and seeded Stencil chat models in the bundled catalog.
 - Bundled catalog expanded to the complete pinned reference snapshot: 1,980 base models across 44 providers plus 17 Stencil models, including classifier and image model types; built-in OAuth presets for Anthropic, OpenRouter, Radius, Kimi Coding, xAI, Meta, GitHub Copilot, and Google AI Ultra; TUI `/login` account-vs-API-key chooser.
@@ -24,7 +29,7 @@
 - Reference keybinding action IDs (all 90 recognized, flat and versioned formats), compatible settings parsing/merge (`defaultTools`, display, TUI mode, shell, thinking, scoped models, share destination), context discovery (`AGENTS.override.md`, `CLAUDE.md`, user agent directory, ancestors), and native clipboard fallback (Wayland/X11/Termux).
 - Extension hooks expanded to 53 canonical events, host-context callbacks (`context`, `session`, `model`, `tools`, `cwd`), and API v2 bidirectional callbacks/notifications/streaming wired through runtime calls.
 - `--prompt-template PATH` and `--skill PATH` explicit resource flags (repeatable, fail-closed).
-- Parity manifest distinguishes 123 locally verified complete rows from 7 external-only rows (macOS, Windows, Termux, hosted arm64/CI, registry publication); contracts verifier and executable parity surface inventory updated.
+- Parity manifest distinguishes 132 locally verified complete rows from 7 external-only rows (macOS, Windows, Termux, hosted arm64/CI, registry publication); contracts verifier and executable parity surface inventory updated.
 - `harness version [--json]`, `-v`, and `harness changelog [--json]` surfaces consistent with `--version`, `status --json`, and installer state.
 - `--agent-dir DIR` (and `HARNESS_AGENT_DIR`) to isolate configuration, extensions, packages, content, MCP state, and sessions under one directory.
 - Top-level `install SOURCE` package-source separation; installer flags remain the composition wizard and mixed invocations fail closed.

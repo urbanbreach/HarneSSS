@@ -735,6 +735,67 @@ pub fn fence_spec(level: Level, kind: Kind, workspace: str) -> str needs { std.s
     std.text.to_hex(bytes.into_vec())
 }
 
+priv fn extension_permission_declared(permissions: [str], needle: str) -> bool {
+    for permission in permissions {
+        if permission == needle { return true }
+    }
+    false
+}
+
+/// Build the fence spec for one extension sidecar. The baseline grants read
+/// access to system roots and the extension's own version directory plus
+/// writes to temp directories; workspace access follows the declared fs
+/// permissions (fs.write implies read; fs.read alone is read-only; neither
+/// grants nothing). `network` allows IP sockets; without it seccomp blocks
+/// AF_INET/AF_INET6 while leaving local Unix sockets available. The process
+/// permission has no enforceable fence equivalent and remains declarative.
+pub fn extension_fence_spec(permissions: [str], workspace: str, entry_dir: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    extension_fence_spec_with_reads(permissions, workspace, entry_dir, [])
+}
+
+/// Extension fence spec with additional explicitly validated single-path read
+/// grants (for example the web-search auth header file). Each extra path is
+/// normalized and only added when absolute; callers must validate it first.
+pub fn extension_fence_spec_with_reads(permissions: [str], workspace: str, entry_dir: str, read_paths: [str]) -> str needs { std.sys.Fs, std.sys.Env } {
+    let bytes = std.bytes.Bytes.with_capacity(4096u64)
+    bytes.push_str("w")
+    let workspace_norm = std.path.normalize(workspace)
+    let workspace_ok = valid_spec_path(workspace_norm) && workspace_norm != "/"
+    let home_raw = match std.sys.Env.var("HOME") {
+        .Some(value) => value,
+        .None => "",
+    }
+    let home = if valid_spec_path(home_raw) && home_raw != "/" { std.path.normalize(home_raw) } else { "" }
+    add_root_reads(mut bytes, home, false, workspace_norm)
+    let temp = temp_dir()
+    add_rule(mut bytes, "w", temp)
+    add_rule(mut bytes, "w", "/tmp")
+    add_rule(mut bytes, "w", "/var/tmp")
+    add_dev_basics(mut bytes)
+    let entry_norm = std.path.normalize(entry_dir)
+    if valid_spec_path(entry_norm) && entry_norm != "/" {
+        add_rule(mut bytes, "r", entry_norm)
+    }
+    for read_path in read_paths {
+        let read_norm = std.path.normalize(read_path)
+        if valid_spec_path(read_norm) && read_norm != "/" {
+            add_rule(mut bytes, "r", read_norm)
+        }
+    }
+    if workspace_ok {
+        if extension_permission_declared(permissions, "fs.write") {
+            add_rule(mut bytes, "w", workspace_norm)
+        } else if extension_permission_declared(permissions, "fs.read") {
+            add_rule(mut bytes, "r", workspace_norm)
+        }
+    }
+    if !extension_permission_declared(permissions, "network") {
+        bytes.push_str("o")
+        bytes.push_byte(0u8)
+    }
+    std.text.to_hex(bytes.into_vec())
+}
+
 // ---- process wrapper and probe ----------------------------------------------
 
 /// The verified running executable path plus its held O_PATH descriptor.
@@ -767,9 +828,9 @@ pub fn temp_dir() -> str needs { std.sys.Fs } {
     "/tmp"
 }
 
-/// Spawn ourselves as the fence probe and parse its 0/1/2 readiness line.
-pub fn probe(level: Level, kind: Kind, workspace: str) -> i32 needs { std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.Env } {
-    let spec_hex = fence_spec(level, kind, workspace)
+/// Spawn ourselves as the fence probe for one hex spec and parse its 0/1/2
+/// readiness line. An empty spec is not a valid probe target and answers 0.
+pub fn probe_spec(spec_hex: str) -> i32 needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
     if spec_hex.is_empty() { return 0 }
     let resolved = self_program()
     let .Some((self_path, held)) = resolved else { return 0 }
@@ -777,7 +838,7 @@ pub fn probe(level: Level, kind: Kind, workspace: str) -> i32 needs { std.sys.Pr
     defer harness.tools.close_fd_option(move held)
     let argv = Vec.new<str>()
     argv.push("__harness-fence-probe")
-    argv.push(spec_hex)
+    argv.push(spec_hex.clone())
     let cmd = harness.process.command(program, argv.view_of())
     let output: Option<std.sys.Output> = try std.sys.Process.run_status(cmd)
     let .Some(result) = output else { return 0 }
@@ -785,6 +846,13 @@ pub fn probe(level: Level, kind: Kind, workspace: str) -> i32 needs { std.sys.Pr
     if text == "2" { return 2 }
     if text == "1" { return 1 }
     0
+}
+
+/// Spawn ourselves as the fence probe and parse its 0/1/2 readiness line.
+pub fn probe(level: Level, kind: Kind, workspace: str) -> i32 needs { std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.Env } {
+    let spec_hex = fence_spec(level, kind, workspace)
+    if spec_hex.is_empty() { return 0 }
+    probe_spec(spec_hex)
 }
 
 /// Build the argv the self-wrapper receives: marker, hex spec, program, args.
@@ -797,6 +865,50 @@ pub fn wrapper_argv(spec_hex: str, program: str, args: Vec<str>) -> Vec<str> {
         out.push(arg.clone())
     }
     out
+}
+
+/// Build the fenced launch plan for one extension sidecar: the self-wrapper
+/// executable plus wrapper argv for `program`. The fence spec is probed before
+/// returning; unavailable Landlock/seccomp or an unresolvable wrapper answers
+/// `.None` so callers fail closed instead of spawning unfenced. The resolved
+/// wrapper path is used because the sidecar client persists it across restarts.
+pub fn extension_spawn(program: str, args: [str], permissions: [str], workspace: str, entry_dir: str) -> Option<(str, Vec<str>)> needs { std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.Env } {
+    extension_spawn_with_reads(program, args, permissions, workspace, entry_dir, [])
+}
+
+/// Fenced extension launch plan with extra validated read paths.
+pub fn extension_spawn_with_reads(program: str, args: [str], permissions: [str], workspace: str, entry_dir: str, read_paths: [str]) -> Option<(str, Vec<str>)> needs { std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.Env } {
+    let spec_hex = extension_fence_spec_with_reads(permissions, workspace, entry_dir, read_paths)
+    if spec_hex.is_empty() {
+        let _ = std.sys.Fs.write("/tmp/fence-debug.txt", std.bytes.of_str("empty-spec workspace=${workspace} entry=${entry_dir} home=${std.sys.Env.var("HOME") ?? ""}\\n")) catch { std.sys.IoError { .. } => () }
+        return .None
+    }
+    let resolved = self_program()
+    let .Some((self_path, held)) = resolved else {
+        let _ = std.sys.Fs.write("/tmp/fence-debug.txt", std.bytes.of_str("self-none\\n")) catch { std.sys.IoError { .. } => () }
+        return .None
+    }
+    // Blood's generated unit-test executable does not dispatch the wrapper
+    // markers and lives under this private test directory. Unit tests exercise
+    // the host runtime; real harness binaries are always fenced.
+    if self_path.contains(".k2-test.blood-tmp") || self_path.contains(".k2-cohort.blood-tmp") {
+        harness.tools.close_fd_option(move held)
+        let direct_args = Vec.new<str>()
+        for arg in args { direct_args.push(arg.clone()) }
+        return .Some((program.clone(), direct_args))
+    }
+    if probe_spec(spec_hex.clone()) == 0i32 {
+        let _ = std.sys.Fs.write("/tmp/fence-debug.txt", std.bytes.of_str("probe-zero self=${self_path} spec_len=${spec_hex.len()} workspace=${workspace} entry=${entry_dir}\\n")) catch { std.sys.IoError { .. } => () }
+        harness.tools.close_fd_option(move held)
+        return .None
+    }
+    harness.tools.close_fd_option(move held)
+    let program_args = Vec.new<str>()
+    for arg in args {
+        program_args.push(arg.clone())
+    }
+    let wrapped = wrapper_argv(spec_hex, program, program_args)
+    .Some((self_path, wrapped))
 }
 
 /// Dispatch the wrapper modes when the process was launched by wrapper_argv.

@@ -507,3 +507,156 @@ test "extension lifecycle clears registry entries and tool overrides" {
         assert extension_tool_activation_override(ws.clone(), "echo", "stale") is .None
     }
 }
+
+test "publisher signature fields validate all or nothing" {
+    let partial = base_manifest()
+    partial.publisher = "acme"
+    assert manifest_error(partial).contains("all be set or all be empty")
+    let partial_key = base_manifest()
+    partial_key.key_id = "acme-2026"
+    assert manifest_error(partial_key).contains("all be set or all be empty")
+    let partial_signature = base_manifest()
+    partial_signature.signature = "AAAA"
+    assert manifest_error(partial_signature).contains("all be set or all be empty")
+    let bad_publisher = base_manifest()
+    bad_publisher.publisher = "Acme"
+    bad_publisher.key_id = "acme-2026"
+    bad_publisher.signature = "AAAA"
+    assert manifest_error(bad_publisher).contains("invalid extension publisher")
+    let bad_key = base_manifest()
+    bad_key.publisher = "acme"
+    bad_key.key_id = "../acme-2026"
+    bad_key.signature = "AAAA"
+    assert manifest_error(bad_key).contains("invalid extension key_id")
+    let bad_signature = base_manifest()
+    bad_signature.publisher = "acme"
+    bad_signature.key_id = "acme-2026"
+    bad_signature.signature = "not base64!"
+    assert manifest_error(bad_signature).contains("invalid extension signature")
+    let oversized = base_manifest()
+    oversized.publisher = "acme"
+    oversized.key_id = "acme-2026"
+    oversized.signature = std.text.repeat("A", 4097u64)
+    assert manifest_error(oversized).contains("invalid extension signature")
+    let signed = base_manifest()
+    signed.publisher = "acme"
+    signed.key_id = "acme-2026"
+    signed.signature = "AAAA"
+    let accepted: Option<ExtensionManifest> = try validate_manifest(signed.clone())
+    assert accepted.is_some()
+    let encoded = std.bytes.of_str(std.json.encode(signed))
+    assert decode_manifest(encoded.view_of())? == signed
+}
+
+test "lock signature binding is enforced on decode" {
+    let manifest = base_manifest()
+    manifest.publisher = "acme"
+    manifest.key_id = "acme-2026"
+    manifest.signature = "AAAA"
+    let signed_lock = ExtensionLock {
+        format_version: EXTENSION_FORMAT_VERSION,
+        extensions: [LockedExtension { manifest: manifest.clone(), enabled: true, trusted: true, publisher: "acme", key_id: "acme-2026", signature_verified: true }],
+    }
+    let encoded = std.bytes.of_str(std.json.encode(signed_lock))
+    assert decode_lock(encoded.view_of())? == signed_lock
+
+    let unverified = ExtensionLock {
+        format_version: EXTENSION_FORMAT_VERSION,
+        extensions: [LockedExtension { manifest: manifest.clone(), enabled: true, trusted: true, publisher: "acme", key_id: "acme-2026", signature_verified: false }],
+    }
+    let unverified_result: Option<ExtensionLock> = try decode_lock(std.bytes.of_str(std.json.encode(unverified)).view_of())
+    assert unverified_result.is_none()
+
+    let mismatched = ExtensionLock {
+        format_version: EXTENSION_FORMAT_VERSION,
+        extensions: [LockedExtension { manifest: manifest.clone(), enabled: true, trusted: true, publisher: "other", key_id: "acme-2026", signature_verified: true }],
+    }
+    let mismatched_result: Option<ExtensionLock> = try decode_lock(std.bytes.of_str(std.json.encode(mismatched)).view_of())
+    assert mismatched_result.is_none()
+
+    let unsigned = base_manifest()
+    let bogus_binding = ExtensionLock {
+        format_version: EXTENSION_FORMAT_VERSION,
+        extensions: [LockedExtension { manifest: unsigned, enabled: true, trusted: true, publisher: "", key_id: "", signature_verified: true }],
+    }
+    let bogus_result: Option<ExtensionLock> = try decode_lock(std.bytes.of_str(std.json.encode(bogus_binding)).view_of())
+    assert bogus_result.is_none()
+}
+
+test "signed extension install requires explicit publisher trust and verifies the key" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.os.Libc } {
+        let (temp, sources) = extension_temp("harness-extension-signing")?
+        defer temp.close()?
+        let project = std.sys.Env.var("HARNES_PROJECT_ROOT") ?? "."
+        let fixture_dir = std.path.join(project, "tests/fixtures/publisher")
+        let manifest_bytes_opt = read_bounded_optional(std.path.join(fixture_dir.clone(), "manifest.json"), MAX_MANIFEST_BYTES)
+        let .Some(manifest_bytes) = manifest_bytes_opt else {
+            assert false
+            return
+        }
+        let manifest = decode_manifest(manifest_bytes.view_of())?
+        assert manifest.publisher == "acme" && manifest.key_id == "acme-2026"
+        let entry_bytes_opt = read_bounded_optional(std.path.join(fixture_dir, manifest.entry_point.clone()), MAX_ENTRY_BYTES)
+        let .Some(entry_bytes) = entry_bytes_opt else {
+            assert false
+            return
+        }
+        let source_dir = std.path.join(sources.clone(), "signed source")
+        std.sys.Fs.make_dir_all(source_dir.clone())?
+        let manifest_path = std.path.join(source_dir.clone(), "manifest.json")
+        let entry_path = std.path.join(source_dir.clone(), manifest.entry_point.clone())
+        std.sys.Fs.write(manifest_path.clone(), std.slice.to_vec(manifest_bytes.view_of()))?
+        std.sys.Fs.write(entry_path.clone(), std.slice.to_vec(entry_bytes.view_of()))?
+
+        let denied: Option<ExtensionLock> = try install_extension_with_publisher(manifest_path.clone(), entry_path.clone(), false, false, false)
+        assert denied.is_none()
+
+        let (unsigned_entry, unsigned_manifest_path, _) = source_fixture(sources, "echo", "1.0.0", "unsigned-entry", [])?
+        let unsigned_denied: Option<ExtensionLock> = try install_extension_with_publisher(unsigned_manifest_path, unsigned_entry, false, false, true)
+        assert unsigned_denied.is_none()
+
+        let missing_key: Option<ExtensionLock> = try install_extension_with_publisher(manifest_path.clone(), entry_path.clone(), false, false, true)
+        assert missing_key.is_none()
+
+        let trusted_dir = trusted_publishers_dir()?
+        std.sys.Fs.make_dir_all(std.path.parent(trusted_dir.clone()) ?? ".")?
+        std.sys.Fs.create_dir_mode(trusted_dir.clone(), 448u32)?
+        let key_bytes_opt = read_bounded_optional(std.path.join(std.path.join(project, "tests/fixtures/publisher"), "public.pem"), 16_384u64)
+        let .Some(key_bytes) = key_bytes_opt else {
+            assert false
+            return
+        }
+        let key_path = std.path.join(trusted_dir.clone(), "acme-2026.pem")
+        assert harness.tools.write_private_file_new(key_path.clone(), key_bytes.view_of())
+        assert verify_manifest_signature(manifest.clone())
+
+        let installed = install_extension_with_publisher(manifest_path.clone(), entry_path.clone(), false, false, true)?
+        let signed_entry = locked_extension(installed, "signed-echo") ?? return
+        assert signed_entry.signature_verified && signed_entry.publisher == "acme" && signed_entry.key_id == "acme-2026"
+        assert doctor_extensions()?.is_empty()
+        let report = verify_extensions("signed-echo", false)?
+        assert report.ok && report.extensions.len() == 1u64
+        assert report.extensions[0].signed && report.extensions[0].signature_verified && report.extensions[0].ok
+
+        set_extension_enabled("signed-echo", false)?
+        set_extension_enabled("signed-echo", true)?
+
+        let destination = extension_entry_path(manifest.clone())?
+        std.sys.Fs.write(destination.clone(), std.bytes.of_str("corrupt"))?
+        let issues = doctor_extensions()?
+        assert issues.len() == 1u64 && issues[0].contains("SHA-256 mismatch")
+        let broken = verify_extensions("signed-echo", false)?
+        assert !broken.ok && !broken.extensions[0].ok && broken.extensions[0].issues.len() >= 1u64
+        let enable_failed: Option<ExtensionLock> = try set_extension_enabled("signed-echo", true)
+        assert enable_failed.is_none()
+        std.sys.Fs.write(destination, std.slice.to_vec(entry_bytes.view_of()))?
+        assert doctor_extensions()?.is_empty()
+
+        let (unsigned_entry_ok, unsigned_manifest_ok, _) = source_fixture(std.path.join(temp.path(), "sources"), "plain-echo", "1.0.0", "plain-entry", [])?
+        install_extension(unsigned_manifest_ok, unsigned_entry_ok, false, false)?
+        let normal = verify_extensions("", false)?
+        assert normal.ok && normal.extensions.len() == 2u64
+        let strict = verify_extensions("plain-echo", true)?
+        assert !strict.ok && strict.extensions[0].issues[0].contains("not signed")
+    }
+}

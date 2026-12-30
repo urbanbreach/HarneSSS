@@ -8,8 +8,12 @@ case $bin in
     *) bin=$(CDPATH= cd -- "$(dirname -- "$bin")" && pwd -P)/$(basename -- "$bin") ;;
 esac
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/harnes-ask-test.XXXXXX")
-trap 'rm -rf "$tmp"' EXIT HUP INT TERM
+envroot=$(mktemp -d "${TMPDIR:-/tmp}/harnes-ask-env.XXXXXX")
+trap 'rm -rf "$tmp" "$envroot"' EXIT HUP INT TERM
 printf 'MIT\n' > "$tmp/LICENSE"
+mkdir -p "$envroot/home" "$envroot/config" "$envroot/state" "$envroot/data"
+export HOME="$envroot/home" XDG_CONFIG_HOME="$envroot/config" XDG_STATE_HOME="$envroot/state" XDG_DATA_HOME="$envroot/data"
+unset HARNESS_PROVIDER HARNESS_OPENAI_API_KEY HARNESS_OPENAI_MODEL HARNESS_OPENAI_BASE_URL HARNESS_ANTHROPIC_API_KEY HARNESS_ANTHROPIC_MODEL HARNESS_ANTHROPIC_BASE_URL HARNESS_RUNTIME_API_KEY HARNESS_AGENT_DIR
 
 set +e
 (cd "$tmp" && PWD="/not-the-workspace" "$bin" ask --json --fake inspect) > "$tmp/out" 2> "$tmp/err"

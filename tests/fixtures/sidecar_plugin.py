@@ -10,6 +10,11 @@ MAX_PAYLOAD = 64 * 1024 * 1024
 mode = sys.argv[1] if len(sys.argv) > 1 else "echo"
 PROTOCOL_MODES = {"protocol", "flaky", "wrong-id", "wrong-version", "malformed-call", "oversized-call", "stuck-call", "stuck-send", "bad-handshake"}
 
+if mode == "crash-marker":
+    sys.stderr.buffer.write(b"crash-marker: \x1b[31mboom\x1b[0m\x00\n")
+    sys.stderr.buffer.flush()
+    sys.exit(7)
+
 
 def crc32c(data):
     crc = 0xFFFFFFFF

@@ -81,8 +81,14 @@ def main() -> int:
     check("required phase16/17 evidence files exist", not missing_evidence, missing_evidence)
 
     parity_md = (project / "docs/parity.md").read_text()
+    expected_summary = (
+        f"{len(rows)} rows: {statuses.get('complete', 0)} `complete`, "
+        f"{statuses.get('in_progress', 0)} `in_progress`, "
+        f"{statuses.get('pending', 0)} `pending`, and "
+        f"{statuses.get('external', 0)} `external`"
+    )
     check("parity markdown summary reports complete plus external rows",
-          "139 rows: 132 `complete`, 0 `in_progress`, 0 `pending`, and 7 `external`" in parity_md)
+          expected_summary in parity_md, expected_summary)
     check("parity markdown mirrors every row id",
           all(f"`{row['id']}`" in parity_md for row in rows))
     check("parity markdown has no pending/in_progress row statuses",
@@ -105,7 +111,18 @@ def main() -> int:
 
     gate = json.loads((project / "evidence/phase17/release-gate/logs/gate-status.json").read_text())
     bad_gate = [name for name, record in gate.items() if record.get("returncode") != 0]
-    check("release gate records passing entries", len(gate) >= 60 and not bad_gate, {"count": len(gate), "bad": bad_gate})
+    passing_gate = len(gate) - len(bad_gate)
+    acceptance = json.loads((project / "evidence/phase17/release-acceptance.json").read_text())
+    acceptance_gate = acceptance.get("release_gate", {})
+    check("release gate records passing entries", len(gate) > 0 and not bad_gate,
+          {"count": len(gate), "bad": bad_gate})
+    check("acceptance release-gate record count matches gate-status exactly",
+          acceptance_gate.get("records_total") == len(gate)
+          and acceptance_gate.get("records_passed") == passing_gate
+          and acceptance_gate.get("returncode") == 0,
+          {"acceptance_total": acceptance_gate.get("records_total"),
+           "acceptance_passed": acceptance_gate.get("records_passed"),
+           "gate_total": len(gate), "gate_passed": passing_gate})
     startup = json.loads((project / "evidence/phase17/release-gate/startup/gates.json").read_text())
     check("startup gates pass", startup.get("ok") is True, startup.get("ok"))
     release_bundle = json.loads((project / "evidence/phase17/release-gate/release-bundle.json").read_text())
@@ -129,12 +146,26 @@ def main() -> int:
     clean = json.loads((project / "evidence/phase17/release-gate/clean-room/clean-room.json").read_text())
     check("clean-room proof passes", clean.get("ok") is True and len(clean.get("checks", [])) >= 50,
           {"ok": clean.get("ok"), "checks": len(clean.get("checks", []))})
-    acceptance = json.loads((project / "evidence/phase17/release-acceptance.json").read_text())
-    check("release acceptance record is present and records local gate plus external CI gap",
-          acceptance.get("release_gate", {}).get("returncode") == 0
-          and acceptance.get("ci_status", {}).get("hosted_ci_run") is False
-          and acceptance.get("publication", {}).get("published_to_github_releases") is False,
-          acceptance.get("ci_status"))
+    acceptance_lock = acceptance.get("release_lock", {})
+    check("acceptance release lock matches release.lock and release bundle",
+          acceptance_lock.get("archive") == lock.get("archive")
+          and acceptance_lock.get("bytes") == release_bundle.get("bytes")
+          and acceptance_lock.get("sha256") == lock.get("sha256")
+          and acceptance_lock.get("lock_sha256") == hashlib.sha256(
+              (project / "release.lock").read_bytes()).hexdigest(),
+          {"acceptance": acceptance_lock, "bundle": release_bundle, "lock": lock})
+    ci_status = acceptance.get("ci_status", {})
+    publication = acceptance.get("publication", {})
+    hosted_ci = ci_status.get("hosted_ci_run")
+    published = publication.get("published_to_github_releases")
+    check("release acceptance record supports local gate plus optional hosted CI/publication",
+          acceptance_gate.get("returncode") == 0
+          and isinstance(hosted_ci, bool)
+          and isinstance(published, bool)
+          and (hosted_ci or bool(ci_status.get("reason")))
+          and (published or bool(publication.get("reason"))),
+          {"hosted_ci_run": hosted_ci, "published": published,
+           "ci_reason": ci_status.get("reason"), "publication_reason": publication.get("reason")})
     report = {
         "ok": not failures,
         "rows": len(rows),

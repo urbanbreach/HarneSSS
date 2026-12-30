@@ -167,6 +167,9 @@ def run_ask_roundtrip(label: str, mode: str, ws_name: str, extra: dict[str, str]
         check(f"{label} done event", any(row.get("event") == "done" and row.get("text") == "Done" for row in rows), rows)
         records = requests(out)
         paths = [r["path"] for r in records]
+        check(f"{label} static credentials make no token calls",
+              not any(any(marker in path for marker in ("/token", "/sts", "/creds", "computeMetadata")) for path in paths),
+              paths)
         provider_reqs = [r for r in records if expected_path in r["path"]]
         check(f"{label} provider request count", len(provider_reqs) == 2, paths)
         check(f"{label} provider count", len(provider_reqs) == 2, paths)
@@ -199,6 +202,139 @@ def run_thinking_mode(label: str, mode: str, ws_name: str, extra: dict[str, str]
         check(f"{label} one provider request", len(records) == 1, len(records))
         if records:
             check(f"{label} thinking request field", expected_config_marker in records[0]["body"], records[0]["body"][:500])
+
+
+def write_google_adc(path: Path, port: int, kind: str) -> None:
+    if kind == "service_account":
+        payload = {
+            "type": "service_account",
+            "client_email": "svc@example.invalid",
+            "private_key": TEST_KEY.read_text(),
+            "token_uri": f"http://127.0.0.1:{port}/token",
+            "project_id": "proj-adc",
+        }
+    else:
+        payload = {
+            "type": "authorized_user",
+            "client_id": "cid",
+            "client_secret": "csecret",
+            "refresh_token": "rtoken",
+            "token_uri": f"http://127.0.0.1:{port}/token",
+        }
+    path.write_text(json.dumps(payload))
+
+
+def run_rotating_google(label: str, kind: str) -> None:
+    with tempfile.TemporaryDirectory(prefix=f"harness-cloud-int-{label} ") as raw_temp:
+        temp = Path(raw_temp)
+        ws = workspace(temp, f"ws-{label}")
+        with fixture_server(temp, "rotating", label) as (port, out):
+            adc = temp / "adc.json"
+            write_google_adc(adc, port, kind)
+            env = base_env(temp, google_env(port, GOOGLE_APPLICATION_CREDENTIALS=str(adc)))
+            result = ask(ws, env)
+            rows = events(result)
+            check(f"{label} exits 0", result.returncode == 0, (result.returncode, result.stdout, result.stderr))
+            check(f"{label} streams done", event_text(rows) == "ReadingDone", rows)
+            records = requests(out)
+            token_reqs = [r for r in records if r["path"] == "/token"]
+            provider_reqs = [r for r in records if ":streamGenerateContent" in r["path"]]
+            check(f"{label} token refresh calls", len(token_reqs) == 3, len(token_reqs))
+            check(f"{label} provider requests", len(provider_reqs) == 2, len(provider_reqs))
+            headers = [r["headers"]["authorization"] for r in provider_reqs]
+            check(f"{label} rotates tokens across requests",
+                  headers == ["Bearer ya29.test-token-2", "Bearer ya29.test-token-3"], headers)
+
+
+def run_rotating_metadata() -> None:
+    label = "google-metadata-rotating"
+    with tempfile.TemporaryDirectory(prefix=f"harness-cloud-int-{label} ") as raw_temp:
+        temp = Path(raw_temp)
+        ws = workspace(temp, f"ws-{label}")
+        with fixture_server(temp, "rotating", label) as (port, out):
+            env = base_env(temp, google_env(port, GCE_METADATA_HOST=f"127.0.0.1:{port}"))
+            result = ask(ws, env)
+            rows = events(result)
+            check(f"{label} exits 0", result.returncode == 0, (result.returncode, result.stdout, result.stderr))
+            check(f"{label} streams done", event_text(rows) == "ReadingDone", rows)
+            records = requests(out)
+            metadata_reqs = [r for r in records if "computeMetadata" in r["path"]]
+            provider_reqs = [r for r in records if ":streamGenerateContent" in r["path"]]
+            check(f"{label} metadata refresh calls", len(metadata_reqs) == 3, len(metadata_reqs))
+            check(f"{label} provider requests", len(provider_reqs) == 2, len(provider_reqs))
+            headers = [r["headers"]["authorization"] for r in provider_reqs]
+            check(f"{label} rotates tokens across requests",
+                  headers == ["Bearer ya29.metadata-token-2", "Bearer ya29.metadata-token-3"], headers)
+
+
+def run_rotating_bedrock(label: str, kind: str) -> None:
+    with tempfile.TemporaryDirectory(prefix=f"harness-cloud-int-{label} ") as raw_temp:
+        temp = Path(raw_temp)
+        ws = workspace(temp, f"ws-{label}")
+        with fixture_server(temp, "rotating", label) as (port, out):
+            extra = {"AWS_REGION": "us-east-1"}
+            if kind == "ecs":
+                extra["AWS_CONTAINER_CREDENTIALS_FULL_URI"] = f"http://127.0.0.1:{port}/creds"
+                extra["AWS_CONTAINER_AUTHORIZATION_TOKEN"] = "container-token"
+                cred_path = "/creds"
+                access_prefix = "ASIAECS"
+                token_prefix = "ecs-session-token"
+            else:
+                identity = temp / "identity.token"
+                identity.write_text("web-identity-token\n")
+                extra["AWS_WEB_IDENTITY_TOKEN_FILE"] = str(identity)
+                extra["AWS_ROLE_ARN"] = "arn:aws:iam::123456789012:role/test"
+                extra["AWS_STS_ENDPOINT"] = f"http://127.0.0.1:{port}/sts"
+                cred_path = "/sts"
+                access_prefix = "ASIASTS"
+                token_prefix = "sts-session-token"
+            env = base_env(temp, bedrock_env(port, "anthropic.claude-3-5-sonnet", **extra))
+            result = ask(ws, env)
+            rows = events(result)
+            check(f"{label} exits 0", result.returncode == 0, (result.returncode, result.stdout, result.stderr))
+            check(f"{label} streams done", event_text(rows) == "ReadingDone", rows)
+            records = requests(out)
+            cred_reqs = [r for r in records if r["path"] == cred_path]
+            provider_reqs = [r for r in records if "/converse-stream" in r["path"]]
+            check(f"{label} credential refresh calls", len(cred_reqs) == 3, len(cred_reqs))
+            check(f"{label} provider requests", len(provider_reqs) == 2, len(provider_reqs))
+            if len(provider_reqs) == 2:
+                first, second = provider_reqs
+                check(f"{label} rotates signing credentials across requests",
+                      f"Credential={access_prefix}2/" in first["headers"]["authorization"]
+                      and f"Credential={access_prefix}3/" in second["headers"]["authorization"],
+                      (first["headers"]["authorization"], second["headers"]["authorization"]))
+                check(f"{label} rotates session tokens across requests",
+                      first["headers"]["x_amz_security_token"] == f"{token_prefix}-2"
+                      and second["headers"]["x_amz_security_token"] == f"{token_prefix}-3",
+                      (first["headers"]["x_amz_security_token"], second["headers"]["x_amz_security_token"]))
+
+
+def run_refresh_fail(label: str, kind: str) -> None:
+    with tempfile.TemporaryDirectory(prefix=f"harness-cloud-int-{label} ") as raw_temp:
+        temp = Path(raw_temp)
+        ws = workspace(temp, f"ws-{label}")
+        with fixture_server(temp, "refreshfail", label) as (port, out):
+            if kind == "google":
+                adc = temp / "adc.json"
+                write_google_adc(adc, port, "service_account")
+                env = base_env(temp, google_env(port, GOOGLE_APPLICATION_CREDENTIALS=str(adc)))
+                token_path = "/token"
+                provider_marker = ":streamGenerateContent"
+            else:
+                env = base_env(temp, bedrock_env(
+                    port, "anthropic.claude-3-5-sonnet", AWS_REGION="us-east-1",
+                    AWS_CONTAINER_CREDENTIALS_FULL_URI=f"http://127.0.0.1:{port}/creds",
+                    AWS_CONTAINER_AUTHORIZATION_TOKEN="container-token"))
+                token_path = "/creds"
+                provider_marker = "/converse-stream"
+            result, combined = ask_combined(ws, env)
+            check_failure(f"{label} refresh failure fails closed", result, combined, "cloud credential refresh failed")
+            records = requests(out)
+            token_reqs = [r for r in records if r["path"] == token_path]
+            provider_reqs = [r for r in records if provider_marker in r["path"]]
+            check(f"{label} attempted one refresh", len(token_reqs) == 2, len(token_reqs))
+            check(f"{label} made no provider request", len(provider_reqs) == 0, len(provider_reqs))
 
 
 def main() -> int:
@@ -279,6 +415,10 @@ def main() -> int:
                 check("google adc bearer header", provider_reqs[0]["headers"]["authorization"] == "Bearer ya29.test-token", provider_reqs[0]["headers"])
                 check("google adc no api key", provider_reqs[0]["headers"]["x_goog_api_key"] == "", provider_reqs[0]["headers"])
 
+    run_rotating_google("google-sa-rotating", "service_account")
+    run_rotating_google("google-user-rotating", "authorized_user")
+    run_rotating_metadata()
+
     with tempfile.TemporaryDirectory(prefix="harness-cloud-int-bedrock-ecs ") as raw_temp:
         temp = Path(raw_temp)
         ws = workspace(temp, "ws-bedrock-ecs")
@@ -301,6 +441,9 @@ def main() -> int:
                 check("bedrock ecs sigv4 credential", first["headers"]["authorization"].startswith("AWS4-HMAC-SHA256 Credential=ASIAECS/"), first["headers"])
                 check("bedrock ecs sigv4 region", "/eu-west-1/bedrock/aws4_request" in first["headers"]["authorization"], first["headers"])
                 check("bedrock ecs session token", first["headers"]["x_amz_security_token"] == "ecs-session-token", first["headers"])
+
+    run_rotating_bedrock("bedrock-sts-rotating", "sts")
+    run_rotating_bedrock("bedrock-ecs-rotating", "ecs")
 
     run_thinking_mode(
         "google-thinking",
@@ -355,6 +498,9 @@ def main() -> int:
                                         AWS_BEARER_TOKEN_BEDROCK="fixture-key"))
         bad_region, combined = ask_combined(ws, env)
         check_failure("bedrock invalid region fails closed", bad_region, combined, "invalid AWS region")
+
+    run_refresh_fail("google-refreshfail", "google")
+    run_refresh_fail("bedrock-refreshfail", "ecs")
 
     if FAILURES:
         for failure in FAILURES:

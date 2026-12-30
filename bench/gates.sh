@@ -13,8 +13,15 @@ rm -f "$out/logs/gate-status.json" "$out/binary.json" "$out/loc.json" "$out/core
 rm -f "$out/startup/gates.json" "$out/startup/summary.json" "$out/contract-freeze.json"
 rm -rf "$out/clean-room"
 cd "$project"
+caps_file="$project/bench/caps.json"
+cap_harness=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["binary_bytes"]["harness"])' "$caps_file")
+cap_acp=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["binary_bytes"]["harness-acp"])' "$caps_file")
+cap_runtime=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["binary_bytes"]["harness-runtime"])' "$caps_file")
+loc_limit=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["loc_code_lines"])' "$caps_file")
 plugin_dir=$(mktemp -d "${TMPDIR:-/tmp}/harnes-gate-plugin.XXXXXX")
-trap 'rm -rf "$plugin_dir"' EXIT HUP INT TERM
+records=$(mktemp "${TMPDIR:-/tmp}/harnes-gate-records.XXXXXX")
+trap 'rm -rf "$plugin_dir" "$records"' EXIT HUP INT TERM
+run_count=0
 # Static musl release binaries remove dynamic-loader startup cost. The
 # pinned musl 1.2.6 sysroot is fetched/built once and reused; the manager is
 # intentionally glibc dynamic so the extension_integration LD_PRELOAD swap
@@ -22,16 +29,90 @@ trap 'rm -rf "$plugin_dir"' EXIT HUP INT TERM
 musl_root=${BLOOD_MUSL_SYSROOT:-"${XDG_CACHE_HOME:-${HOME:-/tmp}/.cache}/harness-musl-sysroot"}
 BLOOD_MUSL_SYSROOT=$(sh scripts/fetch_musl_sysroot.sh "$musl_root")
 export BLOOD_MUSL_SYSROOT
+evidence_for_run() {
+    case "$1" in
+        release-bundle) printf '%s' "$out/release-bundle.json" ;;
+        bootstrap-integration) printf '%s' "$out/bootstrap-integration.json" ;;
+        loc) printf '%s' "$out/loc.json" ;;
+        core-reachability) printf '%s' "$out/core-reachability.json" ;;
+        manager-build) printf '%s' "$out/manager-binary.json" ;;
+        runtime-build) printf '%s' "$out/runtime-binary.json" ;;
+        acp-build) printf '%s' "$out/acp-binary.json" ;;
+        bimg-build) printf '%s' "$out/bimg-binary.json" ;;
+        web-build) printf '%s' "$out/web-binary.json" ;;
+        echo-build) printf '%s' "$out/echo-binary.json" ;;
+        find-build) printf '%s' "$out/find-binary.json" ;;
+        find-fd-build) printf '%s' "$out/find-fd-binary.json" ;;
+        json-build) printf '%s' "$out/json-binary.json" ;;
+        json-jq-build) printf '%s' "$out/json-jq-binary.json" ;;
+        pick-build) printf '%s' "$out/pick-binary.json" ;;
+        pick-fzf-build) printf '%s' "$out/pick-fzf-binary.json" ;;
+        diff-build) printf '%s' "$out/diff-binary.json" ;;
+        runtime-integration) printf '%s' "$out/runtime-integration.json" ;;
+        capability-tools-integration) printf '%s' "$out/capability-tools-integration.json" ;;
+        installer-integration) printf '%s' "$out/installer-integration.json" ;;
+        acp-integration) printf '%s' "$out/acp-integration.json" ;;
+        external-acp-client) printf '%s' "$out/external-acp-client.json" ;;
+        web-conformance) printf '%s' "$out/web-conformance.json" ;;
+        web-modular) printf '%s' "$out/web-modular.json" ;;
+        web-benchmark) printf '%s' "$out/web-benchmark.json" ;;
+        search-conformance-core) printf '%s' "$out/search-core.json" ;;
+        search-conformance-native) printf '%s' "$out/search-native.json" ;;
+        search-modular) printf '%s' "$out/search-modular.json" ;;
+        search-benchmark) printf '%s' "$out/search-benchmark.json" ;;
+        search-ab) printf '%s' "$out/search-ab.json" ;;
+        find-conformance) printf '%s' "$out/find-conformance.json" ;;
+        find-modular) printf '%s' "$out/find-modular.json" ;;
+        find-benchmark) printf '%s' "$out/find-benchmark.json" ;;
+        json-conformance) printf '%s' "$out/json-conformance.json" ;;
+        json-modular) printf '%s' "$out/json-modular.json" ;;
+        json-sweep) printf '%s' "$out/json-sweep.json" ;;
+        json-benchmark) printf '%s' "$out/json-benchmark.json" ;;
+        pick-conformance) printf '%s' "$out/pick-conformance.json" ;;
+        pick-modular) printf '%s' "$out/pick-modular.json" ;;
+        pick-benchmark) printf '%s' "$out/pick-benchmark.json" ;;
+        diff-conformance) printf '%s' "$out/diff-conformance.json" ;;
+        diff-modular) printf '%s' "$out/diff-modular.json" ;;
+        diff-benchmark) printf '%s' "$out/diff-benchmark.json" ;;
+        startup) printf '%s' "$out/startup/gates.json" ;;
+        idle-rss) printf '%s' "$out/idle-rss.json" ;;
+        cold-cache) printf '%s' "$out/cold-cache.json" ;;
+        contract-freeze) printf '%s' "$out/contract-freeze.json" ;;
+        coding-agents) printf '%s' "$out/coding-agents.json" ;;
+        provider-live-smoke) printf '%s' "$out/live-provider-smoke.json" ;;
+        tui-host-pty) printf '%s' "$out/tui-host-frames/summary.json" ;;
+        clean-room) printf '%s' "$out/clean-room/clean-room.json" ;;
+        *) printf '' ;;
+    esac
+}
 run() {
     name=$1
     shift
-    if "$@" > "$out/logs/$name.log" 2>&1; then
-        printf 'ok: %s\n' "$name"
+    log="$out/logs/$name.log"
+    evidence=$(evidence_for_run "$name")
+    rc=0
+    if "$@" > "$log" 2>&1; then
+        rc=0
     else
         rc=$?
-        cat "$out/logs/$name.log" >&2
+    fi
+    run_count=$((run_count + 1))
+    python3 - "$records" "$name" "$rc" "$log" "$evidence" "$@" <<'PY'
+import json
+import sys
+
+records, name, rc, log, evidence, *command = sys.argv[1:]
+entry = {"command": command, "returncode": int(rc), "log": log}
+if evidence:
+    entry["evidence"] = evidence
+with open(records, "a", encoding="utf-8") as handle:
+    handle.write(json.dumps({name.replace("-", "_"): entry}, sort_keys=True) + "\n")
+PY
+    if [ "$rc" -ne 0 ]; then
+        cat "$log" >&2
         exit "$rc"
     fi
+    printf 'ok: %s\n' "$name"
 }
 run check blood check --all-errors
 run lint blood lint
@@ -68,6 +149,12 @@ if [ -z "$archive_name" ] || [ -z "$expected_sha" ]; then
     exit 1
 fi
 mkdir -p "$out/release"
+if [ "${HARNESS_UPDATE_RELEASE_PIN:-0}" = "1" ]; then
+    # Local release preparation: rebuild the deterministic archive from the
+    # freshly built binaries and update release.lock + Homebrew/AUR pins.
+    sh "$project/scripts/update_release_pin.sh" --archive "$out/release/$archive_name" >/dev/null
+    expected_sha=$(sed -n 's/^sha256=//p' release.lock)
+fi
 run release-bundle bench/release_bundle.sh "$out/release/$archive_name"
 actual_sha=$(sha256sum "$out/release/$archive_name" | cut -d' ' -f1)
 if [ "$actual_sha" != "$expected_sha" ]; then
@@ -84,16 +171,16 @@ manager_size=$(stat -c %s harness-manager)
 manager_sha=$(sha256sum harness-manager | cut -d' ' -f1)
 printf '{\n  "path": "harness-manager",\n  "size_bytes": %s,\n  "sha256": "%s",\n  "build_command": "blood build --lto full --opt z harness.manager.main -o harness-manager",\n  "blood_version": "%s"\n}\n' "$manager_size" "$manager_sha" "$version" > "$out/manager-binary.json"
 runtime_size=$(stat -c %s harness-runtime)
-# Ceilings re-baselined for the Blood 0.0.28 toolchain increment (launcher
-# 2.75 MiB, ACP 3.5 MiB, runtime 6.5 MiB; see docs/decisions.md).
-if [ "$runtime_size" -gt 6815744 ]; then
+# Ceilings come from bench/caps.json (launcher 2.75 MiB, ACP 3.5 MiB,
+# runtime 6.5 MiB; see docs/decisions.md).
+if [ "$runtime_size" -gt "$cap_runtime" ]; then
     printf 'runtime binary exceeds 6.5 MiB: %s bytes\n' "$runtime_size" >&2
     exit 1
 fi
 runtime_sha=$(sha256sum harness-runtime | cut -d' ' -f1)
 printf '{\n  "path": "harness-runtime",\n  "size_bytes": %s,\n  "sha256": "%s",\n  "build_command": "blood build --target x86_64-unknown-linux-musl --lto full --opt z harness.runtime.main -o harness-runtime",\n  "blood_version": "%s"\n}\n' "$runtime_size" "$runtime_sha" "$version" > "$out/runtime-binary.json"
 acp_size=$(stat -c %s harness-acp)
-if [ "$acp_size" -gt 3670016 ]; then
+if [ "$acp_size" -gt "$cap_acp" ]; then
     printf 'acp binary exceeds 3.5 MiB: %s bytes\n' "$acp_size" >&2
     exit 1
 fi
@@ -130,13 +217,13 @@ echo_size=$(stat -c %s harness-echo)
 echo_sha=$(sha256sum harness-echo | cut -d' ' -f1)
 printf '{\n  "path": "harness-echo",\n  "size_bytes": %s,\n  "sha256": "%s",\n  "build_command": "blood build --target x86_64-unknown-linux-musl --lto full --opt z harness.plugin_echo.main -o harness-echo",\n  "blood_version": "%s"\n}\n' "$echo_size" "$echo_sha" "$version" > "$out/echo-binary.json"
 size=$(stat -c %s harness)
-if [ "$size" -gt 2883584 ]; then
+if [ "$size" -gt "$cap_harness" ]; then
     printf 'core binary exceeds 2.75 MiB: %s bytes\n' "$size" >&2
     exit 1
 fi
 sha=$(sha256sum harness | cut -d' ' -f1)
 printf '{\n  "path": "harness",\n  "size_bytes": %s,\n  "sha256": "%s",\n  "build_command": "blood build --target x86_64-unknown-linux-musl --lto full --opt z harness.app.main -o harness",\n  "blood_version": "%s"\n}\n' "$size" "$sha" "$version" > "$out/binary.json"
-run loc env TOKEI="${TOKEI:-tokei}" python3 bench/loc.py --output "$out/loc.json" --max-code "${HARNESS_LOC_LIMIT:-190000}"
+run loc env TOKEI="${TOKEI:-tokei}" python3 bench/loc.py --output "$out/loc.json" --max-code "${HARNESS_LOC_LIMIT:-$loc_limit}"
 run core-reachability python3 tests/core_reachability.py ./harness --runtime ./harness-runtime --acp ./harness-acp --output "$out/core-reachability.json"
 {
     for file in bootstrap.sh bench/*.sh tests/*.sh; do sh -n "$file"; done
@@ -165,6 +252,15 @@ run typescript-sdk-self-test /usr/bin/node sdk/typescript/self-test.mjs
 run typescript-sdk-integration python3 tests/typescript_sdk_integration.py ./harness
 run python-sdk-self-test /usr/bin/python3 sdk/python/self-test.py
 run python-sdk-integration python3 tests/python_sdk_integration.py ./harness
+run template-manifests python3 tests/template_manifests.py
+run extension-fence-integration python3 tests/extension_fence_integration.py ./harness
+run coding-benchmark-smoke python3 tests/coding_benchmark_smoke.py
+run coding-agents python3 bench/compare_coding_agents.py --harness ./harness --out "$out/coding-agents.json"
+run provider-live-smoke python3 tests/provider_live_smoke.py ./harness --out "$out/live-provider-smoke.json"
+run provider-cloud-integration python3 tests/provider_cloud_integration.py ./harness
+run mcp-integration python3 tests/mcp_integration.py ./harness
+run tui-host-pty python3 tests/tui_phase15_host_pty.py --out "$out/tui-host-frames"
+run tui-extension-host-pty python3 tests/tui_phase15_extension_host_pty.py --runtime ./harness-runtime --manager ./harness-manager ./harness
 run codemode-integration python3 tests/codemode_integration.py ./harness-codemode ./harness-tool
 run codemode-pending-integration python3 tests/codemode_pending_integration.py ./harness-codemode
 run agent-benchmark-smoke python3 tests/agent_benchmark_smoke.py
@@ -223,95 +319,30 @@ run idle-rss python3 bench/idle_rss.py --harness ./harness --reps 30 --out "$out
 run cold-cache python3 bench/cold_cache.py --harness ./harness --project "$project" --reps 30 --out "$out/cold-cache.json"
 run contract-freeze python3 evidence/phase8/contract-freeze/verify-contracts-v2.py --output "$out/contract-freeze.json"
 run clean-room python3 evidence/phase7/clean-room/clean-room-proof.py --project "$project" --out "$out/clean-room"
-cat > "$out/logs/gate-status.json" <<EOF
-{
-  "check": {"command": ["blood", "check", "--all-errors"], "returncode": 0, "log": "$out/logs/check.log"},
-  "lint": {"command": ["blood", "lint"], "returncode": 0, "log": "$out/logs/lint.log"},
-  "test_debug": {"command": ["blood", "test", "--timeout", "20"], "returncode": 0, "log": "$out/logs/test-debug.log"},
-  "test_release": {"command": ["blood", "test", "--release", "--timeout", "20", "--skip-tag", "vm"], "returncode": 0, "log": "$out/logs/test-release.log"},
-  "extension_flags_tests": {"returncode": 0, "log": "$out/logs/extension-flags-tests.log"},
-  "extension_events_tests": {"returncode": 0, "log": "$out/logs/extension-events-tests.log"},
-  "extension_extras_ui_tests": {"returncode": 0, "log": "$out/logs/extension-extras-ui-tests.log"},
-  "build": {"command": ["blood", "build", "--target", "x86_64-unknown-linux-musl", "--lto", "full", "--opt", "z", "harness.app.main", "-o", "harness"], "returncode": 0, "log": "$out/logs/build.log"},
-  "release_bundle": {"returncode": 0, "log": "$out/logs/release-bundle.log", "evidence": "$out/release-bundle.json"},
-  "bootstrap_integration": {"returncode": 0, "log": "$out/logs/bootstrap-integration.log", "evidence": "$out/bootstrap-integration.json"},
-  "loc": {"command": ["python3", "bench/loc.py", "--output", "$out/loc.json", "--max-code", "${HARNESS_LOC_LIMIT:-190000}"], "returncode": 0, "log": "$out/logs/loc.log", "evidence": "$out/loc.json"},
-  "core_reachability": {"command": ["python3", "tests/core_reachability.py", "./harness", "--runtime", "./harness-runtime", "--acp", "./harness-acp", "--output", "$out/core-reachability.json"], "returncode": 0, "log": "$out/logs/core-reachability.log", "evidence": "$out/core-reachability.json"},
-  "manager_build": {"command": ["blood", "build", "--lto", "full", "--opt", "z", "harness.manager.main", "-o", "harness-manager"], "returncode": 0, "log": "$out/logs/manager-build.log", "evidence": "$out/manager-binary.json"},
-  "runtime_build": {"command": ["blood", "build", "--target", "x86_64-unknown-linux-musl", "--lto", "full", "--opt", "z", "harness.runtime.main", "-o", "harness-runtime"], "returncode": 0, "log": "$out/logs/runtime-build.log", "evidence": "$out/runtime-binary.json"},
-  "acp_build": {"command": ["blood", "build", "--target", "x86_64-unknown-linux-musl", "--lto", "full", "--opt", "z", "harness.acp.main", "-o", "harness-acp"], "returncode": 0, "log": "$out/logs/acp-build.log", "evidence": "$out/acp-binary.json"},
-  "bimg_build": {"command": ["blood", "build", "--target", "x86_64-unknown-linux-musl", "--lto", "full", "--opt", "z", "bimgcodec.main", "-o", "harness-bimg"], "returncode": 0, "log": "$out/logs/bimg-build.log", "evidence": "$out/bimg-binary.json"},
-  "rpc_build": {"command": ["blood", "build", "--target", "x86_64-unknown-linux-musl", "--lto", "full", "--opt", "z", "harness.rpcbox.main", "-o", "harness-rpc"], "returncode": 0, "log": "$out/logs/rpc-build.log"},
-  "codemode_build": {"command": ["blood", "build", "--target", "x86_64-unknown-linux-musl", "--lto", "full", "--opt", "z", "harness.codemode.main", "-o", "harness-codemode"], "returncode": 0, "log": "$out/logs/codemode-build.log"},
-  "tool_build": {"command": ["blood", "build", "--target", "x86_64-unknown-linux-musl", "--lto", "full", "--opt", "z", "harness.toolbox.main", "-o", "harness-tool"], "returncode": 0, "log": "$out/logs/tool-build.log"},
-  "tool_echo_build": {"command": ["blood", "build", "--target", "x86_64-unknown-linux-musl", "--lto", "full", "--opt", "z", "harness.plugin_tools.main", "-o", "harness-tool-echo"], "returncode": 0, "log": "$out/logs/tool-echo-build.log"},
-  "command_echo_build": {"command": ["blood", "build", "--target", "x86_64-unknown-linux-musl", "--lto", "full", "--opt", "z", "harness.plugin_commands.main", "-o", "harness-command-echo"], "returncode": 0, "log": "$out/logs/command-echo-build.log"},
-  "sdk_demo_build": {"command": ["blood", "build", "--target", "x86_64-unknown-linux-musl", "--lto", "full", "--opt", "z", "harness.sdk_demo.main", "-o", "harness-sdk-demo"], "returncode": 0, "log": "$out/logs/sdk-demo-build.log"},
-  "web_build": {"command": ["blood", "build", "--target", "x86_64-unknown-linux-musl", "--lto", "full", "--opt", "z", "harness.web_search.main", "-o", "harness-web-search"], "returncode": 0, "log": "$out/logs/web-build.log", "evidence": "$out/web-binary.json"},
-  "echo_build": {"command": ["blood", "build", "--target", "x86_64-unknown-linux-musl", "--lto", "full", "--opt", "z", "harness.plugin_echo.main", "-o", "harness-echo"], "returncode": 0, "log": "$out/logs/echo-build.log", "evidence": "$out/echo-binary.json"},
-  "native_build": {"command": ["blood", "build", "--lto", "full", "--opt", "z", "harness.native.main", "-o", "harness-native"], "returncode": 0, "log": "$out/logs/native-build.log"},
-  "find_build": {"command": ["blood", "build", "--target", "x86_64-unknown-linux-musl", "--lto", "full", "--opt", "z", "harness.find.main", "-o", "harness-find"], "returncode": 0, "log": "$out/logs/find-build.log", "evidence": "$out/find-binary.json"},
-  "find_fd_build": {"command": ["blood", "build", "--target", "x86_64-unknown-linux-musl", "--lto", "full", "--opt", "z", "harness.find_fd.main", "-o", "harness-find-fd"], "returncode": 0, "log": "$out/logs/find-fd-build.log", "evidence": "$out/find-fd-binary.json"},
-  "json_build": {"command": ["blood", "build", "--target", "x86_64-unknown-linux-musl", "--lto", "full", "--opt", "z", "harness.json.main", "-o", "harness-json"], "returncode": 0, "log": "$out/logs/json-build.log", "evidence": "$out/json-binary.json"},
-  "json_jq_build": {"command": ["blood", "build", "--target", "x86_64-unknown-linux-musl", "--lto", "full", "--opt", "z", "harness.json_jq.main", "-o", "harness-json-jq"], "returncode": 0, "log": "$out/logs/json-jq-build.log", "evidence": "$out/json-jq-binary.json"},
-  "pick_build": {"command": ["blood", "build", "--target", "x86_64-unknown-linux-musl", "--lto", "full", "--opt", "z", "harness.pick.main", "-o", "harness-pick"], "returncode": 0, "log": "$out/logs/pick-build.log", "evidence": "$out/pick-binary.json"},
-  "pick_fzf_build": {"command": ["blood", "build", "--target", "x86_64-unknown-linux-musl", "--lto", "full", "--opt", "z", "harness.pick_fzf.main", "-o", "harness-pick-fzf"], "returncode": 0, "log": "$out/logs/pick-fzf-build.log", "evidence": "$out/pick-fzf-binary.json"},
-  "diff_build": {"command": ["blood", "build", "--target", "x86_64-unknown-linux-musl", "--lto", "full", "--opt", "z", "harness.diff.main", "-o", "harness-diff"], "returncode": 0, "log": "$out/logs/diff-build.log", "evidence": "$out/diff-binary.json"},
-  "ask_integration": {"returncode": 0, "log": "$out/logs/ask-integration.log"},
-  "runtime_integration": {"returncode": 0, "log": "$out/logs/runtime-integration.log", "evidence": "$out/runtime-integration.json"},
-  "harness_integration": {"returncode": 0, "log": "$out/logs/harness-integration.log"},
-  "capability_tools_integration": {"returncode": 0, "log": "$out/logs/capability-tools-integration.log", "evidence": "$out/capability-tools-integration.json"},
-  "sandbox_integration": {"returncode": 0, "log": "$out/logs/sandbox-integration.log"},
-  "fleet_cli_integration": {"returncode": 0, "log": "$out/logs/fleet-cli-integration.log"},
-  "echo_plugin": {"returncode": 0, "log": "$out/logs/echo-plugin.log"},
-  "extension_integration": {"returncode": 0, "log": "$out/logs/extension-integration.log"},
-  "extension_v2_integration": {"returncode": 0, "log": "$out/logs/extension-v2-integration.log"},
-  "extension_commands_integration": {"returncode": 0, "log": "$out/logs/extension-commands-integration.log"},
-  "extension_shortcuts_integration": {"returncode": 0, "log": "$out/logs/extension-shortcuts-integration.log"},
-  "extension_phase10_integration": {"returncode": 0, "log": "$out/logs/extension-phase10-integration.log"},
-  "extension_host_callbacks_integration": {"returncode": 0, "log": "$out/logs/extension-host-callbacks-integration.log"},
-  "extension_persistent_integration": {"returncode": 0, "log": "$out/logs/extension-persistent-integration.log"},
-  "extension_v3_integration": {"returncode": 0, "log": "$out/logs/extension-v3-integration.log"},
-  "typescript_sdk_self_test": {"returncode": 0, "log": "$out/logs/typescript-sdk-self-test.log"},
-  "typescript_sdk_integration": {"returncode": 0, "log": "$out/logs/typescript-sdk-integration.log"},
-  "python_sdk_self_test": {"returncode": 0, "log": "$out/logs/python-sdk-self-test.log"},
-  "python_sdk_integration": {"returncode": 0, "log": "$out/logs/python-sdk-integration.log"},
-  "codemode_integration": {"returncode": 0, "log": "$out/logs/codemode-integration.log"},
-  "codemode_pending_integration": {"returncode": 0, "log": "$out/logs/codemode-pending-integration.log"},
-  "agent_benchmark_smoke": {"returncode": 0, "log": "$out/logs/agent-benchmark-smoke.log"},
-  "curated_artifacts": {"returncode": 0, "log": "$out/logs/curated-artifacts.log"},
-  "installer_integration": {"returncode": 0, "log": "$out/logs/installer-integration.log", "evidence": "$out/installer-integration.json"},
-  "content_integration": {"returncode": 0, "log": "$out/logs/content-integration.log"},
-  "content_runtime_integration": {"returncode": 0, "log": "$out/logs/content-runtime-integration.log"},
-  "acp_integration": {"returncode": 0, "log": "$out/logs/acp-integration.log", "evidence": "$out/acp-integration.json"},
-  "rpc_integration": {"returncode": 0, "log": "$out/logs/rpc-integration.log"},
-  "external_acp_client": {"returncode": 0, "log": "$out/logs/external-acp-client.log", "evidence": "$out/external-acp-client.json"},
-  "web_conformance": {"returncode": 0, "log": "$out/logs/web-conformance.log", "evidence": "$out/web-conformance.json"},
-  "web_modular": {"returncode": 0, "log": "$out/logs/web-modular.log", "evidence": "$out/web-modular.json"},
-  "web_benchmark": {"returncode": 0, "log": "$out/logs/web-benchmark.log", "evidence": "$out/web-benchmark.json"},
-  "search_conformance_core": {"returncode": 0, "log": "$out/logs/search-conformance-core.log", "evidence": "$out/search-core.json"},
-  "search_conformance_native": {"returncode": 0, "log": "$out/logs/search-conformance-native.log", "evidence": "$out/search-native.json"},
-  "search_modular": {"returncode": 0, "log": "$out/logs/search-modular.log", "evidence": "$out/search-modular.json"},
-  "search_benchmark": {"returncode": 0, "log": "$out/logs/search-benchmark.log", "evidence": "$out/search-benchmark.json"},
-  "search_ab": {"command": ["python3", "bench/search_ab.py", "$out/search-ab.json", "--baseline-dir", "${HARNESS_SEARCH_BASELINE_DIR:-}", "--current-dir", "$project", "--runs", "150", "--budget", "1.05"], "returncode": 0, "log": "$out/logs/search-ab.log", "evidence": "$out/search-ab.json"},
-  "find_conformance": {"returncode": 0, "log": "$out/logs/find-conformance.log", "evidence": "$out/find-conformance.json"},
-  "find_modular": {"returncode": 0, "log": "$out/logs/find-modular.log", "evidence": "$out/find-modular.json"},
-  "find_benchmark": {"returncode": 0, "log": "$out/logs/find-benchmark.log", "evidence": "$out/find-benchmark.json"},
-  "json_conformance": {"returncode": 0, "log": "$out/logs/json-conformance.log", "evidence": "$out/json-conformance.json"},
-  "json_modular": {"returncode": 0, "log": "$out/logs/json-modular.log", "evidence": "$out/json-modular.json"},
-  "json_sweep": {"returncode": 0, "log": "$out/logs/json-sweep.log", "evidence": "$out/json-sweep.json"},
-  "json_benchmark": {"returncode": 0, "log": "$out/logs/json-benchmark.log", "evidence": "$out/json-benchmark.json"},
-  "pick_conformance": {"returncode": 0, "log": "$out/logs/pick-conformance.log", "evidence": "$out/pick-conformance.json"},
-  "pick_modular": {"returncode": 0, "log": "$out/logs/pick-modular.log", "evidence": "$out/pick-modular.json"},
-  "pick_benchmark": {"returncode": 0, "log": "$out/logs/pick-benchmark.log", "evidence": "$out/pick-benchmark.json"},
-  "diff_conformance": {"returncode": 0, "log": "$out/logs/diff-conformance.log", "evidence": "$out/diff-conformance.json"},
-  "diff_modular": {"returncode": 0, "log": "$out/logs/diff-modular.log", "evidence": "$out/diff-modular.json"},
-  "diff_benchmark": {"returncode": 0, "log": "$out/logs/diff-benchmark.log", "evidence": "$out/diff-benchmark.json"},
-  "startup": {"returncode": 0, "log": "$out/logs/startup.log", "evidence": "$out/startup/gates.json"},
-  "idle_rss": {"returncode": 0, "log": "$out/logs/idle-rss.log", "evidence": "$out/idle-rss.json"},
-  "cold_cache": {"returncode": 0, "log": "$out/logs/cold-cache.log", "evidence": "$out/cold-cache.json"},
-  "contract_freeze": {"command": ["python3", "evidence/phase8/contract-freeze/verify-contracts-v2.py", "--output", "$out/contract-freeze.json"], "returncode": 0, "log": "$out/logs/contract-freeze.log", "evidence": "$out/contract-freeze.json"},
-  "clean_room": {"command": ["python3", "evidence/phase7/clean-room/clean-room-proof.py", "--project", "$project", "--out", "$out/clean-room"], "returncode": 0, "log": "$out/logs/clean-room.log", "evidence": "$out/clean-room/clean-room.json"}
-}
-EOF
+python3 - "$records" "$out/logs/gate-status.json" "$run_count" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+records_path, output_path, expected = sys.argv[1], sys.argv[2], int(sys.argv[3])
+entries = []
+seen = set()
+for line in Path(records_path).read_text(encoding="utf-8").splitlines():
+    if not line.strip():
+        continue
+    record = json.loads(line)
+    if len(record) != 1:
+        raise SystemExit(f"gate record must contain exactly one entry: {record!r}")
+    name, entry = next(iter(record.items()))
+    if name in seen:
+        raise SystemExit(f"duplicate gate record: {name}")
+    seen.add(name)
+    entries.append((name, entry))
+if expected <= 0 or len(entries) != expected:
+    raise SystemExit(f"gate-status record count mismatch: got {len(entries)} expected {expected}")
+failed = [name for name, entry in entries if entry.get("returncode") != 0]
+if failed:
+    raise SystemExit(f"gate records failed: {failed}")
+Path(output_path).write_text(json.dumps(dict(entries), indent=2) + "\n", encoding="utf-8")
+PY
 printf 'ok: all gates passed; evidence in %s\n' "$out"

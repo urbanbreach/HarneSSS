@@ -1,42 +1,46 @@
 # Blood plugin template
 
 Copy this directory into your plugin package, rename the namespace/id, and keep
-the framed stdin/stdout loop intact.
+the framed stdin/stdout loop intact. `main.blood` calls
+`harness.extension.serve_main_v3` (protocol v3) and answers `hello`,
+`tools/list`, `tools/call`, `commands/call`, and `hooks` through the
+lightweight `harness.sdk.ext` helpers (`sdk/ext/`). `package.blood` resolves
+`frame`, `extension`, and `sdk/ext` relative to this checkout.
 
-1. Build the entry binary with the pinned toolchain:
+The shipped `manifest.json` pins the prebuilt `bin/template-plugin` binary with
+its real SHA-256, so the template can be installed and exercised as shipped.
+
+1. Rebuild the entry binary after changing `main.blood`:
 
    ```sh
-   blood build --lto thin --opt 3 harness.plugin_template.main -o template-plugin-entry
+   blood build --lto thin --opt 3 harness.plugin_template.main -o bin/template-plugin
    ```
 
-2. Create an API version 3 manifest pinned to the exact entry binary bytes:
+2. Regenerate the API version 3 manifest pinned to the exact entry binary bytes:
 
    ```sh
    harness extension manifest \
-     --entry template-plugin-entry --id template-plugin --api-version 3 \
+     --entry bin/template-plugin --id template-plugin --api-version 3 \
      --capabilities tools,commands,hooks --commands echo --hooks input \
      --out manifest.json
    ```
 
-   `manifest.json` is a valid skeleton with a placeholder `sha256`; regenerate
-   it with the command above (or replace the placeholder with
-   `sha256sum template-plugin-entry`) before installing. The installer
-   independently verifies the hash.
+   `harness extension manifest` hashes `--entry` and validates the result; the
+   installer independently verifies the hash.
 3. Install and exercise it:
 
    ```sh
-   harness extension install manifest.json template-plugin-entry --json
+   harness extension install manifest.json bin/template-plugin --json
    harness extension call template-plugin tools list '{}' --json
    harness extension call template-plugin tools call '{"name":"echo_text","arguments":{"text":"hi"}}' --json
    harness extension call template-plugin commands call '{"name":"echo","arguments":"hi"}' --json
    harness extension hooks dispatch input '{"text":"hi"}' --json
    ```
 
-The template advertises protocol v3 via `harness.extension.serve_v3`, answers
-`hello`, `tools/list`, `tools/call`, `commands/call`, and `hooks`, and dogfoods
-the lightweight `harness.sdk.ext` helpers (`sdk/ext/`) for tool descriptors
-(including `tool_descriptor_with_metadata` label/exposure/namespace/annotation
-metadata), result envelopes (`tool_result_with_metadata` with
+The template advertises protocol v3 via `harness.extension.serve_main_v3` and
+dogfoods `harness.sdk.ext` tool descriptors (including
+`tool_descriptor_with_metadata` label/exposure/namespace/annotation metadata),
+result envelopes (`tool_result_with_metadata` with
 `structuredContent`/`details`/`usage`/`terminate`/`isError`), and command
 results. Stateless protocol-v2 sidecars can use `serve_v2`; protocol v1
 starters can keep `serve`/`serve_main`.

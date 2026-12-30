@@ -1,14 +1,19 @@
 # Providers and authentication
 
-`harness providers [--json]` lists the built-in catalog profiles (OpenAI,
-Anthropic, DeepSeek, Stencil (OMP Pass), OpenRouter, Groq, Cerebras, xAI,
-Mistral, Together, Fireworks, NVIDIA, Gemini-compatible, Moonshot, MiniMax,
-ZAI, Hugging Face, Baseten, AI Gateway, Zen, Radius, TypeSafe, Qwen, Kimi,
-Xiaomi, Azure OpenAI, Cloudflare Workers AI, Cloudflare AI Gateway, and
-loopback profiles for Ollama, LM Studio, llama.cpp, and vLLM). Each profile
-declares its wire adapter (`openai` or `anthropic`), default endpoint when
-known, primary API-key environment variable, and local/loopback flag. The `zen`
-profile requires an explicit base URL.
+`harness providers [--json]` is the authoritative list of built-in catalog
+profiles, including OpenAI, Anthropic, DeepSeek, Stencil (OMP Pass), OpenRouter,
+Groq, Cerebras, xAI, Mistral, Together, Fireworks, NVIDIA, Gemini-compatible,
+Google Generative Language, Google Vertex, AWS Bedrock, Moonshot, MiniMax, ZAI,
+Hugging Face, Baseten, AI Gateway, Zen, Radius, TypeSafe, Qwen, Kimi, Xiaomi,
+Azure OpenAI, Cloudflare Workers AI, Cloudflare AI Gateway, and loopback
+profiles for Ollama, LM Studio, llama.cpp, and vLLM, plus OAuth and
+subscription presets. Each profile declares its native wire adapter (`openai`
+Chat Completions, `anthropic` Messages, `responses` OpenAI Responses, `google`
+Generative Language, `vertex` Vertex AI, or `bedrock` Bedrock Converse), default
+endpoint when known, primary API-key environment variable, auth modes, and
+local/loopback flag. The `zen` profile requires an explicit base URL;
+`bedrock`/`amazon-bedrock` derive a regional endpoint from ambient AWS
+configuration.
 
 ## Configuration and credential precedence
 
@@ -25,6 +30,49 @@ closed. Credential headers live in mode-0600 files inside a mode-0700
 `api_key` values beginning with `!command` are resolved through `/bin/sh -c`
 with bounded output and fail-closed diagnostics; the command text stays in
 config, while only the resolved key is written to the private header file.
+
+## Native wire adapters
+
+The catalog selects one of six native wire adapters; `harness providers --json`
+reports the wire for each profile.
+
+- **OpenAI Chat Completions (`openai`)** — text/thinking streaming, multi-tool
+  calls, usage/cache fields, finish-reason normalization (`stop`, `length`,
+  `tool_calls`, `content_filter`, `error`, legacy `function_call`, and unknown
+  values fail closed), image data-URL content arrays, retries, timeouts,
+  cancellation, and request/response bounds. `compat` flags (developer role,
+  strict tool schemas, reasoning effort, usage streaming, max-token field,
+  thinking format, and `supportsFinishReason`) apply to request encoding and
+  stream completion.
+- **Anthropic Messages (`anthropic`)** — thinking blocks with signatures and
+  redacted thinking replay, `tool_use`/`tool_result`, base64 image sources,
+  cache read/write tokens, and stop-reason normalization.
+- **OpenAI Responses (`responses`)** — input items, flat tools,
+  namespace-preserving tool calls, reasoning effort, usage/cache tokens,
+  deferred handles, incomplete-length mapping, and error taxonomy. Custom
+  providers accept `openai-responses`/`azure-openai-responses`; the `azure` and
+  `openai-subscription` profiles use this wire.
+- **Google Generative Language (`google`)** and **Vertex AI (`vertex`)** —
+  `:streamGenerateContent?alt=sse` requests with `x-goog-api-key` or Google
+  ADC/service-account auth, tool round trips, thinking configuration, and SSE
+  event/usage normalization. Vertex resolves project/location from ambient
+  Google configuration and has dedicated `google-vertex`/`vertex` profiles.
+- **AWS Bedrock Converse (`bedrock`)** — Converse streaming requests and the
+  AWS binary event-stream decoder (system/text/image blocks,
+  `toolUse`/`toolResult`, reasoning replay, usage/cache, stop reasons,
+  exception/error frames, and SSE fallback). Ambient credential precedence is
+  `AWS_BEARER_TOKEN_BEDROCK`, web-identity/IRSA, ECS/EKS container credentials,
+  environment IAM keys, then shared credentials/config profiles; IAM and
+  temporary keys use curl SigV4 through a mode-0600 signing config. Region and
+  endpoint precedence are documented in `evidence/phase9/bedrock-converse.md`.
+
+Custom provider `api` values map `openai-completions`/`mistral-conversations`
+to `openai`, `anthropic-messages` to `anthropic`,
+`openai-responses`/`azure-openai-responses` to `responses`,
+`google-generative`/`google-generative-ai`/`google-genai`/`gemini`/
+`google-interactions` to `google`, `google-vertex`/`vertex`/`vertex-ai` to
+`vertex`, and `bedrock-converse`/`bedrock`/`aws-bedrock` to `bedrock`; other
+wire values fail closed.
 
 ## Auth CLI
 
@@ -134,6 +182,25 @@ auth.json account (refreshing if expired), custom-provider `models.json` apiKey,
 then provider environment/config fallback. API-key login and logout clear
 stored OAuth accounts.
 
+## Cloud and ambient credentials
+
+Google (`google`/`google-vertex`/`vertex`) credential precedence is
+`GOOGLE_API_KEY` then `GEMINI_API_KEY` (or explicit provider config), sent as
+`x-goog-api-key`, then Application Default Credentials:
+`GOOGLE_APPLICATION_CREDENTIALS` or the gcloud ADC file (service-account
+JWT-bearer exchange, authorized-user refresh, external-account token exchange),
+with GCE metadata used only when `GCE_METADATA_HOST` or `GCE_METADATA_IP` is
+configured. Bedrock uses the ambient AWS chain described above. All credential
+files use bounded no-follow reads, reject multiline/oversized values, and
+expose only non-secret source labels in diagnostics; resolvers live in
+`core/provider/ambient.blood` and `core/provider/cloud_auth.blood`, covered by
+`core/provider/ambient_tests.blood`, `core/provider/cloud_tests.blood`, and
+`tests/provider_cloud_integration.py`.
+
+Ambient cloud credentials are resolved when the provider loads at startup (see
+residual limitations); OAuth account tokens in `auth.json`, including
+workload-identity accounts, refresh automatically under `auth.lock`.
+
 ## Model catalog
 
 `harness models [--provider NAME] [--json]` lists bundled model metadata plus
@@ -173,9 +240,14 @@ image data-URL requests are supported. Custom entries override bundled entries b
 `harness models` or RPC.
 
 Custom providers declared in `models.json` (`providers.<id>.baseUrl`, `api`,
-`apiKey`) are selectable as `provider` in user config/env. `api` currently maps
-`openai-completions` to the OpenAI wire and `anthropic-messages` to the
-Anthropic wire; other wire values fail closed. `apiKey` supports literal
+`apiKey`) are selectable as `provider` in user config/env. `api` maps
+`openai-completions`/`mistral-conversations` to the OpenAI wire,
+`anthropic-messages` to the Anthropic wire,
+`openai-responses`/`azure-openai-responses` to Responses,
+`google-generative`/`google-generative-ai`/`google-genai`/`gemini`/
+`google-interactions` to Google, `google-vertex`/`vertex`/`vertex-ai` to Vertex,
+and `bedrock-converse`/`bedrock`/`aws-bedrock` to Bedrock; other wire values
+fail closed. `apiKey` supports literal
 values, `$NAME` / `${NAME}` environment interpolation, leading `!command`, and
 `$$` / `$!` literal escapes. Optional custom provider `headers` values use the
 same interpolation forms and are written with the auth line to a mode-0600
@@ -193,8 +265,36 @@ normalized by appending `/openai` when absent, mapping the model to
 `/deployments/<model>` unless a deployment path is already present, or using
 `/models` for Foundry `*.services.ai.azure.com` endpoints. `AZURE_OPENAI_API_VERSION`
 overrides the default `2024-10-21` and is sent as the `api-version` query
-parameter. Deployment names are restricted to letters, digits, `-`, `_`, and
-`.`.
+parameter. Deployment names are restricted to letters, digits, `-`, `_`, and `.`.
+
+## Overrides, compatibility flags, and multimodal content
+
+- **Catalog overrides:** `models.json` accepts top-level `modelOverrides`,
+  `imageModelOverrides`, and `classifierModelOverrides` objects that merge
+  fields into matching bundled/custom entries (unknown ids are ignored; invalid
+  shapes fail catalog loading closed). Model entries may overlay `baseUrl`,
+  `api`, and `headers`; custom providers support `authHeader` and header-only
+  auth. `apiKey` and header values resolve literals, `$NAME`/`${NAME}` env
+  interpolation, leading `!command` secret commands, and `$$`/`$!` escapes;
+  `Authorization`, `x-api-key`, `Content-Type`, and `Host` are reserved.
+- **Request compatibility:** model `compat` fields merge into runtime flags
+  for developer role, strict tool schemas, reasoning effort, usage streaming,
+  max-token field, thinking format, and missing finish-reason inference;
+  `maxTokens` maps to the provider field and `promptCache` maps to Anthropic
+  `cache_control.ttl`. `inputLimits.maxRequestBytes` fails closed before
+  transport when the encoded body is too large.
+- **Multimodal images:** `ImageBlock`/`Message.images` validate canonical
+  base64, PNG/JPEG/GIF/WebP MIME, 16 images per message, 6 MB per image, and
+  12 MB aggregate per message. OpenAI Chat Completions uses data-URL content
+  arrays, Anthropic uses base64 image sources, Responses uses `input_image`,
+  and Google/Bedrock encode native image blocks. Live starts reject image
+  requests when model metadata has `imageInput=false`. `inputLimits.images`
+  enforces per-message/per-request counts and resize bounds through the
+  first-party `bimg` package (20 MiB source cap, 32M pixel cap,
+  `maxWidth`/`maxHeight`/`maxBytes`/`jpegQuality`), retrying tighter resize
+  when the body exceeds `maxRequestBytes`; headless `ask`, JSON v2 `@file`
+  attachments, and `read_file` raster reads use the same path. TUI clipboard
+  paste/drag image entry is not part of this implementation.
 
 ## Dynamic discovery, virtual models, and task models
 
@@ -225,9 +325,31 @@ validated image-block responses with usage and cost. Catalog wrappers enforce
 model type and `imageInput` capability and fail closed for unknown models or
 unsupported image input.
 
-## Current boundaries
+## Residual limitations
 
-OAuth/subscription/device flows, workload identity,
-multi-account selection, native Responses/Google/Bedrock adapters, full
-parity-provider catalog coverage, multimodal image blocks, request-time compatibility flags/image resize enforcement, and model overrides
-remain parity work tracked in `docs/parity.md`.
+- **Ambient cloud token refresh:** Google ADC/Vertex and Bedrock ambient
+  credentials are re-resolved before each provider request when their recorded
+  expiry is within 300 seconds (or after a 401/403 single refresh retry);
+  rotated Google access tokens and Bedrock STS/ECS session credentials are
+  written to fresh private files and the previous files are removed. Static
+  API keys, IAM key pairs, and explicit bearer tokens are not refreshable and
+  report expiry zero. Stored OAuth accounts in `auth.json` refresh separately
+  under `auth.lock`; long-lived sessions still rely on that stored-token path
+  for subscription/OAuth providers.
+- **Bedrock coverage limits:** Claude `additionalModelRequestFields.thinking`
+  budgets and Nova `reasoningConfig` are injected; other model families omit
+  reasoning request fields. Guardrail configuration is emitted when
+  `HARNESS_BEDROCK_GUARDRAIL_ID` (and optional
+  `HARNESS_BEDROCK_GUARDRAIL_VERSION`) is set; citation/delta metadata blocks
+  beyond text, tool-use, and reasoning are not surfaced.
+- **Live validation scope:** automated coverage uses loopback/fake servers and
+  fixtures for every wire; manual live validation has exercised Stencil Cloud
+  DeepSeek Chat Completions and, via `tests/provider_live_smoke.py`, a
+  deterministic loopback smoke plus optional Stencil live smoke (see
+  `evidence/phase17/live-provider-smoke.json`). Native Anthropic Messages,
+  Responses, Google/Vertex, and Bedrock endpoints and the rest of the catalog
+  are covered by loopback fixtures/unit tests rather than live conformance
+  runs, and TLS verification is the host curl/OpenSSL default with no
+  independent TLS audit.
+- **Multimodal UI entry:** headless and tool image paths are implemented, but
+  TUI clipboard paste/drag image entry remains outside Phase 9 evidence.

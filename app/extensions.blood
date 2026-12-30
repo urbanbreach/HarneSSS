@@ -153,6 +153,9 @@ pub struct ExtensionManifest {
     pub shortcuts: Vec<ExtensionShortcutSpec> = []
     pub hooks: Vec<ExtensionHookSpec> = []
     pub renderers: Vec<ExtensionRendererSpec> = []
+    pub publisher: str = ""
+    pub key_id: str = ""
+    pub signature: str = ""
 }
 
 @derive(std.Json, Eq)
@@ -161,6 +164,27 @@ pub struct LockedExtension {
     pub manifest: ExtensionManifest
     pub enabled: bool
     pub trusted: bool
+    pub publisher: str = ""
+    pub key_id: str = ""
+    pub signature_verified: bool = false
+}
+
+@derive(std.Json)
+pub struct ExtensionVerifyRow {
+    pub id: str
+    pub version: str
+    pub signed: bool
+    pub publisher: str
+    pub key_id: str
+    pub signature_verified: bool
+    pub ok: bool
+    pub issues: Vec<str>
+}
+
+@derive(std.Json)
+pub struct ExtensionVerifyReport {
+    pub ok: bool
+    pub extensions: Vec<ExtensionVerifyRow>
 }
 
 @derive(std.Json, Eq)
@@ -170,7 +194,7 @@ pub struct ExtensionLock {
     pub extensions: Vec<LockedExtension>
 }
 
-priv fn valid_slug_chars(text: str, maximum: u64) -> bool {
+pub fn valid_slug_chars(text: str, maximum: u64) -> bool {
     if text.is_empty() || text.len() > maximum { return false }
     for scalar in text.chars() {
         let valid = (scalar >= 'a' && scalar <= 'z') || (scalar >= '0' && scalar <= '9') || scalar == '.' || scalar == '_' || scalar == '-'
@@ -478,6 +502,23 @@ pub fn validate_manifest(move manifest: ExtensionManifest) -> ExtensionManifest 
     if !valid_name(manifest.id) || !valid_name(manifest.version) || (manifest.api_version != harness.extension.API_VERSION && manifest.api_version != 2u64 && manifest.api_version != 3u64) {
         fail std.sys.io(std.sys.IoKind.Invalid, "invalid extension identity, version, or API version")
     }
+    let publisher_set = !manifest.publisher.is_empty()
+    let key_set = !manifest.key_id.is_empty()
+    let signature_set = !manifest.signature.is_empty()
+    if publisher_set || key_set || signature_set {
+        if !(publisher_set && key_set && signature_set) {
+            fail std.sys.io(std.sys.IoKind.Invalid, "extension publisher, key_id, and signature must all be set or all be empty")
+        }
+        if !valid_slug_chars(manifest.publisher.clone(), harness.app.MAX_PUBLISHER_SLUG) {
+            fail std.sys.io(std.sys.IoKind.Invalid, "invalid extension publisher")
+        }
+        if !valid_slug_chars(manifest.key_id.clone(), harness.app.MAX_KEY_ID_SLUG) {
+            fail std.sys.io(std.sys.IoKind.Invalid, "invalid extension key_id")
+        }
+        if !valid_signature_encoding(manifest.signature.clone()) {
+            fail std.sys.io(std.sys.IoKind.Invalid, "invalid extension signature")
+        }
+    }
     if !valid_entry_point(manifest.entry_point) || !valid_hash(manifest.sha256) {
         fail std.sys.io(std.sys.IoKind.Invalid, "invalid extension entry point or SHA-256")
     }
@@ -525,7 +566,16 @@ pub fn decode_lock(bytes: [u8]) -> ExtensionLock fails { std.sys.IoError, std.Ma
     let lock = std.json.decode<ExtensionLock>(std.text.from_utf8_slice(bytes)?)?
     if lock.format_version != EXTENSION_FORMAT_VERSION { fail std.sys.io(std.sys.IoKind.Invalid, "unsupported extension lock version") }
     for index in 0..lock.extensions.len() {
-        validate_manifest(lock.extensions[index].manifest.clone())?
+        let entry = lock.extensions[index]
+        validate_manifest(entry.manifest.clone())?
+        let signed = !entry.manifest.publisher.is_empty()
+        if signed {
+            if !entry.signature_verified || entry.publisher != entry.manifest.publisher || entry.key_id != entry.manifest.key_id {
+                fail std.sys.io(std.sys.IoKind.Invalid, "invalid extension lock signature binding")
+            }
+        } else if entry.signature_verified || !entry.publisher.is_empty() || !entry.key_id.is_empty() {
+            fail std.sys.io(std.sys.IoKind.Invalid, "invalid extension lock signature binding")
+        }
         for previous in 0..index {
             if lock.extensions[previous].manifest.id == lock.extensions[index].manifest.id { fail std.sys.io(std.sys.IoKind.Invalid, "duplicate locked extension") }
         }
@@ -589,8 +639,12 @@ pub fn release_extension_guard_option(move guard: Option<std.os.Fd>) needs { std
     }
 }
 
+pub fn extension_version_dir(manifest: ExtensionManifest) -> str needs { std.sys.Env } fails { std.sys.IoError } {
+    std.path.join(extension_root()?, std.path.join(manifest.id, manifest.version))
+}
+
 pub fn extension_entry_path(manifest: ExtensionManifest) -> str needs { std.sys.Env } fails { std.sys.IoError } {
-    let directory = std.path.join(extension_root()?, std.path.join(manifest.id, manifest.version))
+    let directory = extension_version_dir(manifest)?
     std.path.join(directory, manifest.entry_point)
 }
 
@@ -707,9 +761,13 @@ priv fn extension_file_state(path: str, expected: [u8], limit: u64) -> Extension
 }
 
 pub fn install_extension(manifest_path: str, entry_path: str, project: bool, trust_project: bool) -> ExtensionLock needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
+    install_extension_with_publisher(manifest_path, entry_path, project, trust_project, false)?
+}
+
+pub fn install_extension_with_publisher(manifest_path: str, entry_path: str, project: bool, trust_project: bool, trust_publisher: bool) -> ExtensionLock needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
     let guard = acquire_extension_guard(std.os.FlockMode.Exclusive)?
     defer release_extension_guard(move guard)
-    install_extension_unlocked(manifest_path, entry_path, project, trust_project)?
+    install_extension_unlocked(manifest_path, entry_path, project, trust_project, trust_publisher)?
 }
 
 /// Install exact in-memory manifest and entry snapshots. Unlike the pathname
@@ -719,29 +777,39 @@ pub fn install_extension(manifest_path: str, entry_path: str, project: bool, tru
 /// both slices before calling. Validation, trust, locking, and immutability are
 /// shared with install_extension.
 pub fn install_extension_bytes(manifest_bytes: [u8], entry_bytes: [u8], project: bool, trust_project: bool) -> ExtensionLock needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
+    install_extension_bytes_with_publisher(manifest_bytes, entry_bytes, project, trust_project, false)?
+}
+
+pub fn install_extension_bytes_with_publisher(manifest_bytes: [u8], entry_bytes: [u8], project: bool, trust_project: bool, trust_publisher: bool) -> ExtensionLock needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
     let guard = acquire_extension_guard(std.os.FlockMode.Exclusive)?
     defer release_extension_guard(move guard)
-    install_extension_bytes_unlocked(manifest_bytes, entry_bytes, project, trust_project)?
+    install_extension_bytes_unlocked(manifest_bytes, entry_bytes, project, trust_project, trust_publisher)?
 }
 
-priv fn install_extension_bytes_unlocked(manifest_bytes: [u8], entry_bytes: [u8], project: bool, trust_project: bool) -> ExtensionLock needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
+priv fn install_extension_bytes_unlocked(manifest_bytes: [u8], entry_bytes: [u8], project: bool, trust_project: bool, trust_publisher: bool) -> ExtensionLock needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
     if project && !trust_project { fail std.sys.io(std.sys.IoKind.Denied, "project extensions require explicit trust") }
     let manifest = decode_manifest_for_install(manifest_bytes)?
-    install_extension_snapshot_unlocked(manifest, manifest_bytes, entry_bytes, project, trust_project)?
+    install_extension_snapshot_unlocked(manifest, manifest_bytes, entry_bytes, project, trust_project, trust_publisher)?
 }
 
-priv fn install_extension_unlocked(manifest_path: str, entry_path: str, project: bool, trust_project: bool) -> ExtensionLock needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
+priv fn install_extension_unlocked(manifest_path: str, entry_path: str, project: bool, trust_project: bool, trust_publisher: bool) -> ExtensionLock needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
     if project && !trust_project { fail std.sys.io(std.sys.IoKind.Denied, "project extensions require explicit trust") }
     let manifest_bytes = std.sys.Fs.read_regular_bounded_nofollow(manifest_path, MAX_MANIFEST_BYTES)?
     let manifest = decode_manifest_for_install(manifest_bytes.view_of())?
     let entry = std.sys.Fs.read_regular_bounded_nofollow(entry_path, MAX_ENTRY_BYTES)?
     // Preserve the existing pathname API's canonical-manifest behavior.
     let encoded_manifest = std.text.into_bytes(std.json.encode(manifest))
-    install_extension_snapshot_unlocked(manifest, encoded_manifest.view_of(), entry.view_of(), project, trust_project)?
+    install_extension_snapshot_unlocked(manifest, encoded_manifest.view_of(), entry.view_of(), project, trust_project, trust_publisher)?
 }
 
-priv fn install_extension_snapshot_unlocked(manifest: ExtensionManifest, manifest_bytes: [u8], entry: [u8], project: bool, trust_project: bool) -> ExtensionLock needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
+priv fn install_extension_snapshot_unlocked(manifest: ExtensionManifest, manifest_bytes: [u8], entry: [u8], project: bool, trust_project: bool, trust_publisher: bool) -> ExtensionLock needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
     if manifest_bytes.len() > MAX_MANIFEST_BYTES || entry.len() > MAX_ENTRY_BYTES { fail std.sys.io(std.sys.IoKind.Invalid, "extension snapshot is oversized") }
+    let signed = !manifest.publisher.is_empty()
+    if signed && !trust_publisher { fail std.sys.io(std.sys.IoKind.Denied, "signed extension requires --trust-publisher") }
+    if !signed && trust_publisher { fail std.sys.io(std.sys.IoKind.Invalid, "unsigned extension cannot use --trust-publisher") }
+    if signed && !verify_manifest_signature(manifest.clone()) {
+        fail std.sys.io(std.sys.IoKind.Denied, "extension publisher signature verification failed")
+    }
     if extension_sha256(entry)? != manifest.sha256 { fail std.sys.io(std.sys.IoKind.Invalid, "extension SHA-256 mismatch") }
     let lock = load_lock()?
     check_dependencies(manifest, lock)?
@@ -775,7 +843,7 @@ priv fn install_extension_snapshot_unlocked(manifest: ExtensionManifest, manifes
         if current.manifest.version == manifest.version && current.manifest != manifest {
             fail std.sys.io(std.sys.IoKind.Exists, "immutable extension lock has different content")
         }
-        if current.manifest == manifest && current.enabled == enabled && current.trusted == trusted && matches {
+        if current.manifest == manifest && current.enabled == enabled && current.trusted == trusted && current.publisher == manifest.publisher && current.key_id == manifest.key_id && current.signature_verified == signed && matches {
             return lock
         }
     } else if matches {
@@ -789,7 +857,7 @@ priv fn install_extension_snapshot_unlocked(manifest: ExtensionManifest, manifes
         std.sys.Fs.make_dir_all(std.path.parent(destination_manifest) ?? ".")?
         write_private(destination_manifest, manifest_bytes, 384u32)?
     }
-    let updated = LockedExtension { manifest: manifest.clone(), enabled, trusted }
+    let updated = LockedExtension { manifest: manifest.clone(), enabled, trusted, publisher: manifest.publisher.clone(), key_id: manifest.key_id.clone(), signature_verified: signed }
     let extensions = Vec.new<LockedExtension>()
     for current in move lock.extensions {
         if current.manifest.id != updated.manifest.id { extensions.push(current) }
@@ -801,6 +869,10 @@ priv fn install_extension_snapshot_unlocked(manifest: ExtensionManifest, manifes
 }
 
 pub fn update_extension(manifest_path: str, entry_path: str, project: bool, trust_project: bool) -> ExtensionLock needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
+    update_extension_with_publisher(manifest_path, entry_path, project, trust_project, false)?
+}
+
+pub fn update_extension_with_publisher(manifest_path: str, entry_path: str, project: bool, trust_project: bool, trust_publisher: bool) -> ExtensionLock needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
     let guard = acquire_extension_guard(std.os.FlockMode.Exclusive)?
     defer release_extension_guard(move guard)
     let manifest_bytes = std.sys.Fs.read_regular_bounded_nofollow(manifest_path, MAX_MANIFEST_BYTES)?
@@ -814,18 +886,22 @@ pub fn update_extension(manifest_path: str, entry_path: str, project: bool, trus
     // owned and must not be changed through this pathname compatibility API.
     let encoded_manifest = std.text.into_bytes(std.json.encode(manifest))
     let extension_id = manifest.id.clone()
-    let updated = install_extension_snapshot_unlocked(manifest, encoded_manifest.view_of(), entry_bytes.view_of(), project, trust_project)?
+    let updated = install_extension_snapshot_unlocked(manifest, encoded_manifest.view_of(), entry_bytes.view_of(), project, trust_project, trust_publisher)?
     let _ = extension_registry_clear_extension_all(extension_id)
     updated
 }
 
-pub fn set_extension_enabled(id: str, enabled: bool) -> ExtensionLock needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+pub fn set_extension_enabled(id: str, enabled: bool) -> ExtensionLock needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
     let guard = acquire_extension_guard(std.os.FlockMode.Exclusive)?
     defer release_extension_guard(move guard)
     let lock = load_lock()?
     let index = find_extension(lock, id)
     let .Some(index) = index else { fail std.sys.io(std.sys.IoKind.NotFound, "extension is not installed") }
     if !enabled { check_dependents(lock, id)? }
+    if enabled {
+        let failure = recheck_signed_extension(lock.extensions[index].manifest.clone())
+        if failure is .Some(message) { fail std.sys.io(std.sys.IoKind.Denied, message) }
+    }
     if enabled && lock.extensions[index].trusted {
         let conflict = shortcut_conflict(lock.extensions[index].manifest, lock, id.clone())
         if conflict is .Some(message) {
@@ -869,8 +945,116 @@ pub fn doctor_extensions() -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.
             continue
         }
         if extension_sha256(bytes.view_of())? != manifest.sha256 { issues.push("${manifest.id} SHA-256 mismatch") }
+        if !manifest.publisher.is_empty() && !verify_manifest_signature(manifest.clone()) {
+            issues.push("${manifest.id} publisher signature verification failed")
+        }
         let dependencies: Option<()> = try check_dependencies(manifest, lock)
         if dependencies.is_none() { issues.push("${manifest.id} has an invalid dependency") }
     }
     issues
+}
+
+/// Re-verify a signed extension at enable time: the publisher signature must
+/// still validate against the trusted key and the pinned entry bytes. Unsigned
+/// extensions return `.None` and keep their existing behavior.
+pub fn recheck_signed_extension(manifest: ExtensionManifest) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if manifest.publisher.is_empty() { return .None }
+    if !verify_manifest_signature(manifest.clone()) { return .Some("extension publisher signature verification failed") }
+    let path_opt: Option<str> = try {
+        .Some(extension_entry_path(manifest.clone())?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(path) = path_opt else { return .Some("extension entry is missing or unreadable") }
+    let bytes_opt = read_bounded_optional(path, MAX_ENTRY_BYTES)
+    let .Some(bytes) = bytes_opt else { return .Some("extension entry is missing or unreadable") }
+    let digest_opt: Option<str> = try {
+        .Some(extension_sha256(bytes.view_of())?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(digest) = digest_opt else { return .Some("extension SHA-256 check failed") }
+    if digest != manifest.sha256 { return .Some("extension SHA-256 mismatch") }
+    .None
+}
+
+priv fn verify_locked_extension(entry: LockedExtension, strict: bool) -> ExtensionVerifyRow needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let manifest = entry.manifest
+    let signed = !manifest.publisher.is_empty()
+    let issues = Vec.new<str>()
+    let path_opt: Option<str> = try {
+        .Some(extension_entry_path(manifest.clone())?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match path_opt {
+        .Some(path) => {
+            let bytes_opt = read_bounded_optional(path, MAX_ENTRY_BYTES)
+            match bytes_opt {
+                .Some(bytes) => {
+                    let digest_opt: Option<str> = try {
+                        .Some(extension_sha256(bytes.view_of())?)
+                    } catch {
+                        std.sys.IoError { .. } => .None,
+                    }
+                    match digest_opt {
+                        .Some(digest) => {
+                            if digest != manifest.sha256 { issues.push("SHA-256 mismatch") }
+                        },
+                        .None => issues.push("SHA-256 check failed"),
+                    }
+                },
+                .None => issues.push("entry is missing or unreadable"),
+            }
+        },
+        .None => issues.push("entry path is invalid"),
+    }
+    let binding_ok = if signed {
+        entry.signature_verified && entry.publisher == manifest.publisher && entry.key_id == manifest.key_id
+    } else {
+        !entry.signature_verified && entry.publisher.is_empty() && entry.key_id.is_empty()
+    }
+    if !binding_ok { issues.push("lock signature binding is invalid") }
+    let signature_verified = false
+    if signed {
+        if verify_manifest_signature(manifest.clone()) {
+            signature_verified = true
+        } else {
+            issues.push("publisher signature verification failed")
+        }
+    } else if strict {
+        issues.push("not signed by a publisher")
+    }
+    ExtensionVerifyRow {
+        id: manifest.id.clone(),
+        version: manifest.version.clone(),
+        signed,
+        publisher: manifest.publisher.clone(),
+        key_id: manifest.key_id.clone(),
+        signature_verified,
+        ok: issues.is_empty(),
+        issues,
+    }
+}
+
+/// Verify installed extensions (or one named ID): entry integrity, lock
+/// signature binding, and publisher signature where present. `strict` also
+/// rejects unsigned extensions.
+pub fn verify_extensions(id: str, strict: bool) -> ExtensionVerifyReport needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let lock = load_lock()?
+    let rows = Vec.new<ExtensionVerifyRow>()
+    if !id.is_empty() {
+        let entry_opt = locked_extension(lock, id.clone())
+        let .Some(entry) = entry_opt else { fail std.sys.io(std.sys.IoKind.NotFound, "extension is not installed") }
+        rows.push(verify_locked_extension(entry, strict))
+    } else {
+        for entry in lock.extensions.view_of() {
+            rows.push(verify_locked_extension(entry.clone(), strict))
+        }
+    }
+    let ok = true
+    for row in rows.view_of() {
+        if !row.ok { ok = false }
+    }
+    ExtensionVerifyReport { ok, extensions: rows }
 }

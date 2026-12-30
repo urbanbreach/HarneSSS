@@ -8,6 +8,64 @@ priv fn fake_turn(stream: str) -> harness.provider.FakeTurn {
     harness.provider.FakeTurn { chunks }
 }
 
+priv struct AgentCloudServer {
+    child: std.sys.IoChild
+    port: u64
+}
+
+priv fn agent_cloud_start(root: str, mode: str) -> AgentCloudServer needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let project = std.sys.Env.var("HARNES_PROJECT_ROOT") ?? "."
+    let script = std.path.join(project, "tests/fixtures/provider_cloud_server.py")
+    let cmd = harness.process.command("python3", [script, mode.clone(), root.clone()])
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    let bytes = std.bytes.Bytes.new()
+    let port = try {
+        child.read_stdout_within(mut bytes, 2_000_000_000u64)?
+        let text = bytes.to_str()?.trim()
+        if text.is_empty() { fail std.sys.io(std.sys.IoKind.TimedOut, "cloud fixture port") }
+        std.num.parse_u64(text)?
+    } catch {
+        err => {
+            child.abort()
+            fail err
+        }
+    }
+    AgentCloudServer { child, port }
+}
+
+priv fn agent_test_write_private(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer harness.tools.close_fd_safe(move fd)
+    std.sys.set_file_mode(fd, 384u32)?
+}
+
+priv fn agent_cloud_count(root: str, needle: str) -> u64 needs { std.sys.Fs } {
+    let count = 0u64
+    let index = 1u64
+    loop {
+        let path = std.path.join(root, "req${index}.json")
+        let text_opt: Option<str> = try {
+            .Some(std.sys.Fs.read_text(path)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+            std.Malformed { .. } => .None,
+        }
+        let .Some(text) = text_opt else { break }
+        if text.contains(needle.clone()) { count += 1u64 }
+        index += 1u64
+    }
+    count
+}
+
+priv fn agent_cloud_auth(root: str, index: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let text = std.sys.Fs.read_text(std.path.join(root, "req${index}.json"))?
+    let bytes = std.bytes.of_str(text)
+    let cursor = std.json.Cursor.new(bytes)
+    let headers = cursor.field("headers")?
+    headers.field("authorization")?.as_str()?.clone()
+}
+
 priv fn fake_provider() -> harness.provider.ProviderConfig {
     let tool = ""
     tool.push("data: {\"choices\":[{\"delta\":{\"content\":\"Reading\"},\"finish_reason\":null}]}\n\n")
@@ -478,6 +536,51 @@ test "agent completes a real read-file round trip with ordered messages" {
         assert messages[4].role is .Assistant
         assert messages[4].content == "Done"
         close_run(move result)
+    }
+}
+
+test "agent refreshes ambient cloud auth across provider turns" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Clock.Live, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("harness-agent-cloud-refresh")?
+        defer temp.close()?
+        let root = temp.path()
+        std.sys.Env.Test.set("HOME", root.clone())
+        let workspace_path = std.path.join(root.clone(), "ws")
+        std.sys.Fs.make_dir_all(workspace_path.clone())?
+        std.sys.Fs.write(std.path.join(workspace_path.clone(), "LICENSE"), std.bytes.of_str("MIT\n"))?
+        let server = agent_cloud_start(root.clone(), "rotating")?
+        let port = server.port
+        defer server.child.abort()
+        let token_uri = "http://127.0.0.1:${port}/token"
+        let adc_path = std.path.join(root.clone(), "adc.json")
+        let project = std.sys.Env.var("HARNES_PROJECT_ROOT") ?? "."
+        let key = std.sys.Fs.read_text(std.path.join(project, "tests/fixtures/google_test_key.pem"))?
+        let adc = "{\"type\":\"service_account\",\"client_email\":\"svc@example.invalid\",\"private_key\":${std.json.encode<str>(key)},\"token_uri\":${std.json.encode<str>(token_uri.clone())},\"project_id\":\"proj-1\"}\n"
+        agent_test_write_private(adc_path.clone(), adc)?
+        std.sys.Env.Test.set("GOOGLE_APPLICATION_CREDENTIALS", adc_path)
+        let material_opt = harness.provider.resolve_google_auth("", false)
+        assert material_opt.is_some()
+        let material = material_opt ?? return
+        let old_auth = std.path.join(root.clone(), "initial.header")
+        agent_test_write_private(old_auth.clone(), material.header.clone())?
+        let base = "http://127.0.0.1:${port}/v1beta"
+        let config = harness.provider.ProviderConfig.google(move base, old_auth.clone(), move "gemini-2.5-flash")
+        config.cloud_source = material.source.clone()
+        config.cloud_expires_at = material.expires_at
+        config.cloud_refreshable = material.refreshable
+        config.timeout_ns = 5_000_000_000u64
+        let config = harness.provider.ProviderConfig.with_cloud_auth(config, material.expires_at, material.refreshable, false, "")
+        let result = run_agent(config, workspace_path)
+        let done = Agent.status(result.agent) is .Done
+        let tools = tool_contents(result.events)
+        close_run(move result)
+        assert done
+        assert tools == ["MIT\n"]
+        assert agent_cloud_count(root.clone(), "\"path\": \"/token\"") == 3u64
+        assert agent_cloud_count(root.clone(), ":streamGenerateContent") == 2u64
+        assert agent_cloud_auth(root.clone(), 3u64)? == "Bearer ya29.test-token-2"
+        assert agent_cloud_auth(root.clone(), 5u64)? == "Bearer ya29.test-token-3"
+        assert !(std.sys.Fs.exists(old_auth.clone()) ?? false)
     }
 }
 

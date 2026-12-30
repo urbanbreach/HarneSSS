@@ -2511,6 +2511,106 @@ async function dispatchCoverageTests() {
         && customPayload.overlay_options.width === 40
         && customPayload.timeout_ms === 100,
     );
+
+    const interactiveEvents = [
+      { kind: "key", key: "x", focus: "in1" },
+      { kind: "key", key: "enter", focus: "in1" },
+    ];
+    const customUpdates = [];
+    host.state.callbackResponses.set("ui/custom", (payload) => {
+      if (payload.interactive && payload.document?.id === "one-shot") {
+        return { action: "submit", value: "fallback", cancelled: false };
+      }
+      if (payload.interactive) return { ok: true, session: "sess-ts" };
+      return { action: "submit", value: payload.document?.text ?? "", cancelled: false };
+    });
+    host.state.callbackResponses.set("ui/custom_event", () => interactiveEvents.shift() ?? { kind: "timeout" });
+    host.state.callbackResponses.set("ui/custom_update", (payload) => {
+      customUpdates.push(payload);
+      return { ok: true };
+    });
+    host.state.callbackResponses.set("ui/renderer_update", (payload) => ({ ok: true, target: payload.target, name: payload.name }));
+    let initEventSeen = null;
+    let updatesSeen = 0;
+    let invalidationsSeen = 0;
+    const interactiveResult = await ctx.ui.custom((event, _ctx) => {
+      initEventSeen = event;
+      event.requestRender();
+      let count = 0;
+      return {
+        update() { updatesSeen += 1; },
+        invalidate() { invalidationsSeen += 1; },
+        render() {
+          return {
+            document: { version: 1, kind: "component", id: "int", title: "", text: `count:${count}`, children: [] },
+          };
+        },
+        handleInput(key) {
+          if (key === "x") count += 1;
+          if (key === "enter") this.close({ action: "submit", value: "done", cancelled: false });
+        },
+      };
+    }, { interactive: true, timeout_ms: 2000, overlay: true, overlay_options: { width: 40 } });
+    check(
+      "interactive custom loop init key update close",
+      initEventSeen && initEventSeen.kind === "init"
+        && typeof initEventSeen.requestRender === "function"
+        && interactiveResult.action === "submit"
+        && interactiveResult.value === "done"
+        && interactiveResult.cancelled === false
+        && customUpdates.length === 3
+        && customUpdates[0].session === "sess-ts"
+        && customUpdates[0].document.text === "count:0"
+        && customUpdates[1].document.text === "count:1"
+        && customUpdates[2].close === true
+        && customUpdates[2].result.value === "done"
+        && updatesSeen === 2
+        && invalidationsSeen === 2,
+    );
+    const interactiveCustom = host.state.callbacks
+      .filter((item) => item.capability === "ui" && item.operation === "custom" && JSON.parse(item.payload).interactive === true)
+      .pop();
+    const interactiveCustomPayload = JSON.parse(interactiveCustom.payload);
+    check(
+      "interactive custom payload advertises session mode",
+      interactiveCustomPayload.document.id === "int"
+        && interactiveCustomPayload.overlay === true
+        && interactiveCustomPayload.overlay_options.width === 40
+        && interactiveCustomPayload.timeout_ms === 2000,
+    );
+    const eventCalls = host.state.callbacks
+      .filter((item) => item.capability === "ui" && item.operation === "custom_event")
+      .map((item) => JSON.parse(item.payload));
+    check(
+      "interactive custom polls events with increasing seq",
+      eventCalls.length === 2
+        && eventCalls[0].session === "sess-ts" && eventCalls[0].seq === 0
+        && eventCalls[1].session === "sess-ts" && eventCalls[1].seq === 1
+        && eventCalls[0].timeout_ms === 200,
+    );
+    const fallbackResult = await ctx.ui.custom(
+      { version: 1, kind: "component", id: "one-shot", title: "", text: "legacy", children: [] },
+      { interactive: true },
+    );
+    check(
+      "interactive custom falls back to one-shot without host session",
+      fallbackResult.action === "submit" && fallbackResult.value === "fallback",
+    );
+    const rendererResult = await ctx.ui.updateRenderer("tool", "read_file", {
+      version: 1, kind: "component", id: "r-upd", title: "", text: "new tool", children: [],
+    });
+    const rendererUpdateCallback = host.state.callbacks
+      .filter((item) => item.capability === "ui" && item.operation === "renderer_update")
+      .pop();
+    const rendererUpdatePayload = JSON.parse(rendererUpdateCallback.payload);
+    check(
+      "updateRenderer forwards target name extension and document",
+      rendererResult.ok === true
+        && rendererUpdatePayload.target === "tool"
+        && rendererUpdatePayload.name === "read_file"
+        && rendererUpdatePayload.document.id === "r-upd"
+        && rendererUpdatePayload.document.text === "new tool",
+    );
   } finally {
     session.stop();
     if (previousKey === undefined) delete process.env.EXT_SDK_KEY;

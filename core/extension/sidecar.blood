@@ -1,21 +1,61 @@
 namespace harness.extension
 
+/// Maximum stderr bytes retained per sidecar (the tail is kept; earlier bytes are dropped).
+pub const MAX_STDERR_BYTES: u64 = 65_536u64
+
 pub struct Sidecar {
     pub child: std.sys.IoChild
     pub input: std.bytes.Bytes
+    priv stderr: std.bytes.Bytes
 }
 
 pub fn Sidecar.spawn(cmd: std.sys.Command) -> Sidecar needs { std.sys.Process } fails { std.sys.IoError } {
-    // stdout is the framing stream and stdin carries frames; stderr is discarded
-    // rather than captured so a chatty resident cannot block on an undrained pipe.
+    // stdout is the framing stream and stdin carries frames; stderr is captured
+    // into a bounded tail and drained from the send/receive loops so a chatty
+    // resident cannot block on an undrained pipe.
     let options = std.sys.SpawnOptions {
         stdin: std.sys.StdinMode.Pipe,
         stdout: std.sys.Stream.Capture,
-        stderr: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Capture,
         own_group: true,
         reset_sigpipe: true,
     }
-    Sidecar { child: std.sys.spawn_io(cmd, options)?, input: std.bytes.Bytes.new() }
+    Sidecar { child: std.sys.spawn_io(cmd, options)?, input: std.bytes.Bytes.new(), stderr: std.bytes.Bytes.new() }
+}
+
+priv fn sanitize_stderr_tail(bytes: [u8]) -> str {
+    let lossy = std.text.from_utf8_lossy(bytes)
+    let out = ""
+    for scalar in lossy.chars() {
+        let code: u32 = scalar
+        if code == 0x09u32 || code == 0x0au32 || code == 0x0du32 {
+            out.push(" ")
+        } else if code < 0x20u32 || code == 0x7fu32 {
+            // Drop control bytes (NUL, escape sequences' control characters, etc.).
+        } else {
+            out.push(std.text.from_scalar(scalar))
+        }
+    }
+    out.trim().clone()
+}
+
+priv fn drain_stderr(mut sidecar: Sidecar) {
+    let rounds = 0u64
+    let total = 0u64
+    while rounds < 1024u64 && total < 4_194_304u64 {
+        let read: Option<u64> = try {
+            .Some(sidecar.child.read_stderr_within(mut sidecar.stderr, 0u64)?)
+        } catch {
+            _ => .None,
+        }
+        let .Some(count) = read else { break }
+        if count == 0u64 { break }
+        total += count
+        if sidecar.stderr.len() > MAX_STDERR_BYTES {
+            sidecar.stderr.consume(sidecar.stderr.len() - MAX_STDERR_BYTES)
+        }
+        rounds += 1u64
+    }
 }
 
 pub fn Sidecar.pid(sidecar: Sidecar) -> u32 {
@@ -27,7 +67,22 @@ pub fn Sidecar.abort(move sidecar: Sidecar) needs { std.sys.Process } {
 }
 
 pub fn Sidecar.close(move sidecar: Sidecar) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    drain_stderr(mut sidecar)
     sidecar.child.close()?
+}
+
+/// Sanitized stderr tail captured so far (bounded to [[MAX_STDERR_BYTES]]).
+pub fn Sidecar.stderr_tail(mut sidecar: Sidecar) -> str {
+    drain_stderr(mut sidecar)
+    sanitize_stderr_tail(sidecar.stderr.view_of())
+}
+
+/// Sanitized stderr tail captured so far, clearing the sidecar's buffer.
+pub fn Sidecar.take_stderr(mut sidecar: Sidecar) -> str {
+    drain_stderr(mut sidecar)
+    let out = sanitize_stderr_tail(sidecar.stderr.view_of())
+    sidecar.stderr.clear()
+    out
 }
 
 priv fn send_bounded(mut sidecar: Sidecar, payload: [u8], timeout_ns: u64) needs { std.sys.Clock } fails { std.sys.IoError } {
@@ -40,6 +95,7 @@ priv fn send_bounded(mut sidecar: Sidecar, payload: [u8], timeout_ns: u64) needs
         if elapsed >= timeout_ns {
             fail std.sys.io(std.sys.IoKind.TimedOut, "sidecar frame send total deadline")
         }
+        drain_stderr(mut sidecar)
         let written: Option<u64> = try {
             .Some(sidecar.child.write_some(payload[offset..])?)
         } catch {
@@ -53,14 +109,17 @@ priv fn send_bounded(mut sidecar: Sidecar, payload: [u8], timeout_ns: u64) needs
                     fail std.sys.io(std.sys.IoKind.Invalid, "sidecar write made invalid progress")
                 }
                 offset += count
-                if offset == payload.len() { return }
+                if offset == payload.len() {
+                    drain_stderr(mut sidecar)
+                    return
+                }
                 // POSIX writes up to its minimum PIPE_BUF are atomic. A partial small frame is
                 // therefore a transport bug; large partial frames are fatal to this resident.
                 if atomic { fail std.sys.io(std.sys.IoKind.Invalid, "atomic sidecar frame write was partial") }
             },
             .None => {
-                // Poll once without waiting for pending stdout. stderr is discarded at spawn,
-                // so a flooding non-reader still hits the bounded stream-fatal deadline.
+                // Poll once without waiting for pending stdout; stderr was drained above so a
+                // flooding non-reader still hits the bounded stream-fatal deadline.
                 let drained: Option<u64> = try {
                     .Some(sidecar.child.read_stdout_within(mut sidecar.input, 0u64)?)
                 } catch {
@@ -97,6 +156,7 @@ pub fn Sidecar.receive_bounded(mut sidecar: Sidecar, timeout_ns: u64, max_payloa
     }
     let started = std.perf.now_ns()
     loop {
+        drain_stderr(mut sidecar)
         if sidecar.input.len() >= harness.frame.HEADER_LEN {
             let payload_len = harness.frame.header_payload_len(sidecar.input.view_of(), max_payload)?
             let frame_len = harness.frame.HEADER_LEN + payload_len
@@ -111,9 +171,18 @@ pub fn Sidecar.receive_bounded(mut sidecar: Sidecar, timeout_ns: u64, max_payloa
         if elapsed >= timeout_ns {
             fail std.sys.io(std.sys.IoKind.TimedOut, "sidecar frame total deadline")
         }
-        let count = sidecar.child.read_stdout_within(mut sidecar.input, timeout_ns - elapsed)?
-        if count == 0u64 {
-            fail std.sys.io(std.sys.IoKind.UnexpectedEof, "sidecar frame")
+        let slice = std.num.min<u64>(timeout_ns - elapsed, 10_000_000u64)
+        let read: Option<u64> = try {
+            .Some(sidecar.child.read_stdout_within(mut sidecar.input, slice)?)
+        } catch {
+            error => {
+                if error.kind is std.sys.IoKind.TimedOut { .None } else { fail error }
+            },
+        }
+        match move read {
+            .Some(0u64) => fail std.sys.io(std.sys.IoKind.UnexpectedEof, "sidecar frame"),
+            .Some(_) => (),
+            .None => (),
         }
     }
 }

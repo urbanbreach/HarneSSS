@@ -45,7 +45,7 @@ bench/gates.sh evidence/phase1
 python3 bench/reference_loc.py evidence/phase0/reference-loc.json
 ```
 
-`bench/gates.sh` is the sequential final gate: it first ensures the pinned musl 1.2.6 sysroot via `scripts/fetch_musl_sysroot.sh` (exporting `BLOOD_MUSL_SYSROOT`), then runs check, lint, debug/release tests, focused extension flags/events/extras UI blood tests, static-musl `--target x86_64-unknown-linux-musl --lto full --opt z` builds for every entry except the glibc dynamic `harness-manager` and `harness-native` (`--lto full --opt z`), binary identity, launcher 2.75 MiB, ACP 3.5 MiB, and runtime 6.5 MiB ceilings (Blood 0.0.28 toolchain re-baseline, see docs/decisions.md; only those three are capped, manager/native are recorded uncapped), duplicate-instantiation and reachability audits for increments that grow the runtime, positive/negative raw launcher/runtime marker audits (explicitly not call-graph proof), automated LOC ceiling (`HARNESS_LOC_LIMIT`, default 175,000 with 3,791 lines headroom at 171,209 code lines across 459 files under Blood 0.0.28: Blood 131,004, Python 38,046, Shell 1,043, C 1,116; production 114,423, tests 56,786; see `docs/decisions.md`), shell/Python/C syntax, release archive bundle pin (`release.lock` re-cut, sha256 `0be22909ca53d996640ea2f6929e2e7cae013daec0156e90bfb2f7a7479d2a5c`, 16,829,041 bytes, matching packaging pins; release_reproducibility 303 checks and bootstrap 74 checks pass) and bootstrap integration, built-binary integration drivers and the extension v2/v3/TypeScript-SDK/Python-SDK conformance suites, Code Mode plus pending-namespace integration, the self-contained `tests/agent_benchmark_smoke.py`, plus rgv/environment/status checks), extension/backend conformance, installer/web matrices, output-verified benchmarks, idle RSS, warm/file-scoped cold startup, and the enforced comparative startup/status gate. Search uses 90 balanced measured rounds plus one warmup. Identical output, balanced positions, conformance suites, installer/benchmark default consistency, and the per-backend A/B regression gate are hard; cross-backend ordering and the retained 10% metrics are informational. Every search report discloses CPU state before and after measurement. `bench/reference_loc.py` verifies clean reference clones and reproduces all-tracked totals while proving every counted path is tracked. The Phase 1 `bench_tui` benchmarks exercise the real hosted UI model; the Phase 0 generic row-demo result is historical and its original no-op variant is invalid.
+`bench/gates.sh` is the sequential final gate: it first ensures the pinned musl 1.2.6 sysroot via `scripts/fetch_musl_sysroot.sh` (exporting `BLOOD_MUSL_SYSROOT`), then runs check, lint, debug/release tests, focused extension flags/events/extras UI blood tests, static-musl `--target x86_64-unknown-linux-musl --lto full --opt z` builds for every entry except the glibc dynamic `harness-manager` and `harness-native` (`--lto full --opt z`), binary identity, launcher 2.75 MiB, ACP 3.5 MiB, and runtime 6.5 MiB ceilings (Blood 0.0.28 toolchain re-baseline, see docs/decisions.md; only those three are capped, manager/native are recorded uncapped), duplicate-instantiation and reachability audits for increments that grow the runtime, positive/negative raw launcher/runtime marker audits (explicitly not call-graph proof), automated LOC ceiling (`HARNESS_LOC_LIMIT`, default 200,000 with 3,791 lines headroom at 193,845 code lines across 484 files under Blood 0.0.28: Blood 146,964, Python 44,744, Shell 1,175, C 1,116; production 133,371, tests 60,474; see `docs/decisions.md`), shell/Python/C syntax, release archive bundle pin (`release.lock` re-cut, sha256 `35b039c330774d0d57dd0683df8c0151021c76e68e0ea24a4c319ebc8c5ad958`, 19,753,458 bytes, matching packaging pins; release_reproducibility 303 checks and bootstrap 74 checks pass) and bootstrap integration, built-binary integration drivers and the extension v2/v3/TypeScript-SDK/Python-SDK conformance suites, Code Mode plus pending-namespace integration, the self-contained `tests/agent_benchmark_smoke.py`, plus rgv/environment/status checks), extension/backend conformance, installer/web matrices, output-verified benchmarks, idle RSS, warm/file-scoped cold startup, and the enforced comparative startup/status gate. Search uses 90 balanced measured rounds plus one warmup. Identical output, balanced positions, conformance suites, installer/benchmark default consistency, and the per-backend A/B regression gate are hard; cross-backend ordering and the retained 10% metrics are informational. Every search report discloses CPU state before and after measurement. `bench/reference_loc.py` verifies clean reference clones and reproduces all-tracked totals while proving every counted path is tracked. The Phase 1 `bench_tui` benchmarks exercise the real hosted UI model; the Phase 0 generic row-demo result is historical and its original no-op variant is invalid.
 
 The same gate also builds the ACP adapter (`acp-build`: `blood build --target x86_64-unknown-linux-musl --lto full --opt z harness.acp.main -o harness-acp`), records its size/SHA-256 in `acp-binary.json`, and enforces the 3,670,016-byte ceiling (the runtime ceiling is 6,815,744 bytes and the launcher ceiling is 2,883,584 bytes under the recorded Blood 0.0.28 toolchain re-baseline; see docs/decisions.md). The `acp-integration` record runs `tests/acp_integration.py`, which drives both `harness acp` (launcher exec hop) and direct unmarked `harness-acp acp` over newline-delimited JSON-RPC with strict stdout hygiene: initialize negotiation, error codes, fake-provider streaming order, permission flows against a scripted loopback provider, session/load replay across a restart, and CLI trace equivalence. `tests/core_reachability.py --acp ./harness-acp` audits the adapter's required/forbidden raw markers under the 2.75 MiB ACP limit (two placement-decision spellings are hidden by thin-LTO inlining/string pooling and are covered transitively; see the comment in that file).
 
@@ -102,6 +102,27 @@ absolute timings are lower in this host-frequency run; relative wins are
 unchanged. See [docs/benchmarking.md](../docs/benchmarking.md) for
 methodology and claim policy.
 
+## Coding agent benchmark
+
+```sh
+python3 bench/compare_coding_agents.py --mode mock --out evidence/benchmarks/coding-agents.json
+python3 tests/coding_benchmark_smoke.py
+```
+
+`bench/coding_tasks/` contains six deterministic tasks with fixtures and
+hidden verifiers; `bench/mock_coding_provider.py` serves scripted loopback
+tool calls for mock mode. `bench/compare_coding_agents.py` runs each agent in
+a fresh isolated HOME/XDG/workspace per task and scores a task only when the
+agent exits 0 and the verifier passes. External agents come only from a
+host-local neutral manifest (`HARNESS_CODING_AGENTS_JSON`,
+`$HARNESS_REF_ROOT/coding-agents.json`, or `bench/coding-agents.json`) with
+opaque labels; reports are path- and token-free (labels, task outcomes,
+digests, counters). Live mode (`--mode live --provider ... --model ...`) uses
+`harness auth print-bearer-token` in memory and the same tasks/model. Claim
+policy: mock mode is a protocol/tool-loop score, not model coding quality;
+live mode applies only to the recorded agents, tasks, model, host, and
+configuration (see [docs/benchmarking.md](../docs/benchmarking.md)).
+
 Do not use `blood bench` `peak_rss_bytes` for process comparisons: the benchmark child can inherit the compiler's high-water mark. Use current RSS, the external runner, and the reported per-iteration allocation counters.
 
 Tokei 15 has no Blood language definition. `bench/loc.py` therefore uses tokei for C/Python/Shell and counts Blood blank, `//` comment, and code lines itself, keeping triple-quoted block-string lines as code. The output states this methodology and includes per-file Blood reports.
@@ -139,3 +160,13 @@ vs 19.617 ms (1.934x). Sandbox overhead was 0.243 ms (ratio 1.025) for
 HarneSSS vs 5.045 ms (ratio 1.346) for the reference, a noise-level
 difference. No "fastest" claim is made without independent reproduction.
 
+<!-- release-metrics:start -->
+**Release metrics** (generated by `scripts/regen_release_metrics.py`; do not edit):
+
+- Release: `0.1.0` (`stable`, `linux-x86_64-v3`); archive `harness-0.1.0-linux-x86_64-v3.tar.gz` — 19,753,458 bytes, SHA-256 `35b039c330774d0d57dd0683df8c0151021c76e68e0ea24a4c319ebc8c5ad958`; `release.lock` SHA-256 `61d65be1a670f771c91100f399a84ef09f349d3f457c2cac134f9b8b3ecc09c6`
+- Caps: `harness` ≤ 2,883,584 B, `harness-acp` ≤ 3,670,016 B, `harness-runtime` ≤ 6,815,744 B, LOC ≤ 200,000 code lines
+- Binaries: `harness` 2,817,128 B (`224c78610549bfb79b8e9c687971576c21240cb7a868cde4698bcdf88240f3fb`), `harness-runtime` 6,621,608 B (`b7525ac8f1c7385f070eb2cc8b2adbd09d90c6505254cf5a0d53243097d1fc7d`), `harness-acp` 3,543,976 B (`7899bad9c9f3e87ef4cae5b83d038ed02e359b9f860bee8b9b4e8bcc75a88af1`), `harness-manager` 4,564,712 B (`3d1a6b1489f0f220d0901333fe7b2076b9931df5e399926816bf7b947c376058`), `harness-native` 3,453,080 B (`d7fbfc29143a3de8540b5e16334c75caa9d219762c0c6a1ef3cb53b87a6be2ee`)
+- LOC: 193,845 code lines across 484 files (production 133,371, tests 60,474; Blood 146,964, Python 44,744, Shell 1,175, C 962); LOC ceiling 200,000 code lines
+- Gate: 96/96 records passed; debug tests 1,242/1,242 (875 executed, 367 cached); release tests 1,233/1,233; lint rc 0, 8,447 visible advisories
+- Checks: reproducibility 310; bootstrap integration 74; parity 139 rows (132 complete, 7 external); closure audit 20 checks/0 failures; platform matrix 32
+<!-- release-metrics:end -->

@@ -2240,6 +2240,346 @@ def _normalize_custom_ui_document(source: Any, extension: "ExtensionState", cont
     return {"version": 1, "kind": "component", "id": "comp1", "title": "", "text": "", "children": []}
 
 
+def _extract_custom_document_value(value: Any) -> Any:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return {"document": value}
+    if _is_ui_document_object(value):
+        return {"document": value}
+    if isinstance(value, Mapping) and "document" in value:
+        out: dict[str, Any] = {"document": value.get("document")}
+        if isinstance(value.get("focus"), str):
+            out["focus"] = value["focus"]
+        return out
+    return None
+
+
+def _has_interactive_component_methods(value: Any) -> bool:
+    if not isinstance(value, Mapping) and not hasattr(value, "__dict__"):
+        return False
+    for name in ("handleInput", "handle_input", "render", "update", "invalidate", "close", "requestRender", "request_render"):
+        member = value.get(name) if isinstance(value, Mapping) else getattr(value, name, None)
+        if callable(member):
+            return True
+    return False
+
+
+def _component_method(handler: Any, *names: str) -> Any:
+    for name in names:
+        member = handler.get(name) if isinstance(handler, Mapping) else getattr(handler, name, None)
+        if callable(member):
+            return member
+    return None
+
+
+def _set_component_method(handler: Any, name: str, function: Any) -> None:
+    try:
+        if isinstance(handler, Mapping):
+            if not callable(handler.get(name)):
+                handler[name] = function
+        else:
+            if not callable(getattr(handler, name, None)):
+                setattr(handler, name, function)
+    except Exception:
+        pass
+
+
+def _normalize_interactive_result(result: Any, fallback: Any) -> dict:
+    if isinstance(result, Mapping):
+        try:
+            out = _clone_json(dict(result))
+        except Exception:
+            out = strip_functions(dict(result))
+        if not isinstance(out, dict):
+            out = {}
+        if not isinstance(out.get("action"), str) or not out["action"]:
+            out["action"] = "cancel" if out.get("cancelled") is True else "submit"
+        if "cancelled" not in out:
+            out["cancelled"] = out["action"] == "cancel"
+        return out
+    if isinstance(result, str):
+        return {"action": "submit", "value": result, "cancelled": False}
+    if result is True:
+        return {"action": "submit", "value": "", "cancelled": False}
+    if result is False:
+        return {"action": "cancel", "value": "", "cancelled": True}
+    return dict(fallback)
+
+
+def _run_interactive_custom_ui(
+    session: "ExtensionSession",
+    ctx: Any,
+    extension: "ExtensionState",
+    source: Any,
+    wrapper: dict,
+    merged: dict,
+) -> Any:
+    state: dict[str, Any] = {"document": None, "focus": "", "width": 80}
+    flags = {"session": "", "seq": 0, "closed": False, "result": None, "pending_render": False, "pending_close": False, "pending_close_result": None}
+    timeout_value = _first_not_none(merged, "timeout_ms", "timeout")
+    if timeout_value is None:
+        timeout_value = _first_not_none(wrapper, "timeout_ms", "timeout")
+    timeout_ms = int(math.floor(timeout_value)) if isinstance(timeout_value, (int, float)) and not isinstance(timeout_value, bool) and math.isfinite(timeout_value) and timeout_value > 0 else 0
+    poll_value = _first_not_none(merged, "poll_ms", "pollMs")
+    if poll_value is None:
+        poll_value = _first_not_none(wrapper, "poll_ms", "pollMs")
+    poll_ms = min(1000, max(1, int(math.floor(poll_value)))) if isinstance(poll_value, (int, float)) and not isinstance(poll_value, bool) and math.isfinite(poll_value) and poll_value > 0 else 200
+    signal = merged.get("signal")
+    callback_timeout = max(30000, poll_ms + 5000)
+    handler: Any = None
+
+    def aborted() -> bool:
+        return bool(getattr(signal, "aborted", False)) if signal is not None else False
+
+    def cancel_result() -> dict:
+        return {"action": "cancel", "cancelled": True, "value": "", "focus": state["focus"] or ""}
+
+    def resolve_document(extra: Any = None) -> dict:
+        doc_source = extra.get("document") if isinstance(extra, Mapping) and "document" in extra else None
+        focus = extra.get("focus") if isinstance(extra, Mapping) and isinstance(extra.get("focus"), str) else None
+        if handler is not None:
+            invalidate_fn = _component_method(handler, "invalidate")
+            if invalidate_fn is not None:
+                try:
+                    _resolve_result(_invoke_handler(invalidate_fn))
+                except Exception:
+                    pass
+            render_fn = _component_method(handler, "render")
+            if render_fn is not None:
+                rendered = _resolve_result(_invoke_handler(render_fn, state["width"]))
+                extracted = _extract_custom_document_value(rendered)
+                if extracted is not None:
+                    doc_source = extracted.get("document")
+                    if isinstance(extracted.get("focus"), str):
+                        focus = extracted.get("focus")
+                elif doc_source is None and rendered is not None:
+                    doc_source = rendered
+            if doc_source is None:
+                handler_doc = handler.get("document") if isinstance(handler, Mapping) else getattr(handler, "document", None)
+                if handler_doc is not None:
+                    extracted = _extract_custom_document_value(handler_doc)
+                    if extracted is not None:
+                        doc_source = extracted.get("document")
+                        if isinstance(extracted.get("focus"), str):
+                            focus = extracted.get("focus")
+        if doc_source is None:
+            doc_source = state["document"]
+        normalized = _normalize_custom_ui_document(doc_source, extension, ctx)
+        state["document"] = normalized
+        if isinstance(focus, str) and len(focus) > 0:
+            state["focus"] = focus
+        if isinstance(normalized, Mapping) and isinstance(normalized.get("bounds"), Mapping):
+            width = normalized["bounds"].get("width")
+            if isinstance(width, (int, float)) and not isinstance(width, bool) and width > 0:
+                state["width"] = max(20, int(math.floor(width)))
+        return {"document": normalized, "focus": state["focus"]}
+
+    def send_update(payload: dict) -> bool:
+        if not flags["session"]:
+            return False
+        try:
+            session.callback("ui", "custom_update", payload, {"timeout_ms": callback_timeout})
+            return True
+        except Exception:
+            return False
+
+    def push_update(extra: Any = None) -> None:
+        if flags["closed"] or not flags["session"]:
+            return
+        resolved = resolve_document(extra)
+        if flags["closed"] or not flags["session"]:
+            return
+        payload: dict[str, Any] = {"session": flags["session"], "document": resolved["document"]}
+        if isinstance(resolved.get("focus"), str) and len(resolved["focus"]) > 0:
+            payload["focus"] = resolved["focus"]
+        send_update(payload)
+
+    def close(result: Any = None) -> None:
+        if flags["closed"]:
+            return
+        flags["closed"] = True
+        flags["result"] = _normalize_interactive_result(result, cancel_result())
+        if not flags["session"]:
+            flags["pending_close"] = True
+            flags["pending_close_result"] = flags["result"]
+            return
+        send_update({"session": flags["session"], "close": True, "result": flags["result"]})
+
+    def request_render() -> None:
+        if flags["closed"]:
+            return
+        if not flags["session"]:
+            flags["pending_render"] = True
+            return
+        try:
+            push_update()
+        except Exception:
+            pass
+
+    init_event = {
+        "kind": "init",
+        "document": None,
+        "focus": "",
+        "requestRender": request_render,
+        "close": close,
+    }
+    result = source
+    if callable(source):
+        result = _resolve_result(_invoke_handler(source, init_event, ctx, merged))
+    result = _resolve_result(result)
+    result_wrapper: dict[str, Any] = {}
+    if isinstance(result, Mapping) and not _is_ui_document_object(result) and (
+        "document" in result or "overlay" in result or "overlay_options" in result or "overlayOptions" in result
+    ):
+        result_wrapper = dict(result)
+        result = result.get("document") if "document" in result else None
+    if _has_interactive_component_methods(result):
+        handler = result
+    elif _has_interactive_component_methods(result_wrapper):
+        handler = result_wrapper
+    initial_source: Any = None
+    if _is_ui_document_object(result) or isinstance(result, str):
+        initial_source = result
+    elif handler is not None:
+        handler_doc = handler.get("document") if isinstance(handler, Mapping) else getattr(handler, "document", None)
+        if handler_doc is not None:
+            extracted = _extract_custom_document_value(handler_doc)
+            initial_source = extracted.get("document") if extracted is not None else handler_doc
+        else:
+            render_fn = _component_method(handler, "render")
+            if render_fn is not None:
+                rendered = _resolve_result(_invoke_handler(render_fn, state["width"]))
+                extracted = _extract_custom_document_value(rendered)
+                if extracted is not None:
+                    initial_source = extracted.get("document")
+                    if isinstance(extracted.get("focus"), str):
+                        state["focus"] = extracted["focus"]
+    if initial_source is None:
+        initial_source = {"version": 1, "kind": "component", "id": "comp1", "title": "", "text": "", "children": []}
+    initial_doc = _normalize_custom_ui_document(initial_source, extension, ctx)
+    state["document"] = initial_doc
+    if isinstance(initial_doc, Mapping) and isinstance(initial_doc.get("bounds"), Mapping):
+        width = initial_doc["bounds"].get("width")
+        if isinstance(width, (int, float)) and not isinstance(width, bool) and width > 0:
+            state["width"] = max(20, int(math.floor(width)))
+    if handler is not None:
+        _set_component_method(handler, "requestRender", request_render)
+        _set_component_method(handler, "close", close)
+    overlay = merged.get("overlay")
+    if overlay is None:
+        overlay = wrapper.get("overlay")
+    if overlay is None:
+        overlay = result_wrapper.get("overlay")
+    overlay_options = _first_not_none(merged, "overlay_options", "overlayOptions")
+    if overlay_options is None:
+        overlay_options = _first_not_none(wrapper, "overlay_options", "overlayOptions")
+    if overlay_options is None:
+        overlay_options = _first_not_none(result_wrapper, "overlay_options", "overlayOptions")
+    payload: dict[str, Any] = {"document": initial_doc, "interactive": True}
+    if overlay is not None:
+        payload["overlay"] = overlay
+    if overlay_options is not None:
+        payload["overlay_options"] = overlay_options
+    if timeout_ms > 0:
+        payload["timeout_ms"] = timeout_ms
+    blocked = _first_not_none(merged, "blocked_kind", "blockedKind")
+    if blocked is None:
+        blocked = _first_not_none(wrapper, "blocked_kind", "blockedKind")
+    if isinstance(blocked, str) and len(blocked) > 0:
+        payload["blocked_kind"] = blocked
+    response = session.callback("ui", "custom", payload, _callback_timeout_option(merged))
+    if not response.ok:
+        raise RuntimeError(response.error or "extension UI callback failed")
+    parsed = _parse_json_or(response.payload, None)
+    if not (isinstance(parsed, Mapping) and isinstance(parsed.get("session"), str) and len(parsed["session"]) > 0):
+        return _awaitable_value(response.payload if parsed is None else parsed)
+    flags["session"] = parsed["session"]
+    if flags["pending_close"]:
+        send_update({"session": flags["session"], "close": True, "result": flags["pending_close_result"]})
+        return _awaitable_value(flags["result"])
+    if flags["pending_render"]:
+        flags["pending_render"] = False
+        push_update()
+
+    def dispatch(event: Mapping) -> None:
+        if isinstance(event.get("focus"), str) and len(event["focus"]) > 0:
+            state["focus"] = event["focus"]
+        if handler is not None:
+            update_fn = _component_method(handler, "update")
+            if update_fn is not None:
+                _resolve_result(_invoke_handler(update_fn, event))
+            input_fn = _component_method(handler, "handleInput", "handle_input")
+            if input_fn is not None:
+                key_text = str(event.get("key") if event.get("kind") != "paste" else (event.get("key") if event.get("key") is not None else event.get("text", "")))
+                if event.get("key") is None:
+                    key_text = ""
+                handled = _resolve_result(_invoke_handler(input_fn, key_text, event))
+                if isinstance(handled, Mapping):
+                    if handled.get("close") is True or handled.get("done") is True:
+                        close(handled.get("result") if "result" in handled else handled)
+                        return
+                    if isinstance(handled.get("action"), str) and ("cancelled" in handled or "value" in handled):
+                        close(handled)
+                        return
+                    extracted = _extract_custom_document_value(handled)
+                    if extracted is not None:
+                        state["document"] = _normalize_custom_ui_document(extracted.get("document"), extension, ctx)
+                        if isinstance(extracted.get("focus"), str) and len(extracted["focus"]) > 0:
+                            state["focus"] = extracted["focus"]
+            if flags["closed"]:
+                return
+            push_update()
+            return
+        if event.get("kind") == "key":
+            key = event.get("key")
+            if key == "escape":
+                close(cancel_result())
+                return
+            if key == "enter":
+                close({"action": "submit", "value": state["focus"] or "", "focus": state["focus"] or "", "cancelled": False})
+                return
+
+    deadline = time.monotonic() + timeout_ms / 1000.0 if timeout_ms > 0 else 0.0
+    while not flags["closed"]:
+        if aborted() or (deadline > 0 and time.monotonic() >= deadline):
+            close(cancel_result())
+            break
+        try:
+            event_response = session.callback(
+                "ui",
+                "custom_event",
+                {"session": flags["session"], "seq": flags["seq"], "timeout_ms": poll_ms},
+                {"timeout_ms": callback_timeout},
+            )
+        except Exception:
+            close(cancel_result())
+            break
+        if not event_response.ok:
+            close(cancel_result())
+            break
+        event = _parse_json_or(event_response.payload, {})
+        if not isinstance(event, Mapping):
+            event = {}
+        if event.get("kind") == "timeout":
+            continue
+        flags["seq"] += 1
+        if event.get("kind") in ("close", "cancelled"):
+            flags["closed"] = True
+            flags["result"] = _normalize_interactive_result(event.get("result"), cancel_result())
+            break
+        if event.get("kind") == "init":
+            extracted = _extract_custom_document_value(event.get("document") if "document" in event else event)
+            if extracted is not None:
+                state["document"] = _normalize_custom_ui_document(extracted.get("document"), extension, ctx)
+                if isinstance(extracted.get("focus"), str) and len(extracted["focus"]) > 0:
+                    state["focus"] = extracted["focus"]
+                push_update()
+            continue
+        dispatch(event)
+    return _awaitable_value(flags["result"] if flags["result"] is not None else cancel_result())
+
+
 def _wait_payload_from(options: Any) -> dict:
     opts = options if isinstance(options, Mapping) else {}
     wait = _first_not_none(opts, "wait_ms", "waitMs")
@@ -3646,6 +3986,13 @@ class _UiNamespace:
                 wrapper = dict(obj)
                 source = obj.get("document") if "document" in obj else obj.get("factory")
         merged = {**opts, **wrapper}
+        if merged.get("interactive") is True:
+            signal = merged.get("signal")
+            if signal is not None and getattr(signal, "aborted", False):
+                return _awaitable_value({"action": "cancel", "cancelled": True})
+            return _run_interactive_custom_ui(
+                self._session, self._ctx, self._ctx._extension, source, wrapper, merged
+            )
         if callable(source):
             source = _resolve_result(_invoke_handler(source, self._ctx, merged))
         if isinstance(source, Mapping) and not _is_ui_document_object(source) and (
@@ -3677,6 +4024,24 @@ class _UiNamespace:
         if isinstance(blocked, str) and len(blocked) > 0:
             payload["blocked_kind"] = blocked
         return self._abortable("custom", payload, merged, lambda: {"action": "cancel", "cancelled": True})
+
+    def update_renderer(self, target: Any, name: Any, document_or_fn: Any) -> Any:
+        source = document_or_fn
+        if callable(source):
+            source = _resolve_result(_invoke_handler(source, self._ctx))
+        source = _resolve_result(source)
+        if isinstance(source, Mapping) and "document" in source and not _is_ui_document_object(source):
+            source = source.get("document")
+        document = _normalize_custom_ui_document(source, self._ctx._extension, self._ctx)
+        payload = {
+            "target": _string_or_empty(target),
+            "name": _string_or_empty(name),
+            "extension": self._ctx._extension.extension_id or "",
+            "document": document,
+        }
+        return self._ui_result(self._session.callback("ui", "renderer_update", payload))
+
+    updateRenderer = update_renderer
 
     def on_terminal_input(self, handler: Any) -> Any:
         if not callable(handler):

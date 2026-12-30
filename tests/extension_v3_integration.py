@@ -19,6 +19,7 @@ from pathlib import Path
 BIN = Path(sys.argv[1] if len(sys.argv) > 1 else "./harness").resolve()
 ROOT = Path(__file__).resolve().parent.parent
 FIXTURE = ROOT / "tests/fixtures/extension_v3_plugin.py"
+PUBLISHER = ROOT / "tests/fixtures/publisher"
 CHECKS: list[str] = []
 
 
@@ -438,6 +439,55 @@ def main() -> int:
         check("pending namespace is removed from registry after settlement",
               not any(item["kind"] == "pending_namespace" for item in registry_after_pending["entries"]),
               registry_after_pending["entries"])
+
+        # ---- signed publisher install, verify, doctor -------------------------
+        signed_manifest = PUBLISHER / "manifest.json"
+        signed_entry = PUBLISHER / "entry.py"
+        untrusted = run("extension", "install", str(signed_manifest), str(signed_entry), "--json")
+        check("signed install requires explicit --trust-publisher",
+              untrusted.returncode != 0 and b"trust-publisher" in untrusted.stderr, (untrusted.returncode, untrusted.stderr))
+        unsigned_trust = run("extension", "install", str(manifest_path), str(entry), "--trust-publisher", "--json")
+        check("unsigned install rejects --trust-publisher",
+              unsigned_trust.returncode != 0 and b"unsigned" in unsigned_trust.stderr, (unsigned_trust.returncode, unsigned_trust.stderr))
+        trusted_dir = root / "config/harness/extensions/trusted-publishers"
+        trusted_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(trusted_dir, 0o700)
+        key_path = trusted_dir / "acme-2026.pem"
+        key_path.write_bytes((PUBLISHER / "public.pem").read_bytes())
+        os.chmod(key_path, 0o600)
+        signed_install = run_json("extension", "install", str(signed_manifest), str(signed_entry), "--trust-publisher", "--json")
+        signed_row = next(item for item in signed_install["extensions"] if item["manifest"]["id"] == "signed-echo")
+        check("signed install records verified publisher binding",
+              signed_row["publisher"] == "acme" and signed_row["key_id"] == "acme-2026"
+              and signed_row["signature_verified"] is True
+              and signed_row["manifest"]["publisher"] == "acme"
+              and signed_row["manifest"]["key_id"] == "acme-2026", signed_row)
+        signed_call = run_json("extension", "call", "signed-echo", "echo", "echo", '{"signed":true}', "--json")
+        check("signed extension sidecar runs", signed_call["ok"] is True and signed_call["payload"] == '{"signed":true}', signed_call)
+        verified = run_json("extension", "verify", "signed-echo", "--json")
+        check("extension verify reports signed publisher",
+              verified["ok"] is True and verified["extensions"][0]["signed"] is True
+              and verified["extensions"][0]["signature_verified"] is True
+              and verified["extensions"][0]["publisher"] == "acme", verified)
+        verified_strict = run_json("extension", "verify", "signed-echo", "--strict", "--json")
+        check("extension verify --strict accepts signed extension", verified_strict["ok"] is True, verified_strict)
+        strict_unsigned = run("extension", "verify", "v3ext", "--strict", "--json")
+        strict_row = json.loads(strict_unsigned.stdout.decode()) if strict_unsigned.stdout else {}
+        check("extension verify --strict rejects unsigned extension",
+              strict_unsigned.returncode == 1 and strict_row.get("ok") is False
+              and any("not signed" in issue for issue in strict_row.get("extensions", [{}])[0].get("issues", [])),
+              (strict_unsigned.returncode, strict_row))
+        os.chmod(key_path, 0o644)
+        bad_key = run("extension", "verify", "signed-echo", "--json")
+        bad_key_row = json.loads(bad_key.stdout.decode()) if bad_key.stdout else {}
+        check("untrusted key permissions fail verification closed",
+              bad_key.returncode == 1 and bad_key_row.get("ok") is False, (bad_key.returncode, bad_key_row))
+        doctor_bad = run("extension", "doctor", "--json")
+        check("doctor reports signed verification failure for unsafe key",
+              doctor_bad.returncode == 1 and b"signature" in doctor_bad.stdout, (doctor_bad.returncode, doctor_bad.stdout))
+        os.chmod(key_path, 0o600)
+        doctor = run_json("extension", "doctor", "--json")
+        check("doctor accepts verified signed extension", doctor == {"ok": True, "issues": []}, doctor)
 
     print(f"ok: {len(CHECKS)} extension v3 integration checks")
     return 0

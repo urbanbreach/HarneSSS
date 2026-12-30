@@ -65,12 +65,14 @@ and respects workspace trust.
   Direct workspace/user themes override package themes; workspace package
   themes override user package themes; package directories are visited in
   sorted order and an invalid first match fails closed. The `theme` setting
-  accepts a theme name or the literal pair `light/dark`, which resolves to
-  `light` or `dark` from the terminal background preference (`COLORFGBG` or
-  terminal background reporting). The `system` palette selects the built-in
-  light or dark palette from terminal background luminance (with a dark
-  fallback), and custom themes without an explicit `appearance` infer light or
-  dark from their surface/text colors.
+  accepts a theme name or an arbitrary `<light>/<dark>` pair of valid theme
+  names (including `light/dark`), resolving from terminal background luminance
+  (RGB reports first, `COLORFGBG` fallback). The `system` palette selects the
+  built-in light or dark palette from terminal background luminance (with a
+  dark fallback), and custom themes without an explicit `appearance` infer
+  light or dark from their surface/text colors. Terminal background changes
+  re-resolve `system` and pair themes live; repeated identical reports do not
+  repaint.
 - **Skills:** Agent Skills are discovered lazily from
   `<workspace>/.agents/skills/<name>/SKILL.md`,
   `<workspace>/.harness/skills/<name>/SKILL.md`,

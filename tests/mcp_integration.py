@@ -653,6 +653,9 @@ def main() -> int:
         result = run(root, "add", "fixture", "--transport", "stdio", "--command", sys.executable,
                      "--arg", "-u", "--arg", str(FIXTURE), "--env", "MCP_TEST=1", "--timeout-ms", "5000")
         check("add stdio server", result.returncode == 0 and b"added fixture" in result.stdout, result)
+        check("legacy add warns about argv exposure",
+              b"visible in process argv" in result.stderr and b"--from-stdin" in result.stderr
+              and b"MCP_TEST=1" not in result.stderr, result)
         check("add writes mode 0600 config", config_path.exists() and (config_path.stat().st_mode & 0o777) == 0o600)
         result = run(root, "add", "fixture", "--transport", "stdio", "--command", sys.executable)
         check("duplicate add refused", result.returncode == 1 and b"already exists" in result.stderr)
@@ -681,6 +684,37 @@ def main() -> int:
               and saved["servers"][0]["headers"] == {"Authorization": "Bearer x"}
               and saved["servers"][0]["protocol_version"] == "2024-11-05"
               and saved["servers"][0]["stateless"] is True)
+
+        # mcp add --from-stdin keeps secrets out of argv and validates strictly.
+        stdin_payload = json.dumps({"transport": "http", "url": "http://127.0.0.1:9/mcp",
+                                    "headers": {"Authorization": "Bearer stdin-secret"},
+                                    "timeout_ms": 1000}).encode()
+        result = run_cli(root, "mcp", "add", "stdin-http", "--from-stdin", input_bytes=stdin_payload)
+        check("add --from-stdin accepts JSON", result.returncode == 0
+              and b"added stdin-http" in result.stdout and result.stderr == b""
+              and b"stdin-secret" not in result.stdout + result.stderr, result)
+        saved = json.loads(config_path.read_text())
+        stdin_row = next((row for row in saved["servers"] if row["name"] == "stdin-http"), {})
+        check("add --from-stdin persists secret header",
+              stdin_row.get("headers", {}).get("Authorization") == "Bearer stdin-secret", stdin_row)
+        result = run_cli(root, "mcp", "add", "stdin-bad", "--from-stdin",
+                         input_bytes=b'{"transport":"stdio","command":"/bin/true","unknown":"leaked-secret"}')
+        check("add --from-stdin rejects unknown keys without echoing values", result.returncode == 1
+              and b"leaked-secret" not in result.stdout + result.stderr, result)
+        result = run_cli(root, "mcp", "add", "stdin-dup", "--from-stdin",
+                         input_bytes=b'{"transport":"stdio","command":"/bin/true","command":"/bin/sh"}')
+        check("add --from-stdin rejects duplicate keys",
+              result.returncode == 1 and b"duplicate" in result.stderr, result)
+        result = run_cli(root, "mcp", "add", "stdin-mixed", "--from-stdin", "--env", "A=B",
+                         input_bytes=b'{"transport":"stdio","command":"/bin/true"}')
+        check("add --from-stdin rejects mixed flags",
+              result.returncode == 1 and b"cannot be combined" in result.stderr, result)
+        oversized = b'{"transport":"stdio","command":"/bin/true","args":["' + b"a" * 70000 + b'"]}'
+        result = run_cli(root, "mcp", "add", "stdin-big", "--from-stdin", input_bytes=oversized)
+        check("add --from-stdin rejects oversized input",
+              result.returncode == 1 and b"exceeds 64 KiB" in result.stderr, result)
+        result = run(root, "remove", "stdin-http")
+        check("remove stdin-added server", result.returncode == 0 and b"removed stdin-http" in result.stdout, result)
 
         # Streamable HTTP: initialize, negotiation, session header propagation, SSE list response, call.
         with (

@@ -65,7 +65,7 @@ exclusions are superseded here.
 | 14 | MCP client | stdio/HTTP transports, exposure modes, resources/prompts, OAuth, manager UI |
 | 15 | TUI parity and HarneSSS branding | 1:1 layout/interaction/states, keybindings, pickers, extension UI, image/mouse support |
 | 16 | Cross-platform, distribution, update | Linux/arm64, macOS, Windows, Termux; installers, packages, self-update, release matrix |
-| 17 | Parity closure, hardening, release | Full manifest closure, performance/security review, contracts v2 freeze, 1.0 release |
+| 17 | Parity closure, hardening, release | Full manifest closure, performance/security review, contracts v2 freeze, first public release (0.1.0) |
 
 ## Completed baseline and invariants to preserve
 
@@ -706,7 +706,7 @@ strict, lean HarneSSS implementation:
   publish artifacts under pinned release locks; record `evidence/phase16/`.
 - Close platform/distribution parity rows.
 
-## Phase 17 — Parity closure, hardening, performance, and 1.0 release
+## Phase 17 — Parity closure, hardening, performance, and first public release (0.1.0)
 
 ### End product
 
@@ -729,7 +729,7 @@ strict, lean HarneSSS implementation:
   troubleshooting.
 - **Naming and release audit.** Verify new source, fixtures, docs, and commit messages
   contain no other harness/agent/product names; audit help/version/TUI branding. Publish
-  1.0 release artifacts, locks, CI status, and acceptance record.
+  0.1.0 release artifacts, locks, CI status, and acceptance record.
 
 ### Tests
 
@@ -749,7 +749,7 @@ strict, lean HarneSSS implementation:
 - Reproduce the complete release gate locally and in CI; record `evidence/phase17/` with
   acceptance, inspection, scorecard, clean-room, hostile tests, and independent review.
 - Obtain explicit release acceptance; confirm all parity rows closed, budgets met, and
-  contracts frozen before tagging 1.0.
+  contracts frozen before tagging 0.1.0. The 1.0 version remains a future milestone after the external platform and ecosystem gates close.
 
 ## Evidence and gate policy
 

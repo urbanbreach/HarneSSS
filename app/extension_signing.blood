@@ -1,0 +1,191 @@
+namespace harness.app
+
+pub const MAX_PUBLISHER_SLUG: u64 = 64u64
+pub const MAX_KEY_ID_SLUG: u64 = 64u64
+pub const MAX_SIGNATURE_BASE64: u64 = 4096u64
+pub const MAX_SIGNATURE_BYTES: u64 = 1024u64
+pub const MAX_TRUSTED_KEY_BYTES: u64 = 16_384u64
+
+/// Canonical publisher-signed payload: the manifest without its `signature`
+/// field, encoded with the deterministic struct field order. Signers must
+/// produce this exact compact JSON document; verification re-encodes the
+/// decoded manifest so whitespace or key-order changes in manifest.json do not
+/// change the signed bytes.
+@derive(std.Json)
+pub struct ExtensionSignedPayload {
+    pub id: str
+    pub version: str
+    pub api_version: u64
+    pub entry_point: str
+    pub capabilities: Vec<str>
+    pub permissions: Vec<str>
+    pub dependencies: Vec<str>
+    pub sha256: str
+    pub config_schema: std.json.Value
+    pub commands: Vec<ExtensionCommandSpec> = []
+    pub shortcuts: Vec<ExtensionShortcutSpec> = []
+    pub hooks: Vec<ExtensionHookSpec> = []
+    pub renderers: Vec<ExtensionRendererSpec> = []
+    pub publisher: str
+    pub key_id: str
+}
+
+pub fn canonical_signed_payload(manifest: ExtensionManifest) -> str {
+    let payload = ExtensionSignedPayload {
+        id: manifest.id.clone(),
+        version: manifest.version.clone(),
+        api_version: manifest.api_version,
+        entry_point: manifest.entry_point.clone(),
+        capabilities: manifest.capabilities.clone(),
+        permissions: manifest.permissions.clone(),
+        dependencies: manifest.dependencies.clone(),
+        sha256: manifest.sha256.clone(),
+        config_schema: manifest.config_schema.clone(),
+        commands: manifest.commands.clone(),
+        shortcuts: manifest.shortcuts.clone(),
+        hooks: manifest.hooks.clone(),
+        renderers: manifest.renderers.clone(),
+        publisher: manifest.publisher.clone(),
+        key_id: manifest.key_id.clone(),
+    }
+    std.json.encode(payload)
+}
+
+/// Strict standard-base64 signature encoding with explicit size bounds.
+pub fn valid_signature_encoding(signature: str) -> bool {
+    if signature.is_empty() || signature.len() > MAX_SIGNATURE_BASE64 { return false }
+    let decoded: Option<Vec<u8>> = try {
+        .Some(std.enc.base64_decode_vec(std.bytes.of_str(signature.clone()), .Standard)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    let .Some(bytes) = decoded else { return false }
+    !bytes.is_empty() && bytes.len() <= MAX_SIGNATURE_BYTES
+}
+
+pub fn trusted_publishers_dir() -> str needs { std.sys.Env } fails { std.sys.IoError } {
+    std.path.join(harness_config_root()?, "extensions/trusted-publishers")
+}
+
+/// Read one trusted publisher key after validating the private directory and
+/// key-file metadata. The directory must be mode 0700, the key a mode-0600
+/// regular non-symlink file, and the content a bounded public-key PEM.
+priv fn trusted_public_key_text(key_id: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if key_id.is_empty() || key_id.len() > MAX_KEY_ID_SLUG || !valid_slug_chars(key_id.clone(), MAX_KEY_ID_SLUG) { return .None }
+    let dir_opt: Option<str> = try {
+        .Some(trusted_publishers_dir()?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(dir) = dir_opt else { return .None }
+    let dir_stat: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(dir.clone())?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(dir_stat) = dir_stat else { return .None }
+    if !(dir_stat.kind is std.sys.FileKind.Dir) { return .None }
+    if dir_stat.mode & 511u16 != 448u16 { return .None }
+    let path = std.path.join(dir, "${key_id}.pem")
+    let key_stat: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(path.clone())?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(key_stat) = key_stat else { return .None }
+    if !(key_stat.kind is std.sys.FileKind.File) { return .None }
+    if key_stat.mode & 511u16 != 384u16 { return .None }
+    if key_stat.len == 0u64 || key_stat.len > MAX_TRUSTED_KEY_BYTES { return .None }
+    let bytes_opt: Option<std.bytes.Bytes> = try {
+        .Some(std.sys.Fs.read_regular_bounded_nofollow(path, MAX_TRUSTED_KEY_BYTES)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(bytes) = bytes_opt else { return .None }
+    let text_opt: Option<str> = try {
+        .Some(std.text.from_utf8_slice(bytes.view_of())?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    let .Some(text) = text_opt else { return .None }
+    if text.contains("PRIVATE KEY") { return .None }
+    if !text.contains("-----BEGIN PUBLIC KEY-----") && !text.contains("-----BEGIN RSA PUBLIC KEY-----") { return .None }
+    .Some(text)
+}
+
+/// Verify a signed manifest with the external OpenSSL CLI. Every precondition
+/// (encoding, trusted key metadata, private temp files, fixed env, timeout,
+/// bounded output, exit status) fails closed as false.
+pub fn verify_manifest_signature(manifest: ExtensionManifest) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if manifest.publisher.is_empty() || manifest.key_id.is_empty() || manifest.signature.is_empty() { return false }
+    if !valid_signature_encoding(manifest.signature.clone()) { return false }
+    let key_opt = trusted_public_key_text(manifest.key_id.clone())
+    let .Some(key_text) = key_opt else { return false }
+    let decoded: Option<Vec<u8>> = try {
+        .Some(std.enc.base64_decode_vec(std.bytes.of_str(manifest.signature.clone()), .Standard)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    let .Some(signature_bytes) = decoded else { return false }
+    let temp_opt = harness.tools.private_temp_dir("harness-ext-sign")
+    let .Some(temp) = temp_opt else { return false }
+    defer harness.tools.remove_tree_quiet(temp.clone())
+    let key_path = std.path.join(temp.clone(), "key.pem")
+    let signature_path = std.path.join(temp.clone(), "signature.bin")
+    if !harness.tools.write_private_file_new(key_path.clone(), key_text) { return false }
+    if !harness.tools.write_private_file_new(signature_path.clone(), signature_bytes.view_of()) { return false }
+    let payload_bytes = std.text.into_bytes(canonical_signed_payload(manifest))
+    let args = Vec.new<str>()
+    for arg in ["-i", "PATH=/usr/local/bin:/usr/bin:/bin", "HOME=/nonexistent", "LANG=C.UTF-8", "LC_ALL=C.UTF-8", "/usr/bin/openssl", "dgst", "-sha256", "-verify", key_path, "-signature", signature_path] {
+        args.push(arg.clone())
+    }
+    let command = harness.process.command("/usr/bin/env", args.view_of())
+    std.sys.timeout(mut command, 10_000_000_000u64)
+    let child_opt: Option<std.sys.IoChild> = try {
+        .Some(std.sys.spawn_io(command, std.sys.SpawnOptions.piped())?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(child) = child_opt else { return false }
+    let write_failed: Option<std.sys.IoError> = try {
+        child.write_all(payload_bytes.view_of())?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    if write_failed is .Some(_) {
+        child.abort()
+        return false
+    }
+    child.close_stdin()
+    let out = std.bytes.Bytes.new()
+    let read_opt: Option<u64> = try {
+        .Some(child.read_stdout_within(mut out, 10_000_000_000u64)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if read_opt is .None {
+        child.abort()
+        return false
+    }
+    if out.len() > 4096u64 {
+        child.abort()
+        return false
+    }
+    let output_opt: Option<std.sys.Output> = try {
+        .Some(child.close()?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(output) = output_opt else { return false }
+    if output.timed_out { return false }
+    if !(output.status is std.sys.Exit.Code { code: 0u8 }) { return false }
+    if !output.stderr.is_empty() { return false }
+    let text_opt: Option<str> = try {
+        .Some(std.text.from_utf8_slice(out.view_of())?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    let .Some(text) = text_opt else { return false }
+    text.trim() == "Verified OK"
+}

@@ -51,6 +51,7 @@ def main() -> int:
         "commands": [
             {"name": "bump", "description": "Bump persistent counter"},
             {"name": "ask", "description": "Ask via extension UI"},
+            {"name": "interactive", "description": "Interactive custom extension UI"},
         ],
     }
     manifest_path = root / "manifest.json"
@@ -95,6 +96,19 @@ def main() -> int:
         tui.wait(b"Background ask", start=mark, timeout=10, tail=1200, stop_on_status=False, interval=0.02)
         tui.send(b"\r")
         tui.wait(b"ask:1 confirmed:true value:", start=mark, timeout=10, tail=1600, stop_on_status=False, interval=0.02)
+        # Interactive custom modal: host key/paste/mouse events update the document live.
+        mark = len(tui.out)
+        tui.send(b"/interactive\r")
+        tui.wait(b"INTERACTIVE 0", start=mark, timeout=10, tail=1600, stop_on_status=False, interval=0.02)
+        mark = len(tui.out)
+        tui.send(b"x")
+        tui.wait(b"1 key:x focus:item1", start=mark, timeout=10, tail=1600, stop_on_status=False, interval=0.02)
+        mark = len(tui.out)
+        tui.send(b"\x1b[<0;1;3M\x1b[<0;1;3m")
+        tui.wait(b"enter focus:item2", start=mark, timeout=10, tail=1600, stop_on_status=False, interval=0.02)
+        mark = len(tui.out)
+        tui.send(b"\x1b")
+        tui.wait(b"interactive:3 key:escape focus:item2", start=mark, timeout=10, tail=1600, stop_on_status=False, interval=0.02)
     finally:
         try:
             tui.close()

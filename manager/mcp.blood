@@ -19,6 +19,7 @@ const MCP_MAX_WAIT_MS: u64 = 60_000u64
 const MCP_RUNTIME_TOOLS_MAX: u64 = 256u64
 const MCP_RUNTIME_TOOLS_BYTES: u64 = 524_288u64
 const MCP_PROTOCOL_MODERN: str = "2026-07-28"
+const MCP_ADD_STDIN_MAX_BYTES: u64 = 65_536u64
 
 priv fn mcp_state_base() -> Option<str> needs { std.sys.Env } {
     match std.sys.Env.var("HARNESS_AGENT_DIR") {
@@ -171,18 +172,26 @@ priv fn mcp_backoff_sleep(server_name: str) needs { std.sys.Clock, std.sys.Env, 
 
 priv fn mcp_bound_result(move text: str, server_name: str, tag: str, full: bool) -> (str, bool) needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
     if full || text.len() <= MCP_RESULT_TRUNCATE_BYTES { return (text, false) }
-    let base = match std.sys.Env.var("TMPDIR") {
-        .Some(value) if value.starts_with("/") && value.len() > 1u64 => value,
-        _ => "/tmp",
+    let stored = false
+    let location = "(full result unavailable)"
+    let dir_opt = harness.tools.private_temp_dir("harness-mcp-result")
+    if dir_opt is .Some(dir) {
+        let file_name = "result-${mcp_sanitize_ident(server_name, 32u64)}-${mcp_sanitize_ident(tag, 32u64)}.txt"
+        let path = std.path.join(dir, file_name)
+        if harness.tools.write_private_file_new(path.clone(), text) {
+            stored = true
+            location = path
+            // Retained intentionally: the truncation marker resolves to this
+            // 0600 file inside a unique 0700 directory (never auto-cleaned).
+        } else {
+            harness.tools.remove_tree_quiet(dir)
+        }
     }
-    let path = std.path.join(base, "harness-mcp-result-${mcp_sanitize_ident(server_name, 32u64)}-${mcp_sanitize_ident(tag, 32u64)}-${std.perf.now_ns()}.txt")
-    let stored = harness.tools.atomic_private_write_quiet(path.clone(), text, 384u32, true, false)
     let head_end = text.floor_char_boundary(MCP_RESULT_HEAD_BYTES)
     let tail_start_raw = if text.len() > MCP_RESULT_TAIL_BYTES { text.len() - MCP_RESULT_TAIL_BYTES } else { 0u64 }
     let tail_start = text.floor_char_boundary(tail_start_raw)
     let start = if tail_start < head_end { head_end } else { tail_start }
     let omitted = start - head_end
-    let location = if stored { path } else { "(full result unavailable)" }
     let out = "${text[0..head_end]}\n... [MCP result truncated: ${std.text.show(omitted)} bytes omitted; full result: ${location}] ...\n${text[start..]}"
     (out, true)
 }
@@ -370,6 +379,9 @@ priv fn mcp_map(root: std.json.Cursor, key: str) -> (Vec<str>, Vec<str>) fails {
         let .Some(field) = next else { break }
         let field_key = std.json.key_str(field.key_raw)?
         let field_value = field.value.as_str()?
+        if keys.contains(field_key.clone()) {
+            fail std.sys.io(std.sys.IoKind.Invalid, "MCP ${key} has a duplicate entry")
+        }
         if !mcp_clean_text(field_key, 256u64, false) || !mcp_clean_text(field_value, 8192u64, true) || keys.len() >= 64u64 {
             fail std.sys.io(std.sys.IoKind.Invalid, "MCP ${key} entry is invalid or too large")
         }
@@ -1120,9 +1132,9 @@ priv fn mcp_http_post(server: McpServerConfig, payload: str, session_id: str, pr
     if !session_id.is_empty() && !mcp_header_token(session_id, 256u64) { return .None }
     if !protocol_version.is_empty() && !mcp_header_token(protocol_version, 64u64) { return .None }
     if !last_event_id.is_empty() && !mcp_header_token(last_event_id, 256u64) { return .None }
-    let tmpdir = std.sys.Env.var("TMPDIR") ?? "/tmp"
-    if !tmpdir.starts_with("/") { return .None }
-    let headers_path = std.path.join(tmpdir, "harness-mcp-headers-${std.perf.now_ns()}")
+    let .Some(temp_dir) = harness.tools.private_temp_dir("harness-mcp-headers") else { return .None }
+    defer harness.tools.remove_tree_quiet(temp_dir.clone())
+    let headers_path = std.path.join(temp_dir, "headers")
     let header_text = ""
     header_text.push("Content-Type: application/json\n")
     header_text.push("Accept: application/json, text/event-stream\n")
@@ -1143,8 +1155,7 @@ priv fn mcp_http_post(server: McpServerConfig, payload: str, session_id: str, pr
     for index in 0..server.header_keys.len() {
         header_text.push("${server.header_keys[index]}: ${server.header_values[index]}\n")
     }
-    if !harness.tools.atomic_private_write_quiet(headers_path.clone(), header_text, 384u32, true, false) { return .None }
-    defer mcp_remove_quiet(headers_path)
+    if !harness.tools.write_private_file_new(headers_path.clone(), header_text) { return .None }
     let timeout_seconds = if server.timeout_ms < 1000u64 { 1u64 } else { server.timeout_ms / 1000u64 }
     let args = mcp_curl_args("HOME=/tmp", timeout_seconds, ["--request", "POST", "--header", "@${headers_path}", "--data-binary", "@-"])
     args.push(server.url.clone())
@@ -3414,6 +3425,7 @@ pub fn mcp_usage() -> u8 needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("usage: harness mcp list [--json] | rows | health [--json] | logs SERVER [--lines N] | tools SERVER [--exposed [--json] | --json] | call SERVER TOOL JSON_ARGS [--yes] [--json]")
     std.sys.Stdio.eprintln("       harness mcp add NAME --transport stdio --command CMD [--arg ARG]... [--env KEY=VALUE]... | --transport http --url URL [--header KEY:VALUE]... [--timeout-ms N] [--protocol-version V] [--stateless]")
     std.sys.Stdio.eprintln("       harness mcp resources SERVER [--json] | templates SERVER [--json] | prompts SERVER [--json] | read-resource SERVER URI [--json] | instructions SERVER [--json]")
+    std.sys.Stdio.eprintln("       harness mcp add NAME --from-stdin  (strict JSON object on stdin, max 64 KiB; no other flags)")
     std.sys.Stdio.eprintln("       harness mcp add NAME ... [--exposure direct|deferred|codemode|hidden] [--tool-override PATTERN=MODE]...")
     std.sys.Stdio.eprintln("       harness mcp remove NAME | enable NAME | disable NAME | reconnect NAME | warm [--timeout-ms N]")
     std.sys.Stdio.eprintln("       harness mcp oauth login|logout|status|refresh|escalate SERVER [--scope SCOPES] | auth|login|logout SERVER")
@@ -3428,12 +3440,103 @@ priv fn mcp_new_server(name: str, source: str) -> McpServerConfig {
     McpServerConfig { name: name.clone(), source: source.clone(), transport: "stdio", command: "", args: Vec.new<str>(), env_keys: Vec.new<str>(), env_values: Vec.new<str>(), url: "", header_keys: Vec.new<str>(), header_values: Vec.new<str>(), enabled: true, timeout_ms: MCP_DEFAULT_TIMEOUT_MS, protocol_version: "", stateless: false, override_only: false, exposure: "direct", tool_patterns: Vec.new<str>(), tool_modes: Vec.new<str>(), oauth: true, oauth_resource_metadata_url: "", oauth_authorization_server: "", oauth_client_mode: "", oauth_client_id: "", oauth_client_secret: "", oauth_client_metadata_url: "", oauth_scope: "", oauth_redirect_uri: "", oauth_callback_port: 0u16, oauth_paste: true, oauth_user_level: true }
 }
 
+priv fn mcp_read_stdin_bounded(limit: u64) -> Option<Vec<u8>> needs { std.sys.Stdio } {
+    let collected = std.bytes.Bytes.new()
+    let scratch = std.bytes.Bytes.with_capacity(4096u64)
+    while collected.len() <= limit {
+        let count_opt: Option<u64> = try {
+            .Some(std.sys.Stdio.read_in(mut scratch)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let .Some(count) = count_opt else { return .None }
+        if count == 0u64 { return .Some(collected.into_vec()) }
+        collected.push_bytes(scratch.view_of())
+        scratch.clear()
+        if collected.len() > limit { return .None }
+    }
+    .None
+}
+
+priv fn mcp_add_from_stdin(name: str, mut config: McpConfig) -> u8 needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Stdio } {
+    let .Some(bytes) = mcp_read_stdin_bounded(MCP_ADD_STDIN_MAX_BYTES) else {
+        return mcp_print_error("--from-stdin input is unreadable or exceeds 64 KiB")
+    }
+    let .Some(text) = mcp_utf8(bytes.view_of()) else { return mcp_print_error("--from-stdin input is not UTF-8") }
+    let .Some(object_bytes) = harness.tools.single_json_object(text, MCP_ADD_STDIN_MAX_BYTES) else {
+        return mcp_print_error("--from-stdin must be one JSON object within 64 KiB")
+    }
+    let root = std.json.Cursor.new(object_bytes.view_of())
+    let allowed = ["name", "transport", "command", "args", "env", "url", "headers", "enabled", "timeout_ms", "protocol_version", "stateless", "exposure", "tool_overrides", "oauth", "oauth_resource_metadata_url", "oauth_authorization_server", "oauth_client_mode", "oauth_client_id", "oauth_client_secret", "oauth_client_metadata_url", "oauth_scope", "oauth_redirect_uri", "oauth_callback_port", "oauth_paste"]
+    let fields_ok: Option<()> = try {
+        harness.tools.strict_fields_unique_messages(root, allowed, "MCP server JSON has an unknown key", "MCP server JSON has a duplicate key")?
+        .Some(())
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.json.Bad { .. } => .None,
+    }
+    if fields_ok.is_none() {
+        return mcp_print_error("--from-stdin JSON has an unknown, duplicate, or invalid field")
+    }
+    let name_check: Option<Option<str>> = try {
+        .Some(harness.tools.json_optional_string(root, "name")?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(name_field) = name_check else { return mcp_print_error("--from-stdin name must be a string") }
+    let name_present = false
+    if name_field is .Some(explicit_name) {
+        if explicit_name != name { return mcp_print_error("--from-stdin name must match the NAME argument") }
+        name_present = true
+    }
+    let object_text = text.trim().clone()
+    let body = ""
+    if name_present {
+        body.push(object_text.clone())
+    } else {
+        let inner = object_text[1..object_text.len() - 1u64].clone()
+        body.push("{\"name\":${std.json.encode<str>(name)}")
+        if !inner.trim().is_empty() {
+            body.push(",")
+            body.push(inner)
+        }
+        body.push("}")
+    }
+    let wrapped = "{\"format_version\":1,\"servers\":[${body}]}"
+    let wrapped_bytes = std.bytes.of_str(wrapped)
+    let parsed_opt: Option<McpConfig> = try {
+        .Some(parse_mcp_config(wrapped_bytes.view_of(), false)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(parsed) = parsed_opt else { return mcp_print_error("invalid server definition in --from-stdin JSON") }
+    if parsed.servers.len() != 1u64 { return mcp_print_error("invalid server definition in --from-stdin JSON") }
+    let server = parsed.servers[0].clone()
+    if server.name != name { return mcp_print_error("--from-stdin name must match the NAME argument") }
+    if find_mcp_server(config, name) is .Some(_) { return mcp_print_error("server already exists") }
+    if !mcp_validate_server(server.clone()) { return mcp_print_error("invalid server definition") }
+    config.servers.push(server)
+    if !write_mcp_config(config) { return mcp_print_error("configuration write failed") }
+    let _ = mcp_write_output("added ${name}\n")
+    0u8
+}
+
 priv fn mcp_add(args: [str], mut config: McpConfig) -> u8 needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Stdio } {
     if args.len() < 3u64 { return mcp_usage() }
     let name = args[2]
     if !harness.app.valid_session_dir_name(name) { return mcp_print_error("invalid server name") }
+    let from_stdin = false
+    for scan in 3..args.len() {
+        if args[scan] == "--from-stdin" { from_stdin = true }
+    }
+    if from_stdin {
+        if args.len() != 4u64 { return mcp_print_error("--from-stdin cannot be combined with other flags") }
+        return mcp_add_from_stdin(name.clone(), mut config)
+    }
     let server = mcp_new_server(name.clone(), "file:user")
     let oauth_configured = false
+    let legacy_warned = false
     let index = 3u64
     while index < args.len() {
         let flag = args[index]
@@ -3449,6 +3552,10 @@ priv fn mcp_add(args: [str], mut config: McpConfig) -> u8 needs { std.sys.Env, s
         }
         if flag != "--arg" && flag != "--env" && flag != "--header" && flag != "--transport" && flag != "--command" && flag != "--url" && flag != "--timeout-ms" && flag != "--protocol-version" && flag != "--exposure" && flag != "--tool-override" && flag != "--oauth-scope" && flag != "--oauth-client-mode" && flag != "--oauth-client-id" && flag != "--oauth-client-secret" && flag != "--oauth-client-metadata-url" && flag != "--oauth-resource-metadata-url" && flag != "--oauth-authorization-server" && flag != "--oauth-redirect-uri" && flag != "--oauth-callback-port" {
             return mcp_usage()
+        }
+        if (flag == "--env" || flag == "--header") && !legacy_warned {
+            std.sys.Stdio.eprintln("warning: --env/--header values are visible in process argv; use harness mcp add NAME --from-stdin to keep secrets out of argv")
+            legacy_warned = true
         }
         index += 1u64
         if index >= args.len() { return mcp_usage() }

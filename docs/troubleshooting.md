@@ -74,7 +74,7 @@ Run `blood check`/`blood lint` and the focused suites in [conformance-testing.md
 
 | Symptom | Likely cause / fix |
 |---|---|
-| `code-line ceiling exceeded` | LOC ceiling (190,000 after the extension-system increment; gate `HARNESS_LOC_LIMIT=190000`) was exceeded; run `bench/loc.py --output /tmp/loc.json` and inspect per-file code counts. Do not delete safety tests to fit. |
+| `code-line ceiling exceeded` | LOC ceiling (200,000 after the release-readiness increment; gate `HARNESS_LOC_LIMIT=200000`) was exceeded; run `bench/loc.py --output /tmp/loc.json` and inspect per-file code counts. Do not delete safety tests to fit. |
 | Binary size cap failure | Check `harness` (≤2,883,584 B), `harness-acp` (≤3,670,016 B), or `harness-runtime` (≤6,815,744 B). Build with never/strip? No — run gate/reachability audit and record a measured decision; do not silently change ceilings. |
 | Static musl build fails or `musl sysroot did not produce libc.a/crt1.o` | Run `sh scripts/fetch_musl_sysroot.sh` and export its printed path as `BLOOD_MUSL_SYSROOT`; static builds require `--target x86_64-unknown-linux-musl` plus `make`, a C compiler, `tar`, and `curl` or `wget`. If the pinned source download mismatches `d585fd3b613c66151fc3249e8ed44f77020cb5e6c1e635a616d3f9f82460512a`, do not bypass verification. |
 | `harness-manager` shows a glibc dynamic interpreter (`/lib64/ld-linux-x86-64.so.2`) | Expected: the manager is intentionally built `--lto full --opt z` (glibc dynamic) so the test-only `extension_integration` `LD_PRELOAD` swap interposer can verify snapshot install/rollback. All other release/helper binaries are static musl; do not add `--target x86_64-unknown-linux-musl` to the manager build. |

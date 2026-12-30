@@ -1914,6 +1914,321 @@ function normalizeCustomUiDocument(source, extension, context) {
   return { version: 1, kind: "component", id: "comp1", title: "", text: "", children: [] };
 }
 
+function extractCustomDocumentValue(value) {
+  if (value === undefined || value === null) return null;
+  if (typeof value === "string") return { document: value };
+  if (isUiDocumentObject(value)) return { document: value };
+  if (plainObject(value) && value.document !== undefined) {
+    const out = { document: value.document };
+    if (typeof value.focus === "string") out.focus = value.focus;
+    return out;
+  }
+  return null;
+}
+
+function hasInteractiveComponentMethods(value) {
+  if (!plainObject(value)) return false;
+  return typeof value.handleInput === "function"
+    || typeof value.handle_input === "function"
+    || typeof value.render === "function"
+    || typeof value.update === "function"
+    || typeof value.invalidate === "function"
+    || typeof value.close === "function"
+    || typeof value.requestRender === "function";
+}
+
+function normalizeInteractiveResult(result, fallback) {
+  if (plainObject(result)) {
+    let out;
+    try {
+      out = cloneJson(result);
+    } catch {
+      out = plainObject(stripFunctions(result)) ?? {};
+    }
+    if (typeof out.action !== "string" || out.action.length === 0) {
+      out.action = out.cancelled === true ? "cancel" : "submit";
+    }
+    if (out.cancelled === undefined) out.cancelled = out.action === "cancel";
+    return out;
+  }
+  if (typeof result === "string") return { action: "submit", value: result, cancelled: false };
+  if (result === true) return { action: "submit", value: "", cancelled: false };
+  if (result === false) return { action: "cancel", value: "", cancelled: true };
+  return fallback;
+}
+
+async function runInteractiveCustomUi({ session, ctx, extension, source, wrapper, merged }) {
+  const state = { document: null, focus: "", width: 80 };
+  let sessionId = "";
+  let seq = 0;
+  let closed = false;
+  let closedResult = null;
+  let pendingRender = false;
+  let pendingClose = false;
+  let pendingCloseResult = null;
+  let handler = null;
+  const timeoutValue = merged.timeout_ms ?? merged.timeout ?? wrapper.timeout_ms ?? wrapper.timeout;
+  const timeoutMs = typeof timeoutValue === "number" && Number.isFinite(timeoutValue) && timeoutValue > 0
+    ? Math.floor(timeoutValue)
+    : 0;
+  const pollValue = merged.poll_ms ?? merged.pollMs ?? wrapper.poll_ms ?? wrapper.pollMs;
+  const pollMs = typeof pollValue === "number" && Number.isFinite(pollValue) && pollValue > 0
+    ? Math.min(1000, Math.max(1, Math.floor(pollValue)))
+    : 200;
+  const signal = merged.signal;
+  const callbackTimeout = Math.max(30000, pollMs + 5000);
+  const cancelResult = () => ({ action: "cancel", cancelled: true, value: "", focus: state.focus || "" });
+
+  async function resolveDocument(extra) {
+    let docSource = extra && extra.document !== undefined ? extra.document : undefined;
+    let focus = extra && typeof extra.focus === "string" ? extra.focus : undefined;
+    if (handler) {
+      if (typeof handler.invalidate === "function") {
+        try { await handler.invalidate(); } catch {}
+      }
+      if (typeof handler.render === "function") {
+        const rendered = await handler.render(state.width);
+        const extracted = extractCustomDocumentValue(rendered);
+        if (extracted) {
+          docSource = extracted.document;
+          if (extracted.focus !== undefined) focus = extracted.focus;
+        } else if (docSource === undefined && rendered !== undefined && rendered !== null) {
+          docSource = rendered;
+        }
+      }
+      if (docSource === undefined && handler.document !== undefined) {
+        const extracted = extractCustomDocumentValue(handler.document);
+        if (extracted) {
+          docSource = extracted.document;
+          if (extracted.focus !== undefined) focus = extracted.focus;
+        }
+      }
+    }
+    if (docSource === undefined) docSource = state.document;
+    const normalized = await normalizeCustomUiDocument(docSource, extension, ctx);
+    state.document = normalized;
+    if (typeof focus === "string" && focus.length > 0) state.focus = focus;
+    const bounds = plainObject(normalized) ? plainObject(normalized.bounds) : null;
+    if (bounds && typeof bounds.width === "number" && bounds.width > 0) {
+      state.width = Math.max(20, Math.floor(bounds.width));
+    }
+    return { document: normalized, focus: state.focus };
+  }
+
+  async function sendUpdate(payload) {
+    if (!sessionId) return false;
+    try {
+      await session.callback("ui", "custom_update", payload, { timeoutMs: callbackTimeout });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async function pushUpdate(extra) {
+    if (closed || !sessionId) return;
+    const resolved = await resolveDocument(extra);
+    if (closed || !sessionId) return;
+    const payload = { session: sessionId, document: resolved.document };
+    if (typeof resolved.focus === "string" && resolved.focus.length > 0) payload.focus = resolved.focus;
+    await sendUpdate(payload);
+  }
+
+  async function close(result) {
+    if (closed) return;
+    closed = true;
+    closedResult = normalizeInteractiveResult(result, cancelResult());
+    if (!sessionId) {
+      pendingClose = true;
+      pendingCloseResult = closedResult;
+      return;
+    }
+    await sendUpdate({ session: sessionId, close: true, result: closedResult });
+  }
+
+  const controller = {
+    requestRender() {
+      if (closed) return Promise.resolve();
+      if (!sessionId) {
+        pendingRender = true;
+        return Promise.resolve();
+      }
+      return pushUpdate().catch(() => {});
+    },
+    close,
+  };
+
+  const initEvent = {
+    kind: "init",
+    document: null,
+    focus: "",
+    requestRender: controller.requestRender,
+    close: controller.close,
+  };
+  let result = source;
+  if (typeof source === "function") result = await source(initEvent, ctx, merged);
+  if (result && typeof result.then === "function") result = await result;
+  let resultWrapper = {};
+  if (plainObject(result) && !isUiDocumentObject(result)
+    && ("document" in result || "overlay" in result || "overlay_options" in result || "overlayOptions" in result)) {
+    resultWrapper = { ...result };
+    if (result.document !== undefined) result = result.document;
+    else result = undefined;
+  }
+  if (hasInteractiveComponentMethods(result)) handler = result;
+  else if (hasInteractiveComponentMethods(resultWrapper)) handler = resultWrapper;
+  let initialDocSource = undefined;
+  if (isUiDocumentObject(result)) initialDocSource = result;
+  else if (typeof result === "string") initialDocSource = result;
+  else if (handler) {
+    if (handler.document !== undefined) {
+      const extracted = extractCustomDocumentValue(handler.document);
+      initialDocSource = extracted ? extracted.document : handler.document;
+    } else if (typeof handler.render === "function") {
+      const rendered = await handler.render(state.width);
+      const extracted = extractCustomDocumentValue(rendered);
+      if (extracted) {
+        initialDocSource = extracted.document;
+        if (typeof extracted.focus === "string") state.focus = extracted.focus;
+      }
+    }
+  }
+  if (initialDocSource === undefined) {
+    initialDocSource = { version: 1, kind: "component", id: "comp1", title: "", text: "", children: [] };
+  }
+  const initialDoc = await normalizeCustomUiDocument(initialDocSource, extension, ctx);
+  state.document = initialDoc;
+  const bounds = plainObject(initialDoc) ? plainObject(initialDoc.bounds) : null;
+  if (bounds && typeof bounds.width === "number" && bounds.width > 0) {
+    state.width = Math.max(20, Math.floor(bounds.width));
+  }
+  if (handler) {
+    if (typeof handler.requestRender !== "function") {
+      try { handler.requestRender = controller.requestRender; } catch {}
+    }
+    if (typeof handler.close !== "function") {
+      try { handler.close = controller.close; } catch {}
+    }
+  }
+  const overlay = merged.overlay ?? wrapper.overlay ?? resultWrapper.overlay;
+  const overlayOptions = merged.overlay_options ?? merged.overlayOptions
+    ?? wrapper.overlay_options ?? wrapper.overlayOptions
+    ?? resultWrapper.overlay_options ?? resultWrapper.overlayOptions;
+  const payload = { document: initialDoc, interactive: true };
+  if (overlay !== undefined) payload.overlay = overlay;
+  if (overlayOptions !== undefined) payload.overlay_options = overlayOptions;
+  if (timeoutMs > 0) payload.timeout_ms = timeoutMs;
+  const blocked = merged.blocked_kind ?? merged.blockedKind ?? wrapper.blocked_kind ?? wrapper.blockedKind;
+  if (typeof blocked === "string" && blocked.length > 0) payload.blocked_kind = blocked;
+  const response = await session.callback("ui", "custom", payload, callbackTimeoutOption(merged));
+  if (!response.ok) throw new Error(response.error || "extension UI callback failed");
+  const parsed = parseJsonOr(response.payload, undefined);
+  if (!(plainObject(parsed) && typeof parsed.session === "string" && parsed.session.length > 0)) {
+    return uiCallbackResult(response);
+  }
+  sessionId = parsed.session;
+  if (pendingClose) {
+    await sendUpdate({ session: sessionId, close: true, result: pendingCloseResult });
+    return closedResult;
+  }
+  if (pendingRender) {
+    pendingRender = false;
+    await pushUpdate();
+  }
+
+  async function dispatch(event) {
+    if (typeof event.focus === "string" && event.focus.length > 0) state.focus = event.focus;
+    if (handler) {
+      if (typeof handler.update === "function") await handler.update(event);
+      const inputFn = typeof handler.handleInput === "function"
+        ? handler.handleInput
+        : typeof handler.handle_input === "function"
+          ? handler.handle_input
+          : null;
+      if (inputFn) {
+        const keyText = event.kind === "paste"
+          ? String(event.key ?? event.text ?? "")
+          : String(event.key ?? "");
+        const handled = await inputFn.call(handler, keyText, event);
+        if (handled !== undefined && handled !== null) {
+          if (plainObject(handled)) {
+            if (handled.close === true || handled.done === true) {
+              await close(handled.result !== undefined ? handled.result : handled);
+              return;
+            }
+            if (typeof handled.action === "string" && (handled.cancelled !== undefined || handled.value !== undefined)) {
+              await close(handled);
+              return;
+            }
+            const extracted = extractCustomDocumentValue(handled);
+            if (extracted) {
+              state.document = await normalizeCustomUiDocument(extracted.document, extension, ctx);
+              if (typeof extracted.focus === "string" && extracted.focus.length > 0) state.focus = extracted.focus;
+            }
+          }
+        }
+      }
+      if (closed) return;
+      await pushUpdate();
+      return;
+    }
+    if (event.kind === "key") {
+      const key = String(event.key ?? "");
+      if (key === "escape") {
+        await close(cancelResult());
+        return;
+      }
+      if (key === "enter") {
+        await close({ action: "submit", value: state.focus || "", focus: state.focus || "", cancelled: false });
+        return;
+      }
+    }
+  }
+
+  const deadline = timeoutMs > 0 ? Date.now() + timeoutMs : 0;
+  const aborted = () => Boolean(signal && signal.aborted);
+  while (!closed) {
+    if (aborted() || (deadline > 0 && Date.now() >= deadline)) {
+      await close(cancelResult());
+      break;
+    }
+    let eventResponse;
+    try {
+      eventResponse = await session.callback("ui", "custom_event", {
+        session: sessionId,
+        seq,
+        timeout_ms: pollMs,
+      }, { timeoutMs: callbackTimeout });
+    } catch {
+      await close(cancelResult());
+      break;
+    }
+    if (!eventResponse || !eventResponse.ok) {
+      await close(cancelResult());
+      break;
+    }
+    const event = parseJsonOr(eventResponse.payload, {}) ?? {};
+    if (event.kind === "timeout") continue;
+    seq += 1;
+    if (event.kind === "close" || event.kind === "cancelled") {
+      closed = true;
+      closedResult = normalizeInteractiveResult(event.result, cancelResult());
+      break;
+    }
+    if (event.kind === "init") {
+      const extracted = extractCustomDocumentValue(event.document !== undefined ? event.document : event);
+      if (extracted) {
+        state.document = await normalizeCustomUiDocument(extracted.document, extension, ctx);
+        if (typeof extracted.focus === "string" && extracted.focus.length > 0) state.focus = extracted.focus;
+        await pushUpdate();
+      }
+      continue;
+    }
+    await dispatch(event);
+  }
+  return closedResult ?? cancelResult();
+}
+
 function waitPayloadFrom(options) {
   const opts = plainObject(options) ?? {};
   const wait = opts.wait_ms ?? opts.waitMs;
@@ -2976,6 +3291,10 @@ export function createContext(extension, session) {
           }
         }
         const merged = { ...opts, ...wrapper };
+        if (merged.interactive === true) {
+          if (merged.signal && merged.signal.aborted) return { action: "cancel", cancelled: true };
+          return runInteractiveCustomUi({ session, ctx, extension, source, wrapper, merged });
+        }
         if (typeof source === "function") source = await source(ctx, merged);
         if (source && typeof source.then === "function") source = await source;
         if (plainObject(source) && !isUiDocumentObject(source)
@@ -2994,6 +3313,19 @@ export function createContext(extension, session) {
         const timeout = merged.timeout_ms ?? merged.timeout ?? wrapper.timeout_ms ?? wrapper.timeout;
         if (typeof timeout === "number" && Number.isFinite(timeout) && timeout >= 0) payload.timeout_ms = Math.floor(timeout);
         return abortableUiCallback(session, "custom", payload, merged, () => ({ action: "cancel", cancelled: true }));
+      },
+      async updateRenderer(target, name, docOrFn) {
+        let source = docOrFn;
+        if (typeof source === "function") source = await source(ctx);
+        if (source && typeof source.then === "function") source = await source;
+        if (plainObject(source) && source.document !== undefined && !isUiDocumentObject(source)) source = source.document;
+        const document = await normalizeCustomUiDocument(source, extension, ctx);
+        return uiCallbackResult(await session.callback("ui", "renderer_update", {
+          target: String(target ?? ""),
+          name: String(name ?? ""),
+          extension: extension.extensionId ?? "",
+          document,
+        }));
       },
       onTerminalInput(handler) {
         if (typeof handler !== "function") throw new TypeError("terminal input handler must be a function");

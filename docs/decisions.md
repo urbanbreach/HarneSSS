@@ -2074,3 +2074,50 @@ records; search A/B used a local baseline copy). `tests/release_reproducibility.
 passed 303 checks, the closure audit passed 18/18 checks, and
 repository text/docs/tests contain no forbidden names (the naming audit still
 reports three historical commit-message hits).
+
+### Release-readiness increment (0.1.0 first public release)
+
+**Decision: keep the first public version at `0.1.0`; raise the LOC working
+ceiling from 190,000 to 200,000 code lines.** The release-readiness increment
+adds TUI customization parity, interactive extension UI/renderers, extension
+publisher signatures and a permission-derived sidecar fence, cloud token
+refresh and Bedrock reasoning/guardrail coverage, MCP secret-safe ingestion and
+private temp directories, SDK packaging/templates, and release consistency and
+attestation tooling. Measured LOC is **193,845 code lines across 484 files**
+(production 133,371, tests 60,474; Blood 146,964, Python 44,744, Shell 1,175,
+C 962), 6,155 below the 200,000 ceiling. The binary caps remain `harness`
+2,883,584 B, `harness-acp` 3,670,016 B, and `harness-runtime` 6,815,744 B.
+
+**Measured final artifacts.** `harness` 2,817,128 B
+(`224c78610549bfb79b8e9c687971576c21240cb7a868cde4698bcdf88240f3fb`),
+`harness-runtime` 6,621,608 B
+(`b7525ac8f1c7385f070eb2cc8b2adbd09d90c6505254cf5a0d53243097d1fc7d`),
+`harness-acp` 3,543,976 B
+(`7899bad9c9f3e87ef4cae5b83d038ed02e359b9f860bee8b9b4e8bcc75a88af1`),
+`harness-manager` 4,564,712 B
+(`3d1a6b1489f0f220d0901333fe7b2076b9931df5e399926816bf7b947c376058`),
+and `harness-native` 3,453,080 B
+(`d7fbfc29143a3de8540b5e16334c75caa9d219762c0c6a1ef3cb53b87a6be2ee`).
+The deterministic archive is `harness-0.1.0-linux-x86_64-v3.tar.gz` at
+19,753,458 bytes, SHA-256
+`35b039c330774d0d57dd0683df8c0151021c76e68e0ea24a4c319ebc8c5ad958`;
+`release.lock` SHA-256 is
+`61d65be1a670f771c91100f399a84ef09f349d3f457c2cac134f9b8b3ecc09c6`.
+
+**Verification.** Full release gate passed **96/96 records** under Blood
+0.0.28 (debug 1242/1242 with 875 executed and 367 cached, release 1233/1233,
+lint rc 0 with 8,447 visible advisories), release reproducibility 310 checks,
+bootstrap integration 74 checks, parity 139 rows (132 complete, 7 external),
+closure audit 20 checks/0 failures, platform matrix 32 checks, and clean-room
+58 checks plus 206 ACP checks. The loopback provider smoke plus the gated
+live Stencil DeepSeek smoke passed, and the coding-task mock-protocol benchmark
+ran harness 6/6. Release metrics are generated from gate evidence by
+`scripts/regen_release_metrics.py`; `tests/release_consistency.py` and
+`tests/parity_closure_audit.py` pass against the fresh evidence.
+
+**Release publication.** GitHub artifact attestations are produced by the
+release workflow (`id-token: write`, `attestations: write`,
+`actions/attest-build-provenance@v2`); archive and extension publisher
+signatures remain distinct controls. The first public release is the `v0.1.0`
+tag with the verified archive, `release.lock`, `release-bundle.json`,
+`components.json`, and `SHA256SUMS` staged by `.github/workflows/release.yml`.

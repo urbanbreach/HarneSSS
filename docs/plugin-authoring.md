@@ -6,19 +6,23 @@ Plugins (extensions) are separate sidecars installed under
 Installed plugins are **trusted user executables**, not sandboxed; see
 [permissions.md](permissions.md) for the enforced vs declarative boundary.
 
-Two copyable API version 3 starters live under `templates/`:
+Three copyable API version 3 starters live under `templates/`, all runnable as
+shipped with real pinned SHA-256 manifests:
 
 - `templates/blood-plugin/`: buildable `harness.plugin_template.main`
-  (`main.blood`, `package.blood`, manifest skeleton, README). It uses
-  `harness.extension.serve_v3` and the lightweight `harness.sdk.ext`
-  (`sdk/ext/`) helpers for tool descriptors, result envelopes, and command
-  results. For stateful handlers and v3 host callbacks, use
-  `harness.extension.Session.start_v3` with `Session.action`/`Session.register`
-  from `extension/session.blood`.
-- `templates/ts-plugin/`: dependency-free Node ESM starter (`index.mjs`,
-  `package.json`, manifest skeleton, README) that speaks protocol v3 directly
-  and can optionally import `sdk/typescript/index.js` (`@harness/extension-sdk`)
-  for larger extensions.
+  (`main.blood`, `package.blood`, prebuilt `bin/template-plugin`, manifest,
+  README). It uses `harness.extension.serve_main_v3` and the lightweight
+  `harness.sdk.ext` (`sdk/ext/`) helpers for tool descriptors, result
+  envelopes, and command results. For stateful handlers and v3 host callbacks,
+  use `harness.extension.Session.start_v3` with
+  `Session.action`/`Session.register` from `extension/session.blood`.
+- `templates/ts-plugin/`: self-contained, dependency-free Node ESM starter
+  (`index.mjs`, `package.json`, manifest, README) with inline HNS1 framing and
+  no SDK import. The optional `sdk/typescript/index.js`
+  (`@harness/extension-sdk`) package remains available for larger extensions.
+- `templates/python-plugin/`: self-contained, dependency-free Python 3 starter
+  (`index.py`, manifest, README) with inline HNS1 framing and no SDK import.
+  `harness extension init --language python` scaffolds an equivalent starter.
 
 Official Blood examples live in `plugin/echo/`, `plugin/tool_echo/`,
 `plugin/command_echo/`, and `plugin/web_search/`. The main `harness.sdk` package
@@ -188,12 +192,12 @@ same v2 control-frame shapes.
   callback responses/cancels. Callbacks per call <=64; stream chunks <=4096;
   notification topics and callback operations are bounded tokens.
 
-Blood helpers: `harness.extension.serve_v3` (stateless v3) or
+Blood helpers: `harness.extension.serve_v3` / `serve_main_v3` (stateless v3) or
 `harness.extension.Session.start_v3` (stateful). `Session.next_message` reads
 requests (including `runtime`/`tick`), `ok`/`error` reply, `notify` emits UI
 notifications, `call_host`/`action`/`registry` wait for host callback
 responses, and `Session.register`/`unregister` build v3 registry frames.
-`serve_main`/`Session.start` remain v1/v2-compatible.
+`serve`/`serve_main`/`Session.start` remain v1/v2-compatible.
 
 ## Tool-provider protocol (API version 2+)
 
@@ -418,7 +422,7 @@ operation `transform`). Static renderer documents are fetched with `ui`/
 `render` kind `renderer`; `entry` matches row title/first line (`all` matches
 any status row), `component` matches row title, and `markdown` runs as a
 transformer. The TUI calls entry `ui.render` and markdown `ui.transform`
-before drawing with a 150 ms timeout, <=64 KiB payload/response, and a
+before drawing with a 1 s timeout, <=64 KiB payload/response, and a
 16-entry/256 KiB cache. Entry handlers return a UiDocument or `{text}`;
 transformers return `{text}`; callbacks degrade to the original row on
 timeout/invalid/unknown responses. Static renderer prefetch sends optional
@@ -613,16 +617,18 @@ harness extension hooks dispatch input '{"text":"deny"}' --json
 with snake_case and camelCase aliases. It mirrors the full TypeScript context,
 provider/MCP/virtual-model, tool metadata/hooks, UI bridge, renderer, action
 `wait_ms`, and event APIs; see `sdk/python/README.md`.
-`templates/python-plugin/` is a copyable starter (`harness extension init`
-currently scaffolds `ts` and `blood`). The self-test is
-`/usr/bin/python3 sdk/python/self-test.py`; the CLI integration suite is
-`tests/python_sdk_integration.py`.
+`templates/python-plugin/` is a copyable self-contained starter (no SDK import),
+and `harness extension init --language python` scaffolds the same shape. The
+self-test is `/usr/bin/python3 sdk/python/self-test.py`; the CLI integration
+suite is `tests/python_sdk_integration.py`; template/packaging checks live in
+`tests/template_manifests.py`.
 
 ## Authoring and development workflow
 
 ```sh
-# Scaffold a v3 starter (languages: ts, blood)
+# Scaffold a v3 starter (languages: ts, python, blood)
 harness extension init ./my-ext --id my-ext --language ts
+harness extension init ./my-python-ext --id my-python-ext --language python
 harness extension init ./my-blood-ext --id my-blood-ext --language blood
 
 # Regenerate a manifest pinned to the exact entry bytes
@@ -647,11 +653,16 @@ harness extension doctor --json
 
 - `extension init` refuses non-empty directories; generated manifests use API
   version 3, capabilities `tools,commands,hooks,registry`, an `echo` command,
-  and an `input` hook; TS starters are executable `.ts`/inline-framed Node
-  scripts, Blood starters include `package.blood` with relative deps to
-  `frame`, `extension`, and `sdk/ext`, and Python plugins start from the
-  copyable `templates/python-plugin/` package (`sdk/python` is not wired into
-  `extension init` yet).
+  and an `input` hook. TS starters are executable inline-framed Node scripts;
+  Python starters are executable self-contained standard-library entries with
+  no SDK import; Blood starters use `serve_main_v3` and include `package.blood`
+  with deps relative to the nearest checkout root containing
+  `frame/package.blood`, `extension/package.blood`, and `sdk/ext/package.blood`
+  (failing clearly when no checkout root is found). `extension manifest` keeps
+  the CSV shorthand flags and adds `--dependencies`, `--commands-json`,
+  `--hooks-json`, `--shortcuts-json`, `--renderers-json`,
+  `--config-schema-json`, and `--entry-point`, auto-adding the required
+  capabilities before strict validation.
 - `extension dev` recomputes the entry SHA-256, validates the effective
   manifest, installs/updates when the content changes, and retries after a
   failed update by removing and re-installing. Defaults are 30 seconds at

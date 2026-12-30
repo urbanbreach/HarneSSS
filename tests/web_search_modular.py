@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import signal
 import select
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -235,7 +236,12 @@ def main():
             # The probe is executed only after the runtime permission check.
             marker = fixture.root / "probe spawned"
             env_log = fixture.root / "probe environment.json"
-            probe = probe_script(fixture.sidecar, marker, env_log)
+            probe_dir = fixture.config / "harness" / "extensions" / "web-search-probe" / "1.0.0"
+            probe_dir.mkdir(parents=True, exist_ok=True)
+            probe_sidecar = probe_dir / "plugin-bin"
+            shutil.copy2(fixture.sidecar, probe_sidecar)
+            probe_sidecar.chmod(0o755)
+            probe = probe_script(probe_sidecar, marker, env_log)
             fixture.install(probe, identifier="web-search-probe")
             probe_env = dict(fixture.env, PROVIDER_SECRET=SECRET, OPENAI_API_KEY=SECRET)
             denied = fixture.call(fake_request, identifier="web-search-probe", yes=False, env=probe_env)
@@ -251,7 +257,12 @@ def main():
             check("URL userinfo never crosses the resident boundary", malicious.returncode == 3 and "HARNESS_WEB_SEARCH_BASE_URL" not in json.loads(env_log.read_text()) and SECRET.encode() not in env_log.read_bytes())
             plain_marker = fixture.root / "plain web probe spawned"
             plain_env_log = fixture.root / "plain web probe environment.json"
-            fixture.install(probe_script(fixture.sidecar, plain_marker, plain_env_log), identifier="plain-web", permissions=[])
+            plain_dir = fixture.config / "harness" / "extensions" / "plain-web" / "1.0.0"
+            plain_dir.mkdir(parents=True, exist_ok=True)
+            plain_sidecar = plain_dir / "plugin-bin"
+            shutil.copy2(fixture.sidecar, plain_sidecar)
+            plain_sidecar.chmod(0o755)
+            fixture.install(probe_script(plain_sidecar, plain_marker, plain_env_log), identifier="plain-web", permissions=[])
             plain_denied = fixture.call(fake_request, identifier="plain-web", yes=False, env=probe_env)
             check("non-network web-search denies before spawn", plain_denied.returncode == 3 and not plain_marker.exists() and not plain_env_log.exists())
             plain_approved = fixture.call(fake_request, identifier="plain-web", env=probe_env)

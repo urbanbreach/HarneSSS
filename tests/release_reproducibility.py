@@ -357,6 +357,10 @@ def main() -> int:
             "'v*'", "startsWith(github.ref, 'refs/tags/v')", "release.lock", "tests/release_reproducibility.py",
             "tests/bootstrap_integration.py", "components.json", "SHA256SUMS",
             "gh release create", "contents: write", "sha256sum -c",
+            "id-token: write", "attestations: write", "actions/attest-build-provenance@",
+            "subject-path: dist/harness-*.tar.gz", "Require tag ref for workflow_dispatch",
+            "workflow_dispatch requires a v* tag ref",
+            'sha256sum "$archive" release.lock release-bundle.json components.json > SHA256SUMS',
         ):
             check(f"release workflow contains {token}", token in workflow, token)
         check("release workflow verifies archive digest against release.lock",

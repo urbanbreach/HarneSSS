@@ -1,13 +1,18 @@
 # TypeScript plugin template
 
 Copy this directory, rename the extension id, and keep the framed stdio loop
-intact. The sidecar uses the dependency-free Node ESM SDK in
-`sdk/typescript/index.js` (package name `@harness/extension-sdk`) and speaks
-protocol v3 while keeping the v1 hello envelope.
+intact. `index.mjs` is a self-contained, dependency-free plain Node ESM starter
+(Node >= 18, standard library only, no SDK or repository imports) with inline
+HNS1 framing/CRC32C. It speaks protocol v3 while keeping the v1 hello envelope.
+The optional TypeScript SDK in `sdk/typescript/index.js`
+(`@harness/extension-sdk`) remains available if you outgrow the inline starter.
 
-1. Adjust the `../../sdk/typescript/index.js` import if you move the starter
-   outside this checkout (or depend on `@harness/extension-sdk`), and rename
-   `ts-plugin-template` in `index.mjs` and `manifest.json`.
+The shipped `manifest.json` pins `index.mjs` with its real SHA-256, so the
+template is runnable as shipped.
+
+1. Rename `ts-plugin-template` in `index.mjs` and `manifest.json` and edit
+   `index.mjs`; no import path adjustment is needed because the entry has no
+   SDK dependency.
 2. Regenerate the manifest hash and validate the manifest:
 
    ```sh
@@ -28,10 +33,9 @@ protocol v3 while keeping the v1 hello envelope.
    harness extension hooks dispatch input '{"text":"deny"}' --json
    ```
 
-The starter uses `defineTool` with descriptor metadata and the new
-`execute(toolCallId, params, signal, onUpdate, ctx)` signature; legacy
-`execute(args, ctx, meta)` handlers remain supported. The SDK also exposes the
-full context API (`ctx.sessionManager`, `ctx.modelRegistry`, `ctx.tools`,
+The starter implements an `echo_text` tool, an `echo` command, and an `input`
+hook (denying `{"text":"deny"}`). The TypeScript SDK exposes the full context
+API (`ctx.sessionManager`, `ctx.modelRegistry`, `ctx.tools`,
 `ctx.executeTool`, `ctx.ui` dialogs/themes/custom/autocomplete, `ctx.action`
 and `ctx.exec`), provider auth/login/stream, virtual models, MCP notifications,
 tool renderers, and command argument completions. Add `action` and `registry`

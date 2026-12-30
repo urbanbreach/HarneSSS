@@ -129,7 +129,8 @@ regular inline mode.
 
 `harness tui` defaults to the alternate-screen fullscreen renderer.
 `harness tui --regular` (alias `--inline`) uses the regular inline renderer
-with a bounded 16-row frame, no alternate screen, and mouse tracking disabled.
+with a full-height inline frame, no alternate screen, mouse tracking disabled,
+and no inline image emission. It is not an append-only scrollback mode.
 `--fullscreen` restores the default when combining flags. `/session` reports
 the active mode. Suspend (`ctrl+z`) and external editor (`ctrl+g`) return
 through the same session reopen path with fresh instructions.

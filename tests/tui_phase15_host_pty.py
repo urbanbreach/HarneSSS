@@ -213,6 +213,29 @@ def main() -> int:
         shutil.copy2(args.runtime.resolve(), root / "bin" / "harness-runtime")
     log_path = root / "manager.log"
     state_path = root / "mcp-state.json"
+    # The manager stub supplies extension UI and MCP rows; create the presence
+    # markers the runtime checks before invoking those manager routes.
+    (root / "agent" / "extensions").mkdir(parents=True, exist_ok=True)
+    zero_hash = "0" * 64
+    (root / "agent" / "extensions" / "lock.json").write_text(json.dumps({
+        "format_version": 1,
+        "extensions": [{
+            "manifest": {
+                "id": "demo.ext", "version": "1.0.0", "api_version": 1,
+                "entry_point": "entry", "capabilities": ["ui", "registry"],
+                "permissions": [], "dependencies": [], "sha256": zero_hash,
+                "config_schema": {"type": "object", "properties": {}},
+                "commands": [], "shortcuts": [], "hooks": [], "renderers": [],
+                "publisher": "", "key_id": "", "signature": "",
+            },
+            "enabled": True, "trusted": True,
+            "publisher": "", "key_id": "", "signature_verified": False,
+        }],
+    }), encoding="utf-8")
+    (root / "agent" / "mcp.json").write_text(json.dumps({
+        "format_version": 1,
+        "servers": [{"name": "alpha", "transport": "stdio", "command": "true"}],
+    }), encoding="utf-8")
     stub_path = root / "bin" / "harness-manager"
     stub_source = STUB_MANAGER.replace('Path(os.environ["TUI_TEST_MANAGER_LOG"])', "Path(" + repr(str(log_path)) + ")").replace('Path(os.environ["TUI_TEST_MCP_STATE"])', "Path(" + repr(str(state_path)) + ")")
     stub_path.write_text(stub_source, encoding="utf-8")

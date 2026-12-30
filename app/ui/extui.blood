@@ -11,7 +11,7 @@ pub const EXTENSION_UI_MAX_DOCUMENTS: u64 = 8u64
 pub const EXTENSION_UI_DESCRIPTOR_BYTES: u64 = 65_536u64
 pub const EXTENSION_UI_RENDER_BYTES: u64 = 32_768u64
 pub const EXTENSION_UI_TIMEOUT_NS: u64 = 2_000_000_000u64
-pub const EXTENSION_UI_CALLBACK_TIMEOUT_NS: u64 = 150_000_000u64
+pub const EXTENSION_UI_CALLBACK_TIMEOUT_NS: u64 = 1_000_000_000u64
 pub const EXTENSION_UI_CALLBACK_MAX_BYTES: u64 = 65_536u64
 pub const EXTENSION_UI_CACHE_MAX_ENTRIES: u64 = 16u64
 pub const EXTENSION_UI_CACHE_MAX_BYTES: u64 = 262_144u64
@@ -97,6 +97,20 @@ pub struct ExtensionUiState {
     pub custom_modal: bool = false,
     pub custom_overlay: bool = false,
     pub custom_overlay_options: str = "",
+    /// Parsed custom overlay bounds/anchor (from `overlay_options`).
+    pub overlay_width: u64 = 0u64,
+    pub overlay_height: u64 = 0u64,
+    pub overlay_anchor: str = "",
+    /// Interactive custom session state.
+    pub interactive: bool = false,
+    pub session: str = "",
+    pub evt_seq: u64 = 0u64,
+    pub deadline_ns: u64 = 0u64,
+    pub bridge_root: str = "",
+    /// Streaming markdown throttle state for the last assistant row.
+    pub stream_md_row: u64 = u64.MAX,
+    pub stream_md_len: u64 = 0u64,
+    pub stream_md_at_ns: u64 = 0u64,
     /// Blocked-input classification for the active bridge dialog.
     pub bridge_blocked_kind: str = ""
 }
@@ -708,7 +722,9 @@ priv fn ext_ui_markdown_lines(s: ViewState, text: str) -> Vec<StyledLine> {
         out.push(StyledLine { spans: Vec.new<StyledSpan>(), background: tui.Color.default(), blank: true })
     } else {
         let colors = markdown_colors_for(s.palette)
-        let rendered = if pad == 0u16 {
+        let rendered = if !s.view.markdown {
+            wrap_plain_line(clean, cols, s.palette.text, tui.Color.default(), 0u16, pad)
+        } else if pad == 0u16 {
             render_markdown(clean, cols, colors, false)
         } else {
             render_markdown_with(clean, cols, colors, false, tui.Color.default(), tui.Color.default(), pad, 0u16)
@@ -860,8 +876,26 @@ pub fn prepare_extension_ui_render(mut s: ViewState) -> bool needs { std.sys.Env
     for i in start0..end0 {
         let row = s.rows[i].clone()
         if md_active && row.kind is .Assistant {
-            if s.streaming && i + 1u64 == total { continue }
-            if ext_ui_prepare_markdown(mut s, i) { changed = true }
+            if s.streaming && i + 1u64 == total {
+                let now = std.sys.Clock.now()
+                let text_len = row.text.len()
+                let first_chunk = s.extension_ui.stream_md_row != i
+                let enough_growth = first_chunk || text_len >= s.extension_ui.stream_md_len + 16u64
+                let enough_time = first_chunk || now >= s.extension_ui.stream_md_at_ns + 250_000_000u64
+                if enough_growth && enough_time {
+                    s.extension_ui.stream_md_row = i
+                    s.extension_ui.stream_md_len = text_len
+                    s.extension_ui.stream_md_at_ns = now
+                    if ext_ui_prepare_markdown(mut s, i) { changed = true }
+                }
+            } else {
+                if s.extension_ui.stream_md_row == i {
+                    s.extension_ui.stream_md_row = u64.MAX
+                    s.extension_ui.stream_md_len = 0u64
+                    s.extension_ui.stream_md_at_ns = 0u64
+                }
+                if ext_ui_prepare_markdown(mut s, i) { changed = true }
+            }
         }
         if message_active {
             if ext_ui_prepare_message_row(mut s, row.clone()) { changed = true }
@@ -1034,6 +1068,7 @@ pub fn renderer_lines(s: ViewState, row: Row) -> Option<Vec<StyledLine>> {
     if s.extension_ui.renderer_docs.is_empty() { return .None }
     for doc in s.extension_ui.renderer_docs.view_of() {
         let .Some(descriptor) = doc.renderer.clone() else { continue }
+        if descriptor.target == "tool" && s.streaming { continue }
         let matched = if descriptor.target == "tool" {
             ext_ui_tool_matches(row.clone(), descriptor.name.clone())
         } else if descriptor.target == "message" {
@@ -1253,8 +1288,12 @@ priv fn paste_node_input(mut node: harness.app.UiNode, id: str, value: str) -> b
 
 /// Insert pasted text into the focused input of the active modal extension
 /// surface. Returns true when a modal is active (consumed), false otherwise.
-pub fn paste_extension_modal(mut s: ViewState, clean: str) -> bool {
+pub fn paste_extension_modal(mut s: ViewState, clean: str) -> bool needs { std.sys.Fs, std.os.Libc } {
     let .Some(idx) = s.extension_ui.active_modal_index() else { return false }
+    if s.extension_ui.interactive && !s.extension_ui.session.is_empty() {
+        ext_ui_write_paste_event(mut s, clean)
+        return true
+    }
     let doc = s.extension_ui.documents[idx].clone()
     let focus = if s.extension_ui.focus.is_empty() { doc.focus.clone() } else { s.extension_ui.focus.clone() }
     if focus.is_empty() { return true }
@@ -1304,6 +1343,10 @@ pub fn route_extension_modal_key(mut s: ViewState, code: u32, mods: u8, kind: u8
     }
     let key = routed_key
     let doc = s.extension_ui.documents[idx].clone()
+    if s.extension_ui.interactive && !s.extension_ui.session.is_empty() {
+        ext_ui_write_key_event(mut s, key.clone(), mods, false, 0u32, 0u32)
+        return .Some(true)
+    }
     if key == "backspace" {
         let focus = if s.extension_ui.focus.is_empty() { doc.focus.clone() } else { s.extension_ui.focus.clone() }
         if focus.is_empty() { return .Some(true) }
@@ -1485,6 +1528,301 @@ priv fn bridge_set_status(mut s: ViewState, key: str, value: str) {
     s.extension_status = out
 }
 
+pub fn extension_overlay_anchor(anchor: str) -> tui.Anchor {
+    if anchor == "top-center" || anchor == "top_center" || anchor == "topcenter" { return tui.Anchor.TopCenter }
+    if anchor == "top-right" || anchor == "top_right" || anchor == "topright" { return tui.Anchor.TopRight }
+    if anchor == "right" { return tui.Anchor.Right }
+    if anchor == "absolute" { return tui.Anchor.Absolute }
+    tui.Anchor.Center
+}
+
+/// Bounds for a custom modal overlay inside the full viewport.
+pub fn extension_overlay_bounds(s: ViewState, doc: harness.app.UiDocument, cols: u16, rows: u16) -> (u16, u16, u16, u16) {
+    let max_w = if cols > 0u16 { cols } else { 1u16 }
+    let max_h = if rows > 0u16 { rows } else { 1u16 }
+    let wanted_w_raw = if s.extension_ui.overlay_width > 0u64 {
+        s.extension_ui.overlay_width
+    } else if doc.bounds is .Some(bounds) && bounds.width > 0u64 {
+        bounds.width
+    } else if max_w.to_u64() > 60u64 {
+        60u64
+    } else {
+        max_w.to_u64()
+    }
+    let wanted_h_raw = if s.extension_ui.overlay_height > 0u64 {
+        s.extension_ui.overlay_height
+    } else if doc.bounds is .Some(bounds) && bounds.height > 0u64 {
+        bounds.height
+    } else if max_h.to_u64() > 12u64 {
+        12u64
+    } else {
+        max_h.to_u64()
+    }
+    let width = if wanted_w_raw < 1u64 { 1u16 } else if wanted_w_raw > max_w.to_u64() { max_w } else { wanted_w_raw.to_u16() }
+    let height = if wanted_h_raw < 1u64 { 1u16 } else if wanted_h_raw > max_h.to_u64() { max_h } else { wanted_h_raw.to_u16() }
+    let anchor = extension_overlay_anchor(s.extension_ui.overlay_anchor.clone())
+    let x = if anchor is tui.Anchor.TopCenter || anchor is tui.Anchor.Center {
+        if cols > width { (cols - width) / 2u16 } else { 0u16 }
+    } else if anchor is tui.Anchor.TopRight || anchor is tui.Anchor.Right {
+        if cols > width { cols - width } else { 0u16 }
+    } else {
+        0u16
+    }
+    let y = if anchor is tui.Anchor.Center || anchor is tui.Anchor.Right {
+        if rows > height { (rows - height) / 2u16 } else { 0u16 }
+    } else {
+        0u16
+    }
+    (x, y, width, height)
+}
+
+priv fn ext_ui_parse_overlay_options(mut s: ViewState, options_json: str) {
+    s.extension_ui.overlay_width = 0u64
+    s.extension_ui.overlay_height = 0u64
+    s.extension_ui.overlay_anchor = ""
+    if options_json.trim().is_empty() { return }
+    let .Some(root) = bridge_payload_value(options_json) else { return }
+    if root.get_view("width") is .Some(value) {
+        if value.as_u64() is .Some(width) {
+            s.extension_ui.overlay_width = std.num.min<u64>(width, 4_096u64)
+        }
+    }
+    if root.get_view("height") is .Some(value) {
+        if value.as_u64() is .Some(height) {
+            s.extension_ui.overlay_height = std.num.min<u64>(height, 4_096u64)
+        }
+    }
+    if root.get_view("anchor") is .Some(value) {
+        if value.as_str() is .Some(anchor) {
+            let clean = anchor.clone()
+            if clean == "center" || clean == "top-center" || clean == "top_center" || clean == "topcenter" || clean == "top-right" || clean == "top_right" || clean == "topright" || clean == "right" || clean == "absolute" {
+                s.extension_ui.overlay_anchor = clean
+            }
+        }
+    }
+}
+
+priv fn ext_ui_clear_interactive(mut s: ViewState) {
+    s.extension_ui.interactive = false
+    s.extension_ui.session = ""
+    s.extension_ui.evt_seq = 0u64
+    s.extension_ui.deadline_ns = 0u64
+    s.extension_ui.bridge_root = ""
+    s.extension_ui.overlay_width = 0u64
+    s.extension_ui.overlay_height = 0u64
+    s.extension_ui.overlay_anchor = ""
+}
+
+priv fn ext_ui_write_event(mut s: ViewState, event_json: str) needs { std.sys.Fs, std.os.Libc } {
+    if s.extension_ui.session.is_empty() || s.extension_ui.bridge_root.is_empty() { return }
+    let path = harness.app.ui_bridge_event_path(s.extension_ui.bridge_root.clone(), s.extension_ui.session.clone(), s.extension_ui.evt_seq)
+    let _ = harness.tools.atomic_private_write_quiet(path, event_json, 384u32, false, false)
+    s.extension_ui.evt_seq += 1u64
+}
+
+priv fn ext_ui_write_key_event(mut s: ViewState, key: str, mods: u8, mouse: bool, col: u32, row: u32) needs { std.sys.Fs, std.os.Libc } {
+    let focus = if s.extension_ui.focus.is_empty() {
+        match s.extension_ui.active_modal_index() {
+            .Some(idx) => s.extension_ui.documents[idx].focus.clone(),
+            .None => "",
+        }
+    } else {
+        s.extension_ui.focus.clone()
+    }
+    let out = "{\"kind\":\"key\",\"key\":${std.json.encode<str>(key)},\"mods\":${std.text.show(mods.to_u64())}"
+    if mouse {
+        out.push(",\"mouse\":true,\"x\":${std.text.show(col.to_u64())},\"y\":${std.text.show(row.to_u64())}")
+    }
+    out.push(",\"focus\":${std.json.encode<str>(focus)}}")
+    ext_ui_write_event(mut s, out)
+}
+
+priv fn ext_ui_write_paste_event(mut s: ViewState, text: str) needs { std.sys.Fs, std.os.Libc } {
+    let focus = if s.extension_ui.focus.is_empty() {
+        match s.extension_ui.active_modal_index() {
+            .Some(idx) => s.extension_ui.documents[idx].focus.clone(),
+            .None => "",
+        }
+    } else {
+        s.extension_ui.focus.clone()
+    }
+    let out = "{\"kind\":\"paste\",\"key\":${std.json.encode<str>(text)},\"mods\":0,\"focus\":${std.json.encode<str>(focus)}}"
+    ext_ui_write_event(mut s, out)
+}
+
+priv fn ext_ui_modal_hit(s: ViewState, col: u32, row: u32) -> Option<harness.app.UiLine> {
+    let .Some(idx) = s.extension_ui.active_modal_index() else { return .None }
+    let doc = s.extension_ui.documents[idx].clone()
+    let cols = if s.width > 0u16 { s.width } else { 80u16 }
+    let rows = if s.height > 0u16 { s.height } else { 24u16 }
+    let ox = 0u16
+    let oy = 0u16
+    let width = cols
+    let height = if rows > 1u16 { rows - 1u16 } else { rows }
+    if s.extension_ui.custom_overlay {
+        let (x, y, w, h) = extension_overlay_bounds(s, doc.clone(), cols, rows)
+        ox = x
+        oy = y
+        width = w
+        height = if h > 1u16 { h - 1u16 } else { h }
+    }
+    if width == 0u16 || height == 0u16 { return .None }
+    if col < ox.to_u32() || col >= ox.to_u32() + width.to_u32() { return .None }
+    if row < oy.to_u32() || row >= oy.to_u32() + height.to_u32() { return .None }
+    let rel_row = (row - oy.to_u32()).to_u64()
+    let frame = harness.app.ui_layout(doc, width.to_u64(), height.to_u64())
+    if rel_row < frame.lines.len() { return .Some(frame.lines[rel_row].clone()) }
+    .None
+}
+
+/// Route one mouse event to the active extension modal. Returns None when no
+/// modal is active; Some(redraw) when the event was consumed. Wheel and press
+/// are trapped so the transcript behind the modal never scrolls or selects.
+pub fn route_extension_modal_mouse(mut s: ViewState, kind: u8, button: u8, col: u32, row: u32) -> Option<bool> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let .Some(idx) = s.extension_ui.active_modal_index() else { return .None }
+    if kind == terminal.MOUSE_MOVE || kind == terminal.MOUSE_DRAG || kind == terminal.MOUSE_RELEASE || kind == terminal.MOUSE_LEAVE {
+        return .Some(false)
+    }
+    if kind == terminal.MOUSE_PRESS {
+        if !mouse_button_left(button) { return .Some(false) }
+        if ext_ui_modal_hit(s, col, row) is .Some(line) {
+            if line.focusable && !line.node_id.is_empty() {
+                s.extension_ui.focus = line.node_id.clone()
+                let updated = s.extension_ui.documents[idx].clone()
+                updated.focus = line.node_id.clone()
+                s.extension_ui.documents[idx] = updated
+                if s.extension_ui.interactive && !s.extension_ui.session.is_empty() {
+                    ext_ui_write_key_event(mut s, "enter", 0u8, true, col, row)
+                } else {
+                    let _ = route_extension_modal_key(mut s, terminal.KEY_ENTER, 0u8, terminal.KEY_PRESS)
+                }
+            }
+        }
+        return .Some(true)
+    }
+    if kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN {
+        let key = if kind == terminal.MOUSE_SCROLL_UP { "pageup" } else { "pagedown" }
+        if s.extension_ui.interactive && !s.extension_ui.session.is_empty() {
+            ext_ui_write_key_event(mut s, key, 0u8, true, col, row)
+        } else {
+            let code = if kind == terminal.MOUSE_SCROLL_UP { terminal.KEY_PAGE_UP } else { terminal.KEY_PAGE_DOWN }
+            let _ = route_extension_modal_key(mut s, code, 0u8, terminal.KEY_PRESS)
+        }
+        return .Some(true)
+    }
+    .Some(false)
+}
+
+priv fn ext_ui_consume_update(mut s: ViewState, root: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    if !s.extension_ui.interactive || s.extension_ui.session.is_empty() { return false }
+    let path = harness.app.ui_bridge_update_path(root.clone(), s.extension_ui.session.clone())
+    let exists: bool = try { std.sys.Fs.exists(path.clone())? } catch { std.sys.IoError { .. } => false }
+    if !exists { return false }
+    let bytes_opt: Option<std.bytes.Bytes> = try {
+        .Some(std.sys.Fs.read_regular_bounded_nofollow(path.clone(), 65_536u64)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    bridge_file_remove(path)
+    let .Some(bytes) = bytes_opt else { return false }
+    let text_opt: Option<str> = try bytes.to_str()
+    let .Some(text) = text_opt else { return false }
+    let .Some(payload_root) = bridge_payload_value(text) else { return false }
+    let .Some(idx) = s.extension_ui.active_modal_index() else { return false }
+    let doc_opt: Option<harness.app.UiDocument> = if payload_root.get_view("document") is .Some(doc_value) {
+        if doc_value.encode() == "null" {
+            .None
+        } else if doc_value.is_str() {
+            let .Some(doc_text) = doc_value.as_str() else { return false }
+            harness.app.parse_ui_document(doc_text.clone())
+        } else {
+            harness.app.parse_ui_document(doc_value.encode())
+        }
+    } else {
+        .None
+    }
+    if doc_opt is .Some(doc) {
+        let updated = doc.clone()
+        if updated.kind != "dialog" && updated.kind != "picker" { updated.kind = "dialog" }
+        s.extension_ui.documents[idx] = updated.clone()
+        if updated.focus.is_empty() {
+            // keep the existing local focus unless the update explicitly moves it
+        } else {
+            s.extension_ui.focus = updated.focus.clone()
+        }
+    }
+    if payload_root.get_view("focus") is .Some(focus_value) {
+        if focus_value.as_str() is .Some(focus) {
+            if !focus.is_empty() { s.extension_ui.focus = focus.clone() }
+        }
+    }
+    let close = bridge_payload_bool(payload_root.clone(), "close") ?? false
+    if close {
+        let action = "cancel"
+        let value = ""
+        let focus = s.extension_ui.focus.clone()
+        if payload_root.get_view("result") is .Some(result_view) {
+            if result_view.is_object() {
+                if result_view.get_view("action") is .Some(field) {
+                    if field.as_str() is .Some(text) { action = text.clone() }
+                }
+                if result_view.get_view("value") is .Some(field) {
+                    if field.as_str() is .Some(text) { value = text.clone() }
+                }
+                if result_view.get_view("focus") is .Some(field) {
+                    if field.as_str() is .Some(text) { if !text.is_empty() { focus = text.clone() } }
+                }
+            }
+        }
+        let doc = s.extension_ui.documents[idx].clone()
+        let summary = if value.is_empty() {
+            "extension ui ${action}: ${doc.id}"
+        } else {
+            "extension ui ${action}: ${doc.id}=${value}"
+        }
+        s.extension_ui.last_action = summary.clone()
+        s.extension_ui.last_route_action = action.clone()
+        s.extension_ui.last_route_id = doc.id.clone()
+        s.extension_ui.last_route_value = value.clone()
+        s.extension_ui.last_route_focus = focus.clone()
+        s.notice = sanitize_rendered_text(summary)
+        let prompt_context = if doc.title.is_empty() { doc.id.clone() } else { doc.title.clone() }
+        let result_text = if value.is_empty() { action.clone() } else { "${action}:${value}" }
+        let end_payload = ui_prompt_hook_payload(s, prompt_context, "custom", result_text)
+        let _ = harness.app.run_extension_hooks_in(s.workspace.clone(), "ui_prompt_end", end_payload, s.permission_mode is .Auto)
+        s.extension_ui.remove_index(idx)
+        s.extension_ui.focus = ""
+        ext_ui_clear_interactive(mut s)
+        return true
+    }
+    if doc_opt is .Some(_) { return true }
+    true
+}
+
+priv fn ext_ui_close_interactive_timeout(mut s: ViewState) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let .Some(idx) = s.extension_ui.active_modal_index() else {
+        ext_ui_clear_interactive(mut s)
+        return
+    }
+    let doc = s.extension_ui.documents[idx].clone()
+    let focus = s.extension_ui.focus.clone()
+    let result = "{\"action\":\"cancel\",\"cancelled\":true,\"value\":\"\",\"focus\":${std.json.encode<str>(focus)}}"
+    let event_json = "{\"kind\":\"close\",\"result\":${result}}"
+    ext_ui_write_event(mut s, event_json)
+    s.extension_ui.last_route_action = "cancel"
+    s.extension_ui.last_route_id = doc.id.clone()
+    s.extension_ui.last_route_value = ""
+    s.extension_ui.last_route_focus = focus.clone()
+    s.notice = sanitize_rendered_text("extension ui cancel: ${doc.id}")
+    let prompt_context = if doc.title.is_empty() { doc.id.clone() } else { doc.title.clone() }
+    let end_payload = ui_prompt_hook_payload(s, prompt_context, "custom", "cancel")
+    let _ = harness.app.run_extension_hooks_in(s.workspace.clone(), "ui_prompt_end", end_payload, s.permission_mode is .Auto)
+    s.extension_ui.remove_index(idx)
+    s.extension_ui.focus = ""
+    ext_ui_clear_interactive(mut s)
+}
+
+/// Poll the extension UI bridge directory. Dialog requests become modal
 /// Poll the extension UI bridge directory. Dialog requests become modal
 /// host components; fire-and-forget methods update title, status, widgets,
 /// headers, footers, editor text, or notifications through the same safe
@@ -1492,19 +1830,29 @@ priv fn bridge_set_status(mut s: ViewState, key: str, value: str) {
 pub fn poll_extension_ui_bridge(mut s: ViewState) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.os.Libc } {
     let root_opt = harness.app.ui_bridge_prepare()
     let .Some(root) = root_opt else { return false }
+    let changed = false
+    if ext_ui_consume_update(mut s, root.clone()) { changed = true }
+    if s.extension_ui.interactive && !s.extension_ui.session.is_empty()
+        && s.extension_ui.deadline_ns > 0u64 && std.sys.Clock.now() >= s.extension_ui.deadline_ns {
+        ext_ui_close_interactive_timeout(mut s)
+        changed = true
+    }
     let listed: Option<Vec<std.sys.DirEntry>> = try {
         .Some(std.sys.Fs.list(root.clone())?)
     } catch {
         std.sys.IoError { .. } => .None,
     }
-    let .Some(entries) = listed else { return false }
+    let .Some(entries) = listed else { return changed }
     let names = Vec.new<str>()
     for entry in entries.view_of() {
         if !(entry.kind is std.sys.FileKind.File) { continue }
         if entry.name.starts_with("req-") && entry.name.ends_with(".json") { names.push(entry.name.clone()) }
+        if entry.name.starts_with("upd-") {
+            let expected = if s.extension_ui.interactive && !s.extension_ui.session.is_empty() { "upd-${s.extension_ui.session}.json" } else { "" }
+            if entry.name != expected { bridge_file_remove(std.path.join(root.clone(), entry.name.clone())) }
+        }
     }
     names.sort()
-    let changed = false
     for name in names.view_of() {
         let path = std.path.join(root.clone(), name.clone())
         let parsed = bridge_read_request(path.clone())
@@ -1516,7 +1864,7 @@ pub fn poll_extension_ui_bridge(mut s: ViewState) -> bool needs { std.sys.Env, s
         let method = request.method.clone()
         let modal = method == "document" || method == "select" || method == "confirm"
             || method == "input" || method == "editor_prompt"
-            || (method == "custom" && request.expect_reply)
+            || (method == "custom" && (request.expect_reply || request.interactive))
         if modal {
             if s.extension_ui.active_modal_index() is .Some(_) { continue }
             bridge_file_remove(path)
@@ -1544,11 +1892,20 @@ pub fn poll_extension_ui_bridge(mut s: ViewState) -> bool needs { std.sys.Env, s
             } else {
                 method.clone()
             }
-            s.extension_ui.bridge_path = harness.app.ui_bridge_response_path(root.clone(), request.id.clone())
+            s.extension_ui.bridge_path = if request.interactive { "" } else { harness.app.ui_bridge_response_path(root.clone(), request.id.clone()) }
             s.extension_ui.bridge_blocked_kind = modal_doc.blocked_kind.clone()
             s.extension_ui.custom_modal = method == "custom"
             s.extension_ui.custom_overlay = false
             s.extension_ui.custom_overlay_options = ""
+            ext_ui_clear_interactive(mut s)
+            s.extension_ui.interactive = request.interactive
+            s.extension_ui.session = request.session.clone()
+            s.extension_ui.evt_seq = 0u64
+            s.extension_ui.bridge_root = if request.interactive { root.clone() } else { "" }
+            if request.interactive {
+                let timeout = if request.timeout_ms == 0u64 { 300_000u64 } else { request.timeout_ms }
+                s.extension_ui.deadline_ns = std.sys.Clock.now() + timeout * 1_000_000u64
+            }
             if method == "custom" {
                 if bridge_payload_value(request.payload.clone()) is .Some(payload_root) {
                     s.extension_ui.custom_overlay = bridge_payload_bool(payload_root.clone(), "overlay") ?? false
@@ -1556,6 +1913,7 @@ pub fn poll_extension_ui_bridge(mut s: ViewState) -> bool needs { std.sys.Env, s
                         s.extension_ui.custom_overlay_options = options.encode()
                     }
                 }
+                ext_ui_parse_overlay_options(mut s, s.extension_ui.custom_overlay_options.clone())
             }
             s.extension_ui.last_route_action = ""
             s.extension_ui.last_route_id = ""
@@ -1628,6 +1986,9 @@ pub fn poll_extension_ui_bridge(mut s: ViewState) -> bool needs { std.sys.Env, s
                     s.extension_ui.renderer_docs = kept
                 }
                 s.extension_ui.transform_cache.clear()
+                s.extension_ui.stream_md_row = u64.MAX
+                s.extension_ui.stream_md_len = 0u64
+                s.extension_ui.stream_md_at_ns = 0u64
                 s.rendered_width = 0u16
             }
             changed = true
@@ -1829,6 +2190,7 @@ pub fn flush_extension_ui_bridge_response(mut s: ViewState) needs { std.sys.Fs, 
     s.extension_ui.custom_modal = false
     s.extension_ui.custom_overlay = false
     s.extension_ui.custom_overlay_options = ""
+    ext_ui_clear_interactive(mut s)
     s.extension_ui.last_route_action = ""
     s.extension_ui.last_route_id = ""
     s.extension_ui.last_route_value = ""

@@ -14,6 +14,16 @@ from http.server import BaseHTTPRequestHandler
 MODE = sys.argv[1] if len(sys.argv) > 1 else "success"
 OUT = pathlib.Path(sys.argv[2]) if len(sys.argv) > 2 else None
 COUNT = 0
+TOKEN_CALLS: dict[str, int] = {}
+
+
+def next_token_call(name: str) -> int:
+    TOKEN_CALLS[name] = TOKEN_CALLS.get(name, 0) + 1
+    return TOKEN_CALLS[name]
+
+
+def token_denied(mode: str, call: int) -> bool:
+    return mode.endswith("tokenfail") or (mode == "refreshfail" and call > 1)
 
 
 def sse(value: dict) -> bytes:
@@ -138,18 +148,28 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         self.record(b"")
         if self.path == "/computeMetadata/v1/instance/service-accounts/default/token":
-            if MODE.endswith("tokenfail") or self.headers.get("Metadata-Flavor", "") != "Google":
+            call = next_token_call("metadata")
+            if token_denied(MODE, call) or self.headers.get("Metadata-Flavor", "") != "Google":
                 self.send_json(401, {"error": "metadata denied"})
                 return
-            self.send_json(200, {"access_token": "ya29.metadata-token", "expires_in": 3600, "token_type": "Bearer"})
+            if MODE == "rotating":
+                self.send_json(200, {"access_token": f"ya29.metadata-token-{call}", "expires_in": 60, "token_type": "Bearer"})
+            else:
+                expires_in = 60 if MODE == "refreshfail" else 3600
+                self.send_json(200, {"access_token": "ya29.metadata-token", "expires_in": expires_in, "token_type": "Bearer"})
             return
         if self.path == "/creds":
+            call = next_token_call("creds")
             expected = self.headers.get("Authorization", "")
             accepted = expected in ("container-token", "Bearer container-token")
-            if MODE.endswith("tokenfail") or not accepted:
+            if token_denied(MODE, call) or not accepted:
                 self.send_json(401, {"message": "container auth failed"})
                 return
-            self.send_json(200, {"AccessKeyId": "ASIAECS", "SecretAccessKey": "ecs-secret", "Token": "ecs-session-token", "Expiration": "2030-01-01T00:00:00Z"})
+            if MODE == "rotating":
+                self.send_json(200, {"AccessKeyId": f"ASIAECS{call}", "SecretAccessKey": "ecs-secret", "Token": f"ecs-session-token-{call}", "Expiration": "2000-01-01T00:00:00Z"})
+            else:
+                expiration = "2000-01-01T00:00:00Z" if MODE == "refreshfail" else "2030-01-01T00:00:00Z"
+                self.send_json(200, {"AccessKeyId": "ASIAECS", "SecretAccessKey": "ecs-secret", "Token": "ecs-session-token", "Expiration": expiration})
             return
         self.send_json(404, {"error": "not found"})
 
@@ -158,21 +178,30 @@ class Handler(BaseHTTPRequestHandler):
         body = self.rfile.read(length)
         self.record(body)
         if self.path == "/token":
+            call = next_token_call("token")
             form = urllib.parse.parse_qs(body.decode())
-            if MODE.endswith("tokenfail") or "assertion" not in form and "refresh_token" not in form and "subject_token" not in form:
+            if token_denied(MODE, call) or "assertion" not in form and "refresh_token" not in form and "subject_token" not in form:
                 self.send_json(401, {"error": "invalid_grant"})
                 return
-            self.send_json(200, {"access_token": "ya29.test-token", "expires_in": 3600, "token_type": "Bearer"})
+            if MODE == "rotating":
+                self.send_json(200, {"access_token": f"ya29.test-token-{call}", "expires_in": 60, "token_type": "Bearer"})
+            else:
+                expires_in = 60 if MODE == "refreshfail" else 3600
+                self.send_json(200, {"access_token": "ya29.test-token", "expires_in": expires_in, "token_type": "Bearer"})
             return
         if self.path == "/sts":
+            call = next_token_call("sts")
             form = urllib.parse.parse_qs(body.decode())
-            if MODE.endswith("tokenfail") or form.get("Action") != ["AssumeRoleWithWebIdentity"] or not form.get("WebIdentityToken"):
+            if token_denied(MODE, call) or form.get("Action") != ["AssumeRoleWithWebIdentity"] or not form.get("WebIdentityToken"):
                 self.send_json(401, {"error": "sts denied"})
                 return
+            access_key = f"ASIASTS{call}" if MODE == "rotating" else "ASIASTS"
+            session_token = f"sts-session-token-{call}" if MODE == "rotating" else "sts-session-token"
+            expiration = "2000-01-01T00:00:00Z" if MODE == "rotating" or MODE == "refreshfail" else "2030-01-01T00:00:00Z"
             xml = (
                 "<AssumeRoleWithWebIdentityResponse><AssumeRoleWithWebIdentityResult><Credentials>"
-                "<AccessKeyId>ASIASTS</AccessKeyId><SecretAccessKey>sts-secret</SecretAccessKey>"
-                "<SessionToken>sts-session-token</SessionToken><Expiration>2030-01-01T00:00:00Z</Expiration>"
+                f"<AccessKeyId>{access_key}</AccessKeyId><SecretAccessKey>sts-secret</SecretAccessKey>"
+                f"<SessionToken>{session_token}</SessionToken><Expiration>{expiration}</Expiration>"
                 "</Credentials></AssumeRoleWithWebIdentityResult></AssumeRoleWithWebIdentityResponse>"
             ).encode()
             self.send_response(200)

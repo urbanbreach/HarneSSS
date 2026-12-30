@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -174,8 +175,12 @@ def main() -> int:
             except Exception as error:  # pragma: no cover - diagnostic path
                 raise AssertionError(f"invalid JSON from {args}: {error}: {result.stdout[:400]!r}") from error
 
+        installed_sdk = root / "config" / "harness" / "extensions" / "ts-v3" / "1.0.0" / "sdk"
+        installed_sdk.mkdir(parents=True, exist_ok=True)
+        for name in ("index.js", "index.d.ts", "package.json"):
+            shutil.copy2(SDK_INDEX.parent / name, installed_sdk / name)
         entry = root / "ts_entry.mjs"
-        entry.write_text(SIDECAR_TEMPLATE.format(index_url=json.dumps(SDK_INDEX.as_uri())))
+        entry.write_text(SIDECAR_TEMPLATE.format(index_url=json.dumps((installed_sdk / "index.js").as_uri())))
         entry.chmod(0o755)
         manifest_path = root / "manifest.json"
         generated = run(

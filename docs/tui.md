@@ -15,8 +15,11 @@ paste, clipboard, modes, image entry, and terminal setup are documented in
   composer instead of failing: run `/login` to authenticate a provider, then
   `/model` to choose a model. The notice clears once setup completes. Hard
   configuration errors still fail closed before the UI starts.
-- `harness tui --regular` (alias `--inline`) starts the inline UI with a
-  bounded 16-row frame and no alternate screen or mouse tracking.
+- `harness tui --regular` (alias `--inline`) starts the inline UI as a
+  full-height frame with no alternate screen, mouse tracking, or inline image
+  emission. It does not attempt true append-only scrollback; `tuiMode` in
+  `settings.json` selects the default mode, and CLI flags (`--regular`,
+  `--inline`, `--fullscreen`, `--tui-mode`) override it for that launch.
 - `harness tui --fake` uses the deterministic local provider for offline
   rendering and PTY tests.
 - Flags also include `--session NAME`, `--resume`, `--models PATTERNS`,
@@ -66,8 +69,12 @@ chord alternative (including `unbound` actions) from the loaded keybinding matri
   containing only the branch before the chosen message (pre-filling the chosen
   text). `/clone` duplicates the current durable session leaf.
 - `/settings` — theme, thinking, permission mode, visibility, padding,
-  autocomplete count, scrollbar, startup quietness, queue modes, double-escape
-  action, plugin configs and reload.
+  autocomplete count, scrollbar (`auto`/`always`/`hidden`), startup quietness
+  (`full`/`header`/`none`), hardware cursor, Markdown rendering, inline images,
+  TUI mode, queue modes, double-escape action, plugin configs and reload.
+  `shellPath` and `shellCommandPrefix` come from `settings.json` (sh-compatible
+  shells only) and persist with TUI settings; invalid shell paths fall back to
+  `/bin/sh` with no prefix.
 - `/permissions [MODE]` — show or change the session permission mode
   (`ask`, `auto-edit`, `auto`, `read-only`); `alt+p` / `app.permissions.cycle`
   cycles modes. Changes are session-local and blocked while a permission

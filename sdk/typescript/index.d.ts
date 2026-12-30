@@ -94,6 +94,36 @@ export interface CustomUiResult {
   [key: string]: unknown;
 }
 
+export interface InteractiveCustomEvent {
+  kind: string;
+  key?: string;
+  mods?: number;
+  mouse?: boolean;
+  x?: number;
+  y?: number;
+  focus?: string;
+  document?: UiDocument;
+  result?: CustomUiResult;
+  [key: string]: unknown;
+}
+
+export interface InteractiveCustomComponent {
+  document?: UiDocument;
+  handleInput?(key: string, event: InteractiveCustomEvent): unknown | Promise<unknown>;
+  render?(width: number): UiDocument | { document?: UiDocument; focus?: string } | Promise<UiDocument | { document?: UiDocument; focus?: string }>;
+  update?(event: InteractiveCustomEvent): unknown | Promise<unknown>;
+  invalidate?(): unknown | Promise<unknown>;
+  requestRender?(): unknown;
+  close?(result?: CustomUiResult | string | boolean): unknown;
+  [key: string]: unknown;
+}
+
+export interface InteractiveCustomOptions {
+  interactive?: boolean;
+  poll_ms?: number;
+  pollMs?: number;
+}
+
 export interface UiContext {
   select(title: string, options?: string[] | DialogOptions, dialogOptions?: DialogOptions): Promise<unknown>;
   confirm(title: string, message?: string | DialogOptions, dialogOptions?: DialogOptions): Promise<unknown>;
@@ -116,9 +146,15 @@ export interface UiContext {
     factoryOrOptions:
       | UiDocument
       | ((ctx: ExtensionContext, options?: Record<string, unknown>) => UiDocument | { document?: UiDocument; overlay?: unknown; overlay_options?: Record<string, unknown> } | Promise<unknown>)
-      | { document?: UiDocument; factory?: (ctx: ExtensionContext, options?: Record<string, unknown>) => unknown; overlay?: unknown; overlay_options?: Record<string, unknown>; timeout_ms?: number; timeout?: number },
-    options?: DialogOptions & { overlay?: unknown; overlay_options?: Record<string, unknown>; overlayOptions?: Record<string, unknown> },
+      | ((event: InteractiveCustomEvent, ctx: ExtensionContext, options?: Record<string, unknown>) => UiDocument | InteractiveCustomComponent | { document?: UiDocument; overlay?: unknown; overlay_options?: Record<string, unknown>; focus?: string } | Promise<unknown>)
+      | { document?: UiDocument; factory?: (event: InteractiveCustomEvent, ctx: ExtensionContext, options?: Record<string, unknown>) => unknown; overlay?: unknown; overlay_options?: Record<string, unknown>; timeout_ms?: number; timeout?: number; interactive?: boolean },
+    options?: DialogOptions & InteractiveCustomOptions & { overlay?: unknown; overlay_options?: Record<string, unknown>; overlayOptions?: Record<string, unknown> },
   ): Promise<CustomUiResult>;
+  updateRenderer(
+    target: "tool" | "message" | "entry" | "markdown" | "component",
+    name: string,
+    documentOrFn: UiDocument | ((ctx: ExtensionContext) => UiDocument | Promise<UiDocument>),
+  ): Promise<unknown>;
   onTerminalInput(handler: (data: string, ctx: ExtensionContext, payload?: Record<string, unknown>) => unknown): () => void;
   notify(message: string, type?: string): boolean;
   setStatus(key: string, text: string): boolean;
