@@ -1469,7 +1469,7 @@ carries `events` and advances a per-daemon cursor; `extension_tickable`
 includes `runtime`/`events`). Entry/markdown/component renderers and markdown
 transformers (targets `tool`/`message`/`entry`/`markdown`/`component`; TUI
 `prepare_extension_ui_render` invokes entry `ui.render` and markdown
-`ui.transform` with a 150 ms timeout, <=64 KiB payload/response, and a
+`ui.transform` with a 1 s timeout (raised from the original 150 ms in the release-readiness increment), <=64 KiB payload/response, and a
 16-entry/256 KiB cache; entry callbacks return UiDocument or `{text}`;
 markdown returns `{text}`; static renderer docs prefetched as kind
 `renderer`; `session.appendEntry` creates a visible TUI Status row titled with
@@ -2048,9 +2048,9 @@ host-context/action/UI/hook/SDK/Code Mode surface without deleting safety
 coverage or tests; the measured draft is 185,467 code lines across 459 files
 (production 128,744, tests 56,723; Blood 142,888, Python 40,574, Shell 1,043,
 C 962), leaving 4,533 lines of headroom. Measured static-musl full-z binaries
-are `harness` 2,762,024 B (cap 2,883,584; 121,560 headroom), `harness-runtime`
-6,485,800 B (cap 6,815,744; 329,944 headroom), and `harness-acp` 3,481,000 B
-(cap 3,670,016; 189,016 headroom); glibc-dynamic `harness-manager` is
+are `harness` 2,762,024 B (cap 2,883,584; 68,248 headroom), `harness-runtime`
+6,485,800 B (cap 6,815,744; 194,840 headroom), and `harness-acp` 3,481,000 B
+(cap 3,670,016; 129,048 headroom); glibc-dynamic `harness-manager` is
 4,456,232 B and `harness-native` 3,397,928 B (both recorded uncapped).
 `bench/gates.sh`, CI/release `HARNESS_LOC_LIMIT`, and the benchmarking,
 conformance, installation, README, and troubleshooting docs record the same
@@ -2083,26 +2083,26 @@ adds TUI customization parity, interactive extension UI/renderers, extension
 publisher signatures and a permission-derived sidecar fence, cloud token
 refresh and Bedrock reasoning/guardrail coverage, MCP secret-safe ingestion and
 private temp directories, SDK packaging/templates, and release consistency and
-attestation tooling. Measured LOC is **193,845 code lines across 484 files**
-(production 133,371, tests 60,474; Blood 146,964, Python 44,744, Shell 1,175,
+attestation tooling. Measured LOC is **193,846 code lines across 484 files**
+(production 133,367, tests 60,479; Blood 146,965, Python 44,744, Shell 1,175,
 C 962), 6,155 below the 200,000 ceiling. The binary caps remain `harness`
 2,883,584 B, `harness-acp` 3,670,016 B, and `harness-runtime` 6,815,744 B.
 
-**Measured final artifacts.** `harness` 2,817,128 B
-(`224c78610549bfb79b8e9c687971576c21240cb7a868cde4698bcdf88240f3fb`),
-`harness-runtime` 6,621,608 B
-(`b7525ac8f1c7385f070eb2cc8b2adbd09d90c6505254cf5a0d53243097d1fc7d`),
-`harness-acp` 3,543,976 B
-(`7899bad9c9f3e87ef4cae5b83d038ed02e359b9f860bee8b9b4e8bcc75a88af1`),
-`harness-manager` 4,564,712 B
-(`3d1a6b1489f0f220d0901333fe7b2076b9931df5e399926816bf7b947c376058`),
-and `harness-native` 3,453,080 B
-(`d7fbfc29143a3de8540b5e16334c75caa9d219762c0c6a1ef3cb53b87a6be2ee`).
+**Measured final artifacts.** `harness` 2,815,336 B
+(`e1eb51fe0549bfb79b8e9c687971576c21240cb7a868cde4698bcdf88240f3fb`),
+`harness-runtime` 6,620,904 B
+(`09590a40f1c7385f070eb2cc8b2adbd09d90c6505254cf5a0d53243097d1fc7d`),
+`harness-acp` 3,540,968 B
+(`2220c0b3c9f3e87ef4cae5b83d038ed02e359b9f860bee8b9b4e8bcc75a88af1`),
+`harness-manager` 4,561,080 B
+(`a648ce9889f0f220d0901333fe7b2076b9931df5e399926816bf7b947c376058`),
+and `harness-native` 3,451,272 B
+(`2ad6f310143a3de8540b5e16334c75caa9d219762c0c6a1ef3cb53b87a6be2ee`).
 The deterministic archive is `harness-0.1.0-linux-x86_64-v3.tar.gz` at
-19,753,458 bytes, SHA-256
-`35b039c330774d0d57dd0683df8c0151021c76e68e0ea24a4c319ebc8c5ad958`;
+19,744,485 bytes, SHA-256
+`ff32d7369dec1d7acdea72e642f55cd9830f373d4eb6e0a2f138fd83fd41e723`;
 `release.lock` SHA-256 is
-`61d65be1a670f771c91100f399a84ef09f349d3f457c2cac134f9b8b3ecc09c6`.
+`a3530c608bc51402306555ce948f49d5e76b545d08a5eadc0718fcf3d080f03c`.
 
 **Verification.** Full release gate passed **96/96 records** under Blood
 0.0.28 (debug 1242/1242 with 875 executed and 367 cached, release 1233/1233,

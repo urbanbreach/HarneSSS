@@ -62,8 +62,11 @@ Model shell commands are fenced on Linux x86-64 by a native Landlock + seccomp f
 - **Extension-free ask recheck:** an extension-free headless ask rechecks the extension lock during agent steps; if the lock appears after the initial snapshot, the sentinel aborts the step fail-closed before side effects.
 - **Curl fallback credentials:** the PTY curl fallback regression test verifies the mode-0600 provider header file is used and no secret appears in the child argv or environment.
 
+- **Unit-test fence hook:** Blood unit tests that spawn in-process extension sidecars set the explicit `HARNESS_TEST_FENCE_BYPASS=1` test flag because generated test binaries cannot dispatch wrapper markers. Production launchers never set it; operators must not set it.
+
 ## Reporting
 
 Report suspected vulnerabilities privately to the project maintainers with a minimal reproduction and affected commit. Do not include live credentials; use `--fake` or loopback fixtures where possible. Include `harness doctor --json`, commit hash, and relevant gate/audit output with secrets redacted.
 
 - **Crypto primitives:** `core/crypto/crypto.blood` uses Blood `std.crypto` SHA-256/HMAC-SHA-256 with published vectors for PKCE/JWT/base64url, random tokens, and bounded `/dev/urandom`; these are non-transport helpers, TLS/HTTPS transport remains fixed-host curl, and `std.crypto` is pre-alpha/unaudited (see `evidence/phase9/crypto/security-review.md` and `evidence/phase17/crypto-review.md`).
+
