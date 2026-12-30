@@ -6,7 +6,7 @@ signal cleanup, PTY handling, terminal discovery/capability detection, shell
 discovery, and fixed host tools `/usr/bin/curl`, `/usr/bin/sha256sum`, `/bin/sh`,
 and `/usr/bin/env`.
 
-Build and test on the supported host with Blood `0.0.25`:
+Build and test on the supported host with Blood `0.0.28`:
 
 ```sh
 blood check --all-errors

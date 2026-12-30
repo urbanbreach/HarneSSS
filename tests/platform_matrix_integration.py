@@ -35,7 +35,7 @@ def main() -> int:
     matrix_path = project / "scripts/packaging/platform-matrix.json"
     matrix = json.loads(matrix_path.read_text())
     check("platform matrix format_version is 1", matrix.get("format_version") == 1, matrix)
-    check("platform matrix pins Blood 0.0.25", matrix.get("toolchain_version") == "0.0.25", matrix)
+    check("platform matrix pins Blood 0.0.28", matrix.get("toolchain_version") == "0.0.28", matrix)
     version = matrix["toolchain_version"]
     lanes = {lane["name"]: lane for lane in matrix["lanes"]}
     expected = ("linux-x86_64-v3", "linux-arm64", "macos-arm64", "windows-x86_64", "termux-aarch64")
