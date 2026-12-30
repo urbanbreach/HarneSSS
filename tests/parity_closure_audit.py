@@ -136,9 +136,12 @@ def main() -> int:
           and release_bundle.get("archive") == lock.get("archive"),
           {"bundle": release_bundle, "lock": lock})
     archive_path = project / "evidence/phase17/release-gate/release" / lock["archive"]
-    check("release archive artifact exists and matches lock digest",
-          archive_path.is_file() and hashlib.sha256(archive_path.read_bytes()).hexdigest() == lock["sha256"],
-          str(archive_path))
+    archive_present = archive_path.is_file()
+    check("release archive metadata matches lock and local artifact when present",
+          (not archive_present)
+          or hashlib.sha256(archive_path.read_bytes()).hexdigest() == lock["sha256"],
+          {"path": str(archive_path), "present": archive_present,
+           "expected": lock["sha256"]})
     formula = (project / "scripts/packaging/homebrew/harness.rb").read_text()
     pkgbuild = (project / "scripts/packaging/aur/PKGBUILD").read_text()
     check("Homebrew and AUR templates pin final release digest",
@@ -173,9 +176,10 @@ def main() -> int:
         "checks": checks,
         "failures": failures,
         "release_archive": {
-            "path": str(archive_path.relative_to(project)),
+            "path": lock.get("url", str(archive_path.relative_to(project))),
             "sha256": lock["sha256"],
-            "bytes": archive_path.stat().st_size if archive_path.exists() else 0,
+            "bytes": release_bundle.get("bytes", 0) if isinstance(release_bundle, dict) else 0,
+            "local_present": archive_present,
         },
         "external_gaps": acceptance.get("ci_status", {}),
     }

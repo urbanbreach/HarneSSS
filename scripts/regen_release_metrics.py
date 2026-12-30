@@ -226,7 +226,11 @@ def collect(project: Path, gate_dir: Path) -> dict:
         "archive_name": archive_name,
         "archive_sha256": archive_sha,
         "archive_bytes": archive_bytes,
-        "archive_evidence_path": relpath(archive_path, project) if archive_path else None,
+        "archive_evidence_path": (
+            relpath(archive_path, project)
+            if archive_path and archive_path.is_file()
+            else lock.get("url")
+        ),
         "core_reachability": load_json(gate_dir / "core-reachability.json"),
         "startup": load_json(gate_dir / "startup/gates.json"),
         "contract": load_json(gate_dir / "contract-freeze.json"),
