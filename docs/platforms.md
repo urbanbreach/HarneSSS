@@ -109,5 +109,5 @@ Linux release archive remains unsupported for non-Linux platforms.
 See `evidence/phase16/platform-matrix.json` and
 `evidence/phase16/platform-and-update.md` for the measured Linux host facts,
 probe/test results, cross-target limitations, and explicit external-runner
-gaps. External GitHub-hosted and Termux runner execution was not available
-from this offline workstation.
+gaps. GitHub-hosted workflow runs were queued awaiting runner assignment at
+release time; Termux runner execution was unavailable.
