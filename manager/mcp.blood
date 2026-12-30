@@ -18,6 +18,7 @@ const MCP_DEFAULT_WAIT_MS: u64 = 10_000u64
 const MCP_MAX_WAIT_MS: u64 = 60_000u64
 const MCP_RUNTIME_TOOLS_MAX: u64 = 256u64
 const MCP_RUNTIME_TOOLS_BYTES: u64 = 524_288u64
+const MCP_PROTOCOL_MODERN: str = "2026-07-28"
 
 priv fn mcp_state_base() -> Option<str> needs { std.sys.Env } {
     match std.sys.Env.var("HARNESS_AGENT_DIR") {
@@ -824,7 +825,7 @@ priv fn mcp_handle_server_request(mut child: std.sys.IoChild, root: std.json.Val
     mcp_write_error_reply(mut child, id, -32601i64, "method not supported by client")
 }
 
-priv fn mcp_request(mut child: std.sys.IoChild, mut input: std.bytes.Bytes, id: u64, method: str, params: str, timeout_ms: u64, elicit: bool) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+priv fn mcp_request(mut child: std.sys.IoChild, mut input: std.bytes.Bytes, id: u64, method: str, params: str, timeout_ms: u64, elicit: bool, modern: bool) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
     let request = "${mcp_jsonrpc_request(id, method, params)}\n"
     let sent: Option<()> = try {
         child.write_all(request)?
@@ -862,6 +863,7 @@ priv fn mcp_request(mut child: std.sys.IoChild, mut input: std.bytes.Bytes, id: 
                 continue
             }
             let .Some(_) = root.get_view("id") else { continue }
+            if modern { continue }
             if !mcp_handle_server_request(mut child, root, elicit, timeout_ms) { return .None }
             continue
         }
@@ -963,7 +965,15 @@ priv fn mcp_stdio_initialize(server: McpServerConfig, timeout_ms: u64, require_r
         return .None
     }
     let input = std.bytes.Bytes.new()
-    let init_opt = mcp_request(mut child, mut input, 1u64, "initialize", mcp_init_params(server), timeout_ms, false)
+    if mcp_is_modern_version(mcp_requested_version(server.clone())) {
+        let empty_opt = mcp_parse_json("{}")
+        let .Some(empty) = empty_opt else {
+            mcp_stdio_init_failed(server, move child, log_prefix, "initialize-json")
+            return .None
+        }
+        return .Some((child, input, empty))
+    }
+    let init_opt = mcp_request(mut child, mut input, 1u64, "initialize", mcp_init_params(server), timeout_ms, false, false)
     let .Some(init) = init_opt else {
         mcp_stdio_init_failed(server, move child, log_prefix, "initialize")
         return .None
@@ -985,9 +995,10 @@ priv fn mcp_stdio_initialize(server: McpServerConfig, timeout_ms: u64, require_r
 
 priv fn mcp_stdio_exchange(server: McpServerConfig, method: str, params: str, elicit: bool) -> Option<str> needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
     let timeout_ms = server.timeout_ms
+    let modern = mcp_is_modern_version(mcp_requested_version(server.clone()))
     let initialized = mcp_stdio_initialize(server, timeout_ms, false, "event=connect transport=stdio status=failed")
     let .Some((child, input, _)) = initialized else { return .None }
-    let response = mcp_request(mut child, mut input, 3u64, method, params, timeout_ms, elicit)
+    let response = mcp_request(mut child, mut input, 3u64, method, params, timeout_ms, elicit, modern)
     mcp_finish_child_with(server.clone(), move child)
     if response is .Some(_) {
         mcp_log_append(server.clone(), "event=connect transport=stdio status=connected")
@@ -1349,7 +1360,7 @@ priv fn mcp_http_exchange_attempt(server: McpServerConfig, method: str, params: 
     let requested = mcp_requested_version(server.clone())
     let session = ""
     let negotiated = requested.clone()
-    if !server.stateless {
+    if !server.stateless && !mcp_is_modern_version(requested.clone()) {
         let init_body = mcp_jsonrpc_request(1u64, "initialize", mcp_init_params(server))
         let fallback = false
         let init_session = ""
@@ -1625,8 +1636,13 @@ priv fn mcp_direct_exchange_expanded(server: McpServerConfig, method: str, param
 }
 
 priv fn mcp_exchange(move server: McpServerConfig, method: str, params: str, elicit: bool) -> Option<str> needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let prepared_opt = mcp_prepare_params(server.clone(), params)
+    let .Some(prepared) = prepared_opt else {
+        mcp_log_append(server.clone(), "event=connect transport=${server.transport} status=failed detail=params")
+        return .None
+    }
     let workspace = mcp_project_workspace() ?? ""
-    let daemon = mcp_daemon_try_exchange(server, method, params.clone(), workspace, elicit)
+    let daemon = mcp_daemon_try_exchange(server, method, prepared.clone(), workspace, elicit)
     match daemon {
         .Unavailable => (),
         .Failed => {
@@ -1652,7 +1668,7 @@ priv fn mcp_exchange(move server: McpServerConfig, method: str, params: str, eli
         mcp_log_append(server.clone(), "event=connect transport=${server.transport} status=failed detail=expand")
         return .None
     }
-    let response = mcp_direct_exchange_expanded(server.clone(), method, params, elicit)
+    let response = mcp_direct_exchange_expanded(server.clone(), method, prepared, elicit)
     match response {
         .Some(text) => {
             mcp_backoff_clear(server.name.clone())
@@ -1663,6 +1679,90 @@ priv fn mcp_exchange(move server: McpServerConfig, method: str, params: str, eli
             .None
         },
     }
+}
+
+priv fn mcp_list_page_inner(response: str, items_key: str) -> (Vec<str>, Option<str>) fails { std.json.Bad, std.sys.IoError } {
+    let source = std.bytes.of_str(response.trim())
+    let root = std.json.Cursor.new(source.view_of())
+    if root.kind()? != .Object || root.raw()?.len() != source.len() { fail std.sys.io(std.sys.IoKind.Invalid, "list response must be one object") }
+    let error_field = root.get_field("error")?
+    if error_field is .Some(_) { fail std.sys.io(std.sys.IoKind.Invalid, "list response is an error") }
+    let result = root.field("result")?
+    if result.kind()? != .Object { fail std.sys.io(std.sys.IoKind.Invalid, "list result must be an object") }
+    let items = result.field(items_key)?
+    if items.kind()? != .Array { fail std.sys.io(std.sys.IoKind.Invalid, "list items must be an array") }
+    let out = Vec.new<str>()
+    let iter = items
+    loop {
+        let next = iter.next_elem()?
+        let .Some(item) = next else { break }
+        let raw_opt = mcp_utf8(item.raw()?)
+        let .Some(raw) = raw_opt else { fail std.sys.io(std.sys.IoKind.Invalid, "list item is not valid UTF-8") }
+        out.push(raw)
+    }
+    let next_cursor: Option<str> = .None
+    let next_field = result.get_field("nextCursor")?
+    if next_field is .Some(cursor_view) {
+        let cursor = cursor_view.as_str()?
+        if cursor.is_empty() || cursor.len() > 65_536u64 { fail std.sys.io(std.sys.IoKind.Invalid, "list cursor is invalid") }
+        next_cursor = .Some(cursor.clone())
+    }
+    (out, next_cursor)
+}
+
+priv fn mcp_list_page(response: str, items_key: str) -> Option<(Vec<str>, Option<str>)> {
+    let parsed: Option<(Vec<str>, Option<str>)> = try {
+        .Some(mcp_list_page_inner(response, items_key)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+        std.sys.IoError { .. } => .None,
+    }
+    parsed
+}
+
+priv fn mcp_list_all(server: McpServerConfig, method: str, items_key: str, max_pages: u64, max_items: u64, max_bytes: u64) -> Option<str> needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let all_items = Vec.new<str>()
+    let seen = Vec.new<str>()
+    let cursor = ""
+    let total_bytes = 0u64
+    let pages = 0u64
+    loop {
+        if pages >= max_pages { return .None }
+        let params = if cursor.is_empty() {
+            "{}"
+        } else {
+            "{\"cursor\":${std.json.encode<str>(cursor.clone())}}"
+        }
+        let response_opt = mcp_exchange(server.clone(), method.clone(), params, false)
+        let .Some(response) = response_opt else { return .None }
+        pages += 1u64
+        let page_opt = mcp_list_page(response, items_key.clone())
+        let .Some((page_items, next_cursor)) = page_opt else { return .None }
+        for item in page_items.view_of() {
+            if all_items.len() >= max_items { return .None }
+            let item_len = item.len()
+            if total_bytes + item_len > max_bytes { return .None }
+            total_bytes += item_len
+            all_items.push(item.clone())
+        }
+        let next_opt = next_cursor
+        if next_opt is .Some(next_cursor_value) {
+            if seen.contains(next_cursor_value.clone()) { return .None }
+            seen.push(next_cursor_value.clone())
+            cursor = next_cursor_value.clone()
+            continue
+        }
+        break
+    }
+    let out = "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"${items_key}\":["
+    let first = true
+    for item in all_items.view_of() {
+        if !first { out.push(",") }
+        first = false
+        out.push(item.clone())
+    }
+    out.push("]}}")
+    .Some(out)
 }
 
 priv fn mcp_write_output(text: str) -> bool needs { std.sys.Stdio } {
@@ -1780,9 +1880,28 @@ priv fn mcp_split_pair(text: str, separator: str) -> Option<(str, str)> {
 
 priv fn mcp_requested_version(server: McpServerConfig) -> str {
     let raw = server.protocol_version.trim()
-    if raw.is_empty() || raw == "auto" || raw == "newest" { return "2025-06-18" }
+    if raw.is_empty() || raw == "auto" { return "2025-06-18" }
+    if raw == "newest" { return MCP_PROTOCOL_MODERN }
     if raw == "legacy" { return "2024-11-05" }
     raw.clone()
+}
+
+priv fn mcp_is_modern_version(v: str) -> bool {
+    v == MCP_PROTOCOL_MODERN
+}
+
+priv fn mcp_prepare_params(server: McpServerConfig, params: str) -> Option<str> {
+    if !mcp_is_modern_version(mcp_requested_version(server)) { return .Some(params.clone()) }
+    let trimmed = params.trim().clone()
+    let parsed = mcp_parse_json(trimmed.clone())
+    let .Some(root) = parsed else { return .None }
+    if !root.is_object() || !trimmed.starts_with("{") || !trimmed.ends_with("}") { return .None }
+    let meta = "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":${std.json.encode<str>(MCP_PROTOCOL_MODERN)},\"io.modelcontextprotocol/clientCapabilities\":{},\"io.modelcontextprotocol/clientInfo\":{\"name\":\"HarneSSS\",\"version\":\"0.1.0\"}}"
+    let body = trimmed[0..trimmed.len() - 1u64].clone()
+    if body.trim() == "{" {
+        return .Some("{${meta}}")
+    }
+    .Some("${body},${meta}}")
 }
 
 priv fn mcp_validate_server(server: McpServerConfig) -> bool {
@@ -1970,6 +2089,24 @@ priv fn mcp_bounded_instructions(text: str) -> Option<str> {
 
 priv fn mcp_stdio_instructions(server: McpServerConfig) -> Option<str> needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
     let timeout_ms = server.timeout_ms
+    if mcp_is_modern_version(mcp_requested_version(server.clone())) {
+        let initialized = mcp_stdio_initialize(server.clone(), timeout_ms, false, "")
+        let .Some((child, input, _)) = initialized else { return .None }
+        let params_opt = mcp_prepare_params(server.clone(), "{}")
+        let .Some(params) = params_opt else {
+            mcp_finish_child_with(server.clone(), move child)
+            return .None
+        }
+        let response_opt = mcp_request(mut child, mut input, 1u64, "server/discover", params, timeout_ms, false, true)
+        mcp_finish_child_with(server.clone(), move child)
+        let .Some(response) = response_opt else { return .None }
+        let .Some(discover_root) = mcp_parse_json(response) else { return .None }
+        if discover_root.get_view("error") is .Some(_) { return .None }
+        let discover_data = discover_root.get_view("result") ?? return .None
+        let discover_instructions = discover_data.get_view("instructions") ?? return .None
+        let .Some(discover_text) = discover_instructions.as_str() else { return .None }
+        return mcp_bounded_instructions(discover_text)
+    }
     let initialized = mcp_stdio_initialize(server, timeout_ms, true, "")
     let .Some((child, input, parsed)) = initialized else { return .None }
     let result_opt = parsed.get_view("result")
@@ -1988,6 +2125,20 @@ priv fn mcp_http_instructions(server: McpServerConfig) -> Option<str> needs { st
     let (server, expanded_ok) = mcp_expand_server(server.clone())
     if !expanded_ok { return .None }
     let requested = mcp_requested_version(server.clone())
+    if mcp_is_modern_version(requested.clone()) {
+        let params_opt = mcp_prepare_params(server.clone(), "{}")
+        let .Some(params) = params_opt else { return .None }
+        let body = mcp_jsonrpc_request(1u64, "server/discover", params)
+        let discover_result = mcp_http_request(server, body, "", requested, 1u64)
+        let McpHttpRequestResult { reply: discover_reply, status: _, oauth_token: _ } = move discover_result
+        let .Some(reply) = discover_reply else { return .None }
+        let .Some(discover_root) = mcp_parse_json(reply.text) else { return .None }
+        if discover_root.get_view("error") is .Some(_) { return .None }
+        let discover_data = discover_root.get_view("result") ?? return .None
+        let discover_instructions = discover_data.get_view("instructions") ?? return .None
+        let .Some(discover_text) = discover_instructions.as_str() else { return .None }
+        return mcp_bounded_instructions(discover_text)
+    }
     let init_body = mcp_jsonrpc_request(1u64, "initialize", mcp_init_params(server))
     let init_result = mcp_http_request(server, init_body, "", requested, 1u64)
     let McpHttpRequestResult { reply: init_reply, status: _, oauth_token: _ } = move init_result
@@ -2225,7 +2376,7 @@ priv fn mcp_bounded_tools_exchange(server: McpServerConfig, deadline: u64) -> Op
     if remaining_ms == 0u64 { return .None }
     let bounded = server.clone()
     if bounded.timeout_ms > remaining_ms { bounded.timeout_ms = remaining_ms }
-    let response = mcp_exchange(bounded.clone(), "tools/list", "{}", false)
+    let response = mcp_list_all(bounded.clone(), "tools/list", "tools", 16u64, 1024u64, 4u64 * 1024u64 * 1024u64)
     .Some((bounded, response))
 }
 
@@ -2510,7 +2661,8 @@ priv fn mcp_resident_try_request(move entry: ResidentEntry, method: str, params:
     match move state {
         .Stopped => (entry, .None),
         .Running { child, input, next_id } => {
-            let response = mcp_request(mut child, mut input, next_id, method, params, timeout_ms, elicit)
+            let modern = mcp_is_modern_version(mcp_requested_version(entry.server.clone()))
+            let response = mcp_request(mut child, mut input, next_id, method, params, timeout_ms, elicit, modern)
             match move response {
                 .Some(text) => {
                     let old_state = std.mem.replace(mut entry.state, .Running { child, input, next_id: next_id + 1u64 })
@@ -2591,7 +2743,7 @@ priv fn mcp_daemon_parse_request(line: str) -> Option<McpDaemonRequest> {
         if op == "exchange" {
             if !workspace.is_empty() && (!workspace.starts_with("/") || workspace.len() > 4096u64) { fail std.sys.io(std.sys.IoKind.Invalid, "daemon workspace is invalid") }
             if !harness.app.valid_session_dir_name(server.clone()) { fail std.sys.io(std.sys.IoKind.Invalid, "daemon server name is invalid") }
-            let allowed_methods = ["tools/list", "tools/call", "resources/list", "resources/templates/list", "resources/read", "prompts/list", "prompts/get"]
+            let allowed_methods = ["tools/list", "tools/call", "resources/list", "resources/templates/list", "resources/read", "prompts/list", "prompts/get", "server/discover"]
             let method_ok = for candidate in allowed_methods {
                 if candidate == method { break true }
             } else {
@@ -3673,7 +3825,8 @@ pub fn mcp_main(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdi
         let .Some(server) = find_mcp_server(config, args[2]) else { return mcp_print_error("unknown server ${args[2]}") }
         if !server.enabled { return mcp_print_error("server ${args[2]} is disabled") }
         let method = if args[1] == "resources" { "resources/list" } else if args[1] == "templates" { "resources/templates/list" } else { "prompts/list" }
-        let response_opt = mcp_exchange(server, method, "{}", false)
+        let items_key = if args[1] == "resources" { "resources" } else if args[1] == "templates" { "resourceTemplates" } else { "prompts" }
+        let response_opt = mcp_list_all(server.clone(), method, items_key, 32u64, 4096u64, 4u64 * 1024u64 * 1024u64)
         let .Some(response) = response_opt else { return mcp_print_error("server handshake or ${method} failed") }
         let .Some(result_text) = mcp_cli_result_text(response) else { return 1u8 }
         if args[1] == "prompts" && !json {
@@ -3755,7 +3908,7 @@ pub fn mcp_main(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdi
         if args.len() == 4u64 && !exposed && !json { return mcp_usage() }
         let .Some(server) = find_mcp_server(config, args[2]) else { return mcp_print_error("unknown server ${args[2]}") }
         if !server.enabled { return mcp_print_error("server ${args[2]} is disabled") }
-        let response_opt = mcp_exchange(server.clone(), "tools/list", "{}", false)
+        let response_opt = mcp_list_all(server.clone(), "tools/list", "tools", 64u64, 4096u64, 4u64 * 1024u64 * 1024u64)
         let .Some(response) = response_opt else { return mcp_print_error("server handshake or tools/list failed") }
         let .Some(result_text) = mcp_cli_result_text(response) else { return 1u8 }
         if exposed {

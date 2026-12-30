@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Integration checks for MCP OAuth (protected-resource and authorization-server
-metadata discovery, issuer validation, metadata override, PKCE S256, Client ID
-Metadata Documents, dynamic/pre-registered clients, loopback and paste flows,
-refresh, scope escalation, revocation/logout, mode-0600 storage, redaction, and
-bearer/opt-out decisions).
+"""Integration checks for MCP OAuth (protected-resource path-inserted and root
+fallback discovery, authorization-server metadata discovery, issuer validation,
+metadata override, PKCE S256, Client ID Metadata Documents, dynamic/pre-registered
+clients, loopback and paste flows, refresh, scope escalation, revocation/logout,
+mode-0600 storage, redaction, and bearer/opt-out decisions).
 
 Runs the loopback mock authorization/resource server from
 `tests/mcp_oauth_fixture.py` and drives the Blood integration-tagged tests in
@@ -102,6 +102,9 @@ def main() -> int:
         assert summary["auth_failures"] == 0, summary
         assert "dynamic-client-1" in summary["clients"], summary
         assert summary["challenges"] >= 6, summary
+        assert summary["prm_root_mode"] == "origin", summary
+        assert summary["prm_root_fallback_404s"] >= 1, summary
+        assert summary["prm_root_mismatch_served"] >= 1, summary
 
         credential_dir = config_home / "harness" / "mcp-oauth"
         if credential_dir.exists():

@@ -47,6 +47,9 @@ class OAuthFixtureState:
         self.token_counter = 0
         self.last_authorize_client = ""
         self.errors: list[str] = []
+        self.prm_root_mode = "origin"
+        self.prm_root_fallback_404s = 0
+        self.prm_root_mismatch_served = 0
 
     def issue(self, client_id: str, scope: str) -> dict[str, object]:
         self.token_counter += 1
@@ -90,6 +93,9 @@ class OAuthFixtureState:
             "challenges": len(self.challenges),
             "valid_access": len(self.valid_access),
             "last_authorize_client": self.last_authorize_client,
+            "prm_root_mode": self.prm_root_mode,
+            "prm_root_fallback_404s": self.prm_root_fallback_404s,
+            "prm_root_mismatch_served": self.prm_root_mismatch_served,
             "errors": list(self.errors),
         }
 
@@ -158,9 +164,28 @@ class OAuthFixtureHandler(BaseHTTPRequestHandler):
         path = parsed.path
         query = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
         base = self.state.base
+        if path == "/fixture/prm-root":
+            mode = (query.get("mode") or ["origin"])[0]
+            with self.state.lock:
+                self.state.prm_root_mode = mode if mode in ("origin", "mismatch") else "origin"
+            self.reply_json(200, {"mode": self.state.prm_root_mode})
+            return
         if path.startswith("/.well-known/oauth-protected-resource"):
             suffix = path[len("/.well-known/oauth-protected-resource"):]
-            self.reply_json(200, self.prm_payload(base + suffix if suffix else base + "/"))
+            if suffix == "/root-fallback":
+                with self.state.lock:
+                    self.state.prm_root_fallback_404s += 1
+                self.reply_json(404, {"error": "not_found"})
+                return
+            if suffix:
+                self.reply_json(200, self.prm_payload(base + suffix))
+                return
+            with self.state.lock:
+                mode = self.state.prm_root_mode
+                if mode != "origin":
+                    self.state.prm_root_mismatch_served += 1
+            resource = base if mode == "origin" else f"{base}/not-origin"
+            self.reply_json(200, self.prm_payload(resource))
             return
         if path == "/custom-prm":
             self.reply_json(200, self.prm_payload(f"{base}/mcp"))

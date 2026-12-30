@@ -102,6 +102,70 @@ class FixtureHttpHandler(JsonRpcHandler):
         self.reply_method_not_found()
 
 
+class ModernHttpHandler(JsonRpcHandler):
+    requests_seen: list[dict] = []
+    protocols_seen: list[str | None] = []
+
+    @staticmethod
+    def meta_valid(request: dict) -> bool:
+        params = request.get("params")
+        if not isinstance(params, dict):
+            return False
+        meta = params.get("_meta")
+        if not isinstance(meta, dict):
+            return False
+        return (meta.get("io.modelcontextprotocol/protocolVersion") == "2026-07-28"
+                and isinstance(meta.get("io.modelcontextprotocol/clientCapabilities"), dict))
+
+    def do_POST(self) -> None:
+        request = self.read_request()
+        method = request.get("method")
+        protocol = self.headers.get("MCP-Protocol-Version")
+        ModernHttpHandler.requests_seen.append({
+            "method": method,
+            "protocol": protocol,
+            "session": self.headers.get("Mcp-Session-Id"),
+            "meta_valid": ModernHttpHandler.meta_valid(request),
+        })
+        ModernHttpHandler.protocols_seen.append(protocol)
+        if method == "initialize":
+            self.reply_json({"jsonrpc": "2.0", "id": request.get("id"),
+                             "error": {"code": -32601, "message": "initialize is not supported in modern mode"}})
+            return
+        if protocol != "2026-07-28":
+            self.reply_json({"jsonrpc": "2.0", "id": request.get("id"),
+                             "error": {"code": -32602, "message": "modern protocol header required"}})
+            return
+        if not ModernHttpHandler.meta_valid(request):
+            self.reply_json({"jsonrpc": "2.0", "id": request.get("id"),
+                             "error": {"code": -32602, "message": "modern _meta is required"}})
+            return
+        if method == "server/discover":
+            self.reply_result(request, {
+                "supportedVersions": ["2026-07-28"],
+                "protocolVersion": "2026-07-28",
+                "capabilities": {"tools": {}, "resources": {}},
+                "serverInfo": {"name": "modern-http", "version": "1.0.0"},
+                "instructions": "Modern HTTP fixture instructions",
+            })
+            return
+        if method == "tools/list":
+            self.reply_result(request, {"tools": [
+                {"name": "http_echo", "description": "HTTP echo", "inputSchema": {"type": "object"}}]})
+            return
+        if method == "tools/call":
+            text = request.get("params", {}).get("arguments", {}).get("text", "")
+            self.reply_result(request, {
+                "content": [{"type": "text", "text": f"http:{text}"}], "isError": False})
+            return
+        if method == "resources/list":
+            self.reply_result(request, {"resources": [
+                {"uri": "fixture://readme", "name": "Readme", "mimeType": "text/plain"},
+                {"uri": "ui://widget", "name": "App Widget", "mimeType": "text/html"}]})
+            return
+        self.reply_method_not_found()
+
+
 class SseResumeHttpHandler(JsonRpcHandler):
     attempts: list[str | None] = []
 
@@ -404,9 +468,10 @@ def main() -> int:
                      "--tool-override", "a*=bogus")
         check("invalid tool override rejected", result.returncode == 1 and b"tool override" in result.stderr, result)
         result = run(root, "resources", "fixture")
-        check("resources list filters ui:// app resources",
+        check("resources list filters ui:// and merges pages",
               result.returncode == 0 and b"fixture://readme" in result.stdout and b"fixture://image" in result.stdout
-              and b"ui://widget" not in result.stdout and b'"nextCursor":"page-2"' in result.stdout, result)
+              and b"fixture://extra" in result.stdout and b"ui://widget" not in result.stdout
+              and b"nextCursor" not in result.stdout, result)
         result = run(root, "read-resource", "fixture", "fixture://readme")
         check("resource read text", result.returncode == 0 and b"fixture resource body" in result.stdout, result)
         result = run(root, "read-resource", "fixture", "fixture://image")
@@ -450,6 +515,53 @@ def main() -> int:
         instructions_json = json.loads(result.stdout)
         check("instructions json", result.returncode == 0 and instructions_json["server"] == "fixture"
               and instructions_json["instructions"] == "Fixture instructions", instructions_json)
+        write_servers(root, [fixture_server("paginate-fixture", "--paginate", "--paginate-tools")])
+        result = run(root, "tools", "paginate-fixture", "--json")
+        paginated_tools = json.loads(result.stdout) if result.returncode == 0 else {}
+        check("stdio tools pagination merges pages",
+              result.returncode == 0 and [tool["name"] for tool in paginated_tools.get("tools", [])] == ["echo", "fail"]
+              and "nextCursor" not in paginated_tools, (result, paginated_tools))
+        result = run(root, "tools", "paginate-fixture", "--exposed", "--json")
+        exposed_paginated = json.loads(result.stdout) if result.returncode == 0 else {}
+        check("stdio exposed tools pagination merges pages",
+              result.returncode == 0
+              and [tool["name"] for tool in exposed_paginated.get("tools", [])] == ["echo", "fail"]
+              and "nextCursor" not in exposed_paginated, (result, exposed_paginated))
+        result = run(root, "resources", "paginate-fixture")
+        check("stdio resources pagination merges pages",
+              result.returncode == 0 and b"fixture://readme" in result.stdout and b"fixture://image" in result.stdout
+              and b"fixture://extra" in result.stdout and b"ui://widget" not in result.stdout
+              and b"nextCursor" not in result.stdout, result)
+        result = run(root, "templates", "paginate-fixture", "--json")
+        paginated_templates = json.loads(result.stdout) if result.returncode == 0 else {}
+        check("stdio templates pagination follows second page",
+              result.returncode == 0
+              and [row["name"] for row in paginated_templates.get("resourceTemplates", [])] == ["Fixture item"]
+              and "nextCursor" not in paginated_templates, (result, paginated_templates))
+        result = run(root, "prompts", "paginate-fixture", "--json")
+        paginated_prompts = json.loads(result.stdout) if result.returncode == 0 else {}
+        check("stdio prompts pagination merges pages",
+              result.returncode == 0
+              and [row["name"] for row in paginated_prompts.get("prompts", [])] == ["review", "Summarize!"]
+              and "nextCursor" not in paginated_prompts, (result, paginated_prompts))
+        for label, version in (("explicit", "2026-07-28"), ("newest", "newest")):
+            write_servers(root, [fixture_server(
+                "modern-fixture", env={"MCP_FIXTURE_REQUIRE_MODERN": "1"}, protocol_version=version)])
+            result = run(root, "tools", "modern-fixture")
+            check(f"stdio modern {label} tools without initialize",
+                  result.returncode == 0 and b'"name":"echo"' in result.stdout
+                  and b'"name":"fail"' in result.stdout and not result.stderr, result)
+            result = run(root, "call", "modern-fixture", "echo", '{"text":"modern"}')
+            check(f"stdio modern {label} call",
+                  result.returncode == 0 and content_text(result) == "echo:modern", result)
+            result = run(root, "resources", "modern-fixture")
+            check(f"stdio modern {label} resources",
+                  result.returncode == 0 and b"fixture://readme" in result.stdout
+                  and b"fixture://extra" in result.stdout and b"ui://widget" not in result.stdout, result)
+            result = run(root, "instructions", "modern-fixture")
+            check(f"stdio modern {label} instructions via server/discover",
+                  result.returncode == 0 and result.stdout == b"Fixture instructions\n", result)
+        write_config(root, payload)
         manager_candidate = Path(str(BIN) + "-manager")
         manager = manager_candidate if manager_candidate.exists() else BIN
 
@@ -600,7 +712,6 @@ def main() -> int:
                   and FixtureHttpHandler.protocols_seen[1] == "2025-06-18",
                   FixtureHttpHandler.protocols_seen)
             for label, version, expected in (("legacy", "legacy", "2024-11-05"),
-                                             ("newest", "newest", "2025-06-18"),
                                              ("auto", "auto", "2025-06-18")):
                 write_servers(root, [
                     http_server("remote", remote_url, headers={"X-Test": "1"}, protocol_version=version),
@@ -648,6 +759,41 @@ def main() -> int:
                 check("invalid negotiated protocol rejected without header injection",
                       result.returncode == 0 and "x-injected" not in BadProtocolHttpHandler.header_names,
                       (result, BadProtocolHttpHandler.header_names))
+        with running_http_server(ModernHttpHandler) as modern_server:
+            modern_url = server_url(modern_server)
+            for label, version in (("explicit", "2026-07-28"), ("newest", "newest")):
+                write_servers(root, [http_server("modern-http", modern_url, protocol_version=version)])
+                ModernHttpHandler.requests_seen.clear()
+                ModernHttpHandler.protocols_seen.clear()
+                result = run(root, "tools", "modern-http")
+                check(f"http modern {label} tools without initialize",
+                      result.returncode == 0 and b'"name":"http_echo"' in result.stdout
+                      and ModernHttpHandler.requests_seen
+                      and all(row["method"] != "initialize" for row in ModernHttpHandler.requests_seen)
+                      and "tools/list" in [row["method"] for row in ModernHttpHandler.requests_seen]
+                      and all(row["protocol"] == "2026-07-28" for row in ModernHttpHandler.requests_seen)
+                      and all(row["meta_valid"] for row in ModernHttpHandler.requests_seen),
+                      (result, ModernHttpHandler.requests_seen))
+                result = run(root, "call", "modern-http", "http_echo", '{"text":"hi"}')
+                check(f"http modern {label} call",
+                      result.returncode == 0 and content_text(result) == "http:hi", result)
+                result = run(root, "resources", "modern-http")
+                check(f"http modern {label} resources",
+                      result.returncode == 0 and b"fixture://readme" in result.stdout
+                      and b"ui://widget" not in result.stdout
+                      and b"nextCursor" not in result.stdout, result)
+                result = run(root, "instructions", "modern-http")
+                check(f"http modern {label} instructions via server/discover",
+                      result.returncode == 0
+                      and result.stdout == b"Modern HTTP fixture instructions\n", result)
+                methods = [row["method"] for row in ModernHttpHandler.requests_seen]
+                check(f"http modern {label} protocol metadata",
+                      "initialize" not in methods
+                      and "notifications/initialized" not in methods
+                      and {"tools/list", "tools/call", "resources/list", "server/discover"}.issubset(set(methods))
+                      and all(row["protocol"] == "2026-07-28" for row in ModernHttpHandler.requests_seen)
+                      and all(row["meta_valid"] for row in ModernHttpHandler.requests_seen),
+                      (methods, ModernHttpHandler.requests_seen))
 
         # Project MCP config requires explicit workspace trust and rejects env/headers.
         config_path.unlink()

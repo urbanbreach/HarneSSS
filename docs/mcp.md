@@ -5,7 +5,9 @@ MCP servers are configured in strict JSON at
 trusted workspaces at `<workspace>/.harness/mcp.json`. Config supports
 `format_version: 1`, stdio (`command`, `args`, optional `env`) and Streamable
 HTTP (`url`, optional `headers`) transports, `enabled`, `timeout_ms`,
-`protocol_version`, HTTP-only `stateless`, `exposure`
+`protocol_version` (`auto`/empty defaults to the `2025-06-18` handshake,
+`legacy` selects `2024-11-05`, `newest` selects `2026-07-28`, and explicit
+version tokens are sent as given), HTTP-only `stateless`, `exposure`
 (`direct|deferred|codemode|hidden`), and `tool_overrides` (pattern to mode).
 Project configs reject literal
 env/headers and unknown fields; they may also be override-only entries
@@ -34,7 +36,16 @@ Transport behavior: bounded newline-framed stdio via fixed `/usr/bin/env`
 with configured env values passed through the child environment (not argv);
 HTTP initialization/session header propagation; server-initiated `roots/list` answers, fail-closed sampling/elicitation errors, unknown server-request errors, and `list_changed` notifications ignored without mutating declarations; protocol negotiation via
 `MCP-Protocol-Version`; stateless fallback on initialize failure or HTTP
-400/404/405; JSON/SSE response parsing with event-ID tracking and one `Last-Event-ID` resume retry when an SSE stream lacks the matching response. HTTP headers and negotiated session /
+400/404/405; JSON/SSE response parsing with event-ID tracking and one `Last-Event-ID` resume retry when an SSE stream lacks the matching response. For
+`2026-07-28` modern servers, initialize/initialized is skipped; every request
+carries `params._meta` with `io.modelcontextprotocol/protocolVersion`
+(`2026-07-28`), `io.modelcontextprotocol/clientCapabilities`, and
+`io.modelcontextprotocol/clientInfo`, HTTP requests send
+`MCP-Protocol-Version: 2026-07-28`, inbound server-initiated requests are
+ignored, and instructions come from `server/discover`. `tools`,
+`resources`, `templates`, and `prompts` follow `nextCursor` across bounded
+pages (64 pages / 4096 items / 4 MiB; repeated cursors and oversized pages
+fail closed) and print the complete merged list without `nextCursor`. HTTP headers and negotiated session /
 protocol tokens are staged in a mode-0600 temporary header file passed to
 `/usr/bin/curl --header @path`; curl runs through `/usr/bin/env -i` with
 fixed environment, `--disable`, `--globoff`, `--noproxy`, `--max-redirs 0`,
@@ -46,9 +57,10 @@ ASCII tokens; invalid values fail closed or fall back without reuse.
 `read-resource` prints text content or bounded image/binary summaries while
 `--json` preserves the raw result. Non-JSON `prompts` renders normalized slash
 commands such as `/review <target> - Description`; `--json` preserves prompt
-descriptors. `mcp instructions` fetches the server's initialize instructions
-(normalized and bounded to 16 KiB) and the runtime injects them as bounded
-system-prompt blocks alongside exposed MCP tool declarations.
+descriptors. `mcp instructions` fetches the server's initialize (handshake) or
+`server/discover` (modern) instructions (normalized and bounded to 16 KiB) and
+the runtime injects them as bounded system-prompt blocks alongside exposed MCP
+tool declarations.
 
 ## TUI elicitation
 
@@ -118,17 +130,23 @@ them because project servers cannot hold or inject credentials):
 
 Discovery and validation are fail closed:
 
-- Protected-resource metadata follows RFC 9728 path insertion
-  (`<origin>/.well-known/oauth-protected-resource<resource-path>`), requires
-  `resource` to equal the configured server URL (trailing slash normalized),
-  requires HTTPS authorization servers (or exact loopback HTTP for local
-  fixtures), and rejects `bearer_methods_supported` values that omit `header`.
-  An explicit `oauth_resource_metadata_url` replaces only the metadata URL,
-  not resource validation.
-- Authorization-server metadata tries RFC 8414
-  (`<origin>/.well-known/oauth-authorization-server<issuer-path>`) and then OIDC
-  `/.well-known/openid-configuration`. The returned `issuer` must exactly match
-  the resolved issuer; a metadata document with a mismatched issuer is rejected
+- Protected-resource metadata follows RFC 9728 path insertion first
+  (`<origin>/.well-known/oauth-protected-resource<resource-path>`, matching the
+  server URL) and then the MCP `2026-07-28` origin root fallback
+  (`<origin>/.well-known/oauth-protected-resource`, matching the canonical
+  origin with no path or trailing slash). Each candidate's `resource` must
+  exactly match its expected canonical value; a mismatched HTTP 200 fails
+  closed without trying another candidate. Requires HTTPS authorization servers
+  (or exact loopback HTTP for local fixtures) and rejects
+  `bearer_methods_supported` values that omit `header`. An explicit
+  `oauth_resource_metadata_url` replaces only the metadata URL, not resource
+  validation (it stays bound to the configured server URL).
+- Authorization-server metadata tries, in order, RFC 8414
+  (`<origin>/.well-known/oauth-authorization-server<issuer-path>`), OIDC
+  path-inserted (`<origin>/.well-known/openid-configuration<issuer-path>`), and
+  issuer-suffixed OIDC (`<issuer>/.well-known/openid-configuration`; root
+  issuers only try the first two). The returned `issuer` must exactly match the
+  resolved issuer; a metadata document with a mismatched issuer is rejected
   without falling through to another document. Authorize/token/registration/
   revocation endpoints must be HTTPS or exact loopback HTTP, and when
   `code_challenge_methods_supported` is present it must include `S256`.

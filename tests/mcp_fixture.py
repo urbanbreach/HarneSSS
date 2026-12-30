@@ -13,6 +13,18 @@ def send(obj: dict) -> None:
     sys.stdout.flush()
 
 
+def modern_meta_valid(request: dict) -> bool:
+    params = request.get("params")
+    if not isinstance(params, dict):
+        return False
+    meta = params.get("_meta")
+    if not isinstance(meta, dict):
+        return False
+    if meta.get("io.modelcontextprotocol/protocolVersion") != "2026-07-28":
+        return False
+    return isinstance(meta.get("io.modelcontextprotocol/clientCapabilities"), dict)
+
+
 def main() -> int:
     note = ""
     if "--note" in sys.argv:
@@ -25,6 +37,9 @@ def main() -> int:
     big = "--big" in sys.argv
     stderr_diag = "--stderr" in sys.argv
     pid_tool = "--pid" in sys.argv
+    paginate = "--paginate" in sys.argv or os.environ.get("MCP_FIXTURE_PAGINATE") == "1"
+    paginate_tools = "--paginate-tools" in sys.argv or os.environ.get("MCP_FIXTURE_PAGINATE_TOOLS") == "1"
+    require_modern = os.environ.get("MCP_FIXTURE_REQUIRE_MODERN") == "1"
     callback_log = ""
     if "--callback-log" in sys.argv:
         index = sys.argv.index("--callback-log")
@@ -41,7 +56,31 @@ def main() -> int:
             continue
         rid = request.get("id")
         method = request.get("method")
-        if method == "initialize":
+        req_params = request.get("params")
+        if not isinstance(req_params, dict):
+            req_params = {}
+        cursor_present = "cursor" in req_params
+        cursor_value = req_params.get("cursor")
+        if require_modern and method == "initialize":
+            send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "initialize is not supported in modern mode"}})
+            continue
+        if require_modern and method in (
+            "tools/list", "tools/call", "resources/list", "resources/read",
+            "resources/templates/list", "prompts/list", "prompts/get",
+        ) and not modern_meta_valid(request):
+            send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": "modern _meta is required"}})
+            continue
+        if method == "server/discover":
+            if not modern_meta_valid(request):
+                send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": "invalid modern _meta"}})
+                continue
+            send({"jsonrpc": "2.0", "id": rid, "result": {
+                "supportedVersions": ["2026-07-28"],
+                "protocolVersion": "2026-07-28",
+                "capabilities": {"tools": {"listChanged": False}, "resources": {}, "prompts": {}},
+                "serverInfo": {"name": "fixture", "version": "1.0.0"},
+                "instructions": "Fixture instructions"}})
+        elif method == "initialize":
             if stderr_diag:
                 sys.stderr.write("fixture stderr diagnostic\n")
                 sys.stderr.flush()
@@ -55,7 +94,12 @@ def main() -> int:
         elif method == "notifications/initialized":
             continue
         elif method == "tools/list":
-            if callbacks:
+            if paginate_tools and cursor_present and (
+                not isinstance(cursor_value, str) or cursor_value != "tools-2"
+            ):
+                send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": "unknown cursor"}})
+                continue
+            if callbacks and not (paginate_tools and cursor_present):
                 callback_checks = [
                     (900, "roots/list", "result"),
                     (901, "sampling/createMessage", "error"),
@@ -111,17 +155,45 @@ def main() -> int:
             if pid_tool:
                 tools.append({"name": "pid", "description": "Return the fixture process id",
                               "inputSchema": {"type": "object", "properties": {}}})
-            send({"jsonrpc": "2.0", "id": rid, "result": {"tools": tools}})
+            if paginate_tools:
+                mid = len(tools) // 2
+                if mid < 1:
+                    mid = 1
+                if cursor_present:
+                    send({"jsonrpc": "2.0", "id": rid, "result": {"tools": tools[mid:]}})
+                else:
+                    send({"jsonrpc": "2.0", "id": rid, "result": {
+                        "tools": tools[:mid], "nextCursor": "tools-2"}})
+            else:
+                send({"jsonrpc": "2.0", "id": rid, "result": {"tools": tools}})
         elif method == "resources/list":
-            send({"jsonrpc": "2.0", "id": rid, "result": {"resources": [
-                {"uri": "fixture://readme", "name": "Readme", "mimeType": "text/plain"},
-                {"uri": "fixture://image", "name": "Image", "mimeType": "image/png"},
-                {"uri": "ui://widget", "name": "App Widget", "mimeType": "text/html"}],
-                "nextCursor": "page-2"}})
+            if cursor_present:
+                if not isinstance(cursor_value, str) or cursor_value != "page-2":
+                    send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": "unknown cursor"}})
+                    continue
+                send({"jsonrpc": "2.0", "id": rid, "result": {"resources": [
+                    {"uri": "fixture://extra", "name": "Extra", "mimeType": "text/plain"}]}})
+            else:
+                send({"jsonrpc": "2.0", "id": rid, "result": {"resources": [
+                    {"uri": "fixture://readme", "name": "Readme", "mimeType": "text/plain"},
+                    {"uri": "fixture://image", "name": "Image", "mimeType": "image/png"},
+                    {"uri": "ui://widget", "name": "App Widget", "mimeType": "text/html"}],
+                    "nextCursor": "page-2"}})
         elif method == "resources/templates/list":
-            send({"jsonrpc": "2.0", "id": rid, "result": {"resourceTemplates": [
+            templates = [
                 {"uriTemplate": "fixture://item/{id}", "name": "Fixture item", "mimeType": "text/plain"},
-                {"uriTemplate": "ui://widget/{id}", "name": "App widget template", "mimeType": "text/html"}]}})
+                {"uriTemplate": "ui://widget/{id}", "name": "App widget template", "mimeType": "text/html"}]
+            if paginate:
+                if cursor_present:
+                    if not isinstance(cursor_value, str) or cursor_value != "templates-2":
+                        send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": "unknown cursor"}})
+                        continue
+                    send({"jsonrpc": "2.0", "id": rid, "result": {"resourceTemplates": templates[:1]}})
+                else:
+                    send({"jsonrpc": "2.0", "id": rid, "result": {
+                        "resourceTemplates": templates[1:], "nextCursor": "templates-2"}})
+            else:
+                send({"jsonrpc": "2.0", "id": rid, "result": {"resourceTemplates": templates}})
         elif method == "resources/read":
             uri = request.get("params", {}).get("uri", "")
             if uri == "fixture://readme":
@@ -133,15 +205,29 @@ def main() -> int:
             elif uri == "fixture://binary":
                 send({"jsonrpc": "2.0", "id": rid, "result": {"contents": [
                     {"uri": uri, "mimeType": "application/octet-stream", "blob": "AAECAwQ="}]}})
+            elif uri == "fixture://extra":
+                send({"jsonrpc": "2.0", "id": rid, "result": {"contents": [
+                    {"uri": uri, "mimeType": "text/plain", "text": "fixture extra resource body"}]}})
             elif uri == "fixture://bad":
                 send({"jsonrpc": "2.0", "id": rid, "result": {"contents": [{"uri": uri}]}})
             else:
                 send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": "unknown resource"}})
         elif method == "prompts/list":
-            send({"jsonrpc": "2.0", "id": rid, "result": {"prompts": [
+            prompts = [
                 {"name": "review", "description": "Review fixture", "arguments": [{"name": "target", "required": True}]},
                 {"name": "Summarize!", "description": "Summarize text", "arguments": [
-                    {"name": "text", "required": True}, {"name": "style", "required": False}]}]}})
+                    {"name": "text", "required": True}, {"name": "style", "required": False}]}]
+            if paginate:
+                if cursor_present:
+                    if not isinstance(cursor_value, str) or cursor_value != "prompts-2":
+                        send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": "unknown cursor"}})
+                        continue
+                    send({"jsonrpc": "2.0", "id": rid, "result": {"prompts": prompts[1:]}})
+                else:
+                    send({"jsonrpc": "2.0", "id": rid, "result": {
+                        "prompts": prompts[:1], "nextCursor": "prompts-2"}})
+            else:
+                send({"jsonrpc": "2.0", "id": rid, "result": {"prompts": prompts}})
         elif method == "tools/call":
             params = request.get("params", {})
             name = params.get("name")
