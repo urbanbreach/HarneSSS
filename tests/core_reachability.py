@@ -10,14 +10,13 @@ import hashlib
 import json
 from pathlib import Path
 
-# Launcher keeps the 2 MiB ceiling; the heavy image codec is isolated in the
+# Launcher keeps the 2.125 MiB ceiling; the heavy image codec is isolated in the
 # uncapped harness-bimg helper so core startup RSS and size stay bounded.
-CORE_LIMIT = 2_097_152
-# ACP ceiling re-baselined to 2.5 MiB for the extension parity increment and
-# runtime to 5 MiB for the kernel sandbox / cooperative fleet / shared runtime
-# increment (bench/gates.sh and docs/decisions.md).
-ACP_LIMIT = 2_621_440
-RUNTIME_LIMIT = 5_242_880
+CORE_LIMIT = 2_228_224
+# Ceilings re-baselined for the Blood 0.0.28 toolchain increment
+# (bench/gates.sh and docs/decisions.md).
+ACP_LIMIT = 2_883_584
+RUNTIME_LIMIT = 5_767_168
 REQUIRED = (
     b"installer/config.json",
     b"--harness-internal-manager-delegate",
@@ -53,8 +52,9 @@ FORBIDDEN = (
     b"harness.manager:harness.manager.content_main",
     b"harness.manager:harness.manager.resolve_content",
     # The launcher must not link the ACP server entry, its dispatch, or the
-    # shared agent core.
-    b"harness.app:harness.app.acp_main",
+    # shared agent core. Blood 0.0.28 inlines acp_main, so the ACP-server-only
+    # action body marker covers the same entry path.
+    b"harness.app:harness.app.acp_apply_action",
     b"harness.acp:harness.acp.main",
     b"harness:harness.agent.agent_next_impl",
 )
@@ -126,7 +126,7 @@ RUNTIME_FORBIDDEN = (
     b"harness.manager:harness.manager.append_content_list_row",
     b"harness.manager:harness.manager.sha256_bytes",
     # The runtime must not link the ACP server entry or its dispatch.
-    b"harness.app:harness.app.acp_main",
+    b"harness.app:harness.app.acp_apply_action",
     b"harness.acp:harness.acp.main",
 )
 
@@ -145,7 +145,7 @@ RUNTIME_FORBIDDEN = (
 # Both absences were verified against the built binary with this file's raw-byte
 # method; they are reported to the parent instead of weakening the audit.
 ACP_REQUIRED = (
-    b"harness.app:harness.app.acp_main",
+    b"harness.app:harness.app.acp_apply_action",
     b"harness:harness.agent.agent_next_impl",
     b"HARNESS_ACP_DELEGATING",
     b"harness: recursive acp delegate refused",

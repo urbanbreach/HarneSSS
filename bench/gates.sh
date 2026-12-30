@@ -84,18 +84,17 @@ manager_size=$(stat -c %s harness-manager)
 manager_sha=$(sha256sum harness-manager | cut -d' ' -f1)
 printf '{\n  "path": "harness-manager",\n  "size_bytes": %s,\n  "sha256": "%s",\n  "build_command": "blood build --lto full --opt z harness.manager.main -o harness-manager",\n  "blood_version": "%s"\n}\n' "$manager_size" "$manager_sha" "$version" > "$out/manager-binary.json"
 runtime_size=$(stat -c %s harness-runtime)
-# Runtime ceiling re-baselined to 5 MiB for the kernel command sandbox,
-# cooperative fleet/race/subagent engine, and shared agent runtime increment
-# (see docs/decisions.md); launcher keeps the 2 MiB ceiling and ACP keeps 2.5 MiB.
-if [ "$runtime_size" -gt 5242880 ]; then
-    printf 'runtime binary exceeds 5 MiB: %s bytes\n' "$runtime_size" >&2
+# Ceilings re-baselined for the Blood 0.0.28 toolchain increment (launcher
+# 2.125 MiB, ACP 2.75 MiB, runtime 5.5 MiB; see docs/decisions.md).
+if [ "$runtime_size" -gt 5767168 ]; then
+    printf 'runtime binary exceeds 5.5 MiB: %s bytes\n' "$runtime_size" >&2
     exit 1
 fi
 runtime_sha=$(sha256sum harness-runtime | cut -d' ' -f1)
 printf '{\n  "path": "harness-runtime",\n  "size_bytes": %s,\n  "sha256": "%s",\n  "build_command": "blood build --target x86_64-unknown-linux-musl --lto full --opt z harness.runtime.main -o harness-runtime",\n  "blood_version": "%s"\n}\n' "$runtime_size" "$runtime_sha" "$version" > "$out/runtime-binary.json"
 acp_size=$(stat -c %s harness-acp)
-if [ "$acp_size" -gt 2621440 ]; then
-    printf 'acp binary exceeds 2.5 MiB: %s bytes\n' "$acp_size" >&2
+if [ "$acp_size" -gt 2883584 ]; then
+    printf 'acp binary exceeds 2.75 MiB: %s bytes\n' "$acp_size" >&2
     exit 1
 fi
 acp_sha=$(sha256sum harness-acp | cut -d' ' -f1)
@@ -131,8 +130,8 @@ echo_size=$(stat -c %s harness-echo)
 echo_sha=$(sha256sum harness-echo | cut -d' ' -f1)
 printf '{\n  "path": "harness-echo",\n  "size_bytes": %s,\n  "sha256": "%s",\n  "build_command": "blood build --target x86_64-unknown-linux-musl --lto full --opt z harness.plugin_echo.main -o harness-echo",\n  "blood_version": "%s"\n}\n' "$echo_size" "$echo_sha" "$version" > "$out/echo-binary.json"
 size=$(stat -c %s harness)
-if [ "$size" -gt 2097152 ]; then
-    printf 'core binary exceeds 2 MiB: %s bytes\n' "$size" >&2
+if [ "$size" -gt 2228224 ]; then
+    printf 'core binary exceeds 2.125 MiB: %s bytes\n' "$size" >&2
     exit 1
 fi
 sha=$(sha256sum harness | cut -d' ' -f1)
